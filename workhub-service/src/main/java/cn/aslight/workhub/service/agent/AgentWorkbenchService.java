@@ -37,6 +37,10 @@ public class AgentWorkbenchService {
     private AgentReportService reports;
     @Autowired
     public void setReports(AgentReportService reports) { this.reports = reports; }
+    private AgentWorkspaceService workspaces;
+    /** REQ-5e0a9e11：删除员工时清理工位目录；可选注入，未配置时跳过（测试与服务组装均不受影响）。 */
+    @Autowired(required = false)
+    public void setWorkspaces(AgentWorkspaceService workspaces) { this.workspaces = workspaces; }
     private final AgentMapper mapper;
     private final AgentAccessService access;
     private final AiProviderConfigService providers;
@@ -82,7 +86,9 @@ public class AgentWorkbenchService {
     @Transactional
     public AgentDefinitionResponse create(AgentSaveRequest request, String user) {
         var actor = access.actor(user);
-        actor.require("agent:manage");
+        // REQ-5e0a9e11：人人可创建归属自己的数字员工，创建权限从 agent:manage 放宽为 agent:view；
+        // 归属人固定为创建者，agent:manage 仍可管理全部员工（更新/停用/删除口径不变）。
+        actor.require("agent:view");
         validateConfiguration(request.configuration(), actor);
         LocalDateTime now = now();
         var agent = new AgentDefinitionEntity(id(), request.configuration().name(), encode(request.configuration()),
@@ -95,7 +101,9 @@ public class AgentWorkbenchService {
     @Transactional
     public AgentDefinitionResponse update(String id, AgentSaveRequest request, String user) {
         var actor = access.actor(user);
-        actor.require("agent:manage");
+        // REQ-5e0a9e11：人人可创建自己的数字员工——配置修改放宽为归属人即可（原要求 agent:manage）；
+        // requireAgent 保证仅归属人或 agent:manage 可操作，配置与 Provider 校验口径不变。
+        actor.require("agent:view");
         var agent = mapper.lockAgent(id);
         access.requireAgent(actor, agent);
         requireVersion(agent.version(), request.expectedVersion());
@@ -109,7 +117,8 @@ public class AgentWorkbenchService {
     @Transactional
     public AgentDefinitionResponse setEnabled(String id, long version, boolean enabled, String user) {
         var actor = access.actor(user);
-        actor.require("agent:manage");
+        // REQ-5e0a9e11：人人可创建——启停放宽为归属人即可（原要求 agent:manage）；停用时级联取消进行中运行的安全逻辑保留。
+        actor.require("agent:view");
         var agent = mapper.lockAgent(id);
         access.requireAgent(actor, agent);
         requireVersion(agent.version(), version);
@@ -261,7 +270,9 @@ public class AgentWorkbenchService {
     @Transactional
     public void deleteAgent(String id, long expectedVersion, String user) {
         var actor = access.actor(user);
-        actor.require("agent:manage");
+        // REQ-5e0a9e11：人人可创建——删除自己的员工放宽为归属人即可（原要求 agent:manage）；
+        // 安全校验保留：删除前必须已停用、无启用中的周期任务、无未结束运行、过程数据须先核对。
+        actor.require("agent:view");
         var agent = mapper.lockAgent(id);
         access.requireAgent(actor, agent);
         requireVersion(agent.version(), expectedVersion);
@@ -275,15 +286,26 @@ public class AgentWorkbenchService {
             throw new IllegalArgumentException("Agent 运行已产生" + counts.processCategories() + "等过程数据，为保留证据不能删除；可停用 Agent 替代");
         audit("AGENT", id, "DELETE", actor.name(), Map.of("name", agent.name(),
                 "deletedTasks", mapper.countTasks(id), "deletedRuns", mapper.countRunsByAgent(id),
-                "deletedEvents", counts.events(), "deletedArtifacts", counts.artifacts()));
+                "deletedEvents", counts.events(), "deletedArtifacts", counts.artifacts(),
+                // REQ-5e0a9e11：会话、消息与交付物随员工级联删除，计数进入删除审计
+                "deletedConversations", mapper.countConversationsByAgent(id),
+                "deletedMessages", mapper.countMessagesByAgent(id),
+                "deletedDeliverables", mapper.countDeliverablesByAgent(id)));
         if (reports != null) {
             int deletedReportRows = reports.deleteAgent(id);
             audit("AGENT", id, "DELETE_REPORT", actor.name(), Map.of("deletedReportRows", deletedReportRows));
         }
         mapper.deleteArtifactsByAgent(id);
+        mapper.deleteDeliverablesByAgent(id);
         mapper.deleteEventsByAgent(id);
         mapper.deleteRunsByAgent(id);
+        mapper.deleteMessagesByAgent(id);
+        mapper.deleteConversationsByAgent(id);
         mapper.deleteTasksByAgent(id);
+        // REQ-5e0a9e11：工位目录（含 AGENTS.md、CLI 存储与日志）尽力删除；失败不阻断删除事务，只记审计说明。
+        if (workspaces != null) {
+            audit("AGENT", id, "DELETE_WORKSPACE", actor.name(), Map.of("result", workspaces.deleteWorkspace(id)));
+        }
         checkChanged(mapper.deleteAgentById(id, agent.version()));
     }
 
@@ -347,6 +369,22 @@ public class AgentWorkbenchService {
         task(run.taskId(), user);
         var report = reports.read(runId);
         return report == null ? Map.of("available", false) : Map.of("available", true, "report", report);
+    }
+
+    /** REQ-5e0a9e11 v1.3：交付物内容下载（Design §3：权限为员工归属人或 agent:manage）。 */
+    public AgentDeliverableEntity deliverableContent(String agentId, String runId, String deliverableId, String user) {
+        var actor = access.actor(user);
+        actor.require("agent:task:view");
+        var agent = mapper.findAgent(agentId);
+        // 下载口径严于查看：仅员工归属人或 agent:manage（交付物属员工产出，会话参与者不可下载他人员工的附件）。
+        if (agent == null || (!agent.ownerName().equals(actor.name()) && !actor.has("agent:manage"))) {
+            throw new org.springframework.security.access.AccessDeniedException("无权下载该员工的交付物");
+        }
+        var deliverable = mapper.findDeliverable(deliverableId);
+        if (deliverable == null || !agentId.equals(deliverable.agentId()) || !runId.equals(deliverable.runId())) {
+            throw new IllegalArgumentException("交付物不存在");
+        }
+        return deliverable;
     }
 
     public AgentRunDetailResponse runDetail(String taskId, String runId, String user) {
@@ -449,7 +487,7 @@ public class AgentWorkbenchService {
                 configuration.scopes(), configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns());
         var run = new AgentRunEntity(id(), task.id(), agent.id(), triggerKey, task.requestedBy(),
                 encode(snapshot), task.specificationJson(), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,
-                null, null, null, null, null, 0, now(), now());
+                null, null, null, null, null, 0, now(), now(), "TASK", null, null);
         mapper.insertRun(run);
         event(run.id(), "created", "QUEUED", Map.of("trigger", triggerKey, "agentVersion", agent.version(), "taskVersion", task.version(), "requestedBy", task.requestedBy()), initiatedBy);
         return run;
@@ -478,6 +516,50 @@ public class AgentWorkbenchService {
         mapper.deleteArtifactsByRun(runId);
         mapper.deleteEventsByRun(runId);
         checkChanged(mapper.deleteRunById(runId, run.version()));
+    }
+
+    /** REQ-5e0a9e11：按员工与触发键查找职责执行任务上的运行（对话轮次重发的幂等预检）。 */
+    public AgentRunEntity findRunByTrigger(String agentId, String triggerKey) {
+        var task = mapper.findTaskByKey(agentId, DUTY_TASK_REQUEST_KEY);
+        return task == null ? null : mapper.findRunByKey(task.id(), triggerKey);
+    }
+
+    /**
+     * REQ-5e0a9e11：对话轮次入队——挂在职责执行任务上，复用排队、租约、心跳、取消与预算；
+     * 规格快照 objective 取用户消息、范围取员工授权范围（参照 {@link #defaultDutySpecification}）。
+     * 权限口径与任务轮次不同：不要求 agent:task:assign（任务分派权限），改为发起人持 agent:task:operate
+     * 且为归属人（或 agent:manage），否则普通用户创建的员工无法对话（Design §3 员工可见性）。
+     */
+    @Transactional
+    public AgentRunEntity enqueueChatTurn(String agentId, String conversationId, String assistantMessageId,
+                                          String triggerKey, String objective, String user) {
+        var actor = access.actor(user);
+        actor.require("agent:task:operate");
+        var agent = mapper.lockAgent(agentId);
+        access.requireAgent(actor, agent);
+        if (triggerKey.length() > 128) throw new IllegalArgumentException("请求标识过长");
+        var task = mapper.findTaskByKey(agentId, DUTY_TASK_REQUEST_KEY);
+        if (task == null) task = provisionDutyTask(agent, actor.name());
+        var existing = mapper.findRunByKey(task.id(), triggerKey);
+        if (existing != null) return existing;
+        if (!agent.enabled()) throw new IllegalArgumentException("Agent 已停用，不能发送消息");
+        var configuration = configuration(agent.configurationJson());
+        var scopes = configuration.scopes() == null || configuration.scopes().isEmpty() ? access.allEnabledScopes() : configuration.scopes();
+        requireProviderEnabled(configuration);
+        if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("Agent 待执行任务达到上限");
+        var provider = providers.getEnabledById(configuration.providerConfigId());
+        String model = configuration.model() == null || configuration.model().isBlank() ? provider.getDefaultModel() : configuration.model();
+        var snapshot = new AgentConfiguration(configuration.name(), configuration.position(), configuration.instructions(),
+                configuration.providerConfigId(), model,
+                configuration.scopes(), configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns());
+        var run = new AgentRunEntity(id(), task.id(), agentId, triggerKey, actor.name(),
+                encode(snapshot), encode(new AgentTaskSpecification(objective, null, "", List.of(), scopes, List.of(), "FULL", null)),
+                encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,
+                null, null, null, null, null, 0, now(), now(), "CHAT", conversationId, assistantMessageId);
+        mapper.insertRun(run);
+        event(run.id(), "created", "QUEUED", Map.of("trigger", triggerKey, "interaction", "CHAT",
+                "conversationId", conversationId, "messageId", assistantMessageId, "requestedBy", actor.name()), actor.name());
+        return run;
     }
 
     /** 存量过渡，每个员工只执行一次：认领运行次数最多的手工分派任务；需求开发与问题修复任务不参与，无可认领任务时按默认规格新建。 */
@@ -590,11 +672,16 @@ public class AgentWorkbenchService {
                 entity.requestedBy(), schedule(entity), entity.nextRunAt(), entity.version(), entity.createdAt(), entity.updatedAt());
     }
 
+    /** REQ-5e0a9e11：供会话服务组装发送/重发响应（run 为现有 AgentRunResponse 形状）。 */
+    public AgentRunResponse runResponse(AgentRunEntity entity) {
+        return response(entity);
+    }
+
     private AgentRunResponse response(AgentRunEntity entity) {
         return new AgentRunResponse(entity.id(), entity.taskId(), entity.agentId(), entity.status(), entity.stepCount(),
                 entity.elapsedMillis(), entity.cancelRequested(), entity.resultText(), entity.errorMessage(),
                 entity.ownerToken() == null && entity.externalHandle() == null && Set.of("FAILED", "CANCELLED", "WAITING_RESOURCE").contains(entity.status()),
-                entity.version(), entity.createdAt(), entity.updatedAt());
+                entity.version(), entity.createdAt(), entity.updatedAt(), entity.interaction(), entity.conversationId());
     }
 
     private AgentScheduleRequest schedule(AgentTaskEntity task) {

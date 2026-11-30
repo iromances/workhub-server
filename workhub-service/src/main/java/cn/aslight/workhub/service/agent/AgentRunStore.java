@@ -111,7 +111,7 @@ public class AgentRunStore {
     public AgentToolContext lockActiveContext(String runId, String owner) {
         var run = owned(mapper.lockRun(runId), owner, true);
         requireBudget(run);
-        access.requireRunAuthorization(context(run));
+        access.requireRunAuthorization(context(run), run.interaction());
         requireProvider(run);
         return context(run);
     }
@@ -125,7 +125,7 @@ public class AgentRunStore {
     public void requireActive(String runId, String owner) {
         var run = owned(get(runId), owner, false);
         requireBudget(run);
-        access.requireRunAuthorization(context(run));
+        access.requireRunAuthorization(context(run), run.interaction());
         requireProvider(run);
     }
 
@@ -156,7 +156,7 @@ public class AgentRunStore {
             throw new InputChanged("准备调用期间收到新指令，请重新构造上下文");
         }
         requireBudget(run);
-        access.requireRunAuthorization(context(run));
+        access.requireRunAuthorization(context(run), run.interaction());
         requireNoExternal(run);
         requireProvider(run);
         if (run.stepCount() >= context(run).configuration().maxSteps()) throw new BudgetExceeded("Agent 行动步数已达上限");
@@ -195,7 +195,7 @@ public class AgentRunStore {
         }
         requireBudget(run);
         requireNoExternal(run);
-        access.requireRunAuthorization(context(run));
+        access.requireRunAuthorization(context(run), run.interaction());
         requireProvider(run);
         if (run.stepCount() >= context(run).configuration().maxSteps()) throw new BudgetExceeded("Agent 行动步数已达上限");
         changed(mapper.incrementStep(runId, owner, now()));
@@ -319,6 +319,62 @@ public class AgentRunStore {
         if (run.stepCount() > 0) append(runId, "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", actual));
         append(runId, "finish:" + owner, actual, Map.of("result", safeResult == null ? "" : safeResult, "reason", safeError == null ? "" : safeError));
         changed(mapper.finishRun(runId, owner, actual, safeResult, safeError, now()));
+    }
+
+    /**
+     * REQ-5e0a9e11 T-04：对话轮次成功收尾——员工消息内容落库（经 data.sanitize 脱敏）、会话回填原生会话标识/通道/
+     * 配置版本与最近活动时间、运行置 COMPLETED（result=脱敏文本）并写 finish 事件。
+     * 不走 {@link #finish} 的 COMPLETED 分支：无 REPORT artifact、无 acceptance.record、无报告落库（Design §3 运行分流）。
+     * 失败/取消/超时仍走 {@code finish(...)} 的对应状态（FAILED/CANCELLED/WAITING_INPUT）。
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void finishChat(String runId, String owner, String text, String nativeSessionId, String cliType, String usageJson) {
+        var run = owned(mapper.lockRun(runId), owner, true);
+        if (!"CHAT".equals(run.interaction())) throw new IllegalArgumentException("finishChat 只用于对话轮次");
+        requireNoExternal(run);
+        if (run.cancelRequested()) {
+            // 竞态下收到停止请求：按取消收尾，回复不落员工消息（前端可重发）。
+            finish(runId, owner, "CANCELLED", null, null);
+            return;
+        }
+        String safeText = data.sanitize(text).asText();
+        if (safeText == null || safeText.isBlank()) throw new IllegalArgumentException("对话回复为空，不能标记完成");
+        if (run.messageId() == null || run.conversationId() == null) throw new IllegalArgumentException("对话轮次缺少消息与会话关联");
+        var claim = mapper.findEventByKey(runId, "claim:" + owner);
+        if (claim != null) {
+            long elapsed = json.readTree(claim.payloadJson()).path("elapsedMillis").asLong()
+                    + Math.max(0, java.time.Duration.between(claim.createdAt(), now()).toMillis());
+            changed(mapper.heartbeat(runId, owner, now().plusSeconds(LEASE_SECONDS), Math.max(elapsed, run.elapsedMillis()), now()));
+        }
+        // 员工消息内容回填（此时消息为空文占位）。
+        changed(mapper.updateMessageContent(run.messageId(), safeText));
+        // REQ-5e0a9e11 T-15：本轮交付物回填消息关联（submit_deliverable 落库时 message_id 为空，收尾统一挂接）。
+        mapper.updateDeliverablesMessageId(runId, run.messageId());
+        // 会话回填原生会话标识与通道：nativeSessionId 为 null（API 通道）时清空绑定，通道更换后下一轮自然回放重建。
+        bindConversation(run, nativeSessionId, cliType);
+        if (usageJson != null && !usageJson.isBlank()) append(runId, "chat:usage:" + owner, "CHAT_USAGE", json.readTree(usageJson));
+        if (run.stepCount() > 0) append(runId, "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", "COMPLETED"));
+        append(runId, "finish:" + owner, "COMPLETED", Map.of("result", safeText, "reason", ""));
+        changed(mapper.finishRun(runId, owner, "COMPLETED", safeText, null, now()));
+    }
+
+    /** 会话绑定幂等：同值不重写；(agent_id, native_session_id) 唯一键冲突且为同值时忽略（另一会话已绑定同一原生会话）。 */
+    private void bindConversation(AgentRunEntity run, String nativeSessionId, String cliType) {
+        var conversation = mapper.lockConversation(run.conversationId());
+        if (conversation == null || !run.agentId().equals(conversation.agentId())) return;
+        var agent = mapper.findAgent(run.agentId());
+        long contextVersion = agent == null ? conversation.contextVersion() : agent.version();
+        if (java.util.Objects.equals(conversation.nativeSessionId(), nativeSessionId)
+                && java.util.Objects.equals(conversation.cliType(), cliType)
+                && conversation.contextVersion() == contextVersion) {
+            changed(mapper.touchConversation(conversation.id(), now()));
+            return;
+        }
+        try {
+            changed(mapper.bindConversationSession(conversation.id(), nativeSessionId, cliType, contextVersion, now()));
+        } catch (org.springframework.dao.DuplicateKeyException ex) {
+            // 唯一键冲突只可能来自另一会话绑定了同一 native_session_id（同值），按幂等忽略。
+        }
     }
 
     /** 只有同一调用的实际回执才能消除未知句柄；无回执则保留所有权与并发占位。 */

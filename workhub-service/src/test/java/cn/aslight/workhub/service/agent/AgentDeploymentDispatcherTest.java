@@ -63,6 +63,7 @@ class AgentDeploymentDispatcherTest {
         for (String file : List.of("V20261104_014200__add_agent_workbench.sql", "V20261104_054000__add_agent_deployment_outbox.sql", "V20261104_061500__add_agent_release_plans.sql")) {
             ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/" + file));
         }
+        AgentConversationSchema.apply(keepAlive);
         var configuration = new Configuration(); configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class); configuration.addMapper(AgentDeploymentMapper.class); configuration.addMapper(AgentReleasePlanMapper.class);
         var factory = new SqlSessionFactoryBean(); factory.setDataSource(source); factory.setConfiguration(configuration);
@@ -76,7 +77,7 @@ class AgentDeploymentDispatcherTest {
         var config = new AgentConfiguration("Agent","OPS", "repair", 1L, "fixture", task.scopes(), 50, 600, 1);
         var context = new AgentToolContext("run", "task", "agent", "owner", null, config, task);
         agents.insertRun(new AgentRunEntity("run", "task", "agent", "manual", "owner", json.writeValueAsString(config), json.writeValueAsString(task), "{}",
-                "WAITING_INPUT", 1, 0, false, null, null, null, null, null, 0, now(), now()));
+                "WAITING_INPUT", 1, 0, false, null, null, null, null, null, 0, now(), now(), "TASK", null, null));
         var runs = mock(AgentRunStore.class); when(runs.get("run")).thenAnswer(invocation -> agents.findRun("run")); when(runs.context(any())).thenAnswer(invocation -> {
             var row = (AgentRunEntity) invocation.getArgument(0);
             return new AgentToolContext(row.id(), row.taskId(), row.agentId(), row.requestedBy(), row.ownerToken(), config, json.readValue(row.specificationJson(), AgentTaskSpecification.class));

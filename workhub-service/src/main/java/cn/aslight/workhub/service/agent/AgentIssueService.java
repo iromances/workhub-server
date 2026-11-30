@@ -26,6 +26,8 @@ import java.util.UUID;
 public class AgentIssueService {
     public static final Set<String> DOMAINS = Set.of("SYSTEM_ALERT", "BUSINESS_MONITOR", "ACCOUNTING");
     public static final Set<String> TERMINAL = Set.of("OPEN", "ANALYZED", "FIXING", "PENDING_REVIEW", "TESTING", "FIXED", "REJECTED", "CLOSED");
+    /** 对话内手动建单的域值：非巡检摄取三域，标记工单来自数字员工会话（create_issue 工具，REQ-5e0a9e11 T-13）。 */
+    public static final String CHAT_ISSUE_DOMAIN = "CHAT";
 
     private cn.aslight.workhub.dao.agent.AgentReportMapper reportMapper;
     @org.springframework.beans.factory.annotation.Autowired
@@ -156,6 +158,52 @@ public class AgentIssueService {
                     issue.firstSeenAt(), issue.lastSeenAt(), issue.occurrenceCount(), issue.unseenRounds() + 1,
                     issue.reopenCount(), issue.version(), issue.createdAt(), now);
             try { issues.updateObservation(updated); } catch (RuntimeException ignored) { }
+        }
+    }
+
+    /** 对话内手动建单（REQ-5e0a9e11 T-13 create_issue）的结果：created=false 表示签名命中既有工单（entity 为既有记录）。 */
+    public record ManualIssueResult(boolean created, AgentIssueEntity issue) {
+    }
+
+    /**
+     * REQ-5e0a9e11 T-13：对话内手动建单——签名去重与结构化摄取同口径（(task_id, signature) 唯一，task 为当前对话轮次
+     * 所挂的职责执行任务）；字段口径照摄取路径（标题截断 500、签名截断 200、初始状态 ANALYZED）；description 落证据摘要。
+     */
+    @Transactional
+    public ManualIssueResult createForChatRun(AgentRunEntity run, String title, String severity,
+                                              String description, String signature) {
+        String safeTitle = title == null ? "" : title.strip();
+        if (safeTitle.isEmpty()) throw new IllegalArgumentException("工单标题不能为空");
+        if (safeTitle.length() > 500) safeTitle = safeTitle.substring(0, 500);
+        if (!Set.of("P0", "P1", "P2").contains(severity)) {
+            throw new IllegalArgumentException("严重级别必须为 P0、P1 或 P2");
+        }
+        String safeDescription = description == null ? "" : description.strip();
+        if (safeDescription.length() > 4000) safeDescription = safeDescription.substring(0, 4000);
+        // 签名缺省按标题派生：同名工单自然去重，与摄取路径"同签名聚合"口径一致。
+        String effective = signature == null || signature.isBlank() ? "chat:" + hash(safeTitle) : signature.strip();
+        if (effective.length() > 200) effective = effective.substring(0, 200);
+        var existing = issues.findBySignature(run.taskId(), effective);
+        if (existing != null) return new ManualIssueResult(false, existing);
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        var entity = new AgentIssueEntity(UUID.randomUUID().toString(), run.taskId(), run.agentId(),
+                scopeLine(run), scopeEnvironment(run), CHAT_ISSUE_DOMAIN, effective, safeTitle, severity, "ANALYZED",
+                json.writeValueAsString(new AgentIssueResponse.Analysis("", "", "", "", "", List.of())),
+                json.writeValueAsString(new AgentIssueResponse.Evidence(safeDescription, List.of(run.id()), "")),
+                null, null, null, run.id(), run.id(), now, now, 1, 0, 0, 0, now, now);
+        issues.insert(entity);
+        mapper.insertAudit(UUID.randomUUID().toString(), "ISSUE", entity.id(), "CREATE", "agent-runtime",
+                json.writeValueAsString(java.util.Map.of("title", safeTitle, "severity", severity,
+                        "domain", CHAT_ISSUE_DOMAIN, "source", "chat")), now);
+        return new ManualIssueResult(true, entity);
+    }
+
+    private static String hash(String value) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 不可用", ex);
         }
     }
 

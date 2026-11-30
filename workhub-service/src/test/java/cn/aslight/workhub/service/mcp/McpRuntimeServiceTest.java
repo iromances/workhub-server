@@ -658,7 +658,9 @@ class McpRuntimeServiceTest {
         assertEquals("汇浦", gitlabRepositoryService.syncedBusinessLine);
         assertTrue(text.contains("\"gitlabGroupName\" : \"ca-assets\""));
         assertTrue(text.contains("\"repositoryCount\" : 1"));
-        assertTrue(text.contains("/Users/aslight/IDEAWorkspace/ca-assets/assets-saps"));
+        // 路径分隔符随平台（Windows 反斜杠经 JSON 转义），按 Path.toString 口径断言
+        String localPath = java.nio.file.Path.of("/Users/aslight/IDEAWorkspace/ca-assets/assets-saps").toString();
+        assertTrue(text.contains(localPath) || text.contains(localPath.replace("\\", "\\\\")), text);
         assertTrue(!text.contains("plain-gitlab-token"));
     }
 

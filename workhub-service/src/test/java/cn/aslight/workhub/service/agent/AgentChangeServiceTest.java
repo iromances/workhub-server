@@ -96,6 +96,7 @@ class AgentChangeServiceTest {
         for (String file : List.of("V20261104_014200__add_agent_workbench.sql", "V20261104_031917__add_agent_code_workspaces.sql", "V20261104_035107__add_agent_observations_and_cases.sql", "V20261104_174329__add_autonomy_case_resolution.sql", "V20261104_043000__add_agent_change_sets.sql", "V20261104_045500__add_agent_gitlab_delivery.sql", "V20261104_054000__add_agent_deployment_outbox.sql", "V20261104_203039__add_agent_build_test_outbox.sql")) {
             ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/" + file));
         }
+        AgentConversationSchema.apply(keepAlive);
         var configuration = new Configuration(); configuration.setMapUnderscoreToCamelCase(true);
         for (Class<?> type : List.of(AgentMapper.class, AgentCodeMapper.class, AgentChangeMapper.class, AgentDeliveryMapper.class, AutonomyMapper.class, AgentBuildTestMapper.class, AgentDeploymentMapper.class)) configuration.addMapper(type);
         var factory = new SqlSessionFactoryBean(); factory.setDataSource(source); factory.setConfiguration(configuration);
@@ -136,7 +137,7 @@ class AgentChangeServiceTest {
         LocalDateTime now = LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
         agents.insertAgent(new AgentDefinitionEntity("agent", "Code", json.writeValueAsString(config), true, "owner", 0, now, now));
         agents.insertRun(new AgentRunEntity("run", "task", "agent", "manual", "owner", json.writeValueAsString(config), json.writeValueAsString(specification),
-                json.writeValueAsString(AgentProviderBinding.from(provider)), "RUNNING", 0, 0, false, "lease", now.plusSeconds(60), null, null, null, 0, now, now));
+                json.writeValueAsString(AgentProviderBinding.from(provider)), "RUNNING", 0, 0, false, "lease", now.plusSeconds(60), null, null, null, 0, now, now, "TASK", null, null));
         jdbc.update("UPDATE pm_agent_run SET owner_token=?,lease_until=? WHERE id='run'", "lease", now.plusSeconds(60));
         context = runs.context(agents.findRun("run"));
         var codeStore = proxy(new AgentCodeStore(workspaces, agents, runs, json));

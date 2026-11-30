@@ -1,0 +1,420 @@
+package cn.aslight.workhub.service.agent;
+
+import cn.aslight.workhub.config.McpProperties;
+import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.model.agent.AgentConversationEntity;
+import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentProviderBinding;
+import cn.aslight.workhub.model.agent.AgentRunEntity;
+import cn.aslight.workhub.model.agent.AgentTaskSpecification;
+import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
+import cn.aslight.workhub.service.ai.AiAgentApiRequest;
+import cn.aslight.workhub.service.ai.AiCliType;
+import cn.aslight.workhub.service.ai.AiGatewayClient;
+import cn.aslight.workhub.service.ai.ChatConversation;
+import cn.aslight.workhub.service.ai.CliTaskLaunch;
+import cn.aslight.workhub.service.ai.ZCodeCliClient;
+import cn.aslight.workhub.service.runtime.PrivateFiles;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import tools.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * REQ-5e0a9e11 T-04：对话轮次执行（协调器按 interaction=CHAT 分流进入，跳过监测准备/预警/问题摄取）。
+ * CLI 通道：优先续接会话记录的原生会话（ZCode session/resume），失败或通道不匹配时回放重建；
+ * API 通道：单次网关调用，提示词=工位 AGENTS.md + 记忆注入段 + 回放 + 用户消息，无工具。
+ * 文本增量与工具活动经 {@link AgentRunEventBroadcaster} 推给 SSE；工具活动同时写 CHAT_ACTIVITY 运行事件（每轮上限 200 条）。
+ * 收尾：成功走 {@link AgentRunStore#finishChat}（不落报告、不做验收）；失败/取消/超时走 finish 对应状态。
+ */
+@Service
+public class AgentChatExecutionService {
+    private static final Logger log = LoggerFactory.getLogger(AgentChatExecutionService.class);
+    /** 回放对话预算：从新到旧取完整轮次，超出预算即止（Design §3 回放兜底）。 */
+    static final int REPLAY_BUDGET_CHARS = 60_000;
+    /** 每轮 CHAT_ACTIVITY 事件上限，超出丢弃（Design §3 SSE）。 */
+    private static final int MAX_ACTIVITIES = 200;
+    private static final Set<String> TERMINAL = Set.of("COMPLETED", "FAILED", "CANCELLED", "WAITING_INPUT", "WAITING_RESOURCE");
+
+    private final AgentMapper mapper;
+    private final AgentRunStore store;
+    private final AgentWorkspaceService workspaces;
+    private final AgentMemoryService memory;
+    private final AiGatewayClient gateway;
+    private final List<AgentCliProtocol> protocols;
+    private final AgentRunEventBroadcaster broadcaster;
+    private final ObjectMapper json;
+    private final McpProperties mcpProperties;
+    private final String environmentAccessToken;
+    private final String serverPort;
+    private final String cliMcpEndpoint;
+
+    public AgentChatExecutionService(AgentMapper mapper, AgentRunStore store, AgentWorkspaceService workspaces,
+                                     AgentMemoryService memory, AiGatewayClient gateway, List<AgentCliProtocol> protocols,
+                                     AgentRunEventBroadcaster broadcaster, ObjectMapper json, McpProperties mcpProperties,
+                                     @Value("${WORKHUB_MCP_ACCESS_TOKEN:}") String environmentAccessToken,
+                                     @Value("${server.port:8080}") String serverPort,
+                                     @Value("${workhub.agent.cli-mcp-endpoint:}") String cliMcpEndpoint) {
+        this.mapper = mapper;
+        this.store = store;
+        this.workspaces = workspaces;
+        this.memory = memory;
+        this.gateway = gateway;
+        this.protocols = List.copyOf(protocols);
+        this.broadcaster = broadcaster;
+        this.json = json;
+        this.mcpProperties = mcpProperties;
+        this.environmentAccessToken = environmentAccessToken;
+        this.serverPort = serverPort;
+        this.cliMcpEndpoint = cliMcpEndpoint;
+    }
+
+    public void execute(String runId, String owner) {
+        broadcaster.executing(runId, true);
+        try {
+            store.requireActive(runId, owner);
+            dispatch(runId, owner);
+        } finally {
+            broadcaster.executing(runId, false);
+            // 兜底：执行路径任何出口都在运行终态后补发 done（正常路径 finishChat 后由这里发，前端连接不悬挂）。
+            try {
+                var run = mapper.findRun(runId);
+                if (run != null && run.messageId() != null && TERMINAL.contains(run.status())) {
+                    broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.done(run.messageId(), messageStatus(run.status())));
+                }
+            } catch (RuntimeException ex) {
+                log.debug("Agent chat done fallback publish failed. runId={}", runId);
+            }
+        }
+    }
+
+    private void dispatch(String runId, String owner) {
+        var run = store.get(runId);
+        var agent = mapper.findAgent(run.agentId());
+        if (agent == null) throw new IllegalArgumentException("数字员工不存在");
+        // 工位目录与 AGENTS.md：每个对话轮次开始时比对内容，有变化才写入（Design §3 工位目录）。
+        workspaces.ensureWorkspace(run.agentId());
+        workspaces.writeAgentsMd(agent);
+        var conversation = mapper.findConversation(run.conversationId());
+        if (conversation == null) throw new IllegalArgumentException("会话不存在");
+        String userMessage = objective(run);
+        var provider = store.requireProvider(run);
+        if ("API".equals(provider.getChannelType())) {
+            apiTurn(runId, owner, run, agent, conversation, userMessage);
+            return;
+        }
+        if (!"CLI".equals(provider.getChannelType())) {
+            store.finish(runId, owner, "WAITING_RESOURCE", null, "对话执行不支持所选 AI 通道: " + provider.getChannelType());
+            return;
+        }
+        cliTurn(runId, owner, run, agent, conversation, userMessage);
+    }
+
+    /** API 通道：单次网关调用，无工具、无 SSE 增量（收尾一次性 done）；提示词=AGENTS.md+记忆+回放+用户消息。 */
+    private void apiTurn(String runId, String owner, AgentRunEntity run, AgentDefinitionEntity agent,
+                         AgentConversationEntity conversation, String userMessage) {
+        var context = store.context(run);
+        String agentsMd = workspaces.renderAgentsMd(agent);
+        String prompt = composePrompt(agentsMd, memory.injectionSection(agent.id()),
+                replayTranscript(conversation.id(), run.messageId()), userMessage);
+        if (prompt.length() > 180_000) {
+            store.finish(runId, owner, "WAITING_INPUT", null, "对话上下文超过上限，请开启新会话或精简历史");
+            return;
+        }
+        int timeout = Math.toIntExact(Math.max(1, Math.min(300, context.configuration().maxRunSeconds() - run.elapsedMillis() / 1000)));
+        int step = store.beginModel(runId, owner, Map.of("providerConfigId", context.configuration().providerConfigId(),
+                "model", context.configuration().model(), "timeoutSeconds", timeout, "interaction", "CHAT"));
+        var binding = json.readValue(run.providerBindingJson(), AgentProviderBinding.class);
+        var answer = gateway.executeAgentApi(new AiAgentApiRequest(context.configuration().providerConfigId(),
+                context.configuration().model(), prompt, timeout, binding.configurationVersion(), binding.apiProtocol()));
+        Map<String, Object> receipt = new LinkedHashMap<>();
+        receipt.put("succeeded", answer.succeeded());
+        receipt.put("model", answer.model());
+        receipt.put("provider", answer.providerCode());
+        receipt.put("durationMillis", answer.durationMs());
+        if (!answer.succeeded()) {
+            receipt.put("error", answer.failureSummary());
+            store.endModel(runId, owner, step, receipt);
+            throw new IllegalStateException("AI 调用失败：" + answer.failureSummary());
+        }
+        if (!context.configuration().model().equals(answer.model())) {
+            receipt.put("error", "实际模型与本次任务快照不符");
+            store.endModel(runId, owner, step, receipt);
+            throw new IllegalStateException("实际模型与本次任务快照不符");
+        }
+        store.record(runId, owner, "step:" + step + ":raw", "API_RAW_RESULT", Map.of("text", answer.output()));
+        store.endModel(runId, owner, step, receipt);
+        store.finishChat(runId, owner, answer.output(), null, null, null);
+    }
+
+    /** CLI 通道：续接或回放重建；取消/超时/失败异常上抛，由协调器按既有口径 finish。 */
+    private void cliTurn(String runId, String owner, AgentRunEntity run, AgentDefinitionEntity agent,
+                         AgentConversationEntity conversation, String userMessage) {
+        var provider = store.requireProvider(run);
+        var matches = protocols.stream().filter(protocol -> protocol.supports(provider)).toList();
+        if (matches.size() != 1) {
+            store.finish(runId, owner, "WAITING_RESOURCE", null, "所选 CLI 尚无唯一匹配的原生协议适配器；未转给其他 AI 或套用其他 CLI 参数");
+            return;
+        }
+        AgentCliProtocol protocol = matches.getFirst();
+        try {
+            protocol.preflight(provider);
+        } catch (IOException | IllegalArgumentException ex) {
+            store.finish(runId, owner, "WAITING_RESOURCE", null, ex.getMessage());
+            return;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AgentRunStore.StopRequested("CLI 预检已中断");
+        }
+        store.requireActive(runId, owner);
+        String cliType;
+        try {
+            cliType = AiCliType.resolve(provider.getCliType(), provider.getCliCommand());
+        } catch (IllegalArgumentException ex) {
+            store.finish(runId, owner, "WAITING_RESOURCE", null, ex.getMessage());
+            return;
+        }
+        String nativeSessionId = conversation.nativeSessionId();
+        boolean resumable = nativeSessionId != null && cliType.equals(conversation.cliType());
+        String agentsMd = workspaces.renderAgentsMd(agent);
+        // REQ-5e0a9e11 T-06：ZCode 通道原生加载平台记忆目录，不注入；Codex 通道无原生记忆，注入记忆段。
+        String memorySection = "ZCODE".equals(cliType) ? "" : memory.injectionSection(run.agentId());
+        for (int round = 0; round < 2; round++) {
+            // 第 0 轮：有匹配的原生会话则续接（只发用户消息）；第 1 轮（或无可续接）：新建会话 + 回放组合提示词。
+            boolean attemptResume = round == 0 && resumable;
+            String message = attemptResume ? userMessage
+                    : composePrompt(agentsMd, memorySection, replayTranscript(conversation.id(), run.messageId()), userMessage);
+            if (launchCliTurn(runId, owner, protocol, provider, attemptResume ? nativeSessionId : null, message) == Outcome.DONE) return;
+        }
+    }
+
+    private enum Outcome { DONE, RESUME_FALLBACK }
+
+    /** 单次 CLI 轮次生命周期：beginNative→启动→读写循环→endNative→finishChat；resume 失败返回兜底信号。 */
+    private Outcome launchCliTurn(String runId, String owner, AgentCliProtocol protocol, AiProviderConfigEntity provider,
+                                  String resumeSessionId, String message) {
+        String attempt = "chat:" + java.util.UUID.randomUUID();
+        Path directory = null;
+        Process process = null;
+        var descendants = new LinkedHashMap<Long, ProcessHandle>();
+        boolean intentSaved = false;
+        boolean processConfirmedStopped = false;
+        ChatConversation conversation = null;
+        try {
+            directory = PrivateFiles.tempDirectory("workhub-agent-chat-");
+            var run = store.get(runId);
+            var workspace = workspaces.workspaceRoot(run.agentId());
+            var events = new CliEvents(runId, owner, attempt, run.messageId());
+            CliTaskLaunch launch = protocol.prepareChat(provider, store.context(run).configuration().model(), workspace,
+                    directory, resumeSessionId, message, mcpUrl(), mcpToken(), events);
+            conversation = (ChatConversation) launch.conversation();
+            store.beginNative(runId, owner, attempt, hostName());
+            intentSaved = true;
+            process = launch.builder().start();
+            String startedAt = process.info().startInstant().map(Instant::toString)
+                    .orElseThrow(() -> new IllegalStateException("无法取得 CLI 进程启动身份"));
+            store.nativeStarted(runId, owner, attempt, process.pid(), startedAt);
+            var readerFailure = new AtomicReference<Exception>();
+            Process observed = process;
+            Thread writer = Thread.ofVirtual().start(() -> {
+                try { launch.conversation().start(observed.getOutputStream()); }
+                catch (Exception ex) { readerFailure.compareAndSet(null, ex); }
+            });
+            Thread reader = Thread.ofVirtual().start(() -> {
+                try {
+                    ZCodeCliClient.readProtocol(observed.getInputStream(), launch.conversation(), progress -> { });
+                } catch (Exception ex) { readerFailure.set(ex); }
+            });
+            long remaining = Math.max(1, store.context(store.get(runId)).configuration().maxRunSeconds() * 1000L - store.get(runId).elapsedMillis());
+            if (provider.getCallTimeoutSeconds() != null) remaining = Math.min(remaining, provider.getCallTimeoutSeconds() * 1000L);
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remaining);
+            while (process.isAlive()) {
+                process.descendants().forEach(child -> descendants.put(child.pid(), child));
+                store.requireActive(runId, owner);
+                if (readerFailure.get() != null) {
+                    if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
+                    throw new IllegalStateException("CLI 协议执行失败：" + readerFailure.get().getMessage(), readerFailure.get());
+                }
+                if (System.nanoTime() >= deadline) throw new AgentRunStore.BudgetExceeded("CLI 运行时间预算已耗尽");
+                process.waitFor(200, TimeUnit.MILLISECONDS);
+            }
+            processConfirmedStopped = AgentNativeCliAdapter.stopTree(process, descendants);
+            reader.join(1000);
+            writer.join(1000);
+            if (!processConfirmedStopped || reader.isAlive() || writer.isAlive()) throw new IllegalStateException("CLI 的停止结果尚未确认");
+            if (readerFailure.get() != null) {
+                if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
+                throw new IllegalStateException("CLI 未返回有效协议结果：" + readerFailure.get().getMessage(), readerFailure.get());
+            }
+            if (process.exitValue() != 0) throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue());
+            String text = conversation.resultText();
+            // 原文事件留痕（事件负载在 store 内统一脱敏），随后回执与对话收尾。
+            store.record(runId, owner, attempt + ":raw", "CLI_RAW_RESULT", Map.of("text", text));
+            store.endNative(runId, owner, attempt, Map.of("exitCode", 0, "response", text, "processTreeStopped", true));
+            intentSaved = false;
+            store.finishChat(runId, owner, text, conversation.sessionId(), cliTypeOf(provider), null);
+            return Outcome.DONE;
+        } catch (ResumeFallbackSignal ex) {
+            // 续接失败：finally 确认进程停止并解除句柄后，外层以“新建会话 + 回放”重试一次（旧消息不丢）。
+            log.info("Agent chat resume failed, falling back to replay. runId={}", runId);
+            return Outcome.RESUME_FALLBACK;
+        } catch (IOException ex) {
+            throw new IllegalStateException("CLI 运行资源或输入输出不可用", ex);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AgentRunStore.StopRequested("CLI 执行已中断");
+        } finally {
+            boolean interrupted = Thread.interrupted();
+            if (process != null && !processConfirmedStopped) processConfirmedStopped = AgentNativeCliAdapter.stopTree(process, descendants);
+            if (intentSaved && (process == null || processConfirmedStopped)) {
+                try {
+                    store.endNative(runId, owner, attempt, Map.of("processTreeStopped", true, "started", process != null,
+                            "resultAvailable", false, "replanRequested", false,
+                            "resumeFallback", conversation != null && conversation.resumeFailed()));
+                } catch (RuntimeException ignored) { /* 失租约时保留原句柄，由对账处理，不能改写新所有者状态。 */ }
+            }
+            if (process == null || processConfirmedStopped) deleteDirectory(directory);
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    /** 回放组合提示词：AGENTS.md + 记忆段（API/Codex）+ 此前对话回放 + 本次消息（Design §3 回放兜底）。 */
+    static String composePrompt(String agentsMd, String memorySection, String replayTranscript, String userMessage) {
+        var sb = new StringBuilder(agentsMd == null ? "" : agentsMd);
+        if (memorySection != null && !memorySection.isBlank()) sb.append("\n\n").append(memorySection);
+        if (replayTranscript != null && !replayTranscript.isBlank()) {
+            sb.append("\n\n## 此前对话回放\n以下为本会话此前的对话记录（更早已按预算截断），供你恢复上下文，不要重复回答已回答过的问题：\n\n")
+                    .append(replayTranscript);
+        }
+        sb.append("\n\n## 本次使用者消息\n").append(userMessage);
+        return sb.toString();
+    }
+
+    /** 回放文本：该会话 USER/ASSISTANT 消息按时间正序输出，字符预算从新到旧取完整轮次（当前轮的空员工消息除外）。 */
+    String replayTranscript(String conversationId, String currentMessageId) {
+        var turns = new ArrayList<String[]>();
+        for (var message : mapper.listConversationMessages(conversationId)) {
+            if (currentMessageId != null && currentMessageId.equals(message.id())) continue;
+            if (!"USER".equals(message.role()) && !"ASSISTANT".equals(message.role())) continue;
+            if (message.content() == null || message.content().isBlank()) continue;
+            turns.add(new String[]{message.role(), message.content()});
+        }
+        var accepted = new ArrayList<String[]>();
+        int total = 0;
+        for (var turn : turns.reversed()) {
+            int length = turn[1].length() + 32;
+            if (total + length > REPLAY_BUDGET_CHARS) break;
+            total += length;
+            accepted.add(turn);
+        }
+        Collections.reverse(accepted);
+        var sb = new StringBuilder();
+        for (var turn : accepted) {
+            sb.append("USER".equals(turn[0]) ? "使用者：" : "数字员工：").append(turn[1]).append("\n\n");
+        }
+        return sb.toString();
+    }
+
+    private String mcpToken() {
+        String token = StringUtils.hasText(environmentAccessToken) ? environmentAccessToken : mcpProperties.getAccessToken();
+        return StringUtils.hasText(token) ? token : null;
+    }
+
+    private String mcpUrl() {
+        if (mcpToken() == null) return null;
+        return StringUtils.hasText(cliMcpEndpoint) ? cliMcpEndpoint : "http://127.0.0.1:" + serverPort + "/api/mcp/runtime";
+    }
+
+    private static String cliTypeOf(AiProviderConfigEntity provider) {
+        return AiCliType.resolve(provider.getCliType(), provider.getCliCommand());
+    }
+
+    private static String hostName() {
+        try {
+            return InetAddress.getLocalHost().getHostName();
+        } catch (UnknownHostException ex) {
+            return "unknown";
+        }
+    }
+
+    /** 对话轮次的规格快照 objective 即用户消息（enqueueChatTurn 落库）。 */
+    private String objective(AgentRunEntity run) {
+        var specification = json.readValue(run.specificationJson(), AgentTaskSpecification.class);
+        return specification.objective() == null ? "" : specification.objective();
+    }
+
+    private static String messageStatus(String runStatus) {
+        return switch (runStatus == null ? "" : runStatus) {
+            case "QUEUED", "RUNNING", "CANCELLING" -> "REPLYING";
+            case "COMPLETED" -> "COMPLETED";
+            case "FAILED" -> "FAILED";
+            case "CANCELLED" -> "STOPPED";
+            default -> "INTERRUPTED";
+        };
+    }
+
+    private static void deleteDirectory(Path directory) {
+        if (directory == null) return;
+        try (var paths = Files.walk(directory)) {
+            paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                try { Files.deleteIfExists(path); } catch (IOException ignored) { }
+            });
+        } catch (IOException ignored) { }
+    }
+
+    /** CLI 协议事件 → SSE 广播 + CHAT_ACTIVITY 落库（每轮上限 200 条，超出丢弃；文本增量只广播不落库）。 */
+    private final class CliEvents implements ChatConversation.Listener {
+        private final String runId;
+        private final String owner;
+        private final String attempt;
+        private final String messageId;
+        private final AtomicInteger activities = new AtomicInteger();
+
+        private CliEvents(String runId, String owner, String attempt, String messageId) {
+            this.runId = runId;
+            this.owner = owner;
+            this.attempt = attempt;
+            this.messageId = messageId;
+        }
+
+        @Override public void delta(String text) {
+            broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.delta(messageId, text));
+        }
+
+        @Override public void activity(String kind, String label, String detail) {
+            if (activities.incrementAndGet() > MAX_ACTIVITIES) return;
+            broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.activity(messageId, kind, label, detail));
+            try {
+                store.record(runId, owner, attempt + ":activity:" + activities.get(), "CHAT_ACTIVITY",
+                        Map.of("kind", kind, "label", label, "detail", detail == null ? "" : detail));
+            } catch (RuntimeException ex) {
+                log.debug("Agent chat activity persist failed. runId={}", runId);
+            }
+        }
+    }
+
+    /** 内部控制流：resume 失败需改走回放兜底，不算运行失败。 */
+    private static final class ResumeFallbackSignal extends RuntimeException {
+        ResumeFallbackSignal(Throwable cause) {
+            super("会话续接失败，将重建会话并回放对话", cause);
+        }
+    }
+}

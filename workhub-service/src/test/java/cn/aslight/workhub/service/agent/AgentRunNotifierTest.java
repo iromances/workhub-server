@@ -166,7 +166,7 @@ class AgentRunNotifierTest {
     private void stubRun(String status, String result) {
         var created = LocalDateTime.of(2026, 11, 12, 8, 0);
         when(mapper.findRun(anyString())).thenReturn(new AgentRunEntity("run-1", "task-1", "agent-1", "trigger", "admin",
-                "{}", "{}", "{}", status, 1, 0, false, null, null, null, result, null, 0, created, created));
+                "{}", "{}", "{}", status, 1, 0, false, null, null, null, result, null, 0, created, created, "TASK", null, null));
     }
 
     private void stubTaskAndAgent(AgentScope scope, AgentConfiguration config, String storedWebhook) {

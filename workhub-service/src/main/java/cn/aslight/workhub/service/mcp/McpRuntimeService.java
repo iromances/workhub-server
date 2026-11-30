@@ -143,6 +143,30 @@ public class McpRuntimeService {
         this.wecomRobotMessageSender = wecomRobotMessageSender;
     }
 
+    private cn.aslight.workhub.service.agent.AgentMemoryService agentMemoryService;
+
+    /** REQ-5e0a9e11 T-06：数字员工平台记忆工具由记忆服务装配；未装配时 tools/list 不出现 memory_save/memory_delete。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentMemoryService(cn.aslight.workhub.service.agent.AgentMemoryService agentMemoryService) {
+        this.agentMemoryService = agentMemoryService;
+    }
+
+    private cn.aslight.workhub.service.agent.AgentChatBridgeService agentChatBridgeService;
+
+    /** REQ-5e0a9e11 T-13：对话驱动闭环工具（定时与工单）由桥接服务装配；未装配时 tools/list 不出现相关工具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentChatBridgeService(cn.aslight.workhub.service.agent.AgentChatBridgeService agentChatBridgeService) {
+        this.agentChatBridgeService = agentChatBridgeService;
+    }
+
+    private cn.aslight.workhub.service.agent.AgentDeliverableService agentDeliverableService;
+
+    /** REQ-5e0a9e11 T-15：交付物通道工具由交付服务装配；未装配时 tools/list 不出现 submit_deliverable。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentDeliverableService(cn.aslight.workhub.service.agent.AgentDeliverableService agentDeliverableService) {
+        this.agentDeliverableService = agentDeliverableService;
+    }
+
     public String handle(String rawRequest) {
         try {
             return objectMapper.writeValueAsString(handle(objectMapper.readTree(rawRequest)));
@@ -279,7 +303,85 @@ public class McpRuntimeService {
         }
         registerIntegrationQueryTools(registry);
         registerWecomRobotTools(registry);
+        registerMemoryTools(registry);
+        registerAgentChatBridgeTools(registry);
+        registerDeliverableTools(registry);
         return registry;
+    }
+
+    /**
+     * REQ-5e0a9e11 T-13：对话驱动闭环工具——只作用于当前正在执行对话轮次的员工（唯一 RUNNING 轮次定位）；
+     * 定时只能经 update_duty_schedule 写平台调度配置，模型不得经 Shell 写服务器 crontab/schtasks。
+     */
+    private void registerAgentChatBridgeTools(McpToolRegistry registry) {
+        if (agentChatBridgeService == null) {
+            return;
+        }
+        registry.register("update_duty_schedule",
+                "Update the schedule of the current digital employee's duty task (request_key='duty'). "
+                        + "Provide cron (six-field Spring expression like '0 0 9 * * *') to enable scheduled runs; "
+                        + "enabled=false or omitting cron restores manual mode and stops scheduling. "
+                        + "Scheduling MUST only go through this tool; never write server crontab/schtasks or any OS-level timers via Shell. "
+                        + "Only usable inside a running conversation turn of the employee's owner.",
+                objectSchema(List.of(), "cron", "enabled"),
+                args -> agentChatBridgeService.updateDutyScheduleForChatRun(
+                        optionalText(args, "cron"),
+                        optionalText(args, "enabled")));
+        registry.register("create_issue",
+                "Create one issue (ticket) for the current digital employee with title, severity (P0/P1/P2) and description. "
+                        + "Optional signature deduplicates against existing issues with the same signature (a duplicate returns the existing issue). "
+                        + "Repair, review and deployment of the issue remain human workflows in the issue center and are not provided as tools.",
+                objectSchema(List.of("title", "severity"), "description", "signature"),
+                args -> agentChatBridgeService.createIssueForChatRun(
+                        requireText(args, "title"),
+                        requireText(args, "severity"),
+                        optionalText(args, "description"),
+                        optionalText(args, "signature")));
+        registry.register("list_issues",
+                "List the current digital employee's issues with their latest status (read-only, most severe and recently updated first, up to 50).",
+                objectSchema(List.of()),
+                args -> agentChatBridgeService.listIssuesForChatRun());
+    }
+
+    /** REQ-5e0a9e11 T-15：交付物通道工具——只收当前员工工位目录内的普通文件（拒绝越界、符号链接与目录）。 */
+    private void registerDeliverableTools(McpToolRegistry registry) {
+        if (agentDeliverableService == null) {
+            return;
+        }
+        registry.register("submit_deliverable",
+                "Submit one file generated in the current digital employee's workspace as a deliverable attached to this conversation turn. "
+                        + "path must stay inside the employee workspace (normalized, no symbolic links or directories); allowed extensions: "
+                        + "html/htm/md/txt/csv/json/xlsx/png/jpg/jpeg; one file at most 10 MB and at most 10 files per turn. "
+                        + "The file content is stored with SHA-256 and delivered to the user as an attachment card after the turn finishes.",
+                objectSchema(List.of("path"), "filename", "description"),
+                args -> agentDeliverableService.submitForChatRun(
+                        requireText(args, "path"),
+                        optionalText(args, "filename"),
+                        optionalText(args, "description")));
+    }
+
+    /**
+     * REQ-5e0a9e11 T-06：平台记忆 MCP 工具——只作用于当前正在执行对话轮次的员工（从运行上下文取 agentId 定位工位），
+     * 与记忆子菜单、ZCode 原生记忆读写同一目录；不做进行中轮次拦截（工具就在该轮内执行，拦截会挡住 CLI 自己写记忆）。
+     */
+    private void registerMemoryTools(McpToolRegistry registry) {
+        if (agentMemoryService == null) {
+            return;
+        }
+        registry.register("memory_save",
+                "Create or overwrite one long-term memory entry (by name) of the current digital employee. "
+                        + "name must match [A-Za-z0-9_-]+; description is a one-line summary shown in the memory index; "
+                        + "type categorizes the entry (e.g. reference, preference, fact); content is the markdown body, UTF-8 bytes must be 1-262144.",
+                objectSchema(List.of("name", "content"), "description", "type"),
+                args -> agentMemoryService.saveForChatRun(
+                        requireText(args, "name"),
+                        optionalText(args, "description"),
+                        optionalText(args, "type"),
+                        requireText(args, "content")));
+        registry.register("memory_delete",
+                "Delete one long-term memory entry (by name) of the current digital employee. Only names matching [A-Za-z0-9_-]+ are accepted.",
+                objectSchema(List.of("name")),
+                args -> agentMemoryService.deleteForChatRun(requireText(args, "name")));
     }
 
     private Object repositoryCall(RepositoryFileService.IOCall call) {

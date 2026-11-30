@@ -23,6 +23,14 @@ public class AgentExecutionCoordinator {
     private AgentMonitorExecutionService monitorExecution;
     @org.springframework.beans.factory.annotation.Autowired
     public void setMonitorExecution(AgentMonitorExecutionService service) { this.monitorExecution = service; }
+    private AgentChatExecutionService chatExecution;
+    /** REQ-5e0a9e11：对话轮次执行服务；可选注入，未装配时对话轮次按资源不可用收尾（测试与裁剪组装不受影响）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setChatExecution(AgentChatExecutionService service) { this.chatExecution = service; }
+    private AgentConversationPostbackService postbacks;
+    /** REQ-5e0a9e11 T-14：职责执行轮次回贴归属人会话；可选注入，未装配时跳过（不影响轮次结果）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setPostbacks(AgentConversationPostbackService service) { this.postbacks = service; }
     private final AgentMapper mapper;
     private final AgentWorkbenchService workbench;
     private final AgentRunStore store;
@@ -82,6 +90,16 @@ public class AgentExecutionCoordinator {
         var claim = execution.claim;
         try {
             store.requireActive(claim.id(), claim.ownerToken());
+            // REQ-5e0a9e11 运行分流：对话轮次走专用执行服务，跳过监测准备、预警通知与问题摄取；
+            // 心跳/取消/租约/预算机制与任务轮次共用（本方法外层 catch/finally 与 heartbeat 不区分交互类型）。
+            if ("CHAT".equals(claim.interaction())) {
+                if (chatExecution == null) {
+                    store.finish(claim.id(), claim.ownerToken(), "WAITING_RESOURCE", null, "对话执行服务未装配，请联系管理员");
+                    return;
+                }
+                chatExecution.execute(claim.id(), claim.ownerToken());
+                return;
+            }
             var provider = providers.getEnabledById(store.context(claim).configuration().providerConfigId());
             var adapter = adapters.get(provider.getChannelType());
             if (adapter == null) {
@@ -104,6 +122,16 @@ public class AgentExecutionCoordinator {
                     break;
                 } catch (RuntimeException ex) {
                     if (attempt == 3) log.warn("Agent issue ingest failed. runId={}, errorType={}", claim.id(), ex.getClass().getSimpleName());
+                }
+            }
+            // REQ-5e0a9e11 T-14：职责执行轮次回贴归属人会话——轮次完成事务之外尽力执行，失败只记日志，
+            // 不影响轮次结果、预警与工单摄取（回贴服务内部对非 duty 任务与非终态静默跳过）。
+            if (postbacks != null) {
+                try {
+                    postbacks.postTaskRunReceipt(claim.id());
+                } catch (RuntimeException ex) {
+                    log.warn("Agent duty run receipt postback failed. runId={}, errorType={}",
+                            claim.id(), ex.getClass().getSimpleName());
                 }
             }
         } catch (AgentRunStore.LeaseLost ex) {

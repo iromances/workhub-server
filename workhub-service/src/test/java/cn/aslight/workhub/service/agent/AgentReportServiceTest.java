@@ -41,7 +41,7 @@ class AgentReportServiceTest {
     }
     @AfterEach void close() throws Exception { connection.close(); }
     private AgentRunEntity run(String id) {
-        return new AgentRunEntity(id,"task","agent","manual","user","{}","{}","{}","RUNNING",1,1,false,"owner",LocalDateTime.now().plusMinutes(1),null,null,null,0,LocalDateTime.now(),LocalDateTime.now());
+        return new AgentRunEntity(id,"task","agent","manual","user","{}","{}","{}","RUNNING",1,1,false,"owner",LocalDateTime.now().plusMinutes(1),null,null,null,0,LocalDateTime.now(),LocalDateTime.now(),"TASK",null,null);
     }
     @Test void roundTripFiveTablesAndIdempotentSave() throws Exception {
         var result=AgentReportContractTest.fixture();

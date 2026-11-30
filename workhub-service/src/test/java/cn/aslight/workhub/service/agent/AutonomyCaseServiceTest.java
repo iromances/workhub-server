@@ -74,6 +74,7 @@ class AutonomyCaseServiceTest {
                 "V20261104_103540__add_autonomy_bug_links.sql")) {
             ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/" + file));
         }
+        AgentConversationSchema.apply(keepAlive);
         var configuration = new Configuration(); configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class); configuration.addMapper(AutonomyMapper.class);
         configuration.addMapper(cn.aslight.workhub.dao.system.DictMapper.class);

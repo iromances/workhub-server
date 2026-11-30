@@ -66,11 +66,15 @@ public class AgentAccessService {
 
     /** 多步骤外部操作在每次写入前复核同一操作授权，不能只依赖入口时的权限。 */
     public void requireExecution(AgentToolContext context, String toolCode, Set<String> requiredPermissions) {
-        requireRunAuthorization(context);
+        String interaction = resolveInteraction(context);
+        requireRunAuthorization(context, interaction);
         AgentDefinitionEntity current = mapper.findAgent(context.agentId());
         Actor requester = actor(context.requestedBy());
         requireAgent(requester, current);
-        requester.require("agent:task:assign");
+        // REQ-5e0a9e11：对话轮次的 MCP 工具与对话准入同口径——发起人持 agent:task:operate 且为归属人（或 agent:manage），
+        // 否则普通人创建的员工在对话里一调用工具就会被拒（Design §3 员工可见性）。
+        if ("CHAT".equals(interaction)) requester.require("agent:task:operate");
+        else requester.require("agent:task:assign");
         if (!current.enabled()) throw new AccessDeniedException("Agent 已停用");
         if (requiredPermissions.stream().noneMatch(requester::has) || requiredPermissions.stream().noneMatch(actor(current.ownerName())::has)) {
             throw new AccessDeniedException("无权使用工具: " + toolCode);
@@ -79,16 +83,31 @@ public class AgentAccessService {
 
     /** 执行前重新检查账号、Agent 和所选 Provider；快照不能延续被撤销的授权。 */
     public void requireRunAuthorization(AgentToolContext context) {
+        requireRunAuthorization(context, resolveInteraction(context));
+    }
+
+    /** REQ-5e0a9e11：交互感知准入——CHAT 轮次要求发起人持 agent:task:operate（而非 agent:task:assign）且为归属人或 agent:manage；TASK 不变。 */
+    public void requireRunAuthorization(AgentToolContext context, String interaction) {
         var current = mapper.findAgent(context.agentId());
         var requester = actor(context.requestedBy());
         requireAgent(requester, current);
-        requester.require("agent:task:assign");
-        actor(current.ownerName()).require("agent:manage");
+        if ("CHAT".equals(interaction)) requester.require("agent:task:operate");
+        else requester.require("agent:task:assign");
+        // REQ-5e0a9e11：创建入口放开后员工归属人是普通用户（仅 agent:view），
+        // 归属人校验从 agent:manage 放宽为 agent:view，否则普通人创建的员工一运行就会被拒（Design §3）。
+        actor(current.ownerName()).require("agent:view");
         if (!current.enabled()) throw new AccessDeniedException("Agent 已停用");
         var configuration = json.readValue(current.configurationJson(), AgentConfiguration.class);
         if (!configuration.providerConfigId().equals(context.configuration().providerConfigId())) {
-            throw new AccessDeniedException("Agent 的 AI 接入已修改，请以新配置重新运行");
+            throw new AccessDeniedException("Agent 的 AI 接入已修改，请以新配置重新运行；未切换本次任务的 AI");
         }
+    }
+
+    /** 只有上下文（无运行行在手）时从数据库解析交互类型；运行不存在按 TASK 口径（现状行为）。 */
+    private String resolveInteraction(AgentToolContext context) {
+        if (context == null || context.runId() == null) return "TASK";
+        var run = mapper.findRun(context.runId());
+        return run == null || run.interaction() == null ? "TASK" : run.interaction();
     }
 
     public void requireScope(AgentToolContext context, AgentScope scope) {

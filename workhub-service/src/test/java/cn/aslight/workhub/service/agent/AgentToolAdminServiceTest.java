@@ -75,6 +75,7 @@ class AgentToolAdminServiceTest {
                 Path.of("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql")));
         ScriptUtils.executeSqlScript(connection, new FileSystemResource(
                 Path.of("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261107_120000__add_agent_tool_catalog.sql")));
+        AgentConversationSchema.apply(connection);
     }
 
     private AgentTool tool(String code, boolean readOnly) {

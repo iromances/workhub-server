@@ -41,7 +41,8 @@ class AgentVerificationServiceTest {
     private final MutableClock clock = new MutableClock();
     private final AgentScope scope = new AgentScope("BL000000", "TEST");
     private final String manifestHash = "a".repeat(64), sha = "b".repeat(40);
-    private final Set<String> grants = new HashSet<>(Set.of("agent:manage", "agent:task:assign", "agent:code:deliver", "ops:monitor:view", "ops:accounting:view", "ops:system-alert:view", "autonomy:case:operate"));
+    // REQ-5e0a9e11：requireRunAuthorization 的归属人校验从 agent:manage 放宽为 agent:view；权限树中 manage 是 view 的子按钮，补齐父菜单码。
+    private final Set<String> grants = new HashSet<>(Set.of("agent:view", "agent:manage", "agent:task:assign", "agent:code:deliver", "ops:monitor:view", "ops:accounting:view", "ops:system-alert:view", "autonomy:case:operate"));
     private final AtomicInteger sequence = new AtomicInteger();
     private Connection connection;
     private JdbcTemplate jdbc;
@@ -70,6 +71,7 @@ class AgentVerificationServiceTest {
         for (String file : List.of("V20261104_014200__add_agent_workbench.sql", "V20261104_035107__add_agent_observations_and_cases.sql", "V20261104_174329__add_autonomy_case_resolution.sql",
                 "V20261104_054000__add_agent_deployment_outbox.sql", "V20261104_061500__add_agent_release_plans.sql", "V20261104_154000__add_agent_verification.sql"))
             ScriptUtils.executeSqlScript(connection, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/" + file));
+        AgentConversationSchema.apply(connection);
         var config = new Configuration(); config.setMapUnderscoreToCamelCase(true);
         for (var type : List.of(AgentMapper.class, AgentDeploymentMapper.class, AgentReleasePlanMapper.class, AgentVerificationMapper.class, AutonomyMapper.class)) config.addMapper(type);
         var factory = new SqlSessionFactoryBean(); factory.setDataSource(source); factory.setConfiguration(config);
@@ -94,7 +96,7 @@ class AgentVerificationServiceTest {
         var configuration = new AgentConfiguration("Agent","OPS", "复查", 1L, "fixture", specification.scopes(), 200, 3600, 2);
         agents.insertAgent(new AgentDefinitionEntity("agent", "Agent", json.writeValueAsString(configuration), true, "owner", 0, now(), now()));
         agents.insertRun(new AgentRunEntity("run", "task", "agent", "fixture", "owner", json.writeValueAsString(configuration), json.writeValueAsString(specification),
-                json.writeValueAsString(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false, null, null, null, null, null, 0, now(), now()));
+                json.writeValueAsString(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false, null, null, null, null, null, 0, now(), now(), "TASK", null, null));
         context = runs.context(runs.claim());
         var repo = new AgentRepositoryChange("server", "Server", scope, "workspace", 1, "p".repeat(64), "development", "c".repeat(40), "candidate", sha, List.of("src/Main.java"), "d".repeat(64), "diff", false);
         var manifest = new AgentChangeManifest(1, "run", "task", specification, new AgentChangePlan("fix", "API", "regression", "restore", List.of()), null, List.of(repo), List.of("server"));

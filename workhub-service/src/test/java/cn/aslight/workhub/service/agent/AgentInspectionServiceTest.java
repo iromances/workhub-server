@@ -74,21 +74,23 @@ class AgentInspectionServiceTest {
     @BeforeEach void setup() throws Exception {
         var ds = new JdbcDataSource(); ds.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000");
         keepAlive = ds.getConnection(); jdbc = new JdbcTemplate(ds);
-        String baseline = Files.readString(Path.of(SCHEMA + "V1__init.sql"));
+        // core.autocrlf 检出为 CRLF 时统一按 LF 处理，避免按 "\n" 定位迁移片段失败（同 AgentConversationSchema 的做法）。
+        String baseline = migrationText("V1__init.sql");
         for (String table : List.of("pm_business_line", "pm_project", "pm_work_item", "ops_system_alert_event")) createTable(baseline, table);
-        String account = Files.readString(Path.of(SCHEMA + "V20260723_210000__add_accounting_monitoring.sql"));
+        String account = migrationText("V20260723_210000__add_accounting_monitoring.sql");
         for (String table : List.of("ops_account_monitor_config", "ops_account_reconcile_run", "ops_account_reconcile_result")) createTable(account, table);
         jdbc.execute("CREATE TABLE sys_permission(permission_code VARCHAR(100) PRIMARY KEY,permission_name VARCHAR(100),permission_type VARCHAR(30),parent_code VARCHAR(100),route_path VARCHAR(200),sort_order INT,enabled INT,remark VARCHAR(500))");
         jdbc.execute("CREATE TABLE sys_role(id BIGINT PRIMARY KEY,role_code VARCHAR(100))");
         jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
         jdbc.update("INSERT INTO sys_role VALUES (1,'SUPER_ADMIN')");
         // H2 不支持旧迁移在单条 ALTER 中同时 ADD COLUMN/ADD KEY；只应用原文中的字段定义，索引留给真实 MySQL 验证。
-        String category = Files.readString(Path.of(SCHEMA + "V20260805_173000__categorize_system_alert_slow_sql.sql"));
+        String category = migrationText("V20260805_173000__categorize_system_alert_slow_sql.sql");
         jdbc.execute(category.substring(0, category.indexOf(",\n  ADD KEY")));
         for (String file : List.of("V20261104_014200__add_agent_workbench.sql",
                 "V20261104_035107__add_agent_observations_and_cases.sql", "V20261104_174329__add_autonomy_case_resolution.sql", "V20261104_094232__add_agent_inspection_progress.sql",
                 "V20261104_103540__add_autonomy_bug_links.sql", "V20261104_132500__add_accounting_execution_evidence.sql"))
             ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource(SCHEMA + file));
+        AgentConversationSchema.apply(keepAlive);
         jdbc.update("INSERT INTO pm_business_line(business_line_code,business_line_name) VALUES ('BL000012','工作台'),('BL000001','其他业务线')");
         jdbc.update("INSERT INTO pm_project(id,project_code,project_name,project_type,business_line_code,project_status,owner_user_name) VALUES (1,'test','测试','SYSTEM','BL000012','ACTIVE','owner'),(2,'other','其他','SYSTEM','BL000001','ACTIVE','owner')");
         jdbc.update("INSERT INTO ops_account_monitor_config(id,business_line_code,environment_code,system_name,display_name,schema_name,rule_profile) VALUES (1,'BL000012','TEST','test','测试','fixture','fixture'),(2,'BL000012','PROD','prod','生产','fixture','fixture')");
@@ -604,7 +606,8 @@ class AgentInspectionServiceTest {
             Callable<Map<String, Object>> action = () -> cases.linkBug(run, caseId, version, "parallel", 1, item.path("sourceVersion").asText(),
                     observed.at("/observation/observationId").asText(), "/data/events/0", "相同实际错误", null);
             var first = executor.submit(action); var second = executor.submit(action);
-            assertEquals(json.valueToTree(first.get(10, TimeUnit.SECONDS)), json.valueToTree(second.get(10, TimeUnit.SECONDS)));
+            // 预存在抖动：提交线程拿到内存中的纳秒精度时间戳，重放线程读到 DATETIME(6) 舍入值；比较前统一截断到毫秒。
+            assertEquals(millisPrecision(first.get(10, TimeUnit.SECONDS)), millisPrecision(second.get(10, TimeUnit.SECONDS)));
         }
         assertEquals(1, count("pm_autonomy_bug_link")); assertEquals(1, count("pm_autonomy_bug_link_request"));
         assertEquals(version + 1, autonomy.find(caseId).version());
@@ -761,6 +764,14 @@ class AgentInspectionServiceTest {
     private void createTable(String sql, String table) {
         var matcher = Pattern.compile("(?s)CREATE TABLE(?: IF NOT EXISTS)? `" + Pattern.quote(table) + "` \\(.*?;").matcher(sql);
         assertTrue(matcher.find(), table); jdbc.execute(matcher.group());
+    }
+    /** 迁移文件按 LF 读取：Windows 工作树检出为 CRLF 时片段定位与语句拆分保持稳定。 */
+    private static String migrationText(String file) throws java.io.IOException {
+        return Files.readString(Path.of(SCHEMA + file)).replace("\r\n", "\n");
+    }
+    /** 时间戳统一截断到毫秒再比较：DATETIME(6) 舍入与内存纳秒精度不构成语义差异。 */
+    private JsonNode millisPrecision(Map<String, Object> value) {
+        return json.readTree(json.writeValueAsString(value).replaceAll("(\\.\\d{3})\\d+", "$1"));
     }
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
     @SuppressWarnings("unchecked") private <T> T proxy(T target) {

@@ -106,5 +106,9 @@ workhub:
     mask-visible-suffix: 4
   mcp:
     access-token: ""
+    repository-read-roots: "@repositories"
+  # REQ-5e0a9e11：数字员工工位目录根路径（每员工一个子目录，含 work/、storage/、logs/ 与 AGENTS.md）；~ 展开为运行用户主目录。
+  agent:
+    workspace-root: "~/.workhub/agent-workspaces"
     # @workhub-docs 仅授权查询数据库登记的工作台文档；代码仓库的文件读取范围由 @repositories 控制。
     repository-read-roots: "${WORKHUB_MCP_REPOSITORY_READ_ROOTS:@repositories,@workhub-docs}"

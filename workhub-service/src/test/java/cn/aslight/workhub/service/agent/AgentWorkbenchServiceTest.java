@@ -72,6 +72,7 @@ class AgentWorkbenchServiceTest {
         Path migration = Path.of("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource(migration));
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261122_150000__agent_structured_reports.sql"));
+        AgentConversationSchema.apply(keepAlive);
         // 删除前核对涉及的过程数据表；本测试只建最小结构供 COUNT 关联。
         for (String[] table : new String[][]{
                 {"pm_agent_observation", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36), agent_id VARCHAR(36)"},

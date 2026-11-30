@@ -51,7 +51,8 @@ public class ZCodeCliClient {
             catch (IOException ignored) { }
         });
         try {
-            if (!process.waitFor(5, TimeUnit.SECONDS)) throw new IllegalArgumentException("ZCode CLI 预检超时");
+            // CJS 冷启动在 Windows 杀软扫描下可超 5 秒（真机 E2E 实测），预检预算放宽；CLI 本体异常仍由后续会话回执校验。
+            if (!process.waitFor(15, TimeUnit.SECONDS)) throw new IllegalArgumentException("ZCode CLI 预检超时");
             reader.join(1000);
             if (reader.isAlive() || bytes.size() > 65536 || process.exitValue() != 0) throw new IllegalArgumentException("ZCode CLI 无法启动；CJS 分发需要已安装且支持 node:sqlite 的 Node 运行时");
             String help = bytes.toString(StandardCharsets.UTF_8);
@@ -60,6 +61,35 @@ public class ZCodeCliClient {
                 throw new IllegalArgumentException("当前 ZCode CLI 未提供 app-server 命令，无法启动原生协议会话");
             }
         } finally { stopTree(process, new LinkedHashMap<>()); }
+    }
+
+    /**
+     * REQ-5e0a9e11 T-04：数字员工对话会话启动。与任务会话 {@link #prepareAgent} 的差异（T-00 实测）：
+     * - {@code ZCODE_STORAGE_DIR}/{@code ZCODE_SESSION_DB_PATH} 指向员工工位 {@code {workspace}/storage}——
+     *   会话库与原生记忆随工位持久（记忆根={storage}/cli/memories/...），跨轮次 resume 与记忆沉淀同源；
+     * - Provider 配置副本与 LOG_DIR 放每轮临时目录（turnDirectory，轮次结束删除）；cwd=工位 work/；
+     * - 不传 toolAllowlist、不传输出 schema、不要求写结果文件（由 {@link ZCodeChatConversation} 保证）。
+     */
+    public CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, String reasoning, Path workspace,
+                                     Path turnDirectory, String resumeSessionId, String message,
+                                     String mcpUrl, String token, ChatConversation.Listener events) throws IOException {
+        Path work = PrivateFiles.directory(workspace.resolve("work"));
+        Path storage = PrivateFiles.directory(workspace.resolve("storage"));
+        Path personal = provider.getCliPersonalConfigPath() == null || provider.getCliPersonalConfigPath().isBlank()
+                ? Path.of(System.getProperty("user.home"), ".zcode", "v2", "provider_config.json") : absolute(provider.getCliPersonalConfigPath());
+        copyConfig(resolveBuiltin(provider), turnDirectory.resolve("builtin.json"), "ZCode 内置 Provider 定义");
+        copyConfig(personal, turnDirectory.resolve("provider.json"), "ZCode 个人 Provider 配置");
+        var command = new ArrayList<>(command(provider));
+        command.addAll(List.of("app-server", "--stdio", "--cwd", work.toString()));
+        var builder = new ProcessBuilder(command).directory(work.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+        restrictEnvironment(builder.environment());
+        builder.environment().put("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", turnDirectory.resolve("builtin.json").toString());
+        builder.environment().put("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", turnDirectory.resolve("provider.json").toString());
+        builder.environment().put("ZCODE_STORAGE_DIR", storage.toString());
+        builder.environment().put("ZCODE_SESSION_DB_PATH", storage.resolve("session.db").toString());
+        builder.environment().put("ZCODE_LOG_DIR", PrivateFiles.directory(turnDirectory.resolve("logs")).toString());
+        return new CliTaskLaunch(builder, new ZCodeChatConversation(json, work, resumeSessionId,
+                AiCliType.selection(model, reasoning), message, mcpUrl, token, events));
     }
 
     public CliTaskLaunch prepare(AiProviderConfigEntity provider, String model, String reasoning, Path directory, Path output,

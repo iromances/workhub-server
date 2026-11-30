@@ -68,6 +68,7 @@ class AgentBuildTestDispatcherTest {
         jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
         for (String file : List.of("V20261104_014200__add_agent_workbench.sql", "V20261104_054000__add_agent_deployment_outbox.sql", "V20261104_203039__add_agent_build_test_outbox.sql"))
             ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/" + file));
+        AgentConversationSchema.apply(keepAlive);
         var configuration = new Configuration(); configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class); configuration.addMapper(AgentBuildTestMapper.class); configuration.addMapper(AgentDeploymentMapper.class);
         var factory = new SqlSessionFactoryBean(); factory.setDataSource(source); factory.setConfiguration(configuration);
@@ -82,7 +83,7 @@ class AgentBuildTestDispatcherTest {
         var config = new AgentConfiguration("Agent","OPS", "repair", 1L, "fixture", task.scopes(), 50, 600, 1);
         context = new AgentToolContext("run", "task", "agent", "owner", "runtime-owner", config, task);
         agents.insertRun(new AgentRunEntity("run", "task", "agent", "manual", "owner", json.writeValueAsString(config), json.writeValueAsString(task), "{}",
-                "WAITING_INPUT", 1, 0, false, null, null, null, null, null, 0, now(), now()));
+                "WAITING_INPUT", 1, 0, false, null, null, null, null, null, 0, now(), now(), "TASK", null, null));
         runs = mock(AgentRunStore.class); when(runs.get("run")).thenAnswer(invocation -> agents.findRun("run")); when(runs.context(any())).thenReturn(context);
         access = mock(AgentAccessService.class);
         doAnswer(invocation -> { if (!task.scopes().contains(invocation.getArgument(1))) throw new AccessDeniedException("scope"); return null; }).when(access).requireScope(any(), any());

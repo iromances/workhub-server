@@ -49,6 +49,7 @@ class AgentIssueServiceTest {
                 "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261114_200000__add_agent_issue.sql"}) {
             ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource(Path.of(script)));
         }
+        AgentConversationSchema.apply(keepAlive);
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);

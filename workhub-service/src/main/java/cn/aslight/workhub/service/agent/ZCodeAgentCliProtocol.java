@@ -23,4 +23,13 @@ public class ZCodeAgentCliProtocol implements AgentCliProtocol {
                 prompt + "\n最终输出必须是单个 JSON 对象，严格符合：\n" + finalResultSchema,
                 mcpUrl, token, finalResultSchema);
     }
+
+    /** REQ-5e0a9e11：ZCode 对话会话——工位持久存储（会话库与原生记忆）、续接或新建、不传 allowlist 与 schema。 */
+    @Override
+    public cn.aslight.workhub.service.ai.CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, Path workspace,
+                                          Path turnDirectory, String resumeSessionId, String message,
+                                          String mcpUrl, String token, cn.aslight.workhub.service.ai.ChatConversation.Listener events) throws IOException {
+        return client.prepareChat(provider, model, provider.getDefaultReasoningLevel(), workspace, turnDirectory,
+                resumeSessionId, message, mcpUrl, token, events);
+    }
 }
