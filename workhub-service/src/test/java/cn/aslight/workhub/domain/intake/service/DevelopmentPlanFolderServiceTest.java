@@ -129,7 +129,7 @@ class DevelopmentPlanFolderServiceTest {
         intake.setStructuredDataJson(objectMapper.writeValueAsString(structuredData()));
 
         ProjectDetailResponse workhub = new ProjectDetailResponse(
-                3L, "WH", "趣学呗", "平台", "BL000012", "工作台",
+                3L, "WH", "趣学呗", "平台", "BL000000", "工作台",
                 "owner", "ACTIVE", "WorkHub 平台自身需求", LocalDateTime.now(), LocalDateTime.now());
         IntakeMapper intakeMapper = mock(IntakeMapper.class);
         when(intakeMapper.findById(103L)).thenReturn(intake);
@@ -142,9 +142,14 @@ class DevelopmentPlanFolderServiceTest {
         Path repository = RepositoryDocumentPathsTest.repository(tempDir.resolve("workhub-server-workhub"));
         when(sysConfigService.findPlainValue("knowledge.project", "repositoryPath")).thenReturn(repository.toString());
 
+        var paths = new cn.aslight.workhub.service.runtime.InstanceDirectories("workhub-cache/repos", "config/standards",
+                tempDir.resolve("workhub-docs").toString(), "data/进行中的需求", "engineering/agents-playbook", "");
+        var store = mock(WorkhubDocumentStore.class);
+        when(store.requirementCode(103L, "202604220007")).thenReturn("202604220007");
         RecordingPathOpener opener = new RecordingPathOpener();
         ProjectKnowledgeBaseService knowledgeBaseService = new ProjectKnowledgeBaseService(sysConfigService, mock(AttachmentService.class),
-                new tools.jackson.databind.ObjectMapper(), mock(org.springframework.transaction.PlatformTransactionManager.class));
+                new tools.jackson.databind.ObjectMapper(), mock(org.springframework.transaction.PlatformTransactionManager.class), paths,
+                store);
         DevelopmentPlanFolderService service = new DevelopmentPlanFolderService(
                 intakeMapper,
                 projectMapper,
@@ -155,15 +160,13 @@ class DevelopmentPlanFolderServiceTest {
 
         IntakeRequirementFolderResponse response = service.open(103L);
 
-        Path expectedFolder = repository.resolve("docs/业务线")
-                .resolve("BL000012-工作台")
-                .resolve("需求迭代")
-                .resolve("趣学呗")
-                .resolve("2026")
+        Path expectedFolder = paths.documents
+                .resolve("BL000000-工作台")
+                .resolve("需求")
                 .resolve("202604220007-趣学呗平台账户展示切换");
         assertTrue(Files.isDirectory(expectedFolder));
         assertEquals(expectedFolder, opener.openedPath);
-        assertEquals(repository.resolve("docs/业务线").toString(), response.basePath());
+        assertEquals(paths.documents.toString(), response.basePath());
     }
 
     private IntakeStructuredData structuredData() {

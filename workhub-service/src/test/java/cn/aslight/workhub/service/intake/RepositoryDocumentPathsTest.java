@@ -59,8 +59,8 @@ class RepositoryDocumentPathsTest {
         Path root = repository(temporary.resolve("workhub-server"));
         Files.createDirectories(root.resolve("docs"));
         Path docs = root.resolve("docs");
-        assertEquals(docs.resolve("业务线"), RepositoryDocumentPaths.wikiArchiveRoot(config, docs, "BL000012"));
-        assertEquals(docs.resolve("业务线"), RepositoryDocumentPaths.wikiArchiveRoot(config, docs, " BL000012 "));
+        assertEquals(docs, RepositoryDocumentPaths.wikiArchiveRoot(config, docs, "BL000000"));
+        assertEquals(docs, RepositoryDocumentPaths.wikiArchiveRoot(config, docs, " BL000000 "));
         assertEquals(cn.aslight.workhub.mcp.runtime.WorkhubPaths.repositories().resolve("engineering/agents-playbook/docs/业务线"),
                 RepositoryDocumentPaths.playbookArchiveRoot(config, docs));
         when(config.findPlainValue("knowledge.project", RepositoryDocumentPaths.CONFIG_KEY_PLAYBOOK_PATH))

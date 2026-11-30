@@ -94,7 +94,7 @@ public class AgentObservationService {
             case "monitor.business.status", "monitor.business.detail" -> "BUSINESS_MONITOR";
             case "monitor.accounting.status", "monitor.accounting.detail", "monitor.accounting.runs" -> "ACCOUNTING";
             case "monitor.system.alerts" -> "SYSTEM_ALERT";
-            case "workhub.logs" -> "BL000012".equals(line) ? "SELF_LOG" : "INSPECTION";
+            case "workhub.logs" -> "BL000000".equals(line) ? "SELF_LOG" : "INSPECTION";
             default -> throw new IllegalArgumentException("该工具尚未接入巡检证据登记");
         };
     }

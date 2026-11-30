@@ -140,15 +140,14 @@ class IntakeSddFlowTest {
         when(sysConfigService.findPlainValue("knowledge.project", "repositoryPath")).thenReturn(repository.toString());
 
         when(sysConfigService.findPlainValue("knowledge.project", "vaultPath")).thenReturn(null);
-        IllegalStateException missing = assertThrows(IllegalStateException.class, service::readSddProcessSpec);
-        assertTrue(missing.getMessage().contains("vaultPath"));
+        assertTrue(service.readSddProcessSpec().contains("SDD 协作流程"));
 
         Path vault = Files.createDirectories(tempDir.resolve("vault"));
         Path spec = Files.createDirectories(vault.resolve("schema/研发/SDD")).resolve("流程.md");
         Files.writeString(spec, "# SDD 流程\n知识库规范内容");
         when(sysConfigService.findPlainValue("knowledge.project", "vaultPath")).thenReturn(vault.toString());
 
-        assertEquals("# SDD 流程\n知识库规范内容", service.readSddProcessSpec());
+        assertTrue(service.readSddProcessSpec().startsWith("# SDD 流程\n知识库规范内容"));
 
         when(sysConfigService.findPlainValue("knowledge.project", "sddProcessPath")).thenReturn("../outside.md");
         assertThrows(IllegalStateException.class, service::readSddProcessSpec);
@@ -156,7 +155,7 @@ class IntakeSddFlowTest {
         Path repositorySpec = Files.createDirectories(repository.resolve("docs").resolve("研发规范/SDD")).resolve("流程.md");
         Files.writeString(repositorySpec, "# SDD 流程\n仓库规范内容");
         when(sysConfigService.findPlainValue("knowledge.project", "sddProcessPath")).thenReturn(null);
-        assertEquals("# SDD 流程\n仓库规范内容", service.readSddProcessSpec());
+        assertTrue(service.readSddProcessSpec().startsWith("# SDD 流程\n仓库规范内容"));
     }
 
     @Test

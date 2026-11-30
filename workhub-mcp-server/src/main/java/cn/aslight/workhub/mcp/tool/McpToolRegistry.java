@@ -50,6 +50,9 @@ public class McpToolRegistry {
         registry.register("get_business_line_context", "Get GitLab, system, knowledge, database and server context for a business line.",
                 registry.objectSchema("businessLine"),
                 args -> registry.businessLineContext(catalog, registry.requireText(args, "businessLine")));
+        registry.register("read_workhub_guide", "读取 WorkHub 内置指引。传 AGENTS.md 或其指向的仓库相对研发规范路径。",
+                registry.objectSchema("path"),
+                args -> cn.aslight.workhub.mcp.runtime.WorkhubGuides.read(registry.requireText(args, "path")));
         registry.register("get_knowledge_context", "Get project knowledge-base location and path conventions for a business line.",
                 registry.objectSchema("businessLine"),
                 args -> registry.knowledgeContext(catalog, registry.requireText(args, "businessLine")));
@@ -201,7 +204,7 @@ public class McpToolRegistry {
         Map<String, Object> context = new LinkedHashMap<>(catalog.gitlab());
         context.put("gitlabGroupName", businessLine.gitlabGroupName());
         if (businessLine.gitlabGroupName() != null && !businessLine.gitlabGroupName().isBlank()) {
-            context.put("codeWorkspaceRoot", WorkhubPaths.namespace(WorkhubPaths.repositories(), businessLine.gitlabGroupName().trim()).toString());
+            context.put("codeWorkspaceRoot", WorkhubPaths.namespace(WorkhubPaths.repositories(catalog.knowledge()), businessLine.gitlabGroupName().trim()).toString());
         }
         return context;
     }

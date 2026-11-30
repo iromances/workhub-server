@@ -14,3 +14,4 @@ __pycache__/
 .workhub-archive.lock
 .zcode
 /cache/
+/workhub-cache/

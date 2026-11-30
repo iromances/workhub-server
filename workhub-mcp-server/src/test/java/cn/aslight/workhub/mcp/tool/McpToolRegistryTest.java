@@ -40,6 +40,21 @@ class McpToolRegistryTest {
     }
 
     @Test
+    void businessLineContextUsesPathsPublishedByTheServer() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        var knowledge = Map.<String, Object>of("repositoriesRoot", "/server/repos", "workhubDocsRoot", "/server/docs",
+                "projectDocumentPath", "/server/docs", "workhubDocumentSource", "database");
+        var catalog = mapper.convertValue(Map.of("businessLines", List.of(Map.of("code", "BL000000", "name", "工作台",
+                "gitlabGroupName", "team/sub")), "environments", List.of(), "serverTargets", List.of(), "databaseTargets", List.of(),
+                "knowledge", knowledge, "gitlab", Map.of()), McpResourceCatalog.class);
+        var registry = McpToolRegistry.firstVersion(catalog, mapper);
+        JsonNode result = mapper.valueToTree(registry.call("get_business_line_context", mapper.readTree("{\"businessLine\":\"BL000000\"}")));
+        assertEquals(java.nio.file.Path.of("/server/repos/team/sub").toString(), result.path("gitlab").path("codeWorkspaceRoot").asText());
+        assertEquals(java.nio.file.Path.of("/server/docs/BL000000-工作台").toString(),
+                result.path("knowledge").path("businessLineWikiRoot").asText());
+    }
+
+    @Test
     void firstVersion_shouldExposeControlledLogSearchTool() {
         McpToolRegistry registry = McpToolRegistry.firstVersion(
                 new McpResourceCatalog(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of()),

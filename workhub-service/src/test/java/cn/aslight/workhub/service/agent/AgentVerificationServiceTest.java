@@ -39,7 +39,7 @@ import static org.mockito.Mockito.*;
 class AgentVerificationServiceTest {
     private final ObjectMapper json = new ObjectMapper();
     private final MutableClock clock = new MutableClock();
-    private final AgentScope scope = new AgentScope("BL000012", "TEST");
+    private final AgentScope scope = new AgentScope("BL000000", "TEST");
     private final String manifestHash = "a".repeat(64), sha = "b".repeat(40);
     private final Set<String> grants = new HashSet<>(Set.of("agent:manage", "agent:task:assign", "agent:code:deliver", "ops:monitor:view", "ops:accounting:view", "ops:system-alert:view", "autonomy:case:operate"));
     private final AtomicInteger sequence = new AtomicInteger();
@@ -80,7 +80,7 @@ class AgentVerificationServiceTest {
         var permissions = mock(PermissionContextService.class); var user = new SysUserEntity(); user.setId(1L); user.setUserName("owner");
         when(permissions.requireActiveUser("owner")).thenReturn(user); when(permissions.permissionCodes(1L)).thenAnswer(call -> List.copyOf(grants));
         var lines = mock(BusinessLineMapper.class); var line = new BusinessLineEntity(); line.setEnabled(true); line.setSupportedEnvironments("TEST,PROD");
-        when(lines.findByCode("BL000012")).thenReturn(line);
+        when(lines.findByCode("BL000000")).thenReturn(line);
         access = new AgentAccessService(permissions, lines, agents, json);
         var providers = mock(AiProviderConfigService.class); var provider = new AiProviderConfigEntity();
         provider.setId(1L); provider.setEnabled(true); provider.setChannelType("API"); provider.setDefaultModel("fixture");
@@ -90,7 +90,7 @@ class AgentVerificationServiceTest {
         changes = mock(AgentChangeService.class);
         service = proxy(new AgentVerificationService(verifications, plans, deployments, agents, observations, runs, access, changes,
                 new AgentReleasePlanGate(plans, deployments, agents, json), new AgentVerificationEvidence(json), data, json, clock));
-        var specification = new AgentTaskSpecification("修复", "夹具", "复查", List.of("VERIFICATION"), List.of(scope, new AgentScope("BL000012", "PROD")), List.of(scope, new AgentScope("BL000012", "PROD")));
+        var specification = new AgentTaskSpecification("修复", "夹具", "复查", List.of("VERIFICATION"), List.of(scope, new AgentScope("BL000000", "PROD")), List.of(scope, new AgentScope("BL000000", "PROD")));
         var configuration = new AgentConfiguration("Agent","OPS", "复查", 1L, "fixture", specification.scopes(), 200, 3600, 2);
         agents.insertAgent(new AgentDefinitionEntity("agent", "Agent", json.writeValueAsString(configuration), true, "owner", 0, now(), now()));
         agents.insertRun(new AgentRunEntity("run", "task", "agent", "fixture", "owner", json.writeValueAsString(configuration), json.writeValueAsString(specification),
@@ -230,7 +230,7 @@ class AgentVerificationServiceTest {
 
     private void bindCase(String environment,String subject) {
         String proposal="{\"plan\":\"fix\"}";
-        observations.insertCase(new cn.aslight.workhub.model.autonomy.AutonomyCaseEntity("case","fingerprint","BL000012",environment,
+        observations.insertCase(new cn.aslight.workhub.model.autonomy.AutonomyCaseEntity("case","fingerprint","BL000000",environment,
                 "ACCOUNTING",subject,"DATA_DISCREPANCY","账务差异","ANALYZING","run","proposal",1,1,2,now().minusMinutes(5),now().minusMinutes(5),now(),null,now(),now()));
         observations.insertProposal(new cn.aslight.workhub.model.autonomy.AutonomyProposalEntity("proposal","case","run","request","hash",2,proposal,now()));
         var old=change.manifest(); var reference=new AgentChangeManifest.CaseReference("case",2,"proposal",AgentCodePolicy.hash(proposal));
@@ -578,7 +578,7 @@ class AgentVerificationServiceTest {
     @Test void productionMaterialRequiresPersistedCertificateAndUnchangedWholeTestDeployment() {
         String id = completeSamples(); finish(id, "PASS", false);
         agents.insertArtifact(new AgentArtifactEntity("test-proof", "run", "test-proof", "TEST_REPORT", "PLATFORM_EXECUTION", "{}", AgentCodePolicy.hash("{}"), now()));
-        var prod = new AgentJenkinsPolicy.JobBinding("prod", "Production", "main", new AgentScope("BL000012", "PROD"), "workhub",
+        var prod = new AgentJenkinsPolicy.JobBinding("prod", "Production", "main", new AgentScope("BL000000", "PROD"), "workhub",
                 "PROD_DEPLOY", List.of("prod"), Map.of("server", "COMMIT"), "REQUEST", "MANIFEST", "ENV", Map.of(), "receipt.json", true);
         var configs = mock(SysConfigService.class);
         when(configs.findPlainValue("agent.jenkins", "policy")).thenReturn(json.writeValueAsString(new AgentJenkinsPolicy.Policy(List.of(binding.instance()), List.of(prod))));
@@ -681,7 +681,7 @@ class AgentVerificationServiceTest {
         assertTrue(missing.at("/checks/0/constraints").toString().contains("QUERY_CONTENT_DIFFERS_FROM_COLLECTION"));assertNotEquals("PASSED",finish(id,"PASS",false).path("status").asText());
     }
     private JsonNode recordAlert(String id,String request,Instant activity,String window,String rules,boolean invalid) {
-        var definition=new cn.aslight.workhub.model.ops.SystemAlertQueryEvidence.Definition(1L,"BL000012","TEST","ALL",List.of("workhub-*"),List.of("a"),rules,"UTC");
+        var definition=new cn.aslight.workhub.model.ops.SystemAlertQueryEvidence.Definition(1L,"BL000000","TEST","ALL",List.of("workhub-*"),List.of("a"),rules,"UTC");
         var from=clock.instant().minusSeconds(60);var to=clock.instant();
         var proof=new cn.aslight.workhub.model.ops.SystemAlertQueryEvidence(1,UUID.randomUUID().toString(),definition,AgentCodePolicy.hash(json.writeValueAsString(definition)),
                 window,"c".repeat(64),"d".repeat(64),1,to,to,to,to,from,to,from,to,!invalid,invalid?List.of("QUERY_CONTENT_DIFFERS_FROM_COLLECTION"):List.of(),
@@ -694,11 +694,11 @@ class AgentVerificationServiceTest {
     }
 
     private JsonNode recordLog(String id,String request,Instant activity,Instant from,boolean silent,boolean truncated,String phraseHash) {
-        var definition=new cn.aslight.workhub.model.ops.BusinessLogQueryEvidence.Definition(1L,"BL000012","TEST","SELECTED",List.of("workhub-*"),List.of("a","b"),List.of("ERROR","WARN"),phraseHash,null,null,30);
+        var definition=new cn.aslight.workhub.model.ops.BusinessLogQueryEvidence.Definition(1L,"BL000000","TEST","SELECTED",List.of("workhub-*"),List.of("a","b"),List.of("ERROR","WARN"),phraseHash,null,null,30);
         var activities=List.of(new cn.aslight.workhub.model.ops.BusinessLogQueryEvidence.Activity("a",1,clock.instant(),"a".repeat(64)),
                 new cn.aslight.workhub.model.ops.BusinessLogQueryEvidence.Activity("b",silent?0:1,silent?null:activity,silent?null:"b".repeat(64)));
         var proof=new cn.aslight.workhub.model.ops.BusinessLogQueryEvidence(1,UUID.randomUUID().toString(),definition,AgentCodePolicy.hash(json.writeValueAsString(definition)),"d".repeat(64),"e".repeat(64),clock.instant(),clock.instant(),from,clock.instant(),!truncated,activities);
-        var result=new cn.aslight.workhub.model.ops.BusinessLogSearchResponse("BL000012","TEST",definition.indexPatterns(),definition.serviceNames(),definition.levels(),from,clock.instant(),30,0,truncated,true,List.of(),proof);
+        var result=new cn.aslight.workhub.model.ops.BusinessLogSearchResponse("BL000000","TEST",definition.indexPatterns(),definition.serviceNames(),definition.levels(),from,clock.instant(),30,0,truncated,true,List.of(),proof);
         String observation=observation("workhub.logs",new AgentToolData(json).sanitize(result),clock.instant());
         var args=recordArgs(id,request,observation,"PASS",false); ((ObjectNode)args.at("/evidence/0")).put("pointer","/data");
         return invoke("verification.record",args);
@@ -714,7 +714,7 @@ class AgentVerificationServiceTest {
     private JsonNode recordBusiness(String verificationId,String request,Instant activityAt) {
         var monitor=new cn.aslight.workhub.model.ops.OpsMonitorEntity();
         monitor.setId(1L); monitor.setEnabled(true); monitor.setMonitorType("XXL_JOB"); monitor.setMonitorKey("workhub-test");
-        monitor.setBusinessLineCode("BL000012"); monitor.setEnvironmentCode("TEST"); monitor.setXxlJobDatabaseName("fixture"); monitor.setName("任务监测");
+        monitor.setBusinessLineCode("BL000000"); monitor.setEnvironmentCode("TEST"); monitor.setXxlJobDatabaseName("fixture"); monitor.setName("任务监测");
         var query=new cn.aslight.workhub.service.ops.XxlJobDatabaseQueryClient() {
             public List<Map<String,Object>> runRows(String line,String environment,String sql) { throw new AssertionError("必须使用固定目标批次"); }
             public VerifiedBatch runVerifiedBatch(String line,String environment,List<String> sqls) {
@@ -759,7 +759,7 @@ class AgentVerificationServiceTest {
         return observation("monitor.accounting.status", accountingData(at), clock.instant());
     }
     private JsonNode accountingData(Instant at) {
-        var configuration = Map.of("configId", 1, "businessLineCode", "BL000012", "environmentCode", "TEST", "enabled", true);
+        var configuration = Map.of("configId", 1, "businessLineCode", "BL000000", "environmentCode", "TEST", "enabled", true);
         var snapshot = Map.of("runId", at.getEpochSecond(), "configuration", configuration, "configurationHash", "e".repeat(64), "targetBindingHash", "f".repeat(64),
                 "recordTimeZone", "UTC", "rulesHash", AgentCodePolicy.hash(at.toString()),
                 "rules", List.of(Map.of("ruleCode", "BALANCE", "definitionHash", "d".repeat(64))));

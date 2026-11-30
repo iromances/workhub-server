@@ -60,27 +60,17 @@ logging:
     org.mybatis: WARN
     com.alibaba.druid: WARN
 
-# 代码、研发规范和需求归档（dev、prod 通用）
-# 以下 KEY=值 为启动进程的环境变量示例。可填在 IDEA 运行配置的“环境变量”或服务环境中。
-# 默认目录的起点：IDEA 使用后端工程根目录；独立 JAR 使用 JAR 所在目录。
-#
-# 公司代码仓库默认放在 cache/repos/，保留 GitLab 的组/子组/项目层级。可用绝对路径覆盖：
-#   WORKHUB_REPOSITORIES_ROOT=D:/workhub-data/repos        （Linux 示例：/srv/workhub/repos）
-# SDD 规范默认从 config/standards/研发规范/SDD/ 读取本地模板。覆盖时指定 standards 这一层：
-#   WORKHUB_STANDARDS_ROOT=D:/workhub-data/standards
-# 可选，从 GitLab 同步规范；同名模板优先使用本地维护版：
-#   WORKHUB_STANDARDS_PROJECT=example-group/agents-playbook  （示例项目，请换成实际路径）
-#   WORKHUB_STANDARDS_REF=HEAD                             （默认跟随远端 HEAD）
-#   WORKHUB_STANDARDS_PATH=docs/研发规范/SDD                （默认的仓库内目录）
-#
-# 独立 JAR 需要自动检出 WorkHub 自身的需求归档仓库时，填写公司 GitLab 的完整项目路径。
-# 例如项目页面为 https://gitlab.example.com/platform/tools/workhub-server，则填写：
-#   WORKHUB_ARCHIVE_PROJECT=platform/tools/workhub-server
-# 已有本地检出时，也可直接指定仓库根目录，优先使用该目录下的 docs/业务线/：
-#   WORKHUB_ARCHIVE_PATH=D:/workhub-data/repos/platform/tools/workhub-server
-# 其他业务线的需求默认归档到 engineering/agents-playbook 仓库的 docs/业务线/。本地仓库可指定：
-#   WORKHUB_PLAYBOOK_PATH=D:/workhub-data/repos/engineering/agents-playbook
 workhub:
+  # 相对路径以 IDEA 后端工程根或独立 JAR 所在目录为起点，支持绝对路径。
+  paths:
+    # GitLab 代码检出总目录，保留组、子组和项目层级。
+    repositories: "${WORKHUB_REPOSITORIES_ROOT:workhub-cache/repos}"
+    # WorkHub 自身生成的需求文档以数据库为准，本目录为可重建的本机缓存。
+    documents: "${WORKHUB_DOCS_ROOT:workhub-cache/docs}"
+    # 协作归档仓库按此完整项目路径检出到代码仓库根下。
+    playbook-project: engineering/agents-playbook
+    # 已有本地检出可指定仓库位置；留空时先沿用系统配置，再使用上述项目路径。
+    playbook-path: "${WORKHUB_PLAYBOOK_PATH:}"
   desktop:
     open-folder-enabled: false
   ops:
@@ -116,4 +106,5 @@ workhub:
     mask-visible-suffix: 4
   mcp:
     access-token: ""
-    repository-read-roots: "@repositories"
+    # @workhub-docs 仅授权查询数据库登记的工作台文档；代码仓库的文件读取范围由 @repositories 控制。
+    repository-read-roots: "${WORKHUB_MCP_REPOSITORY_READ_ROOTS:@repositories,@workhub-docs}"

@@ -39,4 +39,19 @@
         </dependency>
     </dependencies>
 
+    <build>
+        <resources>
+            <resource><directory>src/main/resources</directory></resource>
+            <resource>
+                <directory>${project.basedir}/..</directory>
+                <targetPath>workhub-guides</targetPath>
+                <filtering>false</filtering>
+                <includes>
+                    <include>AGENTS.md</include>
+                    <include>docs/业务线/AGENTS.md</include>
+                    <include>docs/研发规范/**/*.md</include>
+                </includes>
+            </resource>
+        </resources>
+    </build>
 </project>

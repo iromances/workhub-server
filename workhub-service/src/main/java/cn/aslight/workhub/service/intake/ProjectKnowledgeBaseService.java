@@ -1,6 +1,6 @@
 package cn.aslight.workhub.service.intake;
 
-import cn.aslight.workhub.mcp.runtime.WorkhubPaths;
+import cn.aslight.workhub.service.runtime.InstanceDirectories;
 
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -46,6 +45,7 @@ import java.util.regex.Pattern;
  */
 @Service
 public class ProjectKnowledgeBaseService {
+    private final InstanceDirectories directories;
 
     public static final String CONFIG_GROUP = "knowledge.project";
     public static final String CONFIG_KEY_VAULT_PATH = "vaultPath";
@@ -70,6 +70,8 @@ public class ProjectKnowledgeBaseService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate archiveTransaction;
 
+    private final WorkhubDocumentStore documentStore;
+
     private GitlabRepositoryService repositorySync;
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -81,6 +83,15 @@ public class ProjectKnowledgeBaseService {
                                        AttachmentService attachmentService,
                                        ObjectMapper objectMapper,
                                        PlatformTransactionManager transactionManager) {
+        this(sysConfigService, attachmentService, objectMapper, transactionManager, InstanceDirectories.defaults(), null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ProjectKnowledgeBaseService(SysConfigService sysConfigService, AttachmentService attachmentService,
+                                       ObjectMapper objectMapper, PlatformTransactionManager transactionManager,
+                                       InstanceDirectories directories, WorkhubDocumentStore documentStore) {
+        this.directories = directories;
+        this.documentStore = documentStore;
         this.sysConfigService = sysConfigService;
         this.attachmentService = attachmentService;
         this.objectMapper = objectMapper;
@@ -98,10 +109,15 @@ public class ProjectKnowledgeBaseService {
     public String buildContext(IntakeStructuredData structuredData, ProjectDetailResponse project) {
         Set<Path> roots = new LinkedHashSet<>();
         try {
-            Path documents = RepositoryDocumentPaths.resolve(sysConfigService);
+            Path documents = RepositoryDocumentPaths.resolve(sysConfigService, directories.repositories);
             if (Files.isDirectory(documents)) { roots.add(documents); }
         } catch (IllegalStateException ex) {
             log.warn("项目文档检索目录不可用：{}", ex.getMessage());
+        }
+        if (RepositoryDocumentPaths.WORKHUB_BUSINESS_LINE_CODE.equals(businessLineCode(project))) {
+            Path cachedLine = directories.documents.resolve(businessLineDirSegment(project));
+            documentStore.refresh(cachedLine, true);
+            if (Files.isDirectory(cachedLine)) roots.add(cachedLine);
         }
         String configuredPath = trimToNull(sysConfigService.findPlainValue(CONFIG_GROUP, CONFIG_KEY_VAULT_PATH));
         if (configuredPath != null) {
@@ -130,7 +146,7 @@ public class ProjectKnowledgeBaseService {
      * @throws IllegalStateException 仓库与知识库均未提供可读取的规范文件
      */
     public String readSddProcessSpec() {
-        Path root = WorkhubPaths.standards();
+        Path root = directories.standards;
         String project = System.getenv("WORKHUB_STANDARDS_PROJECT");
         Path synced = project == null || project.isBlank() ? null : repositorySync.syncStandards(root, project,
                 System.getenv().getOrDefault("WORKHUB_STANDARDS_REF", "HEAD"),
@@ -151,8 +167,11 @@ public class ProjectKnowledgeBaseService {
                 }
                 if (Files.isRegularFile(file)) {
                     parts.add(name.equals("流程.md") ? readSpecFile(file) : "## " + name + "\n\n" + readSpecFile(file));
-                } else if (name.equals("流程.md")) {
+                } else if (name.equals("流程.md") && trimToNull(sysConfigService.findPlainValue(CONFIG_GROUP, CONFIG_KEY_VAULT_PATH)) != null) {
                     parts.add(readVaultSddSpec());
+                } else {
+                    String guide = cn.aslight.workhub.mcp.runtime.WorkhubGuides.read("docs/研发规范/SDD/" + name);
+                    parts.add(name.equals("流程.md") ? guide : "## " + name + "\n\n" + guide);
                 }
             }
             return String.join("\n\n", parts);
@@ -164,7 +183,7 @@ public class ProjectKnowledgeBaseService {
     /** 解析仓库 docs 内的 SDD 流程规范；仓库目录不可用或文件不存在时返回 {@code null}，由调用方回落知识库配置。 */
     private Path resolveRepositorySddSpec() {
         try {
-            Path documents = RepositoryDocumentPaths.resolve(sysConfigService);
+            Path documents = RepositoryDocumentPaths.resolve(sysConfigService, directories.repositories);
             Path specPath = documents.resolve(REPOSITORY_SDD_PROCESS_PATH).normalize();
             if (specPath.startsWith(documents) && Files.isRegularFile(specPath)) {
                 return specPath;
@@ -185,10 +204,11 @@ public class ProjectKnowledgeBaseService {
         Path vaultRoot = Path.of(configuredPath).toAbsolutePath().normalize();
         String relative = trimToNull(sysConfigService.findPlainValue(CONFIG_GROUP, CONFIG_KEY_SDD_PROCESS_PATH));
         Path specPath = vaultRoot.resolve(relative == null ? DEFAULT_SDD_PROCESS_PATH : relative).normalize();
-        if (!specPath.startsWith(vaultRoot) || !Files.isRegularFile(specPath)) {
+        if (!specPath.startsWith(vaultRoot)) {
             throw new IllegalStateException("知识库中未找到 SDD 流程规范文件：" + specPath);
         }
-        return readSpecFile(specPath);
+        return Files.isRegularFile(specPath) ? readSpecFile(specPath)
+                : cn.aslight.workhub.mcp.runtime.WorkhubGuides.read("docs/研发规范/SDD/流程.md");
     }
 
     private String readSpecFile(Path specPath) {
@@ -209,8 +229,11 @@ public class ProjectKnowledgeBaseService {
                                                                    IntakeStructuredData structuredData,
                                                                    ProjectDetailResponse project) {
         try {
-            RequirementKnowledgeLocation location = resolveRequirementIterationLocation(structuredData, project, intake.getId());
+            RequirementKnowledgeLocation location = resolveRequirementIterationLocation(structuredData, project, intake);
             String markdown = buildRawRequirementMarkdown(intake, structuredData, project, location.rawRelativePath());
+            if (databaseArchive(location.wikiRoot())) {
+                return archiveTransaction.execute(status -> documentStore.update(() -> archiveInputVersion(location, intake.getId(), markdown)));
+            }
             return KnowledgeArchiveFiles.locked(location.wikiRoot(), () -> archiveInputVersion(location, intake.getId(), markdown));
         } catch (IOException | RuntimeException ex) {
             log.warn("输入版本归档失败，评估继续。intakeId={}", intake.getId(), ex);
@@ -218,6 +241,39 @@ public class ProjectKnowledgeBaseService {
                     buildRawRequirementMarkdown(intake, structuredData, project, null), false,
                     firstNonBlank(ex.getMessage(), ex.getClass().getSimpleName()));
         }
+    }
+
+    private boolean databaseArchive(Path root) {
+        return root.equals(directories.documents);
+    }
+
+    private <T> T locked(Path root, KnowledgeArchiveFiles.Operation<T> operation) throws IOException {
+        return databaseArchive(root) ? documentStore.update(operation) : KnowledgeArchiveFiles.locked(root, operation);
+    }
+
+    private byte[] readDocument(Path root, Path target) throws IOException {
+        Path path = KnowledgeArchiveFiles.checked(root, target);
+        if (databaseArchive(root)) return documentStore.body(path);
+        return Files.isRegularFile(path) ? Files.readAllBytes(path) : null;
+    }
+
+    private void writeDocument(Path root, Path target, byte[] content, boolean versioned) throws IOException {
+        if (!databaseArchive(root)) {
+            if (versioned) KnowledgeArchiveFiles.versionedWrite(root, target, content);
+            else KnowledgeArchiveFiles.atomicWrite(root, target, content);
+            return;
+        }
+        byte[] previous = documentStore.body(target);
+        if (java.util.Arrays.equals(previous, content)) return;
+        if (versioned && previous != null) {
+            Path history = target.getParent().resolve("历史版本").resolve(KnowledgeArchiveFiles.digest(previous));
+            documentStore.save(history.resolve(target.getFileName()), previous);
+        }
+        documentStore.save(target, content);
+    }
+
+    public void materializeFolder(RequirementKnowledgeLocation location) {
+        if (databaseArchive(location.wikiRoot())) documentStore.refresh(location.wikiFolderPath(), true);
     }
 
     private RequirementKnowledgeNote archiveInputVersion(RequirementKnowledgeLocation location, Long intakeId,
@@ -230,7 +286,7 @@ public class ProjectKnowledgeBaseService {
             version = writeInputVersion(location.wikiRoot(), history, intakeId, markdown, sourceSha256, attachments);
         }
         // 历次输入由不可变版本目录保留，最近一轮输入直接覆盖，不再逐次留存旧文件。
-        KnowledgeArchiveFiles.atomicWrite(location.wikiRoot(), location.rawPath(), markdown.getBytes(StandardCharsets.UTF_8));
+        writeDocument(location.wikiRoot(), location.rawPath(), markdown.getBytes(StandardCharsets.UTF_8), false);
         return new RequirementKnowledgeNote(location.repositoryRelative(version.resolve("source.md")),
                 null, null, markdown, true, null);
     }
@@ -238,21 +294,28 @@ public class ProjectKnowledgeBaseService {
     private Path writeInputVersion(Path root, Path history, Long intakeId, String markdown, String sourceSha256,
                                    List<AttachmentService.AttachmentDigest> attachments) throws IOException {
         Path version = history.resolve(UUID.randomUUID().toString());
-        KnowledgeArchiveFiles.immutableWrite(root, version.resolve("source.md"), markdown.getBytes(StandardCharsets.UTF_8));
+        writeInputFile(root, version.resolve("source.md"), markdown.getBytes(StandardCharsets.UTF_8));
         String manifest = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(new InputVersionManifest(
                 intakeId, version.getFileName().toString(), LocalDateTime.now().toString(), sourceSha256, attachments));
-        KnowledgeArchiveFiles.immutableWrite(root, version.resolve("manifest.json"), manifest.getBytes(StandardCharsets.UTF_8));
+        writeInputFile(root, version.resolve("manifest.json"), manifest.getBytes(StandardCharsets.UTF_8));
         return version;
+    }
+
+    private void writeInputFile(Path root, Path file, byte[] content) throws IOException {
+        if (databaseArchive(root)) documentStore.save(file, content);
+        else KnowledgeArchiveFiles.immutableWrite(root, file, content);
     }
 
     /** 最近一个版本的原文哈希与附件清单都相同时复用该版本；没有可读的版本清单时返回 null。 */
     private Path reusableVersion(Path root, Path history, String sourceSha256,
                                  List<AttachmentService.AttachmentDigest> attachments) throws IOException {
-        if (!Files.isDirectory(history)) { return null; }
+        if (!databaseArchive(root) && !Files.isDirectory(history)) { return null; }
         Path latest = null;
         InputVersionManifest latestManifest = null;
-        try (Stream<Path> versions = Files.list(history)) {
-            for (Path version : versions.filter(Files::isDirectory).sorted().toList()) {
+        try (Stream<Path> versions = databaseArchive(root)
+                ? documentStore.files(history).stream().filter(p -> p.getFileName().toString().equals("manifest.json")).map(Path::getParent)
+                : Files.list(history).filter(Files::isDirectory)) {
+            for (Path version : versions.sorted().toList()) {
                 InputVersionManifest manifest = readVersionManifest(root, version);
                 if (manifest == null || manifest.recordedAt() == null) { continue; }
                 if (latestManifest == null || manifest.recordedAt().compareTo(latestManifest.recordedAt()) > 0) {
@@ -273,8 +336,8 @@ public class ProjectKnowledgeBaseService {
     private InputVersionManifest readVersionManifest(Path root, Path version) {
         try {
             Path file = KnowledgeArchiveFiles.checked(root, version.resolve("manifest.json"));
-            if (!Files.isRegularFile(file)) { return null; }
-            return objectMapper.readValue(file.toFile(), InputVersionManifest.class);
+            byte[] body = readDocument(root, file);
+            return body == null ? null : objectMapper.readValue(body, InputVersionManifest.class);
         } catch (IOException | RuntimeException ex) {
             log.warn("输入版本清单不可读，按不可复用处理。path={}", version, ex);
             return null;
@@ -314,7 +377,7 @@ public class ProjectKnowledgeBaseService {
                                                                  ProjectDetailResponse project,
                                                                  Long analysisId, DevelopmentAnalysisDraft draft,
                                                                  String confirmedBy, String confirmedAt) {
-        RequirementKnowledgeLocation location = resolveRequirementIterationLocation(structuredData, project, intake.getId());
+        RequirementKnowledgeLocation location = resolveRequirementIterationLocation(structuredData, project, intake);
         ObjectNode data = objectMapper.valueToTree(draft);
         data.remove("requirementWikiPath");
         data.remove("requirementWikiUrl");
@@ -324,21 +387,22 @@ public class ProjectKnowledgeBaseService {
                 .getBytes(StandardCharsets.UTF_8));
         String marker = "<!-- workhub-confirmed:" + fingerprint + " -->";
         try {
-            KnowledgeArchiveFiles.locked(location.wikiRoot(), () -> {
+            locked(location.wikiRoot(), () -> {
                 Path target = KnowledgeArchiveFiles.checked(location.wikiRoot(), location.wikiPath());
                 // 同一确认结果重新归档保留首次记录时间，不生成伪修订。
-                if (Files.exists(target) && Files.readString(target).contains(marker)) {
+                byte[] existing = readDocument(location.wikiRoot(), target);
+                if (existing != null && new String(existing, StandardCharsets.UTF_8).contains(marker)) {
                     indexConfirmedReport(location);
                     return null;
                 }
                 String markdown = "# 研发评估：" + requirementTitleSegment(structuredData)
                         + "\n\n" + marker + "\n\n- 状态：已确认（不代表已开发或发布）\n- 需求 ID：" + intake.getId()
-                        + "\n- 审批编号：" + requirementCodeSegment(structuredData, intake.getId()) + "\n- 分析 ID：" + analysisId
+                        + "\n- 需求编号：" + archiveNumber(structuredData, project, intake.getId(), intake.getApprovalCode()) + "\n- 分析 ID：" + analysisId
                         + "\n- 确认人：" + confirmedBy + "\n- 确认时间：" + confirmedAt
                         + "\n- 来源版本：" + sourceLink(location, draft.requirementRawPath())
                         + "\n\n## 评估摘要\n\n" + firstNonBlank(draft.summary(), "无")
                         + "\n\n## 经确认的评估数据\n\n" + fenced(json, "json") + "\n";
-                KnowledgeArchiveFiles.versionedWrite(location.wikiRoot(), target, markdown.getBytes(StandardCharsets.UTF_8));
+                writeDocument(location.wikiRoot(), target, markdown.getBytes(StandardCharsets.UTF_8), true);
                 indexConfirmedReport(location);
                 return null;
             });
@@ -349,17 +413,23 @@ public class ProjectKnowledgeBaseService {
     }
 
     private void indexConfirmedReport(RequirementKnowledgeLocation location) throws IOException {
+        if (databaseArchive(location.wikiRoot())) {
+            documentStore.indexReport(location.wikiPath());
+            return;
+        }
         Path index = KnowledgeArchiveFiles.checked(location.wikiRoot(), location.wikiRoot().resolve("index.md"));
-        String previous = Files.exists(index) ? Files.readString(index) : "# 公司项目研发需求\n";
-        String link = "[" + location.wikiRelativePath().replace('\\', '/') + "](<" + location.wikiPath() + ">)";
-        if (!previous.contains(location.wikiPath().toString())) {
+        byte[] existing = readDocument(location.wikiRoot(), index);
+        String previous = existing == null ? "# 公司项目研发需求\n" : new String(existing, StandardCharsets.UTF_8);
+        String destination = location.wikiPath().toString();
+        String link = "[" + location.wikiRelativePath().replace('\\', '/') + "](<" + destination + ">)";
+        if (!previous.contains("](<" + destination + ">)")) {
             String heading = "\n## 已确认自动评估\n";
             if (!previous.contains(heading)) { previous += heading; }
             int start = previous.indexOf(heading) + heading.length();
             int end = previous.indexOf("\n## ", start);
             if (end < 0) { end = previous.length(); }
-            KnowledgeArchiveFiles.atomicWrite(location.wikiRoot(), index,
-                    (previous.substring(0, end) + "\n- " + link + "\n" + previous.substring(end)).getBytes(StandardCharsets.UTF_8));
+            writeDocument(location.wikiRoot(), index,
+                    (previous.substring(0, end) + "\n- " + link + "\n" + previous.substring(end)).getBytes(StandardCharsets.UTF_8), false);
         }
     }
 
@@ -368,6 +438,10 @@ public class ProjectKnowledgeBaseService {
         if (relative == null || relative.isBlank()) { return "未留存（历史分析未记录输入版本，不能据此补造来源）"; }
         try {
             Path target = resolveSourceVersion(location, relative);
+            if (databaseArchive(location.wikiRoot()) && target != null && target.startsWith(location.wikiRoot())) {
+                if (documentStore.body(target) == null) return "未留存（来源版本文件不存在：" + relative + "）";
+                return "[来源版本](<" + location.wikiFolderPath().relativize(target).toString().replace(java.io.File.separatorChar, '/') + ">)";
+            }
             return target != null && Files.isRegularFile(target)
                     ? "[来源版本](<" + target + ">)"
                     : "未留存（来源版本文件不存在：" + relative + "）";
@@ -384,7 +458,15 @@ public class ProjectKnowledgeBaseService {
                     location.rawFolder().resolve("历史版本").resolve(versioned.group(1)).resolve("source.md"));
         }
         if (!normalized.startsWith(RepositoryDocumentPaths.SOURCES + "/")) { return null; }
-        return KnowledgeArchiveFiles.checked(location.vaultRoot(), location.vaultRoot().resolve(normalized));
+        Path sourceRoot = location.vaultRoot();
+        if (databaseArchive(location.wikiRoot())) {
+            try {
+                sourceRoot = RepositoryDocumentPaths.resolve(sysConfigService, directories.repositories);
+            } catch (IllegalStateException unavailable) {
+                return null;
+            }
+        }
+        return KnowledgeArchiveFiles.checked(sourceRoot, sourceRoot.resolve(normalized));
     }
 
     private String fenced(String content, String language) {
@@ -396,31 +478,40 @@ public class ProjectKnowledgeBaseService {
 
     public RequirementKnowledgeLocation resolveRequirementIterationLocation(IntakeStructuredData structuredData,
                                                                            ProjectDetailResponse project, Long intakeId) {
+        IntakeRecordEntity intake = new IntakeRecordEntity();
+        intake.setId(intakeId);
+        return resolveRequirementIterationLocation(structuredData, project, intake);
+    }
+
+    RequirementKnowledgeLocation resolveRequirementIterationLocation(IntakeStructuredData structuredData,
+                                                                      ProjectDetailResponse project, IntakeRecordEntity intake) {
         boolean workhub = RepositoryDocumentPaths.WORKHUB_BUSINESS_LINE_CODE.equals(businessLineCode(project));
-        String key = workhub ? RepositoryDocumentPaths.CONFIG_KEY_REPOSITORY_PATH : RepositoryDocumentPaths.CONFIG_KEY_PLAYBOOK_PATH;
-        String explicit = RepositoryDocumentPaths.configuredArchive(sysConfigService, key);
-        String namespace = workhub ? System.getenv("WORKHUB_ARCHIVE_PROJECT") : WorkhubPaths.PLAYBOOK_PROJECT;
-        if (repositorySync != null && (explicit == null || explicit.isBlank()) && namespace != null && !namespace.isBlank()) {
-            repositorySync.ensureCheckout(namespace);
-        }
         Path vaultRoot;
-        Path wikiRoot;
-        try {
-            vaultRoot = RepositoryDocumentPaths.resolve(sysConfigService);
-        } catch (IllegalStateException ex) {
-            if (workhub) throw ex;
-            vaultRoot = null;
-        }
-        if (vaultRoot == null) {
-            Path playbook = explicit == null || explicit.isBlank()
-                    ? WorkhubPaths.namespace(WorkhubPaths.repositories(), namespace) : Path.of(explicit).toAbsolutePath().normalize();
-            vaultRoot = playbook.resolve("docs");
-            wikiRoot = vaultRoot.resolve(RepositoryDocumentPaths.BUSINESS_LINES);
+        if (workhub) {
+            vaultRoot = directories.documents;
         } else {
-            wikiRoot = RepositoryDocumentPaths.wikiArchiveRoot(sysConfigService, vaultRoot, businessLineCode(project));
+            String explicit = directories.explicitPlaybook(sysConfigService);
+            if (repositorySync != null && (explicit == null || explicit.isBlank())) {
+                repositorySync.ensureCheckout(directories.playbookProject);
+            }
+            vaultRoot = directories.playbook(sysConfigService).resolve("docs");
         }
+        Path wikiRoot = workhub ? vaultRoot : vaultRoot.resolve(RepositoryDocumentPaths.BUSINESS_LINES);
         RepositoryDocumentPaths.checkArchiveRoot(sysConfigService, wikiRoot);
-        Path wikiPath = buildWikiRequirementPath(wikiRoot, structuredData, project, intakeId);
+        if (!workhub) {
+            if (wikiRoot.startsWith(directories.documents) || directories.documents.startsWith(vaultRoot)) {
+                throw new IllegalArgumentException("agents-playbook 与 WorkHub 文档缓存重叠");
+            }
+            try {
+                Path documents = RepositoryDocumentPaths.resolve(sysConfigService, directories.repositories);
+                if (wikiRoot.startsWith(documents) || documents.startsWith(wikiRoot)) throw new IllegalArgumentException("agents-playbook 与 WorkHub 文档目录重叠");
+                vaultRoot = documents;
+            } catch (IllegalStateException ignored) {
+                // 独立部署可仅有协作仓库。
+            }
+        }
+        Path wikiPath = requirementDirectory(wikiRoot, structuredData, project, intake.getId(),
+                intake.getApprovalCode(), intake.getRequirementName()).resolve("研发评估.md");
         // 原始材料与已确认评估同在需求目录；相对路径以仓库根为基准，兼容 docs/业务线 与 agents-playbook 两个归档根
         Path rawPath = wikiPath.getParent().resolve("原始材料").resolve("source.md");
         return new RequirementKnowledgeLocation(
@@ -435,27 +526,18 @@ public class ProjectKnowledgeBaseService {
     }
 
     private static String documentLink(Path documents, Path businessLines, Path target) {
+        if (documents.equals(businessLines)) return documents.relativize(target).toString().replace(java.io.File.separatorChar, '/');
         Path repository = documents.getParent();
         if (!repository.getRoot().equals(target.getRoot())) repository = businessLines.getParent().getParent();
         return repository.relativize(target).toString().replace(java.io.File.separatorChar, '/');
     }
 
-    private Path buildWikiRequirementPath(Path wikiRoot, IntakeStructuredData structuredData, ProjectDetailResponse project, Long intakeId) {
-        Path requirementDir = wikiRoot.resolve(businessLineDirSegment(project));
-        if (RepositoryDocumentPaths.WORKHUB_BUSINESS_LINE_CODE.equals(businessLineCode(project))) {
-            // WorkHub 平台自身保留既有结构：需求迭代/{项目名称}/{年份}/{审批编号}-{需求名称}
-            requirementDir = requirementDir
-                    .resolve("需求迭代")
-                    .resolve(projectNameSegment(project))
-                    .resolve(resolveRequirementYear(structuredData));
-        } else {
-            // 其余业务线归档 agents-playbook：需求/{审批编号}-{需求名称}
-            requirementDir = requirementDir.resolve("需求");
-        }
-        return requirementDir
-                .resolve(requirementCodeSegment(structuredData, intakeId) + "-" + requirementTitleSegment(structuredData))
-                .resolve("研发评估.md")
-                .normalize();
+    Path requirementDirectory(Path root, IntakeStructuredData input, ProjectDetailResponse project, Long intakeId,
+                              String approvalCode, String title) {
+        String code = archiveNumber(input, project, intakeId, approvalCode);
+        String folder = safePathSegment(code) + "-" + safePathSegment(firstNonBlank(title, requirementTitleSegment(input)));
+        return root.resolve(businessLineDirSegment(project)).resolve("需求")
+                .resolve(RequirementMaterialExportService.truncateUtf8(folder, 240));
     }
 
     /**
@@ -472,7 +554,7 @@ public class ProjectKnowledgeBaseService {
         if (draft == null || draft.sddDocuments() == null || !draft.sddDocuments().hasAny()) {
             return;
         }
-        RequirementKnowledgeLocation location = resolveRequirementIterationLocation(structuredData, project, intake.getId());
+        RequirementKnowledgeLocation location = resolveRequirementIterationLocation(structuredData, project, intake);
         Path folder = location.wikiPath().getParent();
         IntakeSddDocuments documents = draft.sddDocuments();
         writeSddDocument(location.wikiRoot(), folder, "proposal.md", "Proposal", documents.sddProposal(),
@@ -492,9 +574,10 @@ public class ProjectKnowledgeBaseService {
                 .getBytes(StandardCharsets.UTF_8));
         String marker = "<!-- workhub-sdd:" + fingerprint + " -->";
         try {
-            KnowledgeArchiveFiles.locked(vaultRoot, () -> {
+            locked(vaultRoot, () -> {
                 Path target = KnowledgeArchiveFiles.checked(vaultRoot, folder.resolve(fileName));
-                if (Files.exists(target) && Files.readString(target).contains(marker)) {
+                byte[] existing = readDocument(vaultRoot, target);
+                if (existing != null && new String(existing, StandardCharsets.UTF_8).contains(marker)) {
                     return null;
                 }
                 String body = content.strip();
@@ -506,7 +589,7 @@ public class ProjectKnowledgeBaseService {
                         + "- 确认时间：" + confirmedAt + "\n"
                         + "- 状态：AI 草稿经人工确认发布，后续修订以人工版本为准\n\n---\n\n"
                         + body + "\n";
-                KnowledgeArchiveFiles.versionedWrite(vaultRoot, target, markdown.getBytes(StandardCharsets.UTF_8));
+                writeDocument(vaultRoot, target, markdown.getBytes(StandardCharsets.UTF_8), true);
                 return null;
             });
         } catch (IOException ex) {
@@ -530,14 +613,12 @@ public class ProjectKnowledgeBaseService {
         return code == null || code.equals(name) ? name : safePathSegment(code + "-" + name);
     }
 
-    private String projectNameSegment(ProjectDetailResponse project) {
-        String businessLine = businessLineSegment(project);
-        String projectName = safePathSegment(firstNonBlank(project == null ? null : project.name(), businessLine));
-        return projectName;
-    }
-
-    private String requirementCodeSegment(IntakeStructuredData structuredData, Long intakeId) {
-        return safePathSegment(firstNonBlank(structuredData == null ? null : structuredData.approvalCode(), "INTAKE-" + intakeId));
+    private String archiveNumber(IntakeStructuredData input, ProjectDetailResponse project, Long intakeId, String approvalCode) {
+        String existing = firstNonBlank(approvalCode, input == null ? null : input.approvalCode());
+        if (RepositoryDocumentPaths.WORKHUB_BUSINESS_LINE_CODE.equals(businessLineCode(project))) {
+            return documentStore.requirementCode(intakeId, existing);
+        }
+        return firstNonBlank(existing, "INTAKE-" + intakeId);
     }
 
     private String requirementTitleSegment(IntakeStructuredData structuredData) {
@@ -546,18 +627,6 @@ public class ProjectKnowledgeBaseService {
                 structuredData == null ? null : structuredData.requirementDigest(),
                 "未命名需求"
         ));
-    }
-
-    private String resolveRequirementYear(IntakeStructuredData structuredData) {
-        String code = structuredData == null ? null : trimToNull(structuredData.approvalCode());
-        if (code != null && code.matches("\\d{12,}")) {
-            return code.substring(0, 4);
-        }
-        String submittedTime = structuredData == null ? null : trimToNull(structuredData.submittedTime());
-        if (submittedTime != null && submittedTime.length() >= 4 && submittedTime.substring(0, 4).matches("\\d{4}")) {
-            return submittedTime.substring(0, 4);
-        }
-        return String.valueOf(LocalDate.now().getYear());
     }
 
     private String buildRawRequirementMarkdown(IntakeRecordEntity intake,

@@ -104,7 +104,7 @@ class AutonomyEvidenceTest {
                 "stackTrace", "IllegalStateException request=" + uuid + "\n at cn.workhub.Job.run(Job.java:" + line + ")"))), "QUERY_SUCCEEDED");
     }
     private AgentObservationEntity observation(String code, Object value, String coverage) {
-        JsonNode payload = json.valueToTree(Map.of("scope", new AgentScope("BL000012", "TEST"), "data", value, "coverage", coverage, "observedAt", "2026-11-04T04:00:00Z", "recordTimeZone", "Asia/Shanghai"));
-        return new AgentObservationEntity(UUID.randomUUID().toString(), "run", "agent", "call", code, AgentObservationService.sourceType(code, "BL000012"), "BL000012", "TEST", payload.toString(), "hash", LocalDateTime.parse("2026-11-04T04:00:00"));
+        JsonNode payload = json.valueToTree(Map.of("scope", new AgentScope("BL000000", "TEST"), "data", value, "coverage", coverage, "observedAt", "2026-11-04T04:00:00Z", "recordTimeZone", "Asia/Shanghai"));
+        return new AgentObservationEntity(UUID.randomUUID().toString(), "run", "agent", "call", code, AgentObservationService.sourceType(code, "BL000000"), "BL000000", "TEST", payload.toString(), "hash", LocalDateTime.parse("2026-11-04T04:00:00"));
     }
 }

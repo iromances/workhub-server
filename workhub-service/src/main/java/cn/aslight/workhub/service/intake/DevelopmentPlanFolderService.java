@@ -56,9 +56,10 @@ public class DevelopmentPlanFolderService {
             throw new IllegalArgumentException("需求不存在");
         }
         IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
-        ProjectDetailResponse project = resolveProject(structuredData);
+        ProjectDetailResponse project = resolveProject(structuredData, intake);
         ProjectKnowledgeBaseService.RequirementKnowledgeLocation location =
-                projectKnowledgeBaseService.resolveRequirementIterationLocation(structuredData, project, intake.getId());
+                projectKnowledgeBaseService.resolveRequirementIterationLocation(structuredData, project, intake);
+        projectKnowledgeBaseService.materializeFolder(location);
         Path folderPath = location.wikiFolderPath();
         try {
             KnowledgeArchiveFiles.directory(location.wikiRoot(), folderPath);
@@ -75,14 +76,23 @@ public class DevelopmentPlanFolderService {
         );
     }
 
-    private ProjectDetailResponse resolveProject(IntakeStructuredData structuredData) {
+    Path materialDirectory(Path documents, IntakeRecordEntity intake) {
+        IntakeStructuredData input = readStructuredData(intake.getStructuredDataJson());
+        ProjectDetailResponse project = resolveProject(input, intake);
+        return projectKnowledgeBaseService.requirementDirectory(documents, input, project, intake.getId(),
+                intake.getApprovalCode(), intake.getRequirementName()).resolve("原始材料");
+    }
+
+    private ProjectDetailResponse resolveProject(IntakeStructuredData structuredData, IntakeRecordEntity intake) {
         String businessLine = firstNonBlank(
+                intake.getBusinessLine(),
                 structuredData == null ? null : structuredData.businessLine(),
                 structuredData == null ? null : structuredData.projectHint(),
                 structuredData == null ? null : structuredData.department(),
                 "未归类业务线"
         );
-        ProjectDetailResponse project = projectMapper.findFirstDetailByBusinessLine(businessLine);
+        String code = firstNonBlank(intake.getBusinessLineCode(), structuredData == null ? null : structuredData.businessLineCode());
+        ProjectDetailResponse project = projectMapper.findFirstDetailByBusinessLine(firstNonBlank(code, businessLine));
         if (project != null) {
             return project;
         }
@@ -92,6 +102,7 @@ public class DevelopmentPlanFolderService {
                 null,
                 projectName,
                 null,
+                code,
                 businessLine,
                 null,
                 null,

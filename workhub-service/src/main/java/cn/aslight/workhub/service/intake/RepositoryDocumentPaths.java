@@ -17,7 +17,7 @@ public final class RepositoryDocumentPaths {
     public static final String BUSINESS_LINES = "业务线";
     public static final String PLAYBOOK = "agents-playbook";
     /** WorkHub 平台自身的业务线编码，归档保留在 docs/业务线；其余业务线归档到 agents-playbook 仓库。 */
-    public static final String WORKHUB_BUSINESS_LINE_CODE = "BL000012";
+    public static final String WORKHUB_BUSINESS_LINE_CODE = "BL000000";
 
     private RepositoryDocumentPaths() { }
 
@@ -32,7 +32,7 @@ public final class RepositoryDocumentPaths {
     public static Path wikiArchiveRoot(SysConfigService config, Path documentsRoot, String businessLineCode) {
         String code = businessLineCode == null ? null : businessLineCode.trim();
         if (WORKHUB_BUSINESS_LINE_CODE.equals(code)) {
-            return documentsRoot.resolve(BUSINESS_LINES);
+            return documentsRoot;
         }
         return playbookArchiveRoot(config, documentsRoot);
     }
@@ -52,6 +52,10 @@ public final class RepositoryDocumentPaths {
     }
 
     public static Path resolve(SysConfigService config) {
+        return resolve(config, WorkhubPaths.repositories());
+    }
+
+    static Path resolve(SysConfigService config, Path repositories) {
         String configured = configuredArchive(config, CONFIG_KEY_REPOSITORY_PATH);
         Path repository;
         if (configured != null && !configured.isBlank()) {
@@ -63,7 +67,7 @@ public final class RepositoryDocumentPaths {
             String project = System.getenv("WORKHUB_ARCHIVE_PROJECT");
             repository = project == null || project.isBlank()
                     ? findRepository(WorkhubPaths.applicationHome())
-                    : WorkhubPaths.namespace(WorkhubPaths.repositories(), project);
+                    : WorkhubPaths.namespace(repositories, project);
 
         }
         try {

@@ -67,6 +67,15 @@ public class McpRuntimeService {
     private final McpCryptoService mcpCryptoService;
     private final ObjectMapper objectMapper;
     private RepositoryFileService repositoryFileService;
+    private cn.aslight.workhub.service.intake.WorkhubDocumentStore platformDocuments;
+
+    @Autowired
+    public void configureDocumentArchive(cn.aslight.workhub.service.intake.WorkhubDocumentStore store,
+            @org.springframework.beans.factory.annotation.Value("${workhub.mcp.repository-read-roots:}") String roots) {
+        platformDocuments = java.util.Arrays.stream(roots.split("[,;]"))
+                .map(String::trim).anyMatch("@workhub-docs"::equals) ? store : null;
+    }
+
 
     public McpRuntimeService(McpResourceService mcpResourceService,
                              IntakeService intakeService,
@@ -258,6 +267,16 @@ public class McpRuntimeService {
         registerGitlabTools(registry);
         registerBusinessLogTools(registry, catalog);
         registerRepositoryFileTools(registry);
+        if (platformDocuments != null) {
+            registry.register("list_workhub_documents", "列出已入库的工作台文档。prefix 相对于工作台目录，分页返回文档路径。",
+                    objectSchema(List.of(), "prefix", "offset", "limit"),
+                    args -> platformDocuments.listPlatformDocuments(optionalText(args, "prefix"),
+                            optionalInt(args, "offset", 0, 0, Integer.MAX_VALUE), optionalInt(args, "limit", 100, 1, 500)));
+            registry.register("read_workhub_document", "按列表中的相对路径读取入库文档，缓存缺失时恢复。二进制及分段读取返回 base64。",
+                    objectSchema(List.of("path"), "offset", "maxBytes"),
+                    args -> platformDocuments.readPlatformDocument(requireText(args, "path"),
+                            optionalInt(args, "offset", 0, 0, Integer.MAX_VALUE), optionalInt(args, "maxBytes", 65536, 1, 262144)));
+        }
         registerIntegrationQueryTools(registry);
         registerWecomRobotTools(registry);
         return registry;
@@ -689,7 +708,7 @@ public class McpRuntimeService {
         Map<String, Object> context = new LinkedHashMap<>(catalog.gitlab());
         context.put("gitlabGroupName", businessLine.gitlabGroupName());
         if (businessLine.gitlabGroupName() != null && !businessLine.gitlabGroupName().isBlank()) {
-            context.put("codeWorkspaceRoot", WorkhubPaths.namespace(WorkhubPaths.repositories(), businessLine.gitlabGroupName().trim()).toString());
+            context.put("codeWorkspaceRoot", WorkhubPaths.namespace(WorkhubPaths.repositories(catalog.knowledge()), businessLine.gitlabGroupName().trim()).toString());
         }
         return context;
     }

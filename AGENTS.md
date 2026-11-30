@@ -5,12 +5,16 @@ WorkHub 是负责研发协作、平台管理、受控运维、监测与集成配
 ## 工具能力
 
 - 打开网页、操作页面、登录及浏览器测试时，优先使用当前 Agent 或宿主环境提供的内置浏览器。 内置浏览器不可用或无法完成任务时，先说明原因然后使用其他可用的浏览器工具。
-- MCP能力清单 [MCP 能力总览](docs/mcp-server.md)。
+- MCP能力清单 [MCP 能力总览](docs/研发规范/mcp-server.md)。
+
+协作仓库的位置见[归档目录说明](docs/业务线/AGENTS.md#正式目录)。下文提到的协作仓库文件均从该仓库根目录查找。
 
 ## 研发
 
+独立 JAR 可通过 MCP 的 `read_workhub_guide` 读取本文件及其指向的研发规范，路径沿用仓库相对路径。
+
 - WorkHub 自身和公司各业务线的研发、修复、正式方案编写须按本仓库 [SDD 流程](docs/研发规范/SDD/流程.md)执行，并在实施前确认规格；
-- WorkHub 自身的需求产出按[本仓库归档指引](docs/业务线/AGENTS.md)归档在本仓库；公司业务线的需求产出归档在同级 `agents-playbook` 仓库，按其[需求归属与建档规则](/Users/aslight/IDEAWorkspace/agents-playbook/docs/AGENTS.md#需求归属与建档)执行。
+- WorkHub 的系统现状、迭代日志、测试用例、REQ 规格及证据和平台自动生成的自身需求文档以数据库为准，按[归档指引](docs/业务线/AGENTS.md)读取；公司业务线的需求产出归档在 `engineering/agents-playbook` 仓库，按其需求归属与建档规则（`docs/AGENTS.md` 的“需求归属与建档”章节）执行。
 - 编码与审查遵循本仓库[代码风格](docs/研发规范/代码风格.md)。
 
 ## 运维
@@ -23,8 +27,8 @@ WorkHub 是负责研发协作、平台管理、受控运维、监测与集成配
 
 ## 资料维护
 
-- WorkHub 平台自身见[工作台现状](docs/业务线/BL000012-工作台/现状.md)；
-- 协作业务线与支付中台见同级仓库的[归档指引](/Users/aslight/IDEAWorkspace/agents-playbook/docs/AGENTS.md)。
+- WorkHub 平台自身见[工作台现状](<workhub-cache/docs/BL000000-工作台/现状.md>)。若默认缓存尚未生成，可通过 WorkHub MCP 调用 `read_workhub_document`，传入 `path=现状.md`。
+- 协作业务线与支付中台见协作仓库的归档指引（`docs/AGENTS.md`）。
 
 ## 安全规范
 

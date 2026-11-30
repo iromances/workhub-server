@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.mcp;
 
-import cn.aslight.workhub.mcp.runtime.WorkhubPaths;
+import cn.aslight.workhub.service.intake.WorkhubDocumentStore;
+import cn.aslight.workhub.service.runtime.InstanceDirectories;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -35,9 +36,18 @@ public class RepositoryFileService {
     private static final long SEARCH_FILE_LIMIT = 2L * 1024 * 1024;
 
     private final List<Path> readRoots;
+    private final WorkhubDocumentStore documents;
 
-    public RepositoryFileService(@Value("${workhub.mcp.repository-read-roots:}") String roots) {
-        this.readRoots = "@repositories".equals(roots) ? List.of(WorkhubPaths.repositories()) : parseRoots(roots);
+    @org.springframework.beans.factory.annotation.Autowired
+    public RepositoryFileService(@Value("${workhub.mcp.repository-read-roots:}") String roots,
+                                 InstanceDirectories directories, WorkhubDocumentStore documents) {
+        this.documents = documents;
+        this.readRoots = parseRoots(roots, directories.repositories);
+    }
+
+    public RepositoryFileService(String roots) {
+        this.documents = null;
+        this.readRoots = parseRoots(roots, InstanceDirectories.defaults().repositories);
     }
 
     @FunctionalInterface
@@ -129,18 +139,18 @@ public class RepositoryFileService {
     }
 
     private Path requireAllowedDirectory(String rawPath) throws IOException {
-        Path path = requireAllowed(rawPath);
+        Path path = requireAllowed(rawPath, true);
         if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) throw new IllegalArgumentException("路径不是目录: " + path);
         return path;
     }
 
     private Path requireAllowedRegularFile(String rawPath) throws IOException {
-        Path path = requireAllowed(rawPath);
+        Path path = requireAllowed(rawPath, false);
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IllegalArgumentException("路径不是普通文件: " + path);
         return path;
     }
 
-    private Path requireAllowed(String rawPath) throws IOException {
+    private Path requireAllowed(String rawPath, boolean directory) throws IOException {
         if (rawPath == null || rawPath.isBlank()) throw new IllegalArgumentException("path 不能为空");
         Path path = Path.of(rawPath).toAbsolutePath().normalize();
         if (rawPath.indexOf('\0') >= 0) throw new IllegalArgumentException("路径非法");
@@ -151,6 +161,7 @@ public class RepositoryFileService {
                     part = part.resolve(name);
                     if (Files.isSymbolicLink(part)) throw new IllegalArgumentException("仓库读取路径不能经过符号链接");
                 }
+                if (documents != null) documents.refreshAuthorizedPath(path, directory);
                 Path realRoot = root.toRealPath();
                 Path real = path.toRealPath();
                 if (!real.startsWith(realRoot) || real.equals(realRoot)) {
@@ -186,11 +197,16 @@ public class RepositoryFileService {
         }
     }
 
-    private static List<Path> parseRoots(String roots) {
+    private static List<Path> parseRoots(String roots, Path repositories) {
         if (roots == null || roots.isBlank()) return List.of();
         List<Path> parsed = new ArrayList<>();
         for (String part : roots.split("[,;]")) {
-            if (part.isBlank()) continue;
+            part = part.trim();
+            if (part.isEmpty() || part.equals("@workhub-docs")) continue;
+            if (part.equals("@repositories")) {
+                parsed.add(repositories);
+                continue;
+            }
             parsed.add(Path.of(part.trim()).toAbsolutePath().normalize());
         }
         return List.copyOf(parsed);

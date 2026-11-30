@@ -14,17 +14,22 @@ public final class WorkhubPaths {
         String segment = code == null || code.isBlank() || code.equals(name) ? name : code + "-" + name;
         if (segment == null || segment.isBlank() || segment.equals(".") || segment.equals("..")
                 || segment.contains("/") || segment.contains("\\")) throw new IllegalArgumentException("业务线目录名称无效");
-        Object configured = catalog.get("BL000012".equals(code) ? "projectDocumentPath" : "projectPlaybookPath");
+        Object configured = catalog.get("BL000000".equals(code) ? "projectDocumentPath" : "projectPlaybookPath");
         if (configured != null) {
             Path root = Path.of(configured.toString());
-            return ("BL000012".equals(code) ? root.resolve("业务线") : root).resolve(segment);
+            return root.resolve(segment);
         }
-        if ("BL000012".equals(code) || catalog.containsKey("projectPlaybookPathError")) return null;
+        if ("BL000000".equals(code) || catalog.containsKey("projectPlaybookPathError")) return null;
         return namespace(repositories(), PLAYBOOK_PROJECT).resolve("docs/业务线").resolve(segment);
     }
 
+    public static Path repositories(java.util.Map<String, Object> knowledge) {
+        Object root = knowledge.get("repositoriesRoot");
+        return root == null ? repositories() : Path.of(root.toString());
+    }
+
     public static Path repositories() {
-        return configured("WORKHUB_REPOSITORIES_ROOT", "cache/repos");
+        return configured("WORKHUB_REPOSITORIES_ROOT", "workhub-cache/repos");
     }
 
     public static Path standards() {

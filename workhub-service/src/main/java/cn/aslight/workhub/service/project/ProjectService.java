@@ -140,7 +140,7 @@ public class ProjectService {
     public BusinessLineResponse createBusinessLine(BusinessLineSaveRequest request) {
         ensureBusinessLineNameAvailable(request.getBusinessLineName(), null);
         BusinessLineEntity entity = toBusinessLineEntity(new BusinessLineEntity(), request);
-        entity.setBusinessLineCode(nextBusinessLineCode());
+        entity.setBusinessLineCode("工作台".equals(entity.getBusinessLineName()) ? "BL000000" : nextBusinessLineCode());
         businessLineMapper.insert(entity);
         replaceAccessConfigs(entity.getBusinessLineCode(), request.getAccessConfigs(),
                 Set.copyOf(parseSupportedEnvironments(entity.getSupportedEnvironments())));
@@ -588,6 +588,7 @@ public class ProjectService {
             String serial = maxCode.substring(BUSINESS_LINE_CODE_PREFIX.length());
             next = Integer.parseInt(serial) + 1;
         }
+        if (next == 12) next++; // 旧工作台编码不再分配，避免历史引用指向其他业务线。
         if (next > 999999) {
             throw new IllegalStateException("业务线编码已超过可用范围");
         }

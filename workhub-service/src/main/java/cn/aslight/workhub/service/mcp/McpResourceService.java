@@ -15,10 +15,10 @@ import cn.aslight.workhub.model.mcp.McpResourceSaveRequest;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.project.ProjectInvolvedSystemEntity;
 import cn.aslight.workhub.service.intake.ProjectKnowledgeBaseService;
-import cn.aslight.workhub.service.intake.RepositoryDocumentPaths;
 import cn.aslight.workhub.service.system.SysConfigService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import cn.aslight.workhub.service.runtime.InstanceDirectories;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -37,6 +37,9 @@ import java.util.regex.Pattern;
 
 @Service
 public class McpResourceService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private InstanceDirectories directories = InstanceDirectories.defaults();
+
 
     private static final String DATABASE = "DATABASE";
     private static final String SERVER = "SERVER";
@@ -272,22 +275,20 @@ public class McpResourceService {
                 ProjectKnowledgeBaseService.CONFIG_GROUP,
                 ProjectKnowledgeBaseService.CONFIG_KEY_VAULT_PATH
         ));
-        Path documents = null;
-        try {
-            documents = RepositoryDocumentPaths.resolve(sysConfigService);
-            knowledge.put("projectDocumentPath", documents.toString());
-        } catch (IllegalStateException ex) {
-            knowledge.put("projectDocumentPathError", ex.getMessage());
-        }
-        try {
-            knowledge.put("projectPlaybookPath", RepositoryDocumentPaths.playbookArchiveRoot(sysConfigService, documents).toString());
-        } catch (IllegalStateException ex) {
-            knowledge.put("projectPlaybookPathError", ex.getMessage());
-        }
+        Path documents = directories.documents;
+        knowledge.put("repositoriesRoot", directories.repositories.toString());
+        knowledge.put("standardsRoot", directories.standards.toString());
+        knowledge.put("workhubDocsRoot", directories.documents.toString());
+        knowledge.put("workhubDocumentSource", "database");
+        knowledge.put("requirementMaterialsRoot", directories.documents.toString());
+        knowledge.put("projectDocumentPath", documents.toString());
+        Path playbook = directories.playbook(sysConfigService);
+        knowledge.put("playbookRepositoryRoot", playbook.toString());
+        knowledge.put("projectPlaybookPath", playbook.resolve("docs/业务线").toString());
         knowledge.put("requirementRawPathPattern", "需求目录下 原始材料/历史版本/{版本ID}/source.md 与 manifest.json（需求目录即 requirementWikiPathPattern 中 研发评估.md 所在目录）；附件以数据库为准，经 get_intake_attachment 读取");
-        knowledge.put("requirementWikiPathPattern", "WorkHub 仓库 docs/业务线/{业务线编码}-{业务线名称}/需求迭代/{项目名称}/{年份}/{审批编号}-{需求名称}/研发评估.md（仅 WorkHub 平台 BL000012-工作台）；agents-playbook 仓库 docs/业务线/{业务线编码}-{业务线名称}/需求/{审批编号}-{需求名称}/研发评估.md（其余业务线）");
+        knowledge.put("requirementWikiPathPattern", "WorkHub 文档缓存 {业务线编码}-{业务线名称}/需求/{需求编号}-{需求名称}/研发评估.md（仅 WorkHub 平台 BL000000-工作台）；agents-playbook 仓库 docs/业务线/{业务线编码}-{业务线名称}/需求/{审批编号}-{需求名称}/研发评估.md（其余业务线）");
         knowledge.put("historyDirectory", "历史版本/{版本ID}/");
-        knowledge.put("wikiPublishRule", "用户确认后发布到对应仓库：WorkHub 平台需求（BL000012-工作台）发布到 WorkHub 仓库 docs/业务线/BL000012-工作台/需求迭代，其余业务线发布到 agents-playbook 仓库 docs/业务线/{业务线编码}-{业务线名称}/需求/{审批编号}-{需求名称}，按同样结构归档；原始材料与输入版本随需求目录归档，附件以数据库为准，分析结果保存在数据库，知识库只读");
+        knowledge.put("wikiPublishRule", "用户确认后 WorkHub 平台需求（BL000000-工作台）保存到数据库，按需导出到文档缓存 BL000000-工作台/需求，其余业务线发布到 agents-playbook 仓库 docs/业务线/{业务线编码}-{业务线名称}/需求/{审批编号}-{需求名称}，按同样结构归档；原始材料与输入版本随需求目录归档，附件以数据库为准，分析结果保存在数据库，知识库只读");
         return knowledge;
     }
 

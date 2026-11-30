@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.service.runtime.InstanceDirectories;
 import cn.aslight.workhub.service.runtime.HostTools;
 import cn.aslight.workhub.mcp.runtime.WorkhubPaths;
 
@@ -48,6 +49,11 @@ public class GitlabRepositoryService {
     private final Path codeWorkspaceRoot;
 
     @Autowired
+    public GitlabRepositoryService(SysConfigService config, BusinessLineMapper mapper, ObjectMapper json,
+                                   InstanceDirectories directories) {
+        this(config, mapper, json, directories.repositories);
+    }
+
     public GitlabRepositoryService(SysConfigService sysConfigService,
                                    BusinessLineMapper businessLineMapper,
                                    ObjectMapper objectMapper) {
