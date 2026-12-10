@@ -220,7 +220,7 @@ public class AiUseCaseConfigService {
 
     private void validateEffectiveConfig(AiUseCaseConfigEntity entity, AiProviderConfigEntity provider) {
         if (AiCliType.is(provider, "ZCODE")) {
-            AiCliType.selection(firstText(entity.getModel(), provider.getDefaultModel()), firstText(entity.getReasoningLevel(), provider.getDefaultReasoningLevel()));
+            AiCliType.requireSelection(firstText(entity.getModel(), provider.getDefaultModel()), firstText(entity.getReasoningLevel(), provider.getDefaultReasoningLevel()));
             if (!"STANDARD".equals(firstText(entity.getSpeedMode(), provider.getDefaultSpeedMode()))) throw new IllegalArgumentException("ZCode 速度使用 STANDARD");
         }
         if (firstText(entity.getModel(), provider.getDefaultModel()) == null) {

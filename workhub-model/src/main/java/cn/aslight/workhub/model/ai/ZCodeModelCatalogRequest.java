@@ -1,10 +1,10 @@
 package cn.aslight.workhub.model.ai;
 
-import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
+/** ZCode 模型目录查询；cliCommand 留空或填 zcode 时由运行机器定位已安装的 ZCode。 */
 public record ZCodeModelCatalogRequest(
-        @NotBlank(message = "CLI 命令不能为空") @Size(max = 1000) String cliCommand,
+        @Size(max = 1000) String cliCommand,
         @Size(max = 1000) String cliRuntimeCommand,
         @Size(max = 1000) String cliBuiltinConfigPath,
         @Size(max = 1000) String cliPersonalConfigPath,

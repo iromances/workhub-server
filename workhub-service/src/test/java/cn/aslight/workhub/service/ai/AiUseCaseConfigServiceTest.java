@@ -115,7 +115,7 @@ class AiUseCaseConfigServiceTest {
         when(providerService.requireExisting(7L)).thenReturn(provider);
 
         AiUseCaseConfigRequest zcodeRequest = request("intake.clarification.analyze");
-        zcodeRequest.setModel("supplier/model"); // ZCode 模型须为 Provider/Model 标识
+        zcodeRequest.setModel("supplier/model"); // ZCode 模型可写全 Provider/Model，也可只写模型名
         zcodeRequest.setReasoningLevel("max"); // ZCode 推理档位必填
         zcodeRequest.setSpeedMode("STANDARD"); // ZCode 速度仅支持标准档
         when(mapper.insert(org.mockito.ArgumentMatchers.any(AiUseCaseConfigEntity.class))).thenAnswer(inv -> {
@@ -123,6 +123,25 @@ class AiUseCaseConfigServiceTest {
             return 1;
         });
         when(mapper.findDetailById(99L)).thenReturn(row(99L, "intake.clarification.analyze"));
+        assertDoesNotThrow(() -> service.create(zcodeRequest));
+        verify(mapper).insert(org.mockito.ArgumentMatchers.any(AiUseCaseConfigEntity.class));
+    }
+
+    @Test
+    void create_shouldAllowZcodeModelWithoutProviderPrefix() {
+        AiProviderConfigEntity provider = new AiProviderConfigEntity();
+        provider.setId(7L); provider.setEnabled(true); provider.setChannelType("CLI"); provider.setCliType("ZCODE");
+        provider.setCallTimeoutSeconds(1800);
+        when(providerService.requireExisting(7L)).thenReturn(provider);
+
+        AiUseCaseConfigRequest zcodeRequest = request("intake.clarification.analyze");
+        zcodeRequest.setModel("glm-5.3"); // 只写模型名：供应商由运行机器的本机 ZCode 配置解析
+        zcodeRequest.setReasoningLevel("max"); zcodeRequest.setSpeedMode("STANDARD");
+        when(mapper.insert(org.mockito.ArgumentMatchers.any(AiUseCaseConfigEntity.class))).thenAnswer(inv -> {
+            inv.getArgument(0, AiUseCaseConfigEntity.class).setId(100L);
+            return 1;
+        });
+        when(mapper.findDetailById(100L)).thenReturn(row(100L, "intake.clarification.analyze"));
         assertDoesNotThrow(() -> service.create(zcodeRequest));
         verify(mapper).insert(org.mockito.ArgumentMatchers.any(AiUseCaseConfigEntity.class));
     }

@@ -13,6 +13,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -53,6 +54,23 @@ class AiProviderConfigServiceTest {
         assertEquals("enabled", service.update(created.id(), request).defaultReasoningLevel());
         request.setDefaultSpeedMode("FAST");
         assertThrows(IllegalArgumentException.class, () -> service.update(created.id(), request));
+    }
+
+    @Test
+    void zcodeSaveNeedsNeitherMachineSpecificPathNorProviderQualifiedModel() {
+        var request = xianxingtongRequest("https://aiserver.thchengtay.com/v1");
+        request.setChannelType("CLI"); request.setCliType("ZCODE"); request.setCliCommand(" ");
+        request.setDefaultModel("glm-5.3"); request.setDefaultReasoningLevel("high"); request.setDefaultSpeedMode("STANDARD");
+        var created = service.create(request);
+        assertEquals("ZCODE", created.cliType()); assertEquals("glm-5.3", created.defaultModel()); assertNull(created.cliCommand());
+        assertEquals("glm-5.3", service.prepareConnectionTest(request).provider().getDefaultModel());
+    }
+
+    @Test
+    void codexSaveStillRequiresCliCommand() {
+        var request = xianxingtongRequest("https://aiserver.thchengtay.com/v1");
+        request.setChannelType("CLI"); request.setCliType("CODEX"); request.setCliCommand(" ");
+        assertEquals("CLI 命令不能为空", assertThrows(IllegalArgumentException.class, () -> service.create(request)).getMessage());
     }
 
     @Test

@@ -78,6 +78,25 @@ class AiProviderConnectionTestServiceTest {
         );
     }
 
+    @Test
+    void test_shouldExplainWhenZcodeCannotBeLocatedOrModelIsNotUniqueLocally() {
+        AiProviderConfigRequest request = request();
+        AiProviderConfigEntity provider = provider();
+        when(providerConfigService.prepareConnectionTest(request))
+                .thenReturn(new AiProviderConfigService.ConnectionTestContext(provider, null));
+        for (String[] pair : new String[][]{
+                {"本机未找到已安装的 ZCode，请填写 zcode.cjs 的绝对路径或设置环境变量 WORKHUB_ZCODE_EXECUTABLE", "本机未找到可用的 ZCode"},
+                {"环境变量 WORKHUB_ZCODE_EXECUTABLE 指向的 ZCode 不存在：D:\\missing\\resources\\glm\\zcode.cjs", "本机未找到可用的 ZCode"},
+                {"模型 glm-9 不在本机 ZCode 配置中；本机可用：a/glm-5.3", "唯一的供应商提供"},
+                {"模型 glm-5.3 由本机 ZCode 的多个供应商提供（a、b），请写全 Provider/Model", "唯一的供应商提供"}}) {
+            when(aiGatewayClient.testConnection(provider, null))
+                    .thenReturn(AiGatewayResult.failed(pair[0], "zcode", "glm-5.3", 12L));
+            AiProviderConnectionTestResponse response = service.test(request, "admin", "127.0.0.1");
+            assertFalse(response.success());
+            assertTrue(response.message().contains(pair[1]), response.message());
+        }
+    }
+
     private AiProviderConfigRequest request() {
         AiProviderConfigRequest request = new AiProviderConfigRequest();
         request.setProviderCode("openai-api");

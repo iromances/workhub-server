@@ -3,8 +3,10 @@ package cn.aslight.workhub.service.ai;
 import cn.aslight.workhub.service.runtime.PrivateFiles;
 import cn.aslight.workhub.service.runtime.HostTools;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -16,18 +18,18 @@ import java.util.concurrent.atomic.AtomicReference;
 @Component
 public class ZCodeCliClient {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ZCodeCliClient.class);
+    private static final String PERSONAL_CONFIG_LABEL = "ZCode 个人 Provider 配置";
     private final ObjectMapper json;
-    public ZCodeCliClient(ObjectMapper json) { this.json = json; }
+    private final ZCodeLocator locator;
+    @Autowired public ZCodeCliClient(ObjectMapper json) { this(json, ZCodeLocator.host()); }
+    ZCodeCliClient(ObjectMapper json, ZCodeLocator locator) { this.json = json; this.locator = locator; }
 
     /** 数字员工保留原生配置与工具；仅会话存储、日志和 Provider 副本属于临时运行目录。 */
     public CliTaskLaunch prepareAgent(AiProviderConfigEntity provider, String model, String reasoning, Path directory, Path output,
                                      String prompt, String mcpUrl, String token, String finalResultSchema) throws IOException {
         Path work = PrivateFiles.directory(directory.resolve("work"));
         Path storage = PrivateFiles.directory(directory.resolve("storage"));
-        Path personal = provider.getCliPersonalConfigPath() == null || provider.getCliPersonalConfigPath().isBlank()
-                ? Path.of(System.getProperty("user.home"), ".zcode", "v2", "provider_config.json") : absolute(provider.getCliPersonalConfigPath());
-        copyConfig(resolveBuiltin(provider), directory.resolve("builtin.json"), "ZCode 内置 Provider 定义");
-        copyConfig(personal, directory.resolve("provider.json"), "ZCode 个人 Provider 配置");
+        var personalConfig = copyConfiguration(provider, directory);
         var command = new ArrayList<>(command(provider));
         command.addAll(List.of("app-server", "--stdio", "--cwd", work.toString()));
         var builder = new ProcessBuilder(command).directory(work.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -38,7 +40,7 @@ public class ZCodeCliClient {
         builder.environment().put("ZCODE_SESSION_DB_PATH", storage.resolve("session.db").toString());
         builder.environment().put("ZCODE_LOG_DIR", PrivateFiles.directory(directory.resolve("logs")).toString());
         return new CliTaskLaunch(builder, ZCodeTaskConversation.agent(json, work, output, prompt,
-                AiCliType.selection(model, reasoning), mcpUrl, token, finalResultSchema));
+                AiCliType.selection(model, reasoning, personalConfig), mcpUrl, token, finalResultSchema));
     }
 
     public void preflight(AiProviderConfigEntity provider) throws IOException, InterruptedException {
@@ -75,10 +77,7 @@ public class ZCodeCliClient {
                                      String mcpUrl, String token, ChatConversation.Listener events) throws IOException {
         Path work = PrivateFiles.directory(workspace.resolve("work"));
         Path storage = PrivateFiles.directory(workspace.resolve("storage"));
-        Path personal = provider.getCliPersonalConfigPath() == null || provider.getCliPersonalConfigPath().isBlank()
-                ? Path.of(System.getProperty("user.home"), ".zcode", "v2", "provider_config.json") : absolute(provider.getCliPersonalConfigPath());
-        copyConfig(resolveBuiltin(provider), turnDirectory.resolve("builtin.json"), "ZCode 内置 Provider 定义");
-        copyConfig(personal, turnDirectory.resolve("provider.json"), "ZCode 个人 Provider 配置");
+        var personalConfig = copyConfiguration(provider, turnDirectory);
         var command = new ArrayList<>(command(provider));
         command.addAll(List.of("app-server", "--stdio", "--cwd", work.toString()));
         var builder = new ProcessBuilder(command).directory(work.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -89,7 +88,7 @@ public class ZCodeCliClient {
         builder.environment().put("ZCODE_SESSION_DB_PATH", storage.resolve("session.db").toString());
         builder.environment().put("ZCODE_LOG_DIR", PrivateFiles.directory(turnDirectory.resolve("logs")).toString());
         return new CliTaskLaunch(builder, new ZCodeChatConversation(json, work, resumeSessionId,
-                AiCliType.selection(model, reasoning), message, mcpUrl, token, events));
+                AiCliType.selection(model, reasoning, personalConfig), message, mcpUrl, token, events));
     }
 
     public CliTaskLaunch prepare(AiProviderConfigEntity provider, String model, String reasoning, Path directory, Path output,
@@ -106,7 +105,7 @@ public class ZCodeCliClient {
     public CliTaskLaunch prepare(AiProviderConfigEntity provider, String model, String reasoning, Path directory, Path output,
                           String prompt, List<String> toolNames, String mcpUrl, String token, String finalResultSchema,
                           List<String> imagePaths) throws IOException {
-        var selection = AiCliType.selection(model, reasoning);
+        var selection = AiCliType.selection(model, reasoning, personalConfig(provider));
         var builder = prepareBuilder(provider, directory, mcpUrl != null);
         List<String> images = imagePaths == null ? List.of() : List.copyOf(imagePaths);
         return new CliTaskLaunch(builder, new ZCodeTaskConversation(json, directory.resolve("work"), output, prompt, selection, toolNames, mcpUrl, token, finalResultSchema, images));
@@ -116,7 +115,7 @@ public class ZCodeCliClient {
     public CliTaskLaunch prepareStructuredWithoutCliSchema(AiProviderConfigEntity provider, String model, String reasoning, Path directory, Path output,
                                                            String prompt, List<String> toolNames, String mcpUrl, String token,
                                                            String schemaForFormatting, List<String> imagePaths) throws IOException {
-        var selection = AiCliType.selection(model, reasoning);
+        var selection = AiCliType.selection(model, reasoning, personalConfig(provider));
         var builder = prepareBuilder(provider, directory, mcpUrl != null);
         List<String> images = imagePaths == null ? List.of() : List.copyOf(imagePaths);
         return new CliTaskLaunch(builder, ZCodeTaskConversation.structuredNoCliSchema(json, directory.resolve("work"), output, prompt,
@@ -136,10 +135,9 @@ public class ZCodeCliClient {
                 "hooks", Map.of("enabled", false), "mcp", Map.of("servers", Map.of()));
         PrivateFiles.writeNew(configDirectory.resolve("config.json"), json.writeValueAsBytes(config));
         Path builtin = resolveBuiltin(provider);
-        Path personal = provider.getCliPersonalConfigPath() == null || provider.getCliPersonalConfigPath().isBlank()
-                ? Path.of(System.getProperty("user.home"), ".zcode", "v2", "provider_config.json") : absolute(provider.getCliPersonalConfigPath());
+        Path personal = personal(provider);
         copyConfig(builtin, directory.resolve("builtin.json"), "ZCode 内置 Provider 定义");
-        copyConfig(personal, directory.resolve("provider.json"), "ZCode 个人 Provider 配置");
+        copyConfig(personal, directory.resolve("provider.json"), PERSONAL_CONFIG_LABEL);
         Path privateState = PrivateFiles.directory(taskProfile.resolve(".zcode/v2"));
         // 只复制选定配置旁的认证及设备状态；刷新与遥测写入只发生在本次私有目录。
         copyOptionalState(personal.getParent().resolve("credentials.json"), privateState.resolve("credentials.json"));
@@ -258,30 +256,60 @@ public class ZCodeCliClient {
         }
     }
 
+    /** 本机 ZCode 脚本由 node 运行；运行程序留空时取本机环境变量 WORKHUB_ZCODE_NODE，其次取 PATH 上的 node。 */
     private List<String> command(AiProviderConfigEntity provider) {
-        String command = provider.getCliCommand();
-        if (command != null && command.endsWith(".cjs")) {
-            Path file = absolute(command);
-            if (!Files.isRegularFile(file) || !Files.isReadable(file)) throw new IllegalArgumentException("ZCode CLI 文件不存在或不可读");
-            return List.of(executable(provider.getCliRuntimeCommand() == null || provider.getCliRuntimeCommand().isBlank() ? "node" : provider.getCliRuntimeCommand()), file.toString());
-        }
-        return List.of(executable(command));
+        Path script = script(provider);
+        if (script == null) return List.of(executable(provider.getCliCommand()));
+        return List.of(executable(locator.node(provider.getCliRuntimeCommand())), script.toString());
+    }
+
+    /**
+     * 本次使用的 zcode.cjs：配置留空或填 zcode 时由本机定位，其余按配置的绝对路径；
+     * 非 CJS 分发返回 null，按普通程序处理。
+     */
+    private Path script(AiProviderConfigEntity provider) {
+        String configured = provider.getCliCommand() == null ? "" : provider.getCliCommand().trim();
+        boolean automatic = configured.isEmpty() || configured.equalsIgnoreCase("zcode") || configured.equalsIgnoreCase("zcode.cjs");
+        if (!automatic && !configured.endsWith(".cjs")) return null;
+        Path script = automatic ? locator.script() : absolute(configured);
+        if (!Files.isRegularFile(script) || !Files.isReadable(script)) throw new IllegalArgumentException("ZCode CLI 文件不存在或不可读");
+        return script;
     }
     private Path resolveBuiltin(AiProviderConfigEntity provider) {
         if (provider.getCliBuiltinConfigPath() != null && !provider.getCliBuiltinConfigPath().isBlank()) return absolute(provider.getCliBuiltinConfigPath());
-        Path command = Path.of(provider.getCliCommand());
-        if (command.isAbsolute() && command.getParent() != null && command.getParent().getFileName().toString().equals("glm")) {
-            Path candidate = command.getParent().getParent().resolve("config/provider/zcode-builtin.json");
+        Path script = script(provider);
+        if (script != null && script.getParent() != null && script.getParent().getFileName().toString().equals("glm")) {
+            Path candidate = script.getParent().getParent().resolve("config/provider/zcode-builtin.json");
             if (Files.isRegularFile(candidate)) return candidate;
         }
         throw new IllegalArgumentException("请配置已安装 ZCode 分发包的内置 Provider 定义文件路径");
     }
-    private void copyConfig(Path source, Path target, String label) throws IOException {
+    private Path personal(AiProviderConfigEntity provider) {
+        return provider.getCliPersonalConfigPath() == null || provider.getCliPersonalConfigPath().isBlank()
+                ? Path.of(System.getProperty("user.home"), ".zcode", "v2", "provider_config.json") : absolute(provider.getCliPersonalConfigPath());
+    }
+    /** 把本机 ZCode 的内置与个人配置复制为本次会话的私有副本，返回个人配置的解析结果供模型解析。 */
+    private JsonNode copyConfiguration(AiProviderConfigEntity provider, Path directory) throws IOException {
+        copyConfig(resolveBuiltin(provider), directory.resolve("builtin.json"), "ZCode 内置 Provider 定义");
+        return copyConfig(personal(provider), directory.resolve("provider.json"), PERSONAL_CONFIG_LABEL);
+    }
+    private JsonNode personalConfig(AiProviderConfigEntity provider) throws IOException {
+        return readConfigFile(readRegularFile(personal(provider), PERSONAL_CONFIG_LABEL), PERSONAL_CONFIG_LABEL);
+    }
+    private JsonNode copyConfig(Path source, Path target, String label) throws IOException {
+        byte[] raw = readRegularFile(source, label);
+        var config = readConfigFile(raw, label);
+        PrivateFiles.writeNew(target, raw);
+        return config;
+    }
+    private byte[] readRegularFile(Path source, String label) throws IOException {
         if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) || Files.size(source) > 2_000_000) throw new IllegalArgumentException(label + "不存在、为链接或超过上限");
-        byte[] raw = Files.readAllBytes(source);
+        return Files.readAllBytes(source);
+    }
+    private JsonNode readConfigFile(byte[] raw, String label) {
         var config = readConfig(raw, label);
         if (!config.isObject() || config.path("schemaVersion").asInt() != 1 || !config.path("config").isObject()) throw new IllegalArgumentException(label + "格式不兼容");
-        PrivateFiles.writeNew(target, raw);
+        return config;
     }
     private void copyOptionalState(Path source, Path target) throws IOException {
         if (!Files.exists(source, LinkOption.NOFOLLOW_LINKS)) return;

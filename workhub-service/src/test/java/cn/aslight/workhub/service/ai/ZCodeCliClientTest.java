@@ -110,6 +110,145 @@ class ZCodeCliClientTest {
         assertThrows(IllegalArgumentException.class, () -> AiCliType.selection("provider/glm-4.6", ""));
         provider.setDefaultSpeedMode("FAST"); assertThrows(IllegalArgumentException.class, () -> AiCliType.validate(provider));
     }
+    @Test void saveTimeCheckAcceptsBareModelWhileProtocolSelectionStillNeedsProvider() {
+        assertDoesNotThrow(() -> AiCliType.requireSelection("glm-5.3", "high"));
+        assertThrows(IllegalArgumentException.class, () -> AiCliType.selection("glm-5.3", "high"));
+        assertThrows(IllegalArgumentException.class, () -> AiCliType.requireSelection("/glm-5.3", "high"));
+        assertThrows(IllegalArgumentException.class, () -> AiCliType.requireSelection("current/", "high"));
+        assertThrows(IllegalArgumentException.class, () -> AiCliType.requireSelection("glm-5.3", " "));
+    }
+
+    private static final String LOCAL_MODELS = """
+            {"schemaVersion":1,"config":{
+              "providerConfigRules":{"providerRules":[{"providerId":"legacy","config":{"personalModelIds":["GLM-4.6"]}}]},
+              "modelConfigRules":{"providerModelRules":[
+                {"providerId":"current","modelId":"GLM-4.6","config":{"enabled":true}},
+                {"providerId":"retired","modelId":"glm-4.6","config":{"enabled":false}},
+                {"providerId":"current","modelId":"glm-4.7","config":{"enabled":true}}],
+                "manualProviderModelRules":[{"providerId":"manual","modelId":"glm-4.8","config":{"enabled":true}}]}}}
+            """;
+    @Test void bareModelIsQualifiedByLocalProvidersIgnoringCaseAndDisabledRules() throws Exception {
+        var selection = AiCliType.selection("GLM-4.7", "enabled", json.readTree(LOCAL_MODELS));
+        assertEquals("current", selection.get("providerId")); assertEquals("glm-4.7", selection.get("modelId"));
+        assertEquals("enabled", ((Map<?, ?>) selection.get("options")).get("reasoningLevel"));
+        var manual = AiCliType.selection("glm-4.8", "enabled", json.readTree(LOCAL_MODELS));
+        assertEquals("manual", manual.get("providerId"));
+    }
+    @Test void bareModelMustBeOfferedByExactlyOneLocalProvider() {
+        var personal = json.readTree(LOCAL_MODELS);
+        var ambiguous = assertThrows(IllegalArgumentException.class, () -> AiCliType.selection("glm-4.6", "enabled", personal));
+        assertTrue(ambiguous.getMessage().contains("legacy") && ambiguous.getMessage().contains("current")
+                && ambiguous.getMessage().contains("请写全 Provider/Model"), ambiguous.getMessage());
+        assertFalse(ambiguous.getMessage().contains("retired"), "停用的模型规则不参与");
+        var unknown = assertThrows(IllegalArgumentException.class, () -> AiCliType.selection("glm-9.9", "enabled", personal));
+        assertTrue(unknown.getMessage().contains("不在本机 ZCode 配置中") && unknown.getMessage().contains("current/glm-4.7")
+                && unknown.getMessage().contains("manual/glm-4.8"), unknown.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> AiCliType.selection("glm-4.6", "enabled", null));
+    }
+    @Test void explicitProviderModelIsNotRequalified() throws Exception {
+        assertEquals("custom", AiCliType.selection("custom/glm-4.6", "enabled", json.readTree(LOCAL_MODELS)).get("providerId"));
+    }
+
+    /** Windows 只认 .exe 且不校验内容；类 Unix 需要可执行位。 */
+    private Path fixture;
+    private Path fixtureProgram() throws Exception {
+        if (fixture == null) {
+            fixture = Files.createFile(directory.resolve(cn.aslight.workhub.service.runtime.HostTools.windows() ? "fixture.exe" : "fixture"));
+            if (!cn.aslight.workhub.service.runtime.HostTools.windows()) Files.setPosixFilePermissions(fixture, PosixFilePermissions.fromString("rwx------"));
+        }
+        return fixture;
+    }
+    private Path installedScript(String name) throws Exception {
+        Path script = directory.resolve(name).resolve("resources/glm/zcode.cjs");
+        Files.createDirectories(script.getParent()); Files.writeString(script, "// fixture");
+        return script;
+    }
+    @Test void blankOrZcodeCommandStartsTheInstallationLocatedOnThisMachine() throws Exception {
+        Path install = directory.resolve("ZCode");
+        Path script = installedScript("ZCode");
+        Path builtin = install.resolve("resources/config/provider/zcode-builtin.json");
+        Files.createDirectories(builtin.getParent());
+        Files.writeString(builtin, "{\"schemaVersion\":1,\"config\":{\"providerConfigRules\":{}}}");
+        var local = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> null, () -> List.of(install.toString())));
+        String runtime = fixtureProgram().toString();
+        for (String command : Arrays.asList(null, " ", "zcode", "ZCode.CJS")) {
+            var provider = provider(); provider.setCliCommand(command); provider.setCliRuntimeCommand(runtime);
+            provider.setCliBuiltinConfigPath(null);
+            Path run = Files.createTempDirectory(directory, "run");
+            var launch = local.prepare(provider, provider.getDefaultModel(), "enabled", run, run.resolve("result.json"), "task", List.of(), null, null);
+            assertEquals(List.of(runtime, script.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
+            assertEquals(Files.readString(builtin), Files.readString(run.resolve("builtin.json")));
+        }
+    }
+    @Test void blankRuntimeUsesTheLocalEnvironmentBeforePathNode() throws Exception {
+        Path script = installedScript("ZCode");
+        Files.createDirectories(script.getParent().getParent().resolve("config/provider"));
+        Files.writeString(script.getParent().getParent().resolve("config/provider/zcode-builtin.json"), "{\"schemaVersion\":1,\"config\":{\"providerConfigRules\":{}}}");
+        String runtime = fixtureProgram().toString();
+        var local = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> runtime, () -> List.of(directory.resolve("ZCode").toString())));
+        for (String configured : Arrays.asList(null, " ")) {
+            var provider = provider(); provider.setCliCommand("zcode"); provider.setCliRuntimeCommand(configured);
+            Path run = Files.createTempDirectory(directory, "run");
+            var launch = local.prepare(provider, provider.getDefaultModel(), "enabled", run, run.resolve("result.json"), "task", List.of(), null, null);
+            assertEquals(List.of(runtime, script.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
+        }
+        var explicit = provider(); explicit.setCliCommand("zcode"); explicit.setCliRuntimeCommand(fixtureProgram().toString());
+        Path run = Files.createTempDirectory(directory, "run");
+        assertEquals(explicit.getCliRuntimeCommand(), new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null,
+                () -> "missing-node-should-not-be-used", () -> List.of(directory.resolve("ZCode").toString())))
+                .prepare(explicit, explicit.getDefaultModel(), "enabled", run, run.resolve("result.json"), "task", List.of(), null, null)
+                .builder().command().getFirst());
+    }
+    @Test void explicitScriptPathIsUsedAsConfiguredWithoutLocalLocation() throws Exception {
+        Path script = installedScript("explicit");
+        var configured = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> null,
+                () -> { throw new AssertionError("显式配置了脚本路径时不应定位本机安装"); }));
+        var provider = provider(); provider.setCliCommand(script.toString()); provider.setCliRuntimeCommand(fixtureProgram().toString());
+        Path run = Files.createTempDirectory(directory, "run");
+        var launch = configured.prepare(provider, provider.getDefaultModel(), "enabled", run, run.resolve("result.json"), "task", List.of(), null, null);
+        assertEquals(List.of(provider.getCliRuntimeCommand(), script.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
+        provider.setCliCommand("resources/glm/zcode.cjs");
+        assertEquals("ZCode 配置及 CJS 文件需使用绝对路径",
+                assertThrows(IllegalArgumentException.class, () -> configured.prepare(provider, provider.getDefaultModel(), "enabled",
+                        Files.createTempDirectory(directory, "run"), run.resolve("result.json"), "task", List.of(), null, null)).getMessage());
+    }
+    @Test void launchResolvesBareModelFromThePersonalConfigItCopies() throws Exception {
+        var provider = provider(); provider.setCliCommand(fixtureProgram().toString());
+        Path personal = directory.resolve("personal.json");
+        Files.writeString(personal, LOCAL_MODELS.replace("{\"providerId\":\"legacy\",\"config\":{\"personalModelIds\":[\"GLM-4.6\"]}}", ""));
+        provider.setCliPersonalConfigPath(personal.toString());
+        Path run = Files.createTempDirectory(directory, "run");
+        var launch = client.prepare(provider, "glm-4.6", "enabled", run, run.resolve("result.json"), "task", List.of(), null, null);
+        var sent = new java.io.ByteArrayOutputStream(); launch.conversation().start(sent);
+        var model = json.readTree(sent.toString()).path("params").path("model");
+        assertEquals("current", model.path("providerId").asText()); assertEquals("GLM-4.6", model.path("modelId").asText());
+        assertEquals(Files.readString(personal), Files.readString(run.resolve("provider.json")));
+    }
+    /** 仓库没有加载完整容器的测试；多构造器时容器必须选中标注的公开构造器，否则应用无法启动。 */
+    @Test void springContainerUsesTheAnnotatedConstructorDespiteTheTestSeam() {
+        try (var context = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
+            context.registerBean(ObjectMapper.class, () -> new ObjectMapper());
+            context.register(ZCodeCliClient.class);
+            context.refresh();
+            assertNotNull(context.getBean(ZCodeCliClient.class));
+        }
+    }
+    @Test void chatAndAgentLaunchesResolveBareModelFromTheLocalPersonalConfig() throws Exception {
+        Path personal = directory.resolve("personal.json");
+        Files.writeString(personal, LOCAL_MODELS.replace("{\"providerId\":\"legacy\",\"config\":{\"personalModelIds\":[\"GLM-4.6\"]}}", ""));
+        Path runtime = fixtureProgram();
+        for (boolean agent : List.of(true, false)) {
+            var provider = provider(); provider.setCliCommand(runtime.toString()); provider.setCliPersonalConfigPath(personal.toString());
+            Path run = Files.createTempDirectory(directory, agent ? "agent" : "chat");
+            var launch = agent
+                    ? client.prepareAgent(provider, "glm-4.6", "enabled", run, run.resolve("result.json"), "task", "http://localhost/mcp", "fixture-token", "{\"type\":\"object\"}")
+                    : client.prepareChat(provider, "glm-4.6", "enabled", run, Files.createDirectory(run.resolve("turn")), null, "message", null, null, null);
+            assertEquals(List.of(runtime.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
+            var sent = new java.io.ByteArrayOutputStream(); launch.conversation().start(sent);
+            var model = json.readTree(sent.toString()).path("params").path("model");
+            assertEquals("current", model.path("providerId").asText()); assertEquals("GLM-4.6", model.path("modelId").asText());
+        }
+    }
     @Test void sourceSymlinkIsRejectedBeforeCredentialsCanBeCopied() throws Exception {
         var provider = provider(); Path link = directory.resolve("link.json"); Files.createSymbolicLink(link, directory.resolve("source.json"));
         provider.setCliPersonalConfigPath(link.toString()); Path run = Files.createDirectory(directory.resolve("run"));

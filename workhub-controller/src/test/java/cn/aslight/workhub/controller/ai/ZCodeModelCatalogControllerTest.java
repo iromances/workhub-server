@@ -26,7 +26,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 class ZCodeModelCatalogControllerTest {
     @Test
-    void endpointReturnsRawCodesAndValidatesCommand() throws Exception {
+    void endpointReturnsRawCodesAndAcceptsAutomaticLocation() throws Exception {
         var service = mock(ZCodeModelCatalogService.class);
         when(service.query(any())).thenReturn(new CodexModelCatalogResponse(List.of(
                 new CodexModelCatalogResponse.Model("CaseModel", "Model", true, "futureEffort",
@@ -43,10 +43,13 @@ class ZCodeModelCatalogControllerTest {
                 .andExpect(status().isOk());
         mvc.perform(post("/api/manage/system/ai-provider/zcode-models")
                 .contentType(MediaType.APPLICATION_JSON).content("{\"cliCommand\":\"\"}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("cliCommand CLI 命令不能为空"));
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/manage/system/ai-provider/zcode-models")
+                .contentType(MediaType.APPLICATION_JSON).content("{\"cliCommand\":\"" + "x".repeat(1001) + "\"}"))
+                .andExpect(status().isBadRequest());
         verify(service).query(new ZCodeModelCatalogRequest("codex", null, null, null, true));
         verify(service).query(new ZCodeModelCatalogRequest("codex", null, null, null, null));
+        verify(service).query(new ZCodeModelCatalogRequest("", null, null, null, null));
         when(service.query(any())).thenThrow(new IllegalStateException("查询 Codex 模型超时，请重试"));
         mvc.perform(post("/api/manage/system/ai-provider/zcode-models")
                 .contentType(MediaType.APPLICATION_JSON).content("{\"cliCommand\":\"codex\"}"))

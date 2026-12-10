@@ -249,7 +249,8 @@ public class AiProviderConfigService {
             validateXianxingtongUrl(entity);
         }
         if (CHANNEL_CLI.equals(entity.getChannelType())) {
-            requireText(entity.getCliCommand(), "CLI 命令不能为空");
+            // ZCode 可留空或填 zcode，由运行机器定位安装位置。
+            if (!AiCliType.is(entity, "ZCODE")) requireText(entity.getCliCommand(), "CLI 命令不能为空");
             AiCliType.validate(entity);
         }
     }

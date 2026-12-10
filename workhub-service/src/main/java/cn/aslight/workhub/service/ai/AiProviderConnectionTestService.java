@@ -83,6 +83,13 @@ public class AiProviderConnectionTestService {
         if (lower.contains("codex cli 未启用")) {
             return "连接失败：Codex CLI 未启用";
         }
+        if (lower.contains("未找到已安装的 zcode") || lower.contains("无法查询本机 zcode")
+                || lower.contains("workhub_zcode_executable")) {
+            return "连接失败：本机未找到可用的 ZCode，请填写 zcode.cjs 的绝对路径，或设置环境变量 WORKHUB_ZCODE_EXECUTABLE";
+        }
+        if (lower.contains("不在本机 zcode 配置中") || lower.contains("本机 zcode 的多个供应商提供")) {
+            return "连接失败：只写模型名时，须由本机 ZCode 配置里唯一的供应商提供，请核对模型名或写全 Provider/Model";
+        }
         if (lower.contains("cli") && (lower.contains("执行失败") || lower.contains("cannot run program")
                 || lower.contains("no such file"))) {
             return "连接失败：CLI 命令无法执行，请检查命令和运行环境";
