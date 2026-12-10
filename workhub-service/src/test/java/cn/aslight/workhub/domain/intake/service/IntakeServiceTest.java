@@ -472,9 +472,278 @@ class IntakeServiceTest {
 
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> service.retryEnrichment(502L, "admin"));
 
-        assertEquals("当前需求不是识别失败状态，不能重新识别", error.getMessage());
+        assertEquals("当前需求不是识别失败或待人工核对状态，不能重新识别", error.getMessage());
         verify(intakeHistoryMapper, never()).insert(any());
         verify(intakeEnrichmentService, never()).scheduleUploadedEnrichment(any(), any(), any());
+    }
+
+    @Test
+    void retryEnrichment_shouldAllowIntakeHeldForManualApprovalCodeCheck() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeEnrichmentService intakeEnrichmentService = mock(IntakeEnrichmentService.class);
+        IntakeService service = approvalCodeService(intakeMapper, mock(IntakeHistoryMapper.class),
+                mock(AttachmentService.class), mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                intakeEnrichmentService, mock(RequirementFolderService.class));
+        IntakeRecordEntity held = new IntakeRecordEntity();
+        held.setId(503L);
+        held.setSourceType("需求截图附件录入");
+        held.setSourceChannel("需求录入");
+        held.setRawContent("业务线：嘉泰租赁资产保理");
+        held.setEnrichmentStatus(IntakeEnrichmentStatus.UNVERIFIED);
+        held.setEnrichmentErrorSummary("审批编号识别为「2026110600003」，共 13 位，应为 12 位数字");
+        when(intakeMapper.findById(503L)).thenReturn(held);
+
+        service.retryEnrichment(503L, "admin");
+
+        verify(intakeEnrichmentService).scheduleUploadedEnrichment(503L, "需求录入", "业务线：嘉泰租赁资产保理");
+    }
+
+    @Test
+    void updateApprovalCode_shouldCompleteRecognitionAndRegenerateBranchName() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeHistoryMapper historyMapper = mock(IntakeHistoryMapper.class);
+        var fieldsMapper = mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class);
+        RequirementFolderService folders = mock(RequirementFolderService.class);
+        IntakeService service = approvalCodeService(intakeMapper, historyMapper, mock(AttachmentService.class), fieldsMapper,
+                mock(IntakeEnrichmentService.class), folders);
+        IntakeRecordEntity held = recognizedIntake(276L, null, null, "支付渠道对接");
+        held.setEnrichmentStatus(IntakeEnrichmentStatus.UNVERIFIED);
+        held.setEnrichmentErrorSummary("审批编号识别为「2026110600003」，共 13 位，应为 12 位数字");
+        when(intakeMapper.findById(276L)).thenReturn(held);
+        when(fieldsMapper.findByIntakeId(276L)).thenReturn(List.of(
+                structuredField("审批编号", null), structuredField("需求名称", "支付渠道对接")));
+        var request = new cn.aslight.workhub.model.intake.IntakeApprovalCodeUpdateRequest();
+        request.setApprovalCode(" 202611060003 ");
+
+        service.updateApprovalCode(276L, request, "admin");
+
+        ArgumentCaptor<IntakeRecordEntity> saved = ArgumentCaptor.forClass(IntakeRecordEntity.class);
+        verify(intakeMapper).updateFormalFields(saved.capture());
+        assertEquals("202611060003", saved.getValue().getApprovalCode());
+        assertEquals("feature/integration_payment_202611060003", saved.getValue().getDevelopmentBranchName());
+        verify(intakeMapper).updateStructuredData(eq(276L), org.mockito.ArgumentMatchers.contains("202611060003"));
+        verify(intakeMapper).updateEnrichmentState(eq(276L), eq(IntakeEnrichmentStatus.SUCCEEDED), eq("已收录"), isNull(),
+                any(LocalDateTime.class));
+        verify(fieldsMapper).deleteByIntakeId(276L);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<cn.aslight.workhub.model.intake.IntakeStructuredFieldEntity>> storedFields = ArgumentCaptor.forClass(List.class);
+        verify(fieldsMapper).upsertBatch(storedFields.capture());
+        assertEquals("202611060003", storedFields.getValue().stream()
+                .filter(field -> "审批编号".equals(field.getFieldLabel()))
+                .map(cn.aslight.workhub.model.intake.IntakeStructuredFieldEntity::getFieldValue)
+                .findFirst().orElse(null));
+        verify(folders).scheduleMaterialExport(276L);
+        ArgumentCaptor<IntakeHistoryEntity> history = ArgumentCaptor.forClass(IntakeHistoryEntity.class);
+        verify(historyMapper).insert(history.capture());
+        assertEquals("修正审批编号", history.getValue().getActionSummary());
+        assertEquals("审批编号：- -> 202611060003\n研发分支：feature/integration_payment_20261106 -> feature/integration_payment_202611060003"
+                + "\n识别状态：待人工核对 -> 已完成", history.getValue().getDetailText());
+    }
+
+    @Test
+    void updateApprovalCode_shouldKeepStatusWhenScreenshotYieldedNoApprovalCode() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, mock(IntakeHistoryMapper.class), mock(AttachmentService.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        IntakeRecordEntity failed = recognizedIntake(276L, null, null, "支付渠道对接");
+        failed.setEnrichmentStatus(IntakeEnrichmentStatus.FAILED);
+        failed.setEnrichmentErrorSummary(ApprovalCodeRule.MISSING_CODE_FAILURE + "；附件文本提取超时");
+        when(intakeMapper.findById(276L)).thenReturn(failed);
+
+        service.updateApprovalCode(276L, approvalCodeRequest("202611060003"), "admin");
+
+        // 编号照常保存；识别失败的需求要先重试识别，手工补上编号不改变识别状态。
+        verify(intakeMapper).updateFormalFields(any());
+        verify(intakeMapper, never()).updateEnrichmentState(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void updateApprovalCode_shouldKeepStatusWhenRecognitionFailed() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, mock(IntakeHistoryMapper.class), mock(AttachmentService.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        IntakeRecordEntity failed = recognizedIntake(276L, null, null, "支付渠道对接");
+        failed.setEnrichmentStatus(IntakeEnrichmentStatus.FAILED);
+        failed.setEnrichmentErrorSummary("Codex CLI 执行失败");
+        when(intakeMapper.findById(276L)).thenReturn(failed);
+
+        service.updateApprovalCode(276L, approvalCodeRequest("202611060003"), "admin");
+
+        verify(intakeMapper, never()).updateEnrichmentState(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void updateApprovalCode_shouldRegenerateBranchNameThatWasGeneratedFromOldCode() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeHistoryMapper historyMapper = mock(IntakeHistoryMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, historyMapper, mock(AttachmentService.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        when(intakeMapper.findById(276L)).thenReturn(
+                recognizedIntake(276L, "2026110600003", "feature/integration_payment_2026110600003", "支付渠道对接"));
+
+        service.updateApprovalCode(276L, approvalCodeRequest("202611060003"), "admin");
+
+        ArgumentCaptor<IntakeRecordEntity> saved = ArgumentCaptor.forClass(IntakeRecordEntity.class);
+        verify(intakeMapper).updateFormalFields(saved.capture());
+        assertEquals("202611060003", saved.getValue().getApprovalCode());
+        assertEquals("feature/integration_payment_202611060003", saved.getValue().getDevelopmentBranchName());
+        // 识别本来就是成功的，不改识别状态，也不重新导出材料。
+        verify(intakeMapper, never()).updateEnrichmentState(any(), any(), any(), any(), any());
+        ArgumentCaptor<IntakeHistoryEntity> history = ArgumentCaptor.forClass(IntakeHistoryEntity.class);
+        verify(historyMapper).insert(history.capture());
+        assertEquals("审批编号：2026110600003 -> 202611060003"
+                + "\n研发分支：feature/integration_payment_2026110600003 -> feature/integration_payment_202611060003",
+                history.getValue().getDetailText());
+    }
+
+    @Test
+    void updateApprovalCode_shouldKeepManuallyEditedBranchName() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, mock(IntakeHistoryMapper.class), mock(AttachmentService.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        when(intakeMapper.findById(276L)).thenReturn(
+                recognizedIntake(276L, "202611060003", "feature/release_11_custom", "支付渠道对接"));
+
+        service.updateApprovalCode(276L, approvalCodeRequest("202611060009"), "admin");
+
+        ArgumentCaptor<IntakeRecordEntity> saved = ArgumentCaptor.forClass(IntakeRecordEntity.class);
+        verify(intakeMapper).updateFormalFields(saved.capture());
+        assertEquals("202611060009", saved.getValue().getApprovalCode());
+        assertEquals("feature/release_11_custom", saved.getValue().getDevelopmentBranchName());
+    }
+
+    @Test
+    void updateApprovalCode_shouldAddApprovalCodeFieldWhenModelDidNotReturnOne() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        var fieldsMapper = mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, mock(IntakeHistoryMapper.class), mock(AttachmentService.class),
+                fieldsMapper, mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        when(intakeMapper.findById(276L)).thenReturn(recognizedIntake(276L, null, null, "支付渠道对接"));
+        when(fieldsMapper.findByIntakeId(276L)).thenReturn(List.of(structuredField("需求名称", "支付渠道对接")));
+
+        service.updateApprovalCode(276L, approvalCodeRequest("202611060003"), "admin");
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<cn.aslight.workhub.model.intake.IntakeStructuredFieldEntity>> storedFields = ArgumentCaptor.forClass(List.class);
+        verify(fieldsMapper).upsertBatch(storedFields.capture());
+        assertEquals(2, storedFields.getValue().size());
+        assertEquals("202611060003", storedFields.getValue().get(1).getFieldValue());
+        assertEquals("审批编号", storedFields.getValue().get(1).getFieldLabel());
+    }
+
+    @Test
+    void updateApprovalCode_shouldClearCodeAndAllowOtherFormats() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, mock(IntakeHistoryMapper.class), mock(AttachmentService.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        when(intakeMapper.findById(276L)).thenReturn(recognizedIntake(276L, "202611060003", null, "支付渠道对接"));
+
+        // 两次修改落在同一个实体上，第一次的结果要在第二次之前断言。
+        service.updateApprovalCode(276L, approvalCodeRequest("  "), "admin");
+        ArgumentCaptor<IntakeRecordEntity> cleared = ArgumentCaptor.forClass(IntakeRecordEntity.class);
+        verify(intakeMapper).updateFormalFields(cleared.capture());
+        assertNull(cleared.getValue().getApprovalCode());
+
+        service.updateApprovalCode(276L, approvalCodeRequest("THJTBL2026-(GSZG)-ZG-01"), "admin");
+        ArgumentCaptor<IntakeRecordEntity> reformatted = ArgumentCaptor.forClass(IntakeRecordEntity.class);
+        verify(intakeMapper, org.mockito.Mockito.times(2)).updateFormalFields(reformatted.capture());
+        assertEquals("THJTBL2026-(GSZG)-ZG-01", reformatted.getValue().getApprovalCode());
+    }
+
+    @Test
+    void updateApprovalCode_shouldRejectLineBreaksAndOverlongInput() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, mock(IntakeHistoryMapper.class), mock(AttachmentService.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        when(intakeMapper.findById(276L)).thenReturn(recognizedIntake(276L, "202611060003", null, "支付渠道对接"));
+
+        assertEquals("审批编号不能超过 64 个字符",
+                assertThrows(IllegalArgumentException.class,
+                        () -> service.updateApprovalCode(276L, approvalCodeRequest("9".repeat(65)), "admin")).getMessage());
+        assertEquals("审批编号不能包含空白字符或换行",
+                assertThrows(IllegalArgumentException.class,
+                        () -> service.updateApprovalCode(276L, approvalCodeRequest("20261106\n0003"), "admin")).getMessage());
+        assertEquals("审批编号不能包含空白字符或换行",
+                assertThrows(IllegalArgumentException.class,
+                        () -> service.updateApprovalCode(276L, approvalCodeRequest("2026 1106 0003"), "admin")).getMessage());
+        verify(intakeMapper, never()).updateFormalFields(any());
+    }
+
+    @Test
+    void updateApprovalCode_shouldNotWriteAnythingWhenCodeIsUnchanged() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeHistoryMapper historyMapper = mock(IntakeHistoryMapper.class);
+        IntakeService service = approvalCodeService(intakeMapper, historyMapper, mock(AttachmentService.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class),
+                mock(IntakeEnrichmentService.class), mock(RequirementFolderService.class));
+        when(intakeMapper.findById(276L)).thenReturn(recognizedIntake(276L, "202611060003", null, "支付渠道对接"));
+
+        service.updateApprovalCode(276L, approvalCodeRequest("202611060003"), "admin");
+
+        verify(intakeMapper, never()).updateFormalFields(any());
+        verify(intakeMapper, never()).updateStructuredData(any(), any());
+        verify(historyMapper, never()).insert(any());
+    }
+
+    private static IntakeService approvalCodeService(IntakeMapper intakeMapper,
+                                                     IntakeHistoryMapper historyMapper,
+                                                     AttachmentService attachmentService,
+                                                     cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper fieldsMapper,
+                                                     IntakeEnrichmentService enrichment,
+                                                     RequirementFolderService folders) {
+        return new IntakeService(
+                intakeMapper,
+                historyMapper,
+                mock(IntakeWorkItemRelationMapper.class),
+                mock(cn.aslight.workhub.dao.intake.IntakeTodoMapper.class),
+                fieldsMapper,
+                null,
+                attachmentService,
+                new IntakeStructuredDataExtractor(),
+                new IntakeStructuredFieldNormalizer(),
+                enrichment,
+                mock(CodexCliSqlDraftGenerator.class),
+                null,
+                new ObjectMapper(),
+                folders
+        );
+    }
+
+    private static IntakeRecordEntity recognizedIntake(Long id, String approvalCode, String developmentBranchName, String requirementName) {
+        IntakeRecordEntity entity = new IntakeRecordEntity();
+        entity.setId(id);
+        entity.setSourceType("需求截图附件录入");
+        entity.setSourceChannel("需求录入");
+        entity.setSenderName("admin");
+        entity.setApprovalCode(approvalCode);
+        entity.setSubmittedAt(LocalDateTime.of(2026, 11, 6, 10, 29));
+        entity.setRequirementType("研发需求");
+        entity.setRequirementName(requirementName);
+        entity.setDevelopmentBranchName(developmentBranchName);
+        entity.setEnrichmentStatus(IntakeEnrichmentStatus.SUCCEEDED);
+        entity.setIntakeStatus("待整理");
+        return entity;
+    }
+
+    private static cn.aslight.workhub.model.intake.IntakeStructuredFieldEntity structuredField(String label, String value) {
+        cn.aslight.workhub.model.intake.IntakeStructuredFieldEntity field = new cn.aslight.workhub.model.intake.IntakeStructuredFieldEntity();
+        field.setIntakeId(276L);
+        field.setFieldLabel(label);
+        field.setFieldValue(value);
+        field.setNormalizedKey("审批编号".equals(label) ? "approval_code" : null);
+        return field;
+    }
+
+    private static cn.aslight.workhub.model.intake.IntakeApprovalCodeUpdateRequest approvalCodeRequest(String approvalCode) {
+        var request = new cn.aslight.workhub.model.intake.IntakeApprovalCodeUpdateRequest();
+        request.setApprovalCode(approvalCode);
+        return request;
     }
 
     @Test

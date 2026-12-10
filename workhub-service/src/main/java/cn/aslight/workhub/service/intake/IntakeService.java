@@ -6,6 +6,7 @@ import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.intake.DevelopmentAnalysisDraft;
 import cn.aslight.workhub.model.intake.DevelopmentWorkItemDraft;
 import cn.aslight.workhub.model.intake.IntakeAIDraft;
+import cn.aslight.workhub.model.intake.IntakeApprovalCodeUpdateRequest;
 import cn.aslight.workhub.model.intake.IntakeBoardResponse;
 import cn.aslight.workhub.model.intake.IntakeBusinessLineUpdateRequest;
 import cn.aslight.workhub.model.intake.IntakeAiAgentUpdateRequest;
@@ -891,7 +892,7 @@ public class IntakeService {
     }
 
     /**
-     * 重新触发识别失败需求的结构化识别。
+     * 重新触发识别失败或待人工核对需求的结构化识别。
      *
      * <p>该动作只重新执行 intake enrichment，结果仍然只回写待整理记录的结构化字段和识别状态，
      * 不会绕过人工确认创建正式工作项。</p>
@@ -904,8 +905,8 @@ public class IntakeService {
     public IntakeDetailResponse retryEnrichment(Long id, String operatorUserName) {
         IntakeRecordEntity entity = requireExisting(id);
         String enrichmentStatus = IntakeDemandStatusRules.resolveEnrichmentStatus(entity);
-        if (!IntakeEnrichmentStatus.FAILED.equals(enrichmentStatus)) {
-            throw new IllegalArgumentException("当前需求不是识别失败状态，不能重新识别");
+        if (!IntakeEnrichmentStatus.FAILED.equals(enrichmentStatus) && !IntakeEnrichmentStatus.UNVERIFIED.equals(enrichmentStatus)) {
+            throw new IllegalArgumentException("当前需求不是识别失败或待人工核对状态，不能重新识别");
         }
         recordHistory(id,
                 "UPDATE",
@@ -915,6 +916,153 @@ public class IntakeService {
                 operatorUserName);
         intakeEnrichmentService.scheduleUploadedEnrichment(id, entity.getSourceChannel(), entity.getRawContent());
         return detail(id, null, false);
+    }
+
+    /**
+     * 修正需求的审批编号。
+     *
+     * <p>人工填写的编号是事实来源，不做格式校验。研发分支名只在它仍是由旧编号自动生成时才按新编号重新生成。
+     * 需求停在「待人工核对」时，修正后视为识别成功；已归档的研发评估目录不会改名。</p>
+     *
+     * @param id 需求 ID
+     * @param request 审批编号请求
+     * @param operatorUserName 操作人用户名
+     * @return 更新后的需求详情
+     */
+    @Transactional
+    public IntakeDetailResponse updateApprovalCode(Long id,
+                                                   IntakeApprovalCodeUpdateRequest request,
+                                                   String operatorUserName) {
+        IntakeRecordEntity entity = requireExisting(id);
+        String approvalCode = normalizeApprovalCodeInput(request == null ? null : request.getApprovalCode());
+        IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
+        IntakeStructuredData baseline = normalizeStructuredData(currentStructuredData);
+        if (baseline == null) {
+            throw new IllegalArgumentException("当前需求尚未生成结构化信息，不能修改审批编号");
+        }
+        String previousApprovalCode = trimToNull(baseline.approvalCode());
+        if (Objects.equals(previousApprovalCode, approvalCode)) {
+            return detail(id, null, false);
+        }
+        String nextDevelopmentBranchName = resolveBranchNameAfterApprovalCodeChange(baseline, approvalCode);
+        IntakeStructuredData nextStructuredData = withApprovalCode(baseline, approvalCode, nextDevelopmentBranchName);
+
+        intakeStructuredFieldNormalizer.applyStructuredData(entity, nextStructuredData);
+        intakeMapper.updateFormalFields(entity);
+        intakeMapper.updateStructuredData(id, writeStructuredDataJson(nextStructuredData));
+        replaceStructuredFields(id, nextStructuredData);
+        List<String> changes = new ArrayList<>();
+        appendChange(changes, "审批编号", previousApprovalCode, approvalCode);
+        appendChange(changes, "研发分支", baseline.developmentBranchName(), nextDevelopmentBranchName);
+        if (IntakeEnrichmentStatus.UNVERIFIED.equals(entity.getEnrichmentStatus())) {
+            // 其余字段在识别时已保存，人工确认编号后按识别成功处理；识别失败的需求要重试识别。
+            intakeMapper.updateEnrichmentState(
+                    id,
+                    IntakeEnrichmentStatus.SUCCEEDED,
+                    IntakeDemandStatusRules.resolveAfterEnrichment(entity.getDemandStatus(), IntakeEnrichmentStatus.SUCCEEDED, nextStructuredData),
+                    null,
+                    LocalDateTime.now()
+            );
+            changes.add("识别状态：待人工核对 -> 已完成");
+            scheduleMaterialExport(id);
+        }
+        recordHistory(id, "UPDATE", "修正审批编号", String.join("\n", changes), operatorUserName);
+        return detail(id, null, false);
+    }
+
+    private String normalizeApprovalCodeInput(String approvalCode) {
+        String normalized = trimToNull(approvalCode);
+        if (normalized == null) {
+            return null;
+        }
+        if (normalized.length() > 64) {
+            throw new IllegalArgumentException("审批编号不能超过 64 个字符");
+        }
+        if (normalized.chars().anyMatch(Character::isWhitespace) || normalized.chars().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException("审批编号不能包含空白字符或换行");
+        }
+        return normalized;
+    }
+
+    /** 分支名为空或仍等于按旧编号自动生成的名字时按新编号重新生成；人工改过的分支名保持不变。 */
+    private String resolveBranchNameAfterApprovalCodeChange(IntakeStructuredData baseline, String approvalCode) {
+        String generatedForOldCode = normalizeDevelopmentBranchName(
+                null,
+                baseline.requirementType(),
+                baseline.approvalCode(),
+                baseline.submittedTime(),
+                baseline.requirementName(),
+                baseline.requirementDigest(),
+                baseline.requirementSummary()
+        );
+        if (baseline.developmentBranchName() != null && !Objects.equals(baseline.developmentBranchName(), generatedForOldCode)) {
+            return baseline.developmentBranchName();
+        }
+        return normalizeDevelopmentBranchName(
+                null,
+                baseline.requirementType(),
+                approvalCode,
+                baseline.submittedTime(),
+                baseline.requirementName(),
+                baseline.requirementDigest(),
+                baseline.requirementSummary()
+        );
+    }
+
+    private IntakeStructuredData withApprovalCode(IntakeStructuredData structuredData,
+                                                  String approvalCode,
+                                                  String developmentBranchName) {
+        List<IntakeStructuredField> fields = new ArrayList<>();
+        boolean approvalCodeFieldFound = false;
+        for (IntakeStructuredField field : structuredData.fields() == null ? List.<IntakeStructuredField>of() : structuredData.fields()) {
+            String label = field == null ? null : field.label();
+            if ("审批编号".equals(trimToNull(label))) {
+                approvalCodeFieldFound = true;
+                fields.add(new IntakeStructuredField(label, approvalCode == null ? "" : approvalCode));
+            } else {
+                fields.add(field);
+            }
+        }
+        if (!approvalCodeFieldFound && approvalCode != null) {
+            fields.add(new IntakeStructuredField("审批编号", approvalCode));
+        }
+        return new IntakeStructuredData(
+                structuredData.category(),
+                structuredData.approvalTitle(),
+                structuredData.proposerName(),
+                structuredData.developmentOwnerUserName(),
+                approvalCode,
+                structuredData.submittedTime(),
+                structuredData.requirementType(),
+                developmentBranchName,
+                structuredData.zentaoUrl(),
+                structuredData.requirementDigest(),
+                structuredData.requirementName(),
+                structuredData.requirementSummary(),
+                structuredData.department(),
+                structuredData.businessLine(),
+                structuredData.businessLineCode(),
+                structuredData.remark(),
+                structuredData.plannedDueDate(),
+                structuredData.plannedDevelopmentStartDate(),
+                structuredData.plannedTestingStartDate(),
+                structuredData.plannedReleaseDate(),
+                structuredData.developmentStartedDate(),
+                structuredData.actualEffort(),
+                structuredData.testingStartedDate(),
+                structuredData.actualCompletedTime(),
+                structuredData.scheduledAcceptanceDate(),
+                structuredData.actualTestingEffort(),
+                structuredData.actualTestingCompletedDate(),
+                structuredData.acceptanceTime(),
+                structuredData.releasedTime(),
+                structuredData.closedTime(),
+                structuredData.closeReason(),
+                structuredData.projectHint(),
+                fields,
+                structuredData.attachmentSummaries(),
+                structuredData.sqlDraft()
+        );
     }
 
     /**

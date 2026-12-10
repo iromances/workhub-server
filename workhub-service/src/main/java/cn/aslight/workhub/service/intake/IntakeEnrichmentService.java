@@ -223,18 +223,34 @@ public class IntakeEnrichmentService {
             if (codexResult.structuredData() != null) {
                 merged = mergeStructuredData(merged, codexResult.structuredData());
             }
-            if (codexResult.failureSummary() != null) {
-                warnings.add(codexResult.failureSummary());
+            String codexFailureSummary = codexResult.failureSummary();
+            if (codexFailureSummary != null) {
+                if (ApprovalCodeRule.MISSING_CODE_FAILURE.equals(codexFailureSummary)) {
+                    // 没读出审批编号是这次识别失败的原因，排在错误摘要最前面，不被附件告警截掉。
+                    warnings.add(0, codexFailureSummary);
+                } else {
+                    warnings.add(codexFailureSummary);
+                }
             }
-            log.info("Codex CLI enrichment finished. intakeId={}, codexAttempted={}, codexFailureSummary={}, mergedFieldCount={}, attachmentSummaryCount={}",
+            // 审批编号未被采用时它是最需要处理的问题，排在错误摘要最前面，不被其他告警截掉。
+            String approvalCodeIssue = codexResult.approvalCodeIssue();
+            if (approvalCodeIssue != null) {
+                warnings.add(0, approvalCodeIssue);
+                log.warn("Approval code was not adopted. intakeId={}, reason={}", intakeId, approvalCodeIssue);
+            }
+            log.info("Codex CLI enrichment finished. intakeId={}, codexAttempted={}, codexFailureSummary={}, approvalCodeIssue={}, mergedFieldCount={}, attachmentSummaryCount={}",
                     intakeId,
                     codexResult.attempted(),
                     codexResult.failureSummary(),
+                    approvalCodeIssue,
                     merged == null || merged.fields() == null ? 0 : merged.fields().size(),
                     merged == null || merged.attachmentSummaries() == null ? 0 : merged.attachmentSummaries().size());
 
             boolean shouldMarkFailed = codexResult.failureSummary() != null;
-            String nextStatus = shouldMarkFailed ? IntakeEnrichmentStatus.FAILED : IntakeEnrichmentStatus.SUCCEEDED;
+            // 编号读不准时其余字段照常保存，但需求停在待人工核对，不进入业务阶段。
+            String nextStatus = shouldMarkFailed
+                    ? IntakeEnrichmentStatus.FAILED
+                    : approvalCodeIssue == null ? IntakeEnrichmentStatus.SUCCEEDED : IntakeEnrichmentStatus.UNVERIFIED;
             String warningSummary = summarizeWarnings(warnings);
             merged = normalizeDevelopmentBranchName(merged);
             String nextDemandStatus = IntakeDemandStatusRules.resolveAfterEnrichment(entity.getDemandStatus(), nextStatus, merged);

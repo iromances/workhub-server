@@ -18,7 +18,10 @@ import java.util.List;
 import java.util.concurrent.Executor;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -157,6 +160,123 @@ class IntakeEnrichmentServiceTest {
         inOrder.verify(folders).scheduleMaterialExport(7L);
         assertEquals("feature/liyi_ebike_split_202603240005", entityCaptor.getValue().getDevelopmentBranchName());
         verify(codexCliStructuredExtractor).extract("企业微信审批", "审批编号：A-001", attachments, extractionBatch.summaries());
+    }
+
+    @Test
+    void scheduleUploadedEnrichment_shouldHoldRequirementWhenApprovalCodeIsNotAdopted() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        AttachmentService attachmentService = mock(AttachmentService.class);
+        AttachmentTextExtractionService extraction = mock(AttachmentTextExtractionService.class);
+        CodexCliStructuredExtractor codex = mock(CodexCliStructuredExtractor.class);
+        RequirementFolderService folders = mock(RequirementFolderService.class);
+        var fields = mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class);
+        var service = new IntakeEnrichmentService(intakeMapper, fields, attachmentService, extraction,
+                new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(), codex, Runnable::run,
+                new ObjectMapper(), folders, mock(PlatformTransactionManager.class));
+
+        IntakeRecordEntity entity = new IntakeRecordEntity();
+        entity.setId(276L);
+        when(intakeMapper.findById(276L)).thenReturn(entity);
+        List<AttachmentService.AttachmentFileContext> attachments = List.of(
+                new AttachmentService.AttachmentFileContext(500L, "截图", "image.png", "/tmp/image.png", "image/png")
+        );
+        when(attachmentService.listIntakeFileContexts(276L)).thenReturn(attachments);
+        when(extraction.extractSummaries(attachments)).thenReturn(
+                new AttachmentTextExtractionService.AttachmentExtractionBatch(List.of(), List.of("附件文本提取超时")));
+        String issue = "审批编号识别为「2026110600003」，共 13 位，应为 12 位数字，未采用该编号。按规则推断可能为「202611060003」，"
+                + "请对照截图核对后手工填写";
+        when(codex.extract(eq("需求录入"), any(), eq(attachments), eq(List.of()))).thenReturn(
+                CodexCliStructuredExtractor.CodexCliExtractionResult.succeeded(new IntakeStructuredData(
+                        "系统开发",
+                        "韩勇的系统开发_3.0",
+                        "韩勇",
+                        null,
+                        null,
+                        "2026/11/6 10:29",
+                        "研发需求",
+                        null,
+                        null,
+                        "国胜项目迭代",
+                        "国胜项目-系统迭代需求1104 (2)",
+                        "包含5项变更",
+                        "风险管理部",
+                        "嘉泰租赁资产保理",
+                        "BL000009",
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(
+                                new IntakeStructuredField("审批编号", ""),
+                                new IntakeStructuredField("需求名称", "国胜项目-系统迭代需求1104 (2)")
+                        ),
+                        List.of(),
+                        null
+                ), issue));
+
+        service.scheduleUploadedEnrichment(276L, "需求录入", "业务线：嘉泰租赁资产保理");
+
+        ArgumentCaptor<String> json = ArgumentCaptor.forClass(String.class);
+        verify(intakeMapper).updateStructuredDataAndEnrichment(eq(276L), json.capture(), eq(null),
+                eq(IntakeEnrichmentStatus.UNVERIFIED), eq(issue + "；附件文本提取超时"), any(LocalDateTime.class));
+        verify(folders, org.mockito.Mockito.never()).scheduleMaterialExport(anyLong());
+        ArgumentCaptor<IntakeRecordEntity> saved = ArgumentCaptor.forClass(IntakeRecordEntity.class);
+        verify(intakeMapper).updateFormalFields(saved.capture());
+        assertEquals(null, saved.getValue().getApprovalCode());
+        assertEquals("国胜项目-系统迭代需求1104 (2)", saved.getValue().getRequirementName());
+        // 分支名按提交日期生成，不带未被采用的编号。
+        assertTrue(saved.getValue().getDevelopmentBranchName().endsWith("_20261106"));
+        assertFalse(json.getValue().contains("2026110600003"));
+        assertFalse(json.getValue().contains("Codex CLI"));
+    }
+
+    @Test
+    void scheduleUploadedEnrichment_shouldFailWhenScreenshotYieldsNoApprovalCode() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        AttachmentService attachmentService = mock(AttachmentService.class);
+        AttachmentTextExtractionService extraction = mock(AttachmentTextExtractionService.class);
+        CodexCliStructuredExtractor codex = mock(CodexCliStructuredExtractor.class);
+        RequirementFolderService folders = mock(RequirementFolderService.class);
+        var fields = mock(cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper.class);
+        var service = new IntakeEnrichmentService(intakeMapper, fields, attachmentService, extraction,
+                new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(), codex, Runnable::run,
+                new ObjectMapper(), folders, mock(PlatformTransactionManager.class));
+
+        IntakeRecordEntity entity = new IntakeRecordEntity();
+        entity.setId(276L);
+        when(intakeMapper.findById(276L)).thenReturn(entity);
+        List<AttachmentService.AttachmentFileContext> attachments = List.of(
+                new AttachmentService.AttachmentFileContext(500L, "截图", "image.png", "/tmp/image.png", "image/png")
+        );
+        when(attachmentService.listIntakeFileContexts(276L)).thenReturn(attachments);
+        when(extraction.extractSummaries(attachments)).thenReturn(
+                new AttachmentTextExtractionService.AttachmentExtractionBatch(List.of(), List.of("附件文本提取超时")));
+        when(codex.extract(eq("需求录入"), any(), eq(attachments), eq(List.of()))).thenReturn(
+                CodexCliStructuredExtractor.CodexCliExtractionResult.failed(ApprovalCodeRule.MISSING_CODE_FAILURE));
+
+        service.scheduleUploadedEnrichment(276L, "需求录入", "业务线：嘉泰租赁资产保理");
+
+        // 识别按失败处理；失败原因排在错误摘要最前面，不被附件告警挤掉。
+        verify(intakeMapper).updateStructuredDataAndEnrichment(eq(276L), any(), eq(null),
+                eq(IntakeEnrichmentStatus.FAILED), eq(ApprovalCodeRule.MISSING_CODE_FAILURE + "；附件文本提取超时"),
+                any(LocalDateTime.class));
+        verify(folders, org.mockito.Mockito.never()).scheduleMaterialExport(anyLong());
+        ArgumentCaptor<IntakeRecordEntity> saved = ArgumentCaptor.forClass(IntakeRecordEntity.class);
+        verify(intakeMapper).updateFormalFields(saved.capture());
+        assertEquals(null, saved.getValue().getApprovalCode());
     }
 
     @Test

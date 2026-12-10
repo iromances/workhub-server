@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.model.intake.IntakeAttachmentSummary;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiGatewayRequest;
@@ -24,6 +25,8 @@ import java.util.Set;
 public class CodexCliStructuredExtractor {
 
     private static final String USE_CASE_CODE = "intake.structured.extract";
+    private static final java.util.Set<String> APPROVAL_CODE_LABELS = java.util.Set.of("审批编号", "单号", "审批单号");
+    private static final java.util.Set<String> BRANCH_NAME_LABELS = java.util.Set.of("推荐研发分支", "研发分支名", "developmentBranchName");
     private static final String OUTPUT_SCHEMA = """
             {
               "type": "object",
@@ -131,11 +134,69 @@ public class CodexCliStructuredExtractor {
             if (!result.succeeded()) {
                 return CodexCliExtractionResult.failed(result.failureSummary());
             }
-            IntakeStructuredData structuredData = objectMapper.readValue(result.output(), IntakeStructuredData.class);
-            return CodexCliExtractionResult.succeeded(structuredData);
+            IntakeStructuredData extracted = objectMapper.readValue(result.output(), IntakeStructuredData.class);
+            // 模型读连续的 0 时会多读或少读一位；编号不符合审批单规则时不采用，交人工核对。
+            String approvalCodeIssue = ApprovalCodeRule.check(extracted.approvalCode(), extracted.submittedTime());
+            if (approvalCodeIssue != null) {
+                return CodexCliExtractionResult.succeeded(withoutApprovalCode(extracted), approvalCodeIssue);
+            }
+            // 有截图却没读出编号按识别失败处理，原因写在错误摘要里；这次读出的其余字段不采用。
+            if (ApprovalCodeRule.isMissing(extracted.approvalCode())
+                    && (!memoryImages.isEmpty() || !invocation.imagePaths().isEmpty())) {
+                return CodexCliExtractionResult.failed(ApprovalCodeRule.MISSING_CODE_FAILURE);
+            }
+            return CodexCliExtractionResult.succeeded(extracted);
         } catch (Exception ex) {
             return CodexCliExtractionResult.failed("AI 网关解析异常: " + summarizeException(ex));
         }
+    }
+
+    /** 编号未被采用：清空审批编号，以及由它拼出来的研发分支名（分支名随后按提交日期重新生成）。 */
+    private IntakeStructuredData withoutApprovalCode(IntakeStructuredData structuredData) {
+        List<IntakeStructuredField> fields = new ArrayList<>();
+        for (IntakeStructuredField field : structuredData.fields() == null ? List.<IntakeStructuredField>of() : structuredData.fields()) {
+            String label = field == null ? null : field.label();
+            fields.add(label != null && (APPROVAL_CODE_LABELS.contains(label) || BRANCH_NAME_LABELS.contains(label))
+                    ? new IntakeStructuredField(label, "")
+                    : field);
+        }
+        return new IntakeStructuredData(
+                structuredData.category(),
+                structuredData.approvalTitle(),
+                structuredData.proposerName(),
+                structuredData.developmentOwnerUserName(),
+                null,
+                structuredData.submittedTime(),
+                structuredData.requirementType(),
+                null,
+                structuredData.zentaoUrl(),
+                structuredData.requirementDigest(),
+                structuredData.requirementName(),
+                structuredData.requirementSummary(),
+                structuredData.department(),
+                structuredData.businessLine(),
+                structuredData.businessLineCode(),
+                structuredData.remark(),
+                structuredData.plannedDueDate(),
+                structuredData.plannedDevelopmentStartDate(),
+                structuredData.plannedTestingStartDate(),
+                structuredData.plannedReleaseDate(),
+                structuredData.developmentStartedDate(),
+                structuredData.actualEffort(),
+                structuredData.testingStartedDate(),
+                structuredData.actualCompletedTime(),
+                structuredData.scheduledAcceptanceDate(),
+                structuredData.actualTestingEffort(),
+                structuredData.actualTestingCompletedDate(),
+                structuredData.acceptanceTime(),
+                structuredData.releasedTime(),
+                structuredData.closedTime(),
+                structuredData.closeReason(),
+                structuredData.projectHint(),
+                fields,
+                structuredData.attachmentSummaries(),
+                structuredData.sqlDraft()
+        );
     }
 
     CodexCliInvocation buildInvocation(String sourceChannel,
@@ -253,18 +314,28 @@ public class CodexCliStructuredExtractor {
 
     public record CodexCliExtractionResult(boolean attempted,
                                            IntakeStructuredData structuredData,
-                                           String failureSummary) {
+                                           String failureSummary,
+                                           String approvalCodeIssue) {
+
+        public CodexCliExtractionResult(boolean attempted, IntakeStructuredData structuredData, String failureSummary) {
+            this(attempted, structuredData, failureSummary, null);
+        }
 
         static CodexCliExtractionResult skipped() {
-            return new CodexCliExtractionResult(false, null, null);
+            return new CodexCliExtractionResult(false, null, null, null);
         }
 
         static CodexCliExtractionResult succeeded(IntakeStructuredData structuredData) {
-            return new CodexCliExtractionResult(true, structuredData, null);
+            return new CodexCliExtractionResult(true, structuredData, null, null);
+        }
+
+        /** 编号未被采用时带回给用户看的说明，结构化数据里的审批编号已清空。 */
+        static CodexCliExtractionResult succeeded(IntakeStructuredData structuredData, String approvalCodeIssue) {
+            return new CodexCliExtractionResult(true, structuredData, null, approvalCodeIssue);
         }
 
         static CodexCliExtractionResult failed(String failureSummary) {
-            return new CodexCliExtractionResult(true, null, failureSummary);
+            return new CodexCliExtractionResult(true, null, failureSummary, null);
         }
     }
 }

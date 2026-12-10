@@ -94,7 +94,8 @@ public class RequirementFolderService {
         String status = intake.getEnrichmentStatus();
         return IntakeEnrichmentStatus.PENDING.equals(status)
                 || IntakeEnrichmentStatus.RUNNING.equals(status)
-                || IntakeEnrichmentStatus.FAILED.equals(status);
+                || IntakeEnrichmentStatus.FAILED.equals(status)
+                || IntakeEnrichmentStatus.UNVERIFIED.equals(status);
     }
 
     void openPath(Path path) throws IOException {

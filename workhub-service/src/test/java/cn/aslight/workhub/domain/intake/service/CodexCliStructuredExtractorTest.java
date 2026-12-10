@@ -8,6 +8,7 @@ import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.model.intake.IntakeAttachmentSummary;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 
@@ -251,6 +252,107 @@ class CodexCliStructuredExtractorTest {
         assertEquals("intake.sql-draft.generate", aiGatewayClient.capturedRequest.useCaseCode());
     }
 
+    @Test
+    void extract_shouldKeepApprovalCodeThatFollowsTheRule() {
+        CodexCliStructuredExtractor extractor = extractorReturning("202611060003", "2026/11/6 10:29", "feature/guosheng_202611060003");
+
+        CodexCliStructuredExtractor.CodexCliExtractionResult result = extractor.extract("需求录入", "业务线：嘉泰租赁资产保理", List.of(), List.of());
+
+        assertEquals("202611060003", result.structuredData().approvalCode());
+        assertEquals(null, result.approvalCodeIssue());
+        assertEquals("feature/guosheng_202611060003", result.structuredData().developmentBranchName());
+        assertEquals("202611060003", fieldValue(result, "审批编号"));
+    }
+
+    @Test
+    void extract_shouldDropApprovalCodeReadWithAnExtraZero() {
+        CodexCliStructuredExtractor extractor = extractorReturning("2026110600003", "2026/11/6 10:29", "feature/guosheng_2026110600003");
+
+        CodexCliStructuredExtractor.CodexCliExtractionResult result = extractor.extract("需求录入", "业务线：嘉泰租赁资产保理", List.of(), List.of());
+
+        assertEquals(null, result.structuredData().approvalCode());
+        assertEquals("", fieldValue(result, "审批编号"));
+        assertEquals("", fieldValue(result, "推荐研发分支"));
+        assertEquals(null, result.structuredData().developmentBranchName());
+        assertEquals("国胜项目-系统迭代需求1104", result.structuredData().requirementName());
+        assertEquals("审批编号识别为「2026110600003」，共 13 位，应为 12 位数字，未采用该编号。按规则推断可能为「202611060003」，"
+                + "请对照截图核对后手工填写", result.approvalCodeIssue());
+        assertFalse(result.approvalCodeIssue().contains("Codex CLI"));
+    }
+
+    @Test
+    void extract_shouldDropApprovalCodeThatDisagreesWithSubmittedTime() {
+        CodexCliStructuredExtractor extractor = extractorReturning("202611070003", "2026/11/6 10:29", null);
+
+        CodexCliStructuredExtractor.CodexCliExtractionResult result = extractor.extract("需求录入", "业务线：嘉泰租赁资产保理", List.of(), List.of());
+
+        assertEquals(null, result.structuredData().approvalCode());
+        assertEquals("审批编号识别为「202611070003」，前 8 位与提交时间「2026/11/6」不一致，未采用该编号。"
+                + "请对照截图核对后手工填写审批编号", result.approvalCodeIssue());
+    }
+
+    @Test
+    void extract_shouldOnlyCheckLengthWhenSubmittedTimeIsMissing() {
+        CodexCliStructuredExtractor extractor = extractorReturning("2026110600003", null, null);
+
+        CodexCliStructuredExtractor.CodexCliExtractionResult result = extractor.extract("需求录入", "业务线：嘉泰租赁资产保理", List.of(), List.of());
+
+        assertEquals(null, result.structuredData().approvalCode());
+        assertEquals("审批编号识别为「2026110600003」，共 13 位，应为 12 位数字，未采用该编号。请对照截图核对后手工填写审批编号",
+                result.approvalCodeIssue());
+    }
+
+    @Test
+    void extract_shouldNotFailWhenThereIsNoScreenshotAndNoApprovalCode() {
+        CodexCliStructuredExtractor extractor = extractorReturning(null, "2026/11/6 10:29", null);
+
+        CodexCliStructuredExtractor.CodexCliExtractionResult result = extractor.extract("需求录入", "业务线：嘉泰租赁资产保理", List.of(), List.of());
+
+        assertEquals(null, result.structuredData().approvalCode());
+        assertEquals(null, result.approvalCodeIssue());
+        assertEquals(null, result.failureSummary());
+    }
+
+    @Test
+    void extract_shouldFailWhenScreenshotYieldsNoApprovalCode() {
+        CodexCliStructuredExtractor extractor = extractorReturning(null, "2026/11/6 10:29", "feature/guosheng_20261106");
+        List<AttachmentService.AttachmentFileContext> screenshot = List.of(
+                new AttachmentService.AttachmentFileContext(1L, "截图", "image.png", "/tmp/workhub-test/image.png", "image/png"));
+
+        CodexCliStructuredExtractor.CodexCliExtractionResult result = extractor.extract(
+                "需求录入", "业务线：嘉泰租赁资产保理", screenshot, List.of());
+
+        assertEquals(ApprovalCodeRule.MISSING_CODE_FAILURE, result.failureSummary());
+        assertEquals(null, result.approvalCodeIssue());
+        // 没读出编号时这次识别的结果整体不采用，与其他识别失败一致。
+        assertEquals(null, result.structuredData());
+    }
+
+    private static CodexCliStructuredExtractor extractorReturning(String approvalCode, String submittedTime, String branchName) {
+        java.util.Map<String, Object> output = new java.util.LinkedHashMap<>();
+        output.put("category", "系统开发");
+        output.put("approvalCode", approvalCode);
+        output.put("submittedTime", submittedTime);
+        output.put("requirementType", "研发需求");
+        output.put("developmentBranchName", branchName);
+        output.put("requirementName", "国胜项目-系统迭代需求1104");
+        output.put("fields", java.util.Arrays.asList(
+                new IntakeStructuredField("审批编号", approvalCode == null ? "" : approvalCode),
+                new IntakeStructuredField("提交时间", submittedTime == null ? "" : submittedTime),
+                new IntakeStructuredField("需求名称", "国胜项目-系统迭代需求1104"),
+                new IntakeStructuredField("推荐研发分支", branchName == null ? "" : branchName)));
+        return new CodexCliStructuredExtractor(
+                new FixedOutputAiGatewayClient(new ObjectMapper().writeValueAsString(output)), new ObjectMapper());
+    }
+
+    private static String fieldValue(CodexCliStructuredExtractor.CodexCliExtractionResult result, String label) {
+        return result.structuredData().fields().stream()
+                .filter(field -> label.equals(field.label()))
+                .map(IntakeStructuredField::value)
+                .findFirst()
+                .orElse(null);
+    }
+
     private static String joinedVariables(java.util.Map<String, Object> variables) {
         StringBuilder joined = new StringBuilder();
         for (Object value : variables.values()) {
@@ -298,6 +400,36 @@ class CodexCliStructuredExtractorTest {
                         """, "test-provider", "test-model", 1L);
             }
             return AiGatewayResult.failed("unexpected useCaseCode", null, null, 1L);
+        }
+
+        @Override
+        public AiGatewayResult probe(Long providerId, String model) {
+            return AiGatewayResult.failed("not supported", null, model, 1L);
+        }
+    }
+
+    /** 模型输出由测试给定的网关。 */
+    private static class FixedOutputAiGatewayClient implements AiGatewayClient {
+
+        private final String output;
+
+        private FixedOutputAiGatewayClient(String output) {
+            this.output = output;
+        }
+
+        @Override
+        public boolean isConfigured(String useCaseCode) {
+            return true;
+        }
+
+        @Override
+        public AiGatewayResult execute(AiGatewayRequest request) {
+            return executeStructured(request);
+        }
+
+        @Override
+        public AiGatewayResult executeStructured(AiGatewayRequest request) {
+            return AiGatewayResult.succeeded(output, "test-provider", "test-model", 1L);
         }
 
         @Override

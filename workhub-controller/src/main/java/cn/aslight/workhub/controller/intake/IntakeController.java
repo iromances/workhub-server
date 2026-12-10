@@ -9,6 +9,7 @@ import cn.aslight.workhub.model.intake.DevelopmentAnalysisOwnerUpdateRequest;
 import cn.aslight.workhub.model.intake.DevelopmentAnalysisResponse;
 import cn.aslight.workhub.model.intake.DevelopmentZentaoSyncResponse;
 import cn.aslight.workhub.model.intake.IntakeAiDevelopmentResponse;
+import cn.aslight.workhub.model.intake.IntakeApprovalCodeUpdateRequest;
 import cn.aslight.workhub.model.intake.IntakeSubmitTestConfirmRequest;
 import cn.aslight.workhub.model.intake.IntakeSubmitTestReviewResponse;
 import cn.aslight.workhub.model.intake.IntakeBoardResponse;
@@ -583,6 +584,22 @@ public class IntakeController {
                                                                      @RequestBody IntakeDevelopmentBranchRequest request,
                                                                      Authentication authentication) {
         return ApiResponse.success(intakeService.updateDevelopmentBranch(id, request, authentication.getName()));
+    }
+
+    /**
+     * 修正需求的审批编号。
+     *
+     * @param id 待整理记录 ID
+     * @param request 审批编号请求
+     * @param authentication 当前认证信息
+     * @return 更新后的需求详情
+     */
+    @PostMapping("/{id}/approval-code")
+    @PreAuthorize("hasAuthority('intake:metadata:update') or hasAuthority('intake:record:update')")
+    public ApiResponse<IntakeDetailResponse> updateApprovalCode(@PathVariable Long id,
+                                                                @RequestBody IntakeApprovalCodeUpdateRequest request,
+                                                                Authentication authentication) {
+        return ApiResponse.success(intakeService.updateApprovalCode(id, request, authentication.getName()));
     }
 
     /**

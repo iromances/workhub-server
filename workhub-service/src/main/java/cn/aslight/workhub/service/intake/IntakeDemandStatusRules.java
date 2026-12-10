@@ -69,7 +69,7 @@ final class IntakeDemandStatusRules {
         }
         String enrichmentStatus = resolveEnrichmentStatus(entity);
         String storedStatus = normalizeLegacyStatus(entity.getDemandStatus());
-        if (IntakeEnrichmentStatus.FAILED.equals(enrichmentStatus)) {
+        if (IntakeEnrichmentStatus.FAILED.equals(enrichmentStatus) || IntakeEnrichmentStatus.UNVERIFIED.equals(enrichmentStatus)) {
             return storedStatus == null || RECORDED.equals(storedStatus) ? null : storedStatus;
         }
         if (IntakeEnrichmentStatus.PENDING.equals(enrichmentStatus) || IntakeEnrichmentStatus.RUNNING.equals(enrichmentStatus)) {

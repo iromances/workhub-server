@@ -5,6 +5,7 @@ import cn.aslight.workhub.model.intake.IntakeDetailResponse;
 import cn.aslight.workhub.model.intake.IntakeDashboardResponse;
 import cn.aslight.workhub.model.intake.IntakeHistoryResponse;
 import cn.aslight.workhub.model.intake.DevelopmentAnalysisResponse;
+import cn.aslight.workhub.model.intake.IntakeApprovalCodeUpdateRequest;
 import cn.aslight.workhub.model.intake.IntakeBusinessLineUpdateRequest;
 import cn.aslight.workhub.model.intake.IntakePriorityUpdateRequest;
 import cn.aslight.workhub.model.intake.IntakeRequirementTypeUpdateRequest;
@@ -280,6 +281,27 @@ class IntakeControllerTest {
                 .andExpect(jsonPath("$.data.id").value(9));
 
         verify(intakeService).updateBusinessLine(eq(9L), any(IntakeBusinessLineUpdateRequest.class), eq("admin"));
+    }
+
+    @Test
+    void updateApprovalCode_shouldExposeApprovalCodeApi() throws Exception {
+        IntakeService intakeService = mock(IntakeService.class);
+        IntakeDetailResponse detail = simpleDetail(9L, "已完成");
+        when(intakeService.updateApprovalCode(eq(9L), any(IntakeApprovalCodeUpdateRequest.class), eq("admin"))).thenReturn(detail);
+
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller(intakeService)).build();
+
+        mockMvc.perform(post("/api/intake/9/approval-code")
+                        .principal(new UsernamePasswordAuthenticationToken("admin", "N/A"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"approvalCode":"202611060003"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").value(9));
+
+        verify(intakeService).updateApprovalCode(eq(9L), argThat(
+                (IntakeApprovalCodeUpdateRequest request) -> "202611060003".equals(request.getApprovalCode())), eq("admin"));
     }
 
     @Test

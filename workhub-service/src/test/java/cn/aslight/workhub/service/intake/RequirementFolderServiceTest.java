@@ -67,7 +67,7 @@ class RequirementFolderServiceTest {
     }
 
     @Test void onlySuccessfullyRecognizedRecordsScheduleExport() {
-        for (String state : java.util.List.of("PENDING", "RUNNING", "FAILED")) {
+        for (String state : java.util.List.of("PENDING", "RUNNING", "FAILED", "UNVERIFIED")) {
             intake.setEnrichmentStatus(state);
             folders.scheduleMaterialExport(1L);
             assertThrows(IllegalStateException.class, () -> folders.ensureFolder(1L));
