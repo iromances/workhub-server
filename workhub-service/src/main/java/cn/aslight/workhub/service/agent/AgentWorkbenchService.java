@@ -2,10 +2,8 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.*;
-import cn.aslight.workhub.model.system.DictQueryRequest;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.payment.PaymentCryptoService;
-import cn.aslight.workhub.service.system.DictService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -28,8 +26,6 @@ import java.util.UUID;
 @Service
 public class AgentWorkbenchService {
     private static final Set<String> TERMINAL = Set.of("COMPLETED", "FAILED", "CANCELLED");
-    /** 数字员工岗位字典类型；选项由迁移种子维护。 */
-    static final String POSITION_DICT_TYPE = "agentPosition";
     /** 任务规格 webhookUrl 的密文标识前缀（REQ-2020a468）。 */
     static final String WEBHOOK_CIPHER_PREFIX = "enc:";
     /** 职责执行任务的请求标识（系统保留值）：每个数字员工唯一，页面经它直接执行，不再先分派任务（REQ-7fecce00）。 */
@@ -44,23 +40,21 @@ public class AgentWorkbenchService {
     private final AgentMapper mapper;
     private final AgentAccessService access;
     private final AiProviderConfigService providers;
-    private final DictService dicts;
     private final PaymentCryptoService crypto;
     private final ObjectMapper json;
     private final Clock clock;
 
     @Autowired
     public AgentWorkbenchService(AgentMapper mapper, AgentAccessService access, AiProviderConfigService providers,
-                                 DictService dicts, PaymentCryptoService crypto, ObjectMapper json) {
-        this(mapper, access, providers, dicts, crypto, json, Clock.systemUTC());
+                                 PaymentCryptoService crypto, ObjectMapper json) {
+        this(mapper, access, providers, crypto, json, Clock.systemUTC());
     }
 
     AgentWorkbenchService(AgentMapper mapper, AgentAccessService access, AiProviderConfigService providers,
-                           DictService dicts, PaymentCryptoService crypto, ObjectMapper json, Clock clock) {
+                           PaymentCryptoService crypto, ObjectMapper json, Clock clock) {
         this.mapper = mapper;
         this.access = access;
         this.providers = providers;
-        this.dicts = dicts;
         this.crypto = crypto;
         this.json = json;
         this.clock = clock;
@@ -482,7 +476,7 @@ public class AgentWorkbenchService {
         if (mapper.countPendingRuns(agent.id()) >= 100) throw new IllegalStateException("Agent 待执行任务达到上限");
         var provider = providers.getEnabledById(configuration.providerConfigId());
         String model = configuration.model() == null || configuration.model().isBlank() ? provider.getDefaultModel() : configuration.model();
-        var snapshot = new AgentConfiguration(configuration.name(), configuration.position(), configuration.instructions(),
+        var snapshot = new AgentConfiguration(configuration.name(), configuration.description(),
                 configuration.providerConfigId(), model,
                 configuration.scopes(), configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns());
         var run = new AgentRunEntity(id(), task.id(), agent.id(), triggerKey, task.requestedBy(),
@@ -549,7 +543,7 @@ public class AgentWorkbenchService {
         if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("Agent 待执行任务达到上限");
         var provider = providers.getEnabledById(configuration.providerConfigId());
         String model = configuration.model() == null || configuration.model().isBlank() ? provider.getDefaultModel() : configuration.model();
-        var snapshot = new AgentConfiguration(configuration.name(), configuration.position(), configuration.instructions(),
+        var snapshot = new AgentConfiguration(configuration.name(), configuration.description(),
                 configuration.providerConfigId(), model,
                 configuration.scopes(), configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns());
         var run = new AgentRunEntity(id(), task.id(), agentId, triggerKey, actor.name(),
@@ -583,7 +577,7 @@ public class AgentWorkbenchService {
         return task;
     }
 
-    /** 默认常设配置：按员工职责执行并产出分析报告；范围取员工授权范围，未限定时为全部启用业务线及其环境。 */
+    /** 默认常设配置：按员工描述执行并产出分析报告；范围取员工授权范围，未限定时为全部启用业务线及其环境。 */
     private AgentTaskSpecification defaultDutySpecification(AgentConfiguration configuration) {
         var scopes = configuration.scopes() == null || configuration.scopes().isEmpty() ? access.allEnabledScopes() : configuration.scopes();
         return new AgentTaskSpecification("", null, "", List.of("REPORT"), scopes, List.of());
@@ -592,7 +586,6 @@ public class AgentWorkbenchService {
     private void validateConfiguration(AgentConfiguration configuration, AgentAccessService.Actor actor) {
         providers.requireExisting(configuration.providerConfigId());
         access.validateScopes(configuration.scopes());
-        requirePosition(configuration.position());
     }
 
     /** 需求确认设计前的只读准入检查；实际创建任务时仍复核最新授权。 */
@@ -608,19 +601,6 @@ public class AgentWorkbenchService {
             throw new IllegalArgumentException("所选数字员工没有该需求业务线或环境的授权，请选择已授权的数字员工");
         access.validateScopes(scopes);
         requireProviderEnabled(configuration);
-    }
-
-    /** 岗位必填且须为字典 agentPosition 启用项；存量配置仅编辑保存时触发。 */
-    private void requirePosition(String position) {
-        if (position == null || position.isBlank()) {
-            throw new IllegalArgumentException("请选择岗位");
-        }
-        var query = new DictQueryRequest();
-        query.setDictType(POSITION_DICT_TYPE);
-        query.setEnumCodeList(List.of(position.trim()));
-        if (dicts.query(query).isEmpty()) {
-            throw new IllegalArgumentException("岗位不存在或已停用，请重新选择");
-        }
     }
 
     private void validateTask(AgentTaskSpecification task, AgentConfiguration configuration, AgentAccessService.Actor actor) {

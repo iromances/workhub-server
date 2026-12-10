@@ -15,6 +15,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * REQ-5e0a9e11 T-01：会话迁移在 H2（MODE=MySQL）下的验收——结构可应用、
@@ -86,9 +87,13 @@ class AgentConversationMigrationTest {
         ScriptUtils.executeSqlScript(keepAlive, new ByteArrayResource(scene.getBytes(StandardCharsets.UTF_8)));
     }
 
-    /** 与迁移中 @tpl 一致的模板文本（按 TestPromptTemplates 的同口径截取，用于 checksum 比对）。 */
+    /**
+     * 与 V20261128 迁移中 @tpl 一致的模板文本：从被测迁移自身的场景文本截取（同口径正则），
+     * 而不是 TestPromptTemplates 的最新版——agent.chat.context 后续已由 V20261202 升版，本测试只验证首版种子。
+     */
     private String templateText() {
-        return cn.aslight.workhub.service.ai.TestPromptTemplates.template(
-                cn.aslight.workhub.service.ai.AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
+        var matcher = java.util.regex.Pattern.compile("SET @tpl := '([\\s\\S]*?)';").matcher(AgentConversationSchema.sceneText());
+        assertTrue(matcher.find(), "迁移文本中应有提示词模板块");
+        return matcher.group(1);
     }
 }

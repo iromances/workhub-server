@@ -47,7 +47,6 @@ class AgentWorkbenchServiceTest {
     private AgentMapper mapper;
     private BusinessLineMapper lines;
     private BusinessLineEntity line;
-    private cn.aslight.workhub.service.system.DictService dicts;
     private AgentWorkbenchService service;
     private AgentAccessService access;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
@@ -68,7 +67,6 @@ class AgentWorkbenchServiceTest {
         jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
         jdbc.update("INSERT INTO sys_role VALUES (1,'SUPER_ADMIN')");
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
-        jdbc.update("INSERT INTO dict(dict_type,enum_code,enum_desc) VALUES ('agentPosition','OPS','运维')");
         Path migration = Path.of("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource(migration));
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261122_150000__agent_structured_reports.sql"));
@@ -95,7 +93,6 @@ class AgentWorkbenchServiceTest {
         factory.setConfiguration(configuration);
         var sessions = new SqlSessionTemplate(factory.getObject());
         mapper = sessions.getMapper(AgentMapper.class);
-        dicts = new cn.aslight.workhub.service.system.DictService(sessions.getMapper(cn.aslight.workhub.dao.system.DictMapper.class));
 
         var permissions = mock(PermissionContextService.class);
         when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
@@ -127,7 +124,7 @@ class AgentWorkbenchServiceTest {
         when(providers.getEnabledById(1L)).thenReturn(provider);
         var cryptoProperties = new cn.aslight.workhub.config.PaymentProperties();
         cryptoProperties.setMasterKey("test-master-key");
-        var target = new AgentWorkbenchService(mapper, access, providers, dicts,
+        var target = new AgentWorkbenchService(mapper, access, providers,
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock);
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(new DataSourceTransactionManager(dataSource));
@@ -221,7 +218,7 @@ class AgentWorkbenchServiceTest {
     void completionTargetIsExplicitAndFrozenWithTaskAndRun() {
         var agent=enabledAgent(); var prod=new AgentScope("BL000012","PROD");
         var original=agent.configuration();
-        var configured=service.update(agent.id(),new AgentSaveRequest(agent.version(),new AgentConfiguration(original.name(),"OPS",original.instructions(),
+        var configured=service.update(agent.id(),new AgentSaveRequest(agent.version(),new AgentConfiguration(original.name(),original.description(),
                 original.providerConfigId(),original.model(),List.of(testScope,prod),original.maxSteps(),original.maxRunSeconds(),original.maxConcurrentRuns())),"owner");
         var spec=new AgentTaskSpecification("修复并发布","","测试环境通过",List.of("DEPLOYMENT","VERIFICATION"),List.of(testScope,prod),List.of(testScope));
         var task=service.createTask(agent.id(),new AgentTaskCreateRequest("target",spec,manual(),true),"owner");
@@ -269,7 +266,7 @@ class AgentWorkbenchServiceTest {
     @Test
     void completionTargetsRemainSeparateFromArtifactEvidence() {
         var agent=enabledAgent();var prod=new AgentScope("BL000012","PROD");var original=agent.configuration();
-        service.update(agent.id(),new AgentSaveRequest(agent.version(),new AgentConfiguration(original.name(),"OPS",original.instructions(),original.providerConfigId(),
+        service.update(agent.id(),new AgentSaveRequest(agent.version(),new AgentConfiguration(original.name(),original.description(),original.providerConfigId(),
                 original.model(),List.of(testScope,prod),original.maxSteps(),original.maxRunSeconds(),original.maxConcurrentRuns())),"owner");
         var spec=new AgentTaskSpecification("发布及复查","","逐环境通过",List.of("DEPLOYMENT","VERIFICATION"),List.of(testScope,prod),List.of(testScope,prod));
         var task=service.createTask(agent.id(),new AgentTaskCreateRequest("both-targets",spec,manual(),true),"owner");
@@ -364,7 +361,7 @@ class AgentWorkbenchServiceTest {
     void emptyAgentScopeAllowsAssignmentAndExecutionWithinTaskScope() {
         var agent = enabledAgent();
         var unrestricted = service.update(agent.id(), new AgentSaveRequest(agent.version(),
-                new AgentConfiguration("不限范围", "OPS", "巡检", 1L, "first-model", List.of(), 20, 60, 2)), "owner");
+                new AgentConfiguration("不限范围", "巡检", 1L, "first-model", List.of(), 20, 60, 2)), "owner");
         var spec = new AgentTaskSpecification("巡检", "", "返回证据", List.of("REPORT"), List.of(testScope));
         var task = service.createTask(agent.id(), new AgentTaskCreateRequest("unrestricted", spec, manual(), false), "owner");
         var context = new AgentToolContext("run", task.id(), agent.id(), "owner", unrestricted.configuration(), spec);
@@ -388,7 +385,7 @@ class AgentWorkbenchServiceTest {
         grants.put(1L, List.of("agent:view", "agent:manage", "agent:task:assign", "agent:task:view", "agent:task:operate"));
         assertThrows(AccessDeniedException.class, () -> access.requireExecution(context, "monitor.read", Set.of("ops:monitor:view")));
         service.update(agent.id(), new AgentSaveRequest(agent.version(),
-                new AgentConfiguration("收窄","OPS", "检查", 1L, "first-model", List.of(new AgentScope("BL000012", "PROD")), 20, 60, 2)), "owner");
+                new AgentConfiguration("收窄", "检查", 1L, "first-model", List.of(new AgentScope("BL000012", "PROD")), 20, 60, 2)), "owner");
         assertThrows(AccessDeniedException.class, () -> access.requireScope(context, testScope));
     }
 
@@ -450,22 +447,15 @@ class AgentWorkbenchServiceTest {
     }
 
     @Test
-    void positionIsRequiredAndMustExistInDictionary() {
-        var agent = enabledAgent();
-        var missing = new AgentConfiguration("无岗位", null, "职责", 1L, "model", List.of(), 20, 60, 1);
-        var ex = assertThrows(IllegalArgumentException.class, () -> service.create(new AgentSaveRequest(null, missing), "owner"));
-        assertEquals("请选择岗位", ex.getMessage());
-        var unknown = new AgentConfiguration("未知岗位", "NOT_IN_DICT", "职责", 1L, "model", List.of(), 20, 60, 1);
-        ex = assertThrows(IllegalArgumentException.class, () -> service.update(agent.id(), new AgentSaveRequest(agent.version(), unknown), "owner"));
-        assertEquals("岗位不存在或已停用，请重新选择", ex.getMessage());
-        // 存量配置（无岗位）读取不受影响，编辑保存时才被拦截
-        var legacy = new AgentConfiguration("存量员工", null, "旧职责", 1L, "model", List.of(), 20, 60, 1);
-        jdbc.update("INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,version,created_at,updated_at) VALUES (?,?,?,?,?,0,NOW(),NOW())",
-                "legacy-agent", "存量员工", json.writeValueAsString(legacy), true, "owner");
-        assertNull(service.detail("legacy-agent", "owner").configuration().position());
-        ex = assertThrows(IllegalArgumentException.class, () -> service.update("legacy-agent",
-                new AgentSaveRequest(0L, new AgentConfiguration("存量员工", null, "新职责", 1L, "model", List.of(), 20, 60, 1)), "owner"));
-        assertEquals("请选择岗位", ex.getMessage());
+    void descriptionRoundTripsWithoutPositionOrLegacyInstructionKeys() {
+        // REQ-e9ff9caf：岗位已删除、职责改为描述；保存后的配置 JSON 只含 description，不再含 position/instructions
+        var created = service.create(new AgentSaveRequest(null,
+                new AgentConfiguration("描述员工", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model", List.of(), 20, 60, 1)), "owner");
+        assertEquals("叉车业务线的运维数字员工，负责巡检并输出报告", created.configuration().description());
+        String stored = jdbc.queryForObject("SELECT configuration_json FROM pm_agent_definition WHERE id = ?", String.class, created.id());
+        assertTrue(stored.contains("\"description\""), stored);
+        assertFalse(stored.contains("\"position\""), stored);
+        assertFalse(stored.contains("\"instructions\""), stored);
     }
 
     @Test
@@ -689,7 +679,7 @@ class AgentWorkbenchServiceTest {
         disabled.setEnabled(false);
         disabled.setSupportedEnvironments("TEST");
         when(lines.findAll(null)).thenReturn(List.of(line, first, disabled));
-        var unrestricted = new AgentConfiguration("不限范围", "OPS", "按职责执行", 1L, "first-model", List.of(), 20, 60, 2);
+        var unrestricted = new AgentConfiguration("不限范围", "按职责执行", 1L, "first-model", List.of(), 20, 60, 2);
         var agent = service.create(new AgentSaveRequest(null, unrestricted), "owner");
         var duty = service.dutyTask(agent.id(), "owner");
         assertEquals(List.of(new AgentScope("BL000012", "TEST"), new AgentScope("BL000012", "PROD"), new AgentScope("BL000001", "PROD")),
@@ -839,7 +829,7 @@ class AgentWorkbenchServiceTest {
         // 单 agent 并发压到 1：若按 owner_token 计数（旧口径），过期租约的残留会永久堵死该 agent 后续轮次
         var view = service.detail(agent.id(), "owner");
         var original = view.configuration();
-        service.update(agent.id(), new AgentSaveRequest(view.version(), new AgentConfiguration(original.name(),"OPS", original.instructions(),
+        service.update(agent.id(), new AgentSaveRequest(view.version(), new AgentConfiguration(original.name(), original.description(),
                 original.providerConfigId(), original.model(), original.scopes(), original.maxSteps(), original.maxRunSeconds(), 1)), "owner");
         var second = service.createTask(agent.id(), new AgentTaskCreateRequest(UUID.randomUUID().toString(), specification, manual(), true), "owner");
         var queued = mapper.findRun(service.runs(second.id(), "owner", 1, 20).items().getFirst().id());
@@ -1557,7 +1547,7 @@ class AgentWorkbenchServiceTest {
         assertThrows(IllegalStateException.class, () -> reconciliation.reconcile(run.taskId(), run.id(), resolution(changed, "provider-change", "RESUME"), "owner"));
         provider.setChannelType("API");
         var agent = service.detail(run.agentId(), "owner");
-        service.update(agent.id(), new AgentSaveRequest(agent.version(), new AgentConfiguration("变更范围","OPS", "巡检", 1L,
+        service.update(agent.id(), new AgentSaveRequest(agent.version(), new AgentConfiguration("变更范围", "巡检", 1L,
                 "first-model", List.of(new AgentScope("BL000012", "PROD")), 20, 60, 2)), "owner");
         var scopeChanged = reconciliation.preview(run.taskId(), run.id(), "owner");
         assertThrows(AccessDeniedException.class, () -> reconciliation.reconcile(run.taskId(), run.id(), resolution(scopeChanged, "scope-change", "RESUME"), "owner"));
@@ -1743,7 +1733,7 @@ class AgentWorkbenchServiceTest {
     private void expire(String runId) { jdbc.update("UPDATE pm_agent_run SET lease_until='2026-11-03 17:59:00' WHERE id=?", runId); }
 
     private AgentConfiguration config(String name, String model) {
-        return new AgentConfiguration(name,"OPS", "按分派目标执行", 1L, model, List.of(testScope), 20, 60, 2);
+        return new AgentConfiguration(name, "按分派目标执行", 1L, model, List.of(testScope), 20, 60, 2);
     }
 
     private AgentTaskCreateRequest taskRequest(String key, boolean immediate) {

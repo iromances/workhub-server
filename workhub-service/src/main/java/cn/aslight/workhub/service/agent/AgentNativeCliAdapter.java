@@ -211,7 +211,7 @@ public class AgentNativeCliAdapter implements AgentExecutionAdapter {
     private String prompt(AgentToolContext context, List<cn.aslight.workhub.model.agent.AgentEventEntity> events) {
         var config = aiUseCaseConfigService.requireEnabledByCode(AiUseCaseDefinitions.AGENT_CLI_STEP);
         Map<String, Object> variables = new LinkedHashMap<>();
-        variables.put("agentInstructions", json.writeValueAsString(data.sanitize(context.configuration().instructions())));
+        variables.put("agentInstructions", json.writeValueAsString(data.sanitize(context.configuration().description())));
         variables.put("taskSpecification", json.writeValueAsString(data.sanitize(context.specification())));
         variables.put("dataWindow", json.writeValueAsString(data.sanitize(store.dataWindow(context))));
         variables.put("platformGuide", platformGuide.guide(context));

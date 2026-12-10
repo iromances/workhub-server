@@ -87,7 +87,6 @@ class AgentChatRealModelTest {
         jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
         jdbc.update("INSERT INTO sys_role VALUES (1,'SUPER_ADMIN')");
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
-        jdbc.update("INSERT INTO dict(dict_type,enum_code,enum_desc) VALUES ('agentPosition','OPS','运维')");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
         var configuration = new Configuration();
@@ -99,7 +98,6 @@ class AgentChatRealModelTest {
         factory.setConfiguration(configuration);
         var sessions = new SqlSessionTemplate(factory.getObject());
         mapper = sessions.getMapper(AgentMapper.class);
-        var dicts = new cn.aslight.workhub.service.system.DictService(sessions.getMapper(cn.aslight.workhub.dao.system.DictMapper.class));
 
         var permissions = mock(PermissionContextService.class);
         when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
@@ -140,7 +138,7 @@ class AgentChatRealModelTest {
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(new DataSourceTransactionManager(dataSource));
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, dicts,
+        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers,
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
@@ -155,7 +153,7 @@ class AgentChatRealModelTest {
         when(configs.findPlainValue(any(), any())).thenReturn(null);
         var workspaces = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, dicts, json, workspaceRoot.toString());
+                new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
         memory = new AgentMemoryService(mapper, access, workspaces, json, clock);
         var broadcaster = new AgentRunEventBroadcaster();
         // 不配置 MCP 地址：真机对话使用 CLI 原生能力（含原生记忆），无需平台 MCP 通道。
@@ -187,7 +185,7 @@ class AgentChatRealModelTest {
     @Test
     void realModelTwoTurnResumeMemoryAndFinishChat() throws Exception {
         String secret = "T11_E2E_" + UUID.randomUUID().toString().substring(0, 8);
-        var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机对话员工", "OPS",
+        var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机对话员工",
                 "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "owner");
         workbench.setEnabled(agent.id(), agent.version(), true, "owner");
         var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("真机续接验证"), "owner");

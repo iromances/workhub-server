@@ -95,7 +95,6 @@ class AgentInspectionServiceTest {
         jdbc.update("INSERT INTO pm_project(id,project_code,project_name,project_type,business_line_code,project_status,owner_user_name) VALUES (1,'test','测试','SYSTEM','BL000012','ACTIVE','owner'),(2,'other','其他','SYSTEM','BL000001','ACTIVE','owner')");
         jdbc.update("INSERT INTO ops_account_monitor_config(id,business_line_code,environment_code,system_name,display_name,schema_name,rule_profile) VALUES (1,'BL000012','TEST','test','测试','fixture','fixture'),(2,'BL000012','PROD','prod','生产','fixture','fixture')");
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
-        jdbc.update("INSERT INTO dict(dict_type,enum_code,enum_desc) VALUES ('agentPosition','OPS','运维')");
         var configuration = new Configuration(); configuration.setMapUnderscoreToCamelCase(true);
         for (var type : List.of(AgentMapper.class, AgentInspectionMapper.class, AgentMonitorReadMapper.class, AutonomyMapper.class, AccountingExecutionEvidenceMapper.class, cn.aslight.workhub.dao.system.DictMapper.class)) configuration.addMapper(type);
         var factory = new SqlSessionFactoryBean(); factory.setDataSource(ds); factory.setConfiguration(configuration);
@@ -124,9 +123,8 @@ class AgentInspectionServiceTest {
         var cryptoProperties = new cn.aslight.workhub.config.PaymentProperties();
         cryptoProperties.setMasterKey("test-master-key");
         workbench = proxy(new AgentWorkbenchService(agents, access, providers,
-                new cn.aslight.workhub.service.system.DictService(sessions.getMapper(cn.aslight.workhub.dao.system.DictMapper.class)),
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
-        agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("巡检","OPS", "主动巡检", 1L, "fixture", List.of(scope), 200, 3600, 8)), "owner");
+        agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("巡检", "主动巡检", 1L, "fixture", List.of(scope), 200, 3600, 8)), "owner");
         agent = workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
     @AfterEach void close() throws Exception { if (validation != null) validation.close(); if (keepAlive != null) keepAlive.close(); }

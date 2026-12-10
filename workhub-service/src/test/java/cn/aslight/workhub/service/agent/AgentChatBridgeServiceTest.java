@@ -209,12 +209,11 @@ class AgentChatBridgeServiceTest {
         jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
         jdbc.update("INSERT INTO sys_role VALUES (1,'SUPER_ADMIN')");
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
-        jdbc.update("INSERT INTO dict(dict_type,enum_code,enum_desc) VALUES ('agentPosition','OPS','运维')");
     }
 
     private void insertAgent(String id, String owner) {
         jdbc.update("INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,version,created_at,updated_at) VALUES (?,?,?,1,?,0,?,?)",
-                id, "员工" + id, json.writeValueAsString(new AgentConfiguration("员工" + id, "OPS", "按职责执行", 1L,
+                id, "员工" + id, json.writeValueAsString(new AgentConfiguration("员工" + id, "按职责执行", 1L,
                         "model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)),
                 owner, LocalDateTime.of(2026, 11, 28, 8, 0), LocalDateTime.of(2026, 11, 28, 8, 0));
     }

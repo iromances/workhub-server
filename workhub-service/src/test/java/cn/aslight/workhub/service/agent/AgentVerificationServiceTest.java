@@ -93,7 +93,7 @@ class AgentVerificationServiceTest {
         service = proxy(new AgentVerificationService(verifications, plans, deployments, agents, observations, runs, access, changes,
                 new AgentReleasePlanGate(plans, deployments, agents, json), new AgentVerificationEvidence(json), data, json, clock));
         var specification = new AgentTaskSpecification("修复", "夹具", "复查", List.of("VERIFICATION"), List.of(scope, new AgentScope("BL000000", "PROD")), List.of(scope, new AgentScope("BL000000", "PROD")));
-        var configuration = new AgentConfiguration("Agent","OPS", "复查", 1L, "fixture", specification.scopes(), 200, 3600, 2);
+        var configuration = new AgentConfiguration("Agent", "复查", 1L, "fixture", specification.scopes(), 200, 3600, 2);
         agents.insertAgent(new AgentDefinitionEntity("agent", "Agent", json.writeValueAsString(configuration), true, "owner", 0, now(), now()));
         agents.insertRun(new AgentRunEntity("run", "task", "agent", "fixture", "owner", json.writeValueAsString(configuration), json.writeValueAsString(specification),
                 json.writeValueAsString(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false, null, null, null, null, null, 0, now(), now(), "TASK", null, null));

@@ -3,11 +3,9 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentTaskSpecification;
-import cn.aslight.workhub.model.system.DictQueryRequest;
 import cn.aslight.workhub.service.ai.AiPromptTemplateRenderer;
 import cn.aslight.workhub.service.ai.AiUseCaseConfigService;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
-import cn.aslight.workhub.service.system.DictService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -32,25 +30,21 @@ import java.util.stream.Collectors;
 @Service
 public class AgentWorkspaceService {
     private static final Logger log = LoggerFactory.getLogger(AgentWorkspaceService.class);
-    /** 岗位字典类型；与 AgentWorkbenchService 同源（选项由迁移种子维护）。 */
-    static final String POSITION_DICT_TYPE = "agentPosition";
     private final AiUseCaseConfigService aiUseCaseConfigService;
     private final AiPromptTemplateRenderer promptRenderer;
     private final AgentPlatformGuide platformGuide;
     private final AgentAccessService access;
-    private final DictService dicts;
     private final ObjectMapper json;
     private final Path root;
 
     public AgentWorkspaceService(AiUseCaseConfigService aiUseCaseConfigService, AiPromptTemplateRenderer promptRenderer,
-                                 AgentPlatformGuide platformGuide, AgentAccessService access, DictService dicts,
+                                 AgentPlatformGuide platformGuide, AgentAccessService access,
                                  ObjectMapper json,
                                  @Value("${workhub.agent.workspace-root:~/.workhub/agent-workspaces}") String configuredRoot) {
         this.aiUseCaseConfigService = aiUseCaseConfigService;
         this.promptRenderer = promptRenderer;
         this.platformGuide = platformGuide;
         this.access = access;
-        this.dicts = dicts;
         this.json = json;
         this.root = expand(Path.of(configuredRoot));
     }
@@ -91,14 +85,13 @@ public class AgentWorkspaceService {
         return target;
     }
 
-    /** 渲染工位指引文本：变量白名单 agentName、positionName、agentInstructions、scopeSummary、platformGuide。 */
+    /** 渲染工位指引文本：变量白名单 agentName、agentInstructions（员工描述）、scopeSummary、platformGuide。 */
     public String renderAgentsMd(AgentDefinitionEntity agent) {
         var configuration = json.readValue(agent.configurationJson(), AgentConfiguration.class);
         var template = aiUseCaseConfigService.requireEnabledByCode(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
         Map<String, Object> variables = new LinkedHashMap<>();
         variables.put("agentName", configuration.name());
-        variables.put("positionName", positionName(configuration));
-        variables.put("agentInstructions", configuration.instructions() == null ? "" : configuration.instructions());
+        variables.put("agentInstructions", configuration.description() == null ? "" : configuration.description());
         variables.put("scopeSummary", scopeSummary(configuration));
         variables.put("platformGuide", platformGuide.guide(platformGuideContext(agent, configuration)));
         return promptRenderer.render(template.getPromptTemplate(), variables,
@@ -134,16 +127,6 @@ public class AgentWorkspaceService {
                 ? access.allEnabledScopes() : configuration.scopes();
         var specification = new AgentTaskSpecification("", null, "", List.of(), scopes, List.of(), "FULL", null);
         return new AgentToolContext(null, null, agent.id(), agent.ownerName(), configuration, specification);
-    }
-
-    /** 岗位中文名：字典 agentPosition 的名称；缺失时回退岗位编码，保证渲染不因字典缺失而失败。 */
-    private String positionName(AgentConfiguration configuration) {
-        if (configuration.position() == null || configuration.position().isBlank()) return "";
-        var query = new DictQueryRequest();
-        query.setDictType(POSITION_DICT_TYPE);
-        query.setEnumCodeList(List.of(configuration.position().trim()));
-        return dicts.query(query).stream().findFirst().map(entry ->
-                entry.name() == null || entry.name().isBlank() ? entry.code() : entry.name()).orElse(configuration.position());
     }
 
     private String scopeSummary(AgentConfiguration configuration) {

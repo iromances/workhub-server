@@ -80,10 +80,9 @@ class AgentMemoryServiceTest {
         var access = new AgentAccessService(permissions, lines, mapper, json);
         var configs = mock(cn.aslight.workhub.service.system.SysConfigService.class);
         when(configs.findPlainValue(any(), any())).thenReturn(null);
-        var dicts = mock(cn.aslight.workhub.service.system.DictService.class);
         var workspaces = new AgentWorkspaceService(cn.aslight.workhub.service.ai.TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, dicts, json, root.toString());
+                new AgentPlatformGuide(configs), access, json, root.toString());
         service = new AgentMemoryService(mapper, access, workspaces, json, clock);
         agent = agent("agent-1", "owner");
         otherAgent = agent("agent-2", "other");
@@ -96,7 +95,7 @@ class AgentMemoryServiceTest {
 
     private AgentDefinitionEntity agent(String id, String owner) {
         var entity = new AgentDefinitionEntity(id, "叉车运维员", json.writeValueAsString(
-                new AgentConfiguration("叉车运维员", "OPS", "按职责回答", 1L, "model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)),
+                new AgentConfiguration("叉车运维员", "按职责回答", 1L, "model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)),
                 true, owner, 0, LocalDateTime.of(2026, 11, 28, 9, 0), LocalDateTime.of(2026, 11, 28, 9, 0));
         mapper.insertAgent(entity);
         return entity;

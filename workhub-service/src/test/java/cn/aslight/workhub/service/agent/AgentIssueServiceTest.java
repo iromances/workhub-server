@@ -155,7 +155,7 @@ class AgentIssueServiceTest {
         String agent = UUID.randomUUID().toString();
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         jdbc.update("INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,version,created_at,updated_at) VALUES(?,?,?,0,'owner',0,?,?)",
-                agent, "巡检助手", json.writeValueAsString(java.util.Map.of("name", "巡检助手", "instructions", "按口径巡检", "providerConfigId", 1,
+                agent, "巡检助手", json.writeValueAsString(java.util.Map.of("name", "巡检助手", "description", "按口径巡检", "providerConfigId", 1,
                         "model", "model-x", "scopes", java.util.List.of(), "maxSteps", 20, "maxRunSeconds", 600, "maxConcurrentRuns", 1)), now, now);
         String task = UUID.randomUUID().toString();
         jdbc.update("INSERT INTO pm_agent_task(id,agent_id,request_key,request_hash,specification_json,requested_by,schedule_mode,zone_id,misfire_policy,schedule_enabled,version,created_at,updated_at) "
@@ -167,7 +167,7 @@ class AgentIssueServiceTest {
         jdbc.update("INSERT INTO pm_agent_run(id,task_id,agent_id,trigger_key,requested_by,configuration_json,specification_json,provider_binding_json,"
                         + "status,step_count,elapsed_millis,version,created_at,updated_at,result_text) VALUES(?,?,?,?,?,?,?,?, 'COMPLETED',2,120,0,?,?,?)",
                 run, task, agent, "run-" + requestKey, "admin",
-                json.writeValueAsString(java.util.Map.of("name", "巡检助手", "instructions", "按口径巡检", "providerConfigId", 1,
+                json.writeValueAsString(java.util.Map.of("name", "巡检助手", "description", "按口径巡检", "providerConfigId", 1,
                         "model", "model-x", "scopes", java.util.List.of(), "maxSteps", 20, "maxRunSeconds", 600, "maxConcurrentRuns", 1)),
                 "{\"objective\":\"巡检\",\"scopes\":[{\"businessLineCode\":\"BL000012\",\"environmentCode\":\"TEST\"}],\"expectedArtifacts\":[\"REPORT\"]}",
                 "{}", now, now, resultText);

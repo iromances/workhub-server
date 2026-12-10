@@ -88,7 +88,6 @@ class AgentChatExecutionServiceTest {
         jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
         jdbc.update("INSERT INTO sys_role VALUES (1,'SUPER_ADMIN')");
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
-        jdbc.update("INSERT INTO dict(dict_type,enum_code,enum_desc) VALUES ('agentPosition','OPS','运维')");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
         // 删除员工前的过程数据核对涉及多张表；只建最小结构供 COUNT 关联（同 AgentConversationServiceTest）。
@@ -112,7 +111,6 @@ class AgentChatExecutionServiceTest {
         factory.setConfiguration(configuration);
         var sessions = new SqlSessionTemplate(factory.getObject());
         mapper = sessions.getMapper(AgentMapper.class);
-        var dicts = new cn.aslight.workhub.service.system.DictService(sessions.getMapper(cn.aslight.workhub.dao.system.DictMapper.class));
 
         var permissions = mock(PermissionContextService.class);
         when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
@@ -146,7 +144,7 @@ class AgentChatExecutionServiceTest {
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(new DataSourceTransactionManager(dataSource));
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, dicts,
+        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers,
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
@@ -161,7 +159,7 @@ class AgentChatExecutionServiceTest {
         when(configs.findPlainValue(any(), any())).thenReturn(null);
         workspaces = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, dicts, json, workspaceRoot.toString());
+                new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
         memory = new AgentMemoryService(mapper, access, workspaces, json, clock);
         broadcaster = new AgentRunEventBroadcaster();
         monitorExecution = mock(AgentMonitorExecutionService.class);
@@ -203,7 +201,7 @@ class AgentChatExecutionServiceTest {
     }
 
     private AgentDefinitionResponse enabledAgent(String user, String channelType) {
-        var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员", "OPS",
+        var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员",
                 "按职责回答", 1L, channelType.equals("CLI") ? "fixture/glm-test" : null,
                 List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
@@ -425,7 +423,7 @@ class AgentChatExecutionServiceTest {
     @Test
     void chatTurnsAcceptOperatePermissionForOrdinaryOwners() {
         // 普通用户创建自己的员工并发起对话：requireRunAuthorization 的 CHAT 口径（agent:task:operate，不再要求 assign）
-        var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工", "OPS",
+        var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
                 "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "other");
         workbench.setEnabled(own.id(), own.version(), true, "other");
         var run = chatRun(own, "我的问题", "k1", "other");
@@ -441,18 +439,18 @@ class AgentChatExecutionServiceTest {
 
     @Test
     void ownerCanNowUpdateEnableAndDeleteOwnAgent() {
-        var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工", "OPS",
+        var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
                 "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "other");
         // 归属人可启停、修改、删除自己的员工（原要求 agent:manage；停用级联取消等安全校验保留）
         var enabled = workbench.setEnabled(own.id(), own.version(), true, "other");
         var updated = workbench.update(enabled.id(), new AgentSaveRequest(enabled.version(),
-                new AgentConfiguration("改名后的员工", "OPS", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "other");
+                new AgentConfiguration("改名后的员工", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "other");
         assertEquals("改名后的员工", updated.configuration().name());
         var disabled = workbench.setEnabled(updated.id(), updated.version(), false, "other");
         workbench.deleteAgent(disabled.id(), disabled.version(), "other");
         assertNull(mapper.findAgent(disabled.id()));
         // 无归属且无管理权的第三方仍被拒
-        var owners = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("管理员员工", "OPS",
+        var owners = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("管理员员工",
                 "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "owner");
         workbench.setEnabled(owners.id(), owners.version(), true, "owner");
         assertThrows(org.springframework.security.access.AccessDeniedException.class, () ->

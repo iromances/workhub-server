@@ -44,7 +44,7 @@ public final class AiUseCaseDefinitions {
     private static final Set<String> AGENT_CLI_STEP_VARIABLES = Set.of(
             "agentInstructions", "taskSpecification", "dataWindow", "platformGuide", "trajectory");
     private static final Set<String> AGENT_CHAT_CONTEXT_VARIABLES = Set.of(
-            "agentName", "positionName", "agentInstructions", "scopeSummary", "platformGuide");
+            "agentName", "agentInstructions", "scopeSummary", "platformGuide");
 
     private static final Map<String, Definition> DEFINITIONS;
 

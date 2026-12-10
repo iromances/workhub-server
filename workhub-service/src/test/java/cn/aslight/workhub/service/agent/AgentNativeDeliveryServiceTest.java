@@ -32,7 +32,7 @@ class AgentNativeDeliveryServiceTest {
     private final AgentGitLabClient.Target remote = new AgentGitLabClient.Target(URI.create("https://gitlab.example"), 1, "group/server", "fixture");
     private final List<AgentEventEntity> events = new ArrayList<>();
     private final AgentToolContext context = new AgentToolContext("run", "task", "agent", "owner", "lease",
-            new AgentConfiguration("Code", "OPS", "开发", 1L, "fixture", List.of(), 100, 3600, 2),
+            new AgentConfiguration("Code", "开发", 1L, "fixture", List.of(), 100, 3600, 2),
             new AgentTaskSpecification("开发", "需求", "交付", List.of("CHANGE_SET"), List.of(new AgentScope("BL1", "TEST"))));
     private final AgentRunEntity run = mock(AgentRunEntity.class);
     private final AgentNativeDeliveryService service = new AgentNativeDeliveryService(developments, intakes, analyses,

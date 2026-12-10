@@ -66,7 +66,6 @@ class AgentConversationServiceTest {
         jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
         jdbc.update("INSERT INTO sys_role VALUES (1,'SUPER_ADMIN')");
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
-        jdbc.update("INSERT INTO dict(dict_type,enum_code,enum_desc) VALUES ('agentPosition','OPS','运维')");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
         // 删除员工前的过程数据核对涉及多张表；本测试只建最小结构供 COUNT 关联（同 AgentWorkbenchServiceTest）。
@@ -90,7 +89,6 @@ class AgentConversationServiceTest {
         factory.setConfiguration(configuration);
         var sessions = new SqlSessionTemplate(factory.getObject());
         mapper = sessions.getMapper(AgentMapper.class);
-        var dicts = new cn.aslight.workhub.service.system.DictService(sessions.getMapper(cn.aslight.workhub.dao.system.DictMapper.class));
 
         var permissions = mock(PermissionContextService.class);
         when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
@@ -125,7 +123,7 @@ class AgentConversationServiceTest {
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(new DataSourceTransactionManager(dataSource));
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, dicts,
+        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers,
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
@@ -389,7 +387,7 @@ class AgentConversationServiceTest {
         var enabledLine = lines.findByCode("BL000012");
         when(lines.findAll(null)).thenReturn(List.of(enabledLine));
         jdbc.update("UPDATE pm_agent_definition SET configuration_json=? WHERE id=?",
-                json.writeValueAsString(new AgentConfiguration("不限范围", "OPS", "职责", 1L, null, List.of(), 20, 60, 1)), agent.id());
+                json.writeValueAsString(new AgentConfiguration("不限范围", "职责", 1L, null, List.of(), 20, 60, 1)), agent.id());
         jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='done' WHERE id=?", run.id());
         var second = service.send(agent.id(), conversation.id(), send("第二轮", "k2"), "owner");
         var secondSpecification = json.readValue(mapper.findRun(second.run().id()).specificationJson(), AgentTaskSpecification.class);
@@ -414,7 +412,7 @@ class AgentConversationServiceTest {
     }
 
     private AgentConfiguration config(String name) {
-        return new AgentConfiguration(name, "OPS", "按职责执行", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1);
+        return new AgentConfiguration(name, "按职责执行", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1);
     }
 
     private AgentMessageSendRequest send(String content, String requestKey) {

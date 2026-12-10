@@ -4,12 +4,11 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.util.List;
 
-/** 工作台 Agent 的配置；凭据始终留在既有 AI 接入配置中。AI 能力由职责描述引导、经平台 MCP 自行选择。 */
+/** 工作台 Agent 的配置；凭据始终留在既有 AI 接入配置中。AI 能力由员工描述引导、经平台 MCP 自行选择。 */
 public record AgentConfiguration(
         @NotBlank @Size(max = 128) String name,
-        /** 岗位字典 agentPosition 的 enum_code；存量配置无值，保存时必填并校验存在。 */
-        @NotBlank @Size(max = 64) String position,
-        @NotBlank @Size(max = 12000) String instructions,
+        /** 员工描述：说明该员工是谁、主要职责是什么；对话轮次与任务运行的提示词均据此行动。 */
+        @NotBlank @Size(max = 12000) String description,
         @NotNull @Positive Long providerConfigId,
         @Size(max = 128) String model,
         @NotNull @Size(max = 100) List<@Valid AgentScope> scopes,
@@ -33,8 +32,8 @@ public record AgentConfiguration(
     }
 
     /** 兼容构造器：存量调用点不携带预警字段，归一化为默认 P0+站内信。 */
-    public AgentConfiguration(String name, String position, String instructions, Long providerConfigId, String model,
+    public AgentConfiguration(String name, String description, Long providerConfigId, String model,
                               List<AgentScope> scopes, int maxSteps, int maxRunSeconds, int maxConcurrentRuns) {
-        this(name, position, instructions, providerConfigId, model, scopes, maxSteps, maxRunSeconds, maxConcurrentRuns, null, null);
+        this(name, description, providerConfigId, model, scopes, maxSteps, maxRunSeconds, maxConcurrentRuns, null, null);
     }
 }

@@ -3,9 +3,7 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
-import cn.aslight.workhub.model.system.DictResponse;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
-import cn.aslight.workhub.service.system.DictService;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,15 +33,13 @@ class AgentWorkspaceServiceTest {
     void setUp() {
         var configs = mock(SysConfigService.class);
         when(configs.findPlainValue(any(), any())).thenReturn(null);
-        var dicts = mock(DictService.class);
-        when(dicts.query(any())).thenReturn(List.of(new DictResponse(1L, "agentPosition", "运维", "OPS", "叉车运维员")));
         var access = mock(AgentAccessService.class);
         when(access.allEnabledScopes()).thenReturn(List.of(new AgentScope("BL000012", "TEST"), new AgentScope("BL000012", "PROD")));
         service = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, dicts, json, root.toString());
+                new AgentPlatformGuide(configs), access, json, root.toString());
         agent = new AgentDefinitionEntity("agent-1", "叉车运维员", json.writeValueAsString(
-                new AgentConfiguration("叉车运维员", "OPS", "按职责巡检并输出报告", 1L, "model",
+                new AgentConfiguration("叉车运维员", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model",
                         List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)),
                 true, "owner", 0, LocalDateTime.of(2026, 11, 28, 9, 0), LocalDateTime.of(2026, 11, 28, 9, 0));
     }
@@ -65,13 +61,16 @@ class AgentWorkspaceServiceTest {
     void agentsMdRendersAllWhitelistedVariablesForRestrictedAndUnrestrictedAgents() {
         String rendered = service.renderAgentsMd(agent);
         assertTrue(rendered.contains("叉车运维员"), rendered);
-        assertTrue(rendered.contains("按职责巡检并输出报告"), rendered);
+        // REQ-e9ff9caf：员工描述直接进入工位指引，不再出现岗位段
+        assertTrue(rendered.contains("员工描述"), rendered);
+        assertTrue(rendered.contains("叉车业务线的运维数字员工，负责巡检并输出报告"), rendered);
+        assertFalse(rendered.contains("岗位"), rendered);
         assertTrue(rendered.contains("BL000012/TEST"), rendered);
         assertTrue(rendered.contains("未配置平台数据指南"), rendered);
         assertFalse(rendered.contains("${"), "渲染后不允许残留占位");
         // 未限定范围的员工：范围摘要回落为“全部启用业务线”口径（平台数据指南按全部启用范围取数）
         var unrestricted = new AgentDefinitionEntity(agent.id(), agent.name(), json.writeValueAsString(
-                new AgentConfiguration("不限范围", "OPS", "职责", 1L, null, List.of(), 20, 60, 1)),
+                new AgentConfiguration("不限范围", "不限范围的巡检数字员工", 1L, null, List.of(), 20, 60, 1)),
                 true, "owner", 0, agent.createdAt(), agent.updatedAt());
         String unrestrictedRendered = service.renderAgentsMd(unrestricted);
         assertTrue(unrestrictedRendered.contains("未限定（全部启用业务线及其环境）"), unrestrictedRendered);

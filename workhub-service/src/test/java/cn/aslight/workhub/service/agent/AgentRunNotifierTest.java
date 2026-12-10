@@ -152,11 +152,11 @@ class AgentRunNotifierTest {
 
     /** 兼容构造器（无预警字段）等价 P0+站内信，代表存量 Agent。 */
     private AgentConfiguration defaultConfig(AgentScope scope) {
-        return new AgentConfiguration("巡检助手", "OPS", "职责", 1L, null, List.of(scope), 30, 1800, 1);
+        return new AgentConfiguration("巡检助手", "职责", 1L, null, List.of(scope), 30, 1800, 1);
     }
 
     private AgentConfiguration withAlerts(AgentScope scope, String level, List<String> channels) {
-        return new AgentConfiguration("巡检助手", "OPS", "职责", 1L, null, List.of(scope), 30, 1800, 1, level, channels);
+        return new AgentConfiguration("巡检助手", "职责", 1L, null, List.of(scope), 30, 1800, 1, level, channels);
     }
 
     private String encryptedWebhook(String webhookUrl) {
