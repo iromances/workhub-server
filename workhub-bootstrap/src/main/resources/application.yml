@@ -106,6 +106,8 @@ workhub:
     mask-visible-suffix: 4
   mcp:
     access-token: ""
+    # AI 客户端接入页显示的对外基地址；留空时用页面访问地址。
+    public-base-url: "${WORKHUB_MCP_PUBLIC_BASE_URL:}"
     repository-read-roots: "@repositories"
   # REQ-5e0a9e11：数字员工工位目录根路径（每员工一个子目录，含 work/、storage/、logs/ 与 AGENTS.md）；~ 展开为运行用户主目录。
   agent:

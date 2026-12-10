@@ -21,10 +21,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import cn.aslight.workhub.service.runtime.InstanceDirectories;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -52,6 +55,10 @@ public class McpResourceService {
     private final ProjectInvolvedSystemMapper involvedSystemMapper;
     private final SysConfigService sysConfigService;
     private final ObjectMapper objectMapper;
+    private final Clock clock;
+
+    /** 目录缓存的兜底有效期（毫秒）。 */
+    static final long CATALOG_TTL_MILLIS = 60_000;
 
     public McpResourceService(McpResourceMapper mcpResourceMapper,
                               McpCryptoService mcpCryptoService,
@@ -59,12 +66,24 @@ public class McpResourceService {
                               BusinessLineMapper businessLineMapper,
                               ProjectInvolvedSystemMapper involvedSystemMapper,
                               SysConfigService sysConfigService) {
+        this(mcpResourceMapper, mcpCryptoService, mcpBastionService, businessLineMapper, involvedSystemMapper,
+                sysConfigService, Clock.systemUTC());
+    }
+
+    McpResourceService(McpResourceMapper mcpResourceMapper,
+                       McpCryptoService mcpCryptoService,
+                       McpBastionService mcpBastionService,
+                       BusinessLineMapper businessLineMapper,
+                       ProjectInvolvedSystemMapper involvedSystemMapper,
+                       SysConfigService sysConfigService,
+                       Clock clock) {
         this.mcpResourceMapper = mcpResourceMapper;
         this.mcpCryptoService = mcpCryptoService;
         this.mcpBastionService = mcpBastionService;
         this.businessLineMapper = businessLineMapper;
         this.involvedSystemMapper = involvedSystemMapper;
         this.sysConfigService = sysConfigService;
+        this.clock = clock;
         this.objectMapper = new ObjectMapper();
     }
 
@@ -88,7 +107,9 @@ public class McpResourceService {
         McpResourceEntity entity = toEntity(new McpResourceEntity(), request, true);
         mcpResourceMapper.insert(entity);
         replaceBusinessLineBindings(entity.getId(), normalizeBusinessLineCodes(request));
-        return toResponse(requireExisting(entity.getId()));
+        McpResourceResponse response = toResponse(requireExisting(entity.getId()));
+        invalidateCatalogAfterCommit();
+        return response;
     }
 
     @Transactional
@@ -98,7 +119,9 @@ public class McpResourceService {
         entity.setId(id);
         mcpResourceMapper.update(entity);
         replaceBusinessLineBindings(id, normalizeBusinessLineCodes(request));
-        return toResponse(requireExisting(id));
+        McpResourceResponse response = toResponse(requireExisting(id));
+        invalidateCatalogAfterCommit();
+        return response;
     }
 
     @Transactional
@@ -107,9 +130,60 @@ public class McpResourceService {
         if (mcpResourceMapper.deleteById(id) == 0) {
             throw new IllegalArgumentException("MCP 资源不存在");
         }
+        invalidateCatalogAfterCommit();
     }
 
+    private record CachedCatalog(McpCatalogResponse catalog, long expiresAtMillis) {
+    }
+
+    private final Object catalogLock = new Object();
+    /** 下面两个字段只在 catalogLock 内读写。 */
+    private CachedCatalog cachedCatalog;
+    private long catalogInvalidations;
+
+    /** 资源目录在进程内缓存：资源变更在事务提交后失效，另有兜底有效期，其他地方修改配置时最迟这么久收敛。 */
     public McpCatalogResponse catalog() {
+        long invalidations;
+        synchronized (catalogLock) {
+            CachedCatalog cached = cachedCatalog;
+            long now = clock.millis();
+            if (cached != null && now < cached.expiresAtMillis()) {
+                return cached.catalog();
+            }
+            invalidations = catalogInvalidations;
+        }
+        McpCatalogResponse catalog = loadCatalog();
+        synchronized (catalogLock) {
+            // 加载期间有资源变更时不缓存，否则读到的旧目录会滞留到兜底有效期结束
+            if (catalogInvalidations == invalidations) {
+                cachedCatalog = new CachedCatalog(catalog, clock.millis() + CATALOG_TTL_MILLIS);
+            }
+        }
+        return catalog;
+    }
+
+    /** 资源新增、修改、删除后调用。在事务内时等提交后再失效，避免提交前的读取把旧目录重新填回缓存。 */
+    private void invalidateCatalogAfterCommit() {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    invalidateCatalog();
+                }
+            });
+            return;
+        }
+        invalidateCatalog();
+    }
+
+    private void invalidateCatalog() {
+        synchronized (catalogLock) {
+            catalogInvalidations++;
+            cachedCatalog = null;
+        }
+    }
+
+    private McpCatalogResponse loadCatalog() {
         List<McpResourceResponse> resources = list(null, null, null, null, true);
         Set<String> businessLineCodes = new LinkedHashSet<>();
         Set<String> environmentCodes = new LinkedHashSet<>();

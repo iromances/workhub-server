@@ -1,5 +1,6 @@
 package cn.aslight.workhub.controller.mcp;
 
+import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.model.mcp.McpBastionConnectionTestRequest;
 import cn.aslight.workhub.model.mcp.McpBastionConnectionTestResponse;
 import cn.aslight.workhub.model.mcp.McpDatabaseConnectionTestRequest;
@@ -8,12 +9,24 @@ import cn.aslight.workhub.model.mcp.McpAuditEntryResponse;
 import cn.aslight.workhub.model.mcp.McpAuditPageResponse;
 import cn.aslight.workhub.model.mcp.McpServerConnectionTestRequest;
 import cn.aslight.workhub.model.mcp.McpServerConnectionTestResponse;
+import cn.aslight.workhub.service.mcp.McpAccessService;
 import cn.aslight.workhub.service.mcp.McpBastionService;
 import cn.aslight.workhub.service.mcp.McpDatabaseConnectionTestService;
 import cn.aslight.workhub.service.mcp.McpResourceService;
 import cn.aslight.workhub.service.mcp.McpServerConnectionTestService;
+import cn.aslight.workhub.service.system.SystemAuditService;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -21,9 +34,14 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -159,5 +177,70 @@ class McpResourceControllerTest {
                 .andExpect(jsonPath("$.data.message").value("经堡垒机连接服务器成功"))
                 .andExpect(jsonPath("$.data.sshPassword").doesNotExist())
                 .andExpect(jsonPath("$.data.sshBastionPassword").doesNotExist());
+    }
+
+    @Test
+    void access_shouldReturnAccessInfoAndRevealTokenOnlyToManagers() throws Exception {
+        McpProperties properties = new McpProperties();
+        properties.setAccessToken("shared-token");
+        SystemAuditService auditService = mock(SystemAuditService.class);
+        McpAccessService accessService = new McpAccessService(properties, "", "https://workhub.example.com", auditService);
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new McpResourceController(
+                mock(McpResourceService.class), mock(McpBastionService.class),
+                mock(McpDatabaseConnectionTestService.class), mock(McpServerConnectionTestService.class), accessService)
+        ).build();
+
+        // 只有查看权限：能看到接入地址和 Token 配置状态，看不到 Token 明文
+        mockMvc.perform(get("/api/mcp/access").with(login("zhangsan", "ops:mcp-resource:view")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.path").value("/api/mcp/runtime"))
+                .andExpect(jsonPath("$.data.publicBaseUrl").value("https://workhub.example.com"))
+                .andExpect(jsonPath("$.data.tokenConfigured").value(true))
+                .andExpect(jsonPath("$.data.token").value(org.hamcrest.Matchers.nullValue()));
+        // 管理权限：返回 Token 明文
+        mockMvc.perform(get("/api/mcp/access").with(login("admin", "ops:mcp-resource:manage")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.token").value("shared-token"));
+
+        verify(auditService, times(1)).operation(eq("admin"), eq("ops:mcp-resource:manage"), eq("REVEAL_ACCESS_TOKEN"),
+                eq("MCP_ACCESS_TOKEN"), isNull(), isNull(), isNull(), eq("SUCCESS"), isNull(), any());
+    }
+
+    @Test
+    void access_shouldDenyCallersWithoutMcpResourcePermission() {
+        try (var context = new AnnotationConfigApplicationContext(AccessSecurityConfig.class)) {
+            var controller = context.getBean(McpResourceController.class);
+            var accessService = context.getBean(McpAccessService.class);
+            var authentication = new TestingAuthenticationToken("lisi", "pw", "ops:something:else");
+            SecurityContextHolder.getContext().setAuthentication(authentication);
+            assertThrows(AccessDeniedException.class, () -> controller.access(
+                    authentication, new MockHttpServletRequest("GET", "/api/mcp/access")));
+            verifyNoInteractions(accessService);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Configuration
+    @EnableMethodSecurity
+    static class AccessSecurityConfig {
+        @Bean
+        McpAccessService mcpAccessService() {
+            return mock(McpAccessService.class);
+        }
+
+        @Bean
+        McpResourceController mcpResourceController(McpAccessService accessService) {
+            return new McpResourceController(mock(McpResourceService.class), mock(McpBastionService.class),
+                    mock(McpDatabaseConnectionTestService.class), mock(McpServerConnectionTestService.class), accessService);
+        }
+    }
+
+    private org.springframework.test.web.servlet.request.RequestPostProcessor login(String name, String... authorities) {
+        return request -> {
+            request.setUserPrincipal(new UsernamePasswordAuthenticationToken(name, null,
+                    java.util.Arrays.stream(authorities).map(SimpleGrantedAuthority::new).toList()));
+            return request;
+        };
     }
 }

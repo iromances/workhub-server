@@ -7,8 +7,11 @@ import org.slf4j.LoggerFactory;
 
 import cn.aslight.workhub.dao.project.BusinessLineAccessConfigMapper;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
+import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
+import cn.aslight.workhub.mcp.tool.ToolAnnotations;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
+import cn.aslight.workhub.model.mcp.McpCatalogResponse;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
 import cn.aslight.workhub.model.intake.IntakeSummaryResponse;
@@ -47,12 +50,38 @@ public class McpRuntimeService {
     private static final Logger log = LoggerFactory.getLogger(McpRuntimeService.class);
 
     private static final String LATEST_PROTOCOL_VERSION = "2025-11-25";
+    /** 新版协议（2026-07-28）：没有 initialize 握手，每个请求在 _meta 里带协议版本。 */
+    private static final String MODERN_PROTOCOL_VERSION = "2026-07-28";
+    /** 旧版协议：靠 initialize 握手建立连接的版本。 */
+    private static final List<String> LEGACY_PROTOCOL_VERSIONS = List.of(
+            LATEST_PROTOCOL_VERSION,
+            "2025-06-18",
+            "2025-03-26"
+    );
     private static final Set<String> SUPPORTED_PROTOCOL_VERSIONS = Set.of(
             "2026-07-28",
             LATEST_PROTOCOL_VERSION,
             "2025-06-18",
             "2025-03-26"
     );
+    /** 对外披露的受支持版本，新版在前。 */
+    private static final List<String> DISCLOSED_PROTOCOL_VERSIONS = List.of(
+            MODERN_PROTOCOL_VERSION,
+            LATEST_PROTOCOL_VERSION,
+            "2025-06-18",
+            "2025-03-26"
+    );
+    private static final String META_PREFIX = "io.modelcontextprotocol/";
+    private static final String META_PROTOCOL_VERSION = META_PREFIX + "protocolVersion";
+    private static final String META_CLIENT_CAPABILITIES = META_PREFIX + "clientCapabilities";
+    private static final String META_SERVER_INFO = META_PREFIX + "serverInfo";
+    private static final String SERVER_NAME = "workhub-http-mcp-runtime";
+    private static final String SERVER_VERSION = "0.2.0";
+    private static final Set<String> MODERN_METHODS = Set.of("server/discover", "tools/list", "tools/call", "ping");
+    /** 新版 server/discover 的缓存提示（毫秒）。 */
+    static final long DISCOVER_TTL_MS = 3_600_000;
+    /** 新版 tools/list 的缓存提示（毫秒）。 */
+    static final long TOOLS_LIST_TTL_MS = 300_000;
     private static final String SERVER_INSTRUCTIONS = """
             WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}；涉及业务线排查或测试时，必须先确认业务线、环境和分支；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，服务器日志作为补充，尤其在生产服务器需要堡垒机时；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
             """.strip();
@@ -175,10 +204,17 @@ public class McpRuntimeService {
         }
     }
 
+    public HttpResponse handleHttp(String rawRequest, String protocolVersionHeader) {
+        return handleHttp(rawRequest, protocolVersionHeader, null, null);
+    }
+
     /**
      * 处理 Streamable HTTP MCP 消息。请求返回 JSON-RPC 对象，通知或响应返回 202 空响应。
+     * 同一个端点服务两代协议：请求的 params._meta 带 io.modelcontextprotocol/ 键时按新版（2026-07-28）处理，
+     * 其余按旧版（initialize 握手）处理，两代的行为互不影响。
      */
-    public HttpResponse handleHttp(String rawRequest, String protocolVersionHeader) {
+    public HttpResponse handleHttp(String rawRequest, String protocolVersionHeader,
+                                   String mcpMethodHeader, String mcpNameHeader) {
         JsonNode message;
         try {
             message = objectMapper.readTree(rawRequest);
@@ -188,7 +224,8 @@ public class McpRuntimeService {
         if (message == null || !message.isObject() || !"2.0".equals(message.path("jsonrpc").asText())) {
             return jsonErrorResponse(400, message == null ? null : message.get("id"), -32600, "无效的 JSON-RPC 请求");
         }
-        if (protocolVersionHeader != null
+        boolean modern = isModern(message);
+        if (!modern && protocolVersionHeader != null
                 && !protocolVersionHeader.isBlank()
                 && !SUPPORTED_PROTOCOL_VERSIONS.contains(protocolVersionHeader.trim())) {
             return jsonErrorResponse(400, message.get("id"), -32602,
@@ -200,10 +237,96 @@ public class McpRuntimeService {
             }
             return jsonErrorResponse(400, null, -32600, "无效的 JSON-RPC 通知或响应");
         }
-        return new HttpResponse(200, writeJson(handle(message)));
+        if (modern) {
+            HttpResponse rejected = validateModernRequest(message, protocolVersionHeader, mcpMethodHeader, mcpNameHeader);
+            if (rejected != null) {
+                return rejected;
+            }
+        }
+        return new HttpResponse(200, writeJson(handle(message, modern)));
+    }
+
+    /** 请求的 params._meta 带任一 io.modelcontextprotocol/ 键即为新版请求；旧版请求的 _meta 可能有 progressToken，不以此判定。 */
+    static boolean isModern(JsonNode request) {
+        JsonNode meta = request == null ? NullNode.getInstance() : request.path("params").path("_meta");
+        if (!meta.isObject()) {
+            return false;
+        }
+        java.util.Iterator<String> names = meta.fieldNames();
+        while (names.hasNext()) {
+            if (names.next().startsWith(META_PREFIX)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 新版请求的校验顺序（2026-07-28 规范）：请求头与 _meta 的协议版本一致、_meta 必填字段齐全、
+     * 版本受支持、Mcp-Method 与 Mcp-Name 请求头与正文一致、方法已实现。旧版的请求头预检对新版请求不生效。
+     */
+    private HttpResponse validateModernRequest(JsonNode message, String protocolVersionHeader,
+                                               String mcpMethodHeader, String mcpNameHeader) {
+        JsonNode id = message.get("id");
+        JsonNode meta = message.path("params").path("_meta");
+        JsonNode metaVersion = meta.get(META_PROTOCOL_VERSION);
+        String header = protocolVersionHeader == null ? "" : protocolVersionHeader.trim();
+        if (header.isEmpty()) {
+            return jsonErrorResponse(400, id, -32020, "请求头不匹配：缺少 MCP-Protocol-Version");
+        }
+        if (metaVersion != null && metaVersion.isTextual() && !header.equals(metaVersion.asText())) {
+            return jsonErrorResponse(400, id, -32020,
+                    "请求头不匹配：MCP-Protocol-Version 与 _meta 中的协议版本不一致");
+        }
+        if (metaVersion == null || !metaVersion.isTextual()) {
+            return jsonErrorResponse(400, id, -32602, "MCP 请求的 _meta 缺少必填字段：" + META_PROTOCOL_VERSION);
+        }
+        if (!meta.has(META_CLIENT_CAPABILITIES)) {
+            return jsonErrorResponse(400, id, -32602, "MCP 请求的 _meta 缺少必填字段：" + META_CLIENT_CAPABILITIES);
+        }
+        if (!MODERN_PROTOCOL_VERSION.equals(metaVersion.asText())) {
+            return jsonErrorResponse(400, id, -32022, "不支持的 MCP 协议版本：" + metaVersion.asText(),
+                    Map.of("supported", DISCLOSED_PROTOCOL_VERSIONS, "requested", metaVersion.asText()));
+        }
+        String method = message.path("method").asText();
+        if (mcpMethodHeader == null || !method.equals(mcpMethodHeader.trim())) {
+            return jsonErrorResponse(400, id, -32020, "请求头不匹配：Mcp-Method 与请求方法不一致");
+        }
+        if ("tools/call".equals(method)) {
+            String name = message.path("params").path("name").asText(null);
+            String headerName = decodeHeaderValue(mcpNameHeader);
+            if (name == null || headerName == null || !name.equals(headerName)) {
+                return jsonErrorResponse(400, id, -32020, "请求头不匹配：Mcp-Name 与请求中的工具名不一致");
+            }
+        }
+        if (!MODERN_METHODS.contains(method)) {
+            return jsonErrorResponse(404, id, -32601, "不支持的 MCP 方法：" + method);
+        }
+        return null;
+    }
+
+    /** Mcp-Name 可以用 Base64 哨兵格式（=?base64?…?=）编码；编码非法时返回 null，按不匹配处理。 */
+    private static String decodeHeaderValue(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if (!trimmed.startsWith("=?base64?") || !trimmed.endsWith("?=") || trimmed.length() < 11) {
+            return trimmed;
+        }
+        try {
+            return new String(java.util.Base64.getDecoder().decode(trimmed.substring(9, trimmed.length() - 2)),
+                    java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
     }
 
     public JsonNode handle(JsonNode request) {
+        return handle(request, isModern(request));
+    }
+
+    private JsonNode handle(JsonNode request, boolean modern) {
         ObjectNode response = objectMapper.createObjectNode();
         response.put("jsonrpc", "2.0");
         response.set("id", request == null || !request.has("id") ? NullNode.getInstance() : request.get("id"));
@@ -218,8 +341,21 @@ public class McpRuntimeService {
             JsonNode params = request.path("params");
             response.set("result", switch (method) {
                 case "initialize" -> initializeResult(params);
-                case "tools/list" -> toolsListResult();
-                case "tools/call" -> toolsCallResult(params);
+                case "ping" -> modern ? modernResult() : objectMapper.createObjectNode();
+                case "server/discover" -> {
+                    if (!modern) {
+                        throw new UnsupportedOperationException("不支持的 MCP 方法：" + method);
+                    }
+                    yield discoverResult();
+                }
+                case "tools/list" -> modern ? modernToolsListResult() : toolsListResult();
+                case "tools/call" -> {
+                    // 未知工具是协议错误（-32602），不是工具执行结果；参数缺失同样按协议错误返回。
+                    if (!registry().contains(requireText(params, "name"))) {
+                        throw new IllegalArgumentException("未知 MCP 工具：" + requireText(params, "name"));
+                    }
+                    yield toolsCallResult(params, modern);
+                }
                 default -> throw new UnsupportedOperationException("不支持的 MCP 方法：" + method);
             });
         } catch (Exception ex) {
@@ -230,25 +366,65 @@ public class McpRuntimeService {
 
     private ObjectNode initializeResult(JsonNode params) {
         String requestedVersion = requireText(params, "protocolVersion");
-        if (!SUPPORTED_PROTOCOL_VERSIONS.contains(requestedVersion)) {
-            throw new IllegalArgumentException("不支持的 MCP 协议版本：" + requestedVersion);
-        }
+        // 旧版规范：请求的版本不受支持时返回服务端支持的版本，由客户端决定是否继续。
+        String negotiated = LEGACY_PROTOCOL_VERSIONS.contains(requestedVersion) ? requestedVersion : LATEST_PROTOCOL_VERSION;
         ObjectNode result = objectMapper.createObjectNode();
-        result.put("protocolVersion", requestedVersion);
+        result.put("protocolVersion", negotiated);
         ObjectNode capabilities = objectMapper.createObjectNode();
         capabilities.set("tools", objectMapper.createObjectNode());
         result.set("capabilities", capabilities);
-        ObjectNode serverInfo = objectMapper.createObjectNode();
-        serverInfo.put("name", "workhub-http-mcp-runtime");
-        serverInfo.put("version", "0.1.0");
-        result.set("serverInfo", serverInfo);
+        result.set("serverInfo", serverInfo());
         result.put("instructions", SERVER_INSTRUCTIONS);
+        return result;
+    }
+
+    private ObjectNode serverInfo() {
+        ObjectNode serverInfo = objectMapper.createObjectNode();
+        serverInfo.put("name", SERVER_NAME);
+        serverInfo.put("version", SERVER_VERSION);
+        return serverInfo;
+    }
+
+    private ObjectNode serverInfoMeta() {
+        ObjectNode meta = objectMapper.createObjectNode();
+        meta.set(META_SERVER_INFO, serverInfo());
+        return meta;
+    }
+
+    /** 新版请求的结果都以 resultType 开头，并在 _meta 里带服务端信息。 */
+    private ObjectNode modernResult() {
+        ObjectNode result = objectMapper.createObjectNode();
+        result.put("resultType", "complete");
+        result.set("_meta", serverInfoMeta());
+        return result;
+    }
+
+    private ObjectNode discoverResult() {
+        ObjectNode result = modernResult();
+        ArrayNode supported = objectMapper.createArrayNode();
+        DISCLOSED_PROTOCOL_VERSIONS.forEach(supported::add);
+        result.set("supportedVersions", supported);
+        ObjectNode capabilities = objectMapper.createObjectNode();
+        capabilities.set("tools", objectMapper.createObjectNode());
+        result.set("capabilities", capabilities);
+        result.put("instructions", SERVER_INSTRUCTIONS);
+        result.put("ttlMs", DISCOVER_TTL_MS);
+        result.put("cacheScope", "public");
         return result;
     }
 
     private ObjectNode toolsListResult() {
         ObjectNode result = objectMapper.createObjectNode();
         result.set("tools", registry().listTools());
+        return result;
+    }
+
+    /** 新版规范要求 tools/list 带缓存提示；工具清单对所有调用者相同，所以是 public。 */
+    private ObjectNode modernToolsListResult() {
+        ObjectNode result = modernResult();
+        result.set("tools", registry().listTools());
+        result.put("ttlMs", TOOLS_LIST_TTL_MS);
+        result.put("cacheScope", "public");
         return result;
     }
 
@@ -259,8 +435,8 @@ public class McpRuntimeService {
         return List.copyOf(names);
     }
 
-    private ObjectNode toolsCallResult(JsonNode params) {
-        ObjectNode result = objectMapper.createObjectNode();
+    private ObjectNode toolsCallResult(JsonNode params, boolean modern) {
+        ObjectNode result = modern ? modernResult() : objectMapper.createObjectNode();
         ArrayNode content = objectMapper.createArrayNode();
         ObjectNode text = objectMapper.createObjectNode();
         text.put("type", "text");
@@ -281,11 +457,27 @@ public class McpRuntimeService {
         return result;
     }
 
-    private McpToolRegistry registry() {
-        McpResourceCatalog catalog = objectMapper.convertValue(mcpResourceService.catalog(), McpResourceCatalog.class);
+    private record CachedRegistry(McpCatalogResponse source, McpToolRegistry registry) {
+    }
+
+    private volatile CachedRegistry cachedRegistry;
+
+    /** 注册表按资源目录实例缓存：目录没变就直接复用，变了才重建。包内可见供测试断言复用。 */
+    McpToolRegistry registry() {
+        McpCatalogResponse source = mcpResourceService.catalog();
+        CachedRegistry cached = cachedRegistry;
+        if (cached != null && cached.source() == source) {
+            return cached.registry();
+        }
+        McpToolRegistry registry = buildRegistry(objectMapper.convertValue(source, McpResourceCatalog.class));
+        cachedRegistry = new CachedRegistry(source, registry);
+        return registry;
+    }
+
+    private McpToolRegistry buildRegistry(McpResourceCatalog catalog) {
         McpToolRegistry registry = McpToolRegistry.firstVersion(catalog, objectMapper);
         registry.register("get_business_line_context", "Get GitLab, access endpoints, system, knowledge, database and server context for a business line.",
-                objectSchema(List.of("businessLine")),
+                objectSchema(List.of("businessLine")), ToolAnnotations.readOnly(false),
                 args -> businessLineContext(args, catalog));
         registerIntakeTools(registry, catalog);
         registerGitlabTools(registry);
@@ -293,11 +485,13 @@ public class McpRuntimeService {
         registerRepositoryFileTools(registry);
         if (platformDocuments != null) {
             registry.register("list_workhub_documents", "列出已入库的工作台文档。prefix 相对于工作台目录，分页返回文档路径。",
-                    objectSchema(List.of(), "prefix", "offset", "limit"),
+                    typedSchema().optionalText("prefix").optionalInteger("offset", 0, null).optionalInteger("limit", 1, 500).build(),
+                    ToolAnnotations.readOnly(false),
                     args -> platformDocuments.listPlatformDocuments(optionalText(args, "prefix"),
                             optionalInt(args, "offset", 0, 0, Integer.MAX_VALUE), optionalInt(args, "limit", 100, 1, 500)));
             registry.register("read_workhub_document", "按列表中的相对路径读取入库文档，缓存缺失时恢复。二进制及分段读取返回 base64。",
-                    objectSchema(List.of("path"), "offset", "maxBytes"),
+                    typedSchema().requiredText("path").optionalInteger("offset", 0, null).optionalInteger("maxBytes", 1, 262144).build(),
+                    ToolAnnotations.readOnly(false),
                     args -> platformDocuments.readPlatformDocument(requireText(args, "path"),
                             optionalInt(args, "offset", 0, 0, Integer.MAX_VALUE), optionalInt(args, "maxBytes", 65536, 1, 262144)));
         }
@@ -307,6 +501,11 @@ public class McpRuntimeService {
         registerAgentChatBridgeTools(registry);
         registerDeliverableTools(registry);
         return registry;
+    }
+
+    /** 含数值、布尔或枚举参数的工具用它按真实类型声明入参；其余工具仍用 objectSchema。 */
+    private McpInputSchema typedSchema() {
+        return McpInputSchema.of(objectMapper);
     }
 
     /**
@@ -323,7 +522,8 @@ public class McpRuntimeService {
                         + "enabled=false or omitting cron restores manual mode and stops scheduling. "
                         + "Scheduling MUST only go through this tool; never write server crontab/schtasks or any OS-level timers via Shell. "
                         + "Only usable inside a running conversation turn of the employee's owner.",
-                objectSchema(List.of(), "cron", "enabled"),
+                typedSchema().optionalText("cron").optionalBoolean("enabled").build(),
+                ToolAnnotations.destructive(true, false),
                 args -> agentChatBridgeService.updateDutyScheduleForChatRun(
                         optionalText(args, "cron"),
                         optionalText(args, "enabled")));
@@ -331,7 +531,9 @@ public class McpRuntimeService {
                 "Create one issue (ticket) for the current digital employee with title, severity (P0/P1/P2) and description. "
                         + "Optional signature deduplicates against existing issues with the same signature (a duplicate returns the existing issue). "
                         + "Repair, review and deployment of the issue remain human workflows in the issue center and are not provided as tools.",
-                objectSchema(List.of("title", "severity"), "description", "signature"),
+                typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2")
+                        .optionalText("description").optionalText("signature").build(),
+                ToolAnnotations.additive(true, false),
                 args -> agentChatBridgeService.createIssueForChatRun(
                         requireText(args, "title"),
                         requireText(args, "severity"),
@@ -339,7 +541,7 @@ public class McpRuntimeService {
                         optionalText(args, "signature")));
         registry.register("list_issues",
                 "List the current digital employee's issues with their latest status (read-only, most severe and recently updated first, up to 50).",
-                objectSchema(List.of()),
+                objectSchema(List.of()), ToolAnnotations.readOnly(false),
                 args -> agentChatBridgeService.listIssuesForChatRun());
     }
 
@@ -353,7 +555,7 @@ public class McpRuntimeService {
                         + "path must stay inside the employee workspace (normalized, no symbolic links or directories); allowed extensions: "
                         + "html/htm/md/txt/csv/json/xlsx/png/jpg/jpeg; one file at most 10 MB and at most 10 files per turn. "
                         + "The file content is stored with SHA-256 and delivered to the user as an attachment card after the turn finishes.",
-                objectSchema(List.of("path"), "filename", "description"),
+                objectSchema(List.of("path"), "filename", "description"), ToolAnnotations.additive(false, false),
                 args -> agentDeliverableService.submitForChatRun(
                         requireText(args, "path"),
                         optionalText(args, "filename"),
@@ -373,6 +575,7 @@ public class McpRuntimeService {
                         + "name must match [A-Za-z0-9_-]+; description is a one-line summary shown in the memory index; "
                         + "type categorizes the entry (e.g. reference, preference, fact); content is the markdown body, UTF-8 bytes must be 1-262144.",
                 objectSchema(List.of("name", "content"), "description", "type"),
+                ToolAnnotations.destructive(true, false),
                 args -> agentMemoryService.saveForChatRun(
                         requireText(args, "name"),
                         optionalText(args, "description"),
@@ -380,7 +583,7 @@ public class McpRuntimeService {
                         requireText(args, "content")));
         registry.register("memory_delete",
                 "Delete one long-term memory entry (by name) of the current digital employee. Only names matching [A-Za-z0-9_-]+ are accepted.",
-                objectSchema(List.of("name")),
+                objectSchema(List.of("name")), ToolAnnotations.destructive(true, false),
                 args -> agentMemoryService.deleteForChatRun(requireText(args, "name")));
     }
 
@@ -398,18 +601,21 @@ public class McpRuntimeService {
             return;
         }
         registry.register("list_repository_files", "List files and directories below a configured repository-read-roots root. Bounded depth and entries; never follows symbolic links. Other directories require explicit user authorization; never expand the allowlist automatically.",
-                objectSchema(List.of("path"), "maxDepth", "maxEntries"),
+                typedSchema().requiredText("path").optionalInteger("maxDepth", 0, 12).optionalInteger("maxEntries", 0, 2000).build(),
+                ToolAnnotations.readOnly(false),
                 args -> repositoryCall(() -> repositoryFileService.list(
                         requireText(args, "path"),
                         args.hasNonNull("maxDepth") ? args.get("maxDepth").asInt() : null,
                         args.hasNonNull("maxEntries") ? args.get("maxEntries").asInt() : null)));
         registry.register("read_repository_text_file", "Read a bounded UTF-8 text file below a configured repository-read-roots root. Rejects symbolic links, special files and binary data; never executes the file. Other directories require explicit user authorization; never expand the allowlist automatically.",
-                objectSchema(List.of("path"), "maxBytes"),
+                typedSchema().requiredText("path").optionalInteger("maxBytes", 0, 1048576).build(),
+                ToolAnnotations.readOnly(false),
                 args -> repositoryCall(() -> repositoryFileService.readTextFile(
                         requireText(args, "path"),
                         args.hasNonNull("maxBytes") ? args.get("maxBytes").asInt() : null)));
         registry.register("search_repository_text", "Search a fixed keyword (no regex) in UTF-8 text files below a configured repository-read-roots root. Bounded match count; skips binary and oversized files.",
-                objectSchema(List.of("path", "keyword"), "maxMatches"),
+                typedSchema().requiredText("path").requiredText("keyword").optionalInteger("maxMatches", 0, 100).build(),
+                ToolAnnotations.readOnly(false),
                 args -> repositoryCall(() -> repositoryFileService.searchText(
                         requireText(args, "path"),
                         requireText(args, "keyword"),
@@ -421,8 +627,11 @@ public class McpRuntimeService {
             return;
         }
         registry.register("search_business_logs", "Preferred production log query. Search the controlled live ELK scope for one business line and environment. serviceNames and levels are comma-separated; no raw index or DSL is accepted.",
-                objectSchema(List.of("businessLine", "environmentCode"),
-                        "serviceNames", "levels", "from", "to", "phrase", "traceId", "requestId", "limit"),
+                typedSchema().requiredText("businessLine").requiredText("environmentCode")
+                        .optionalText("serviceNames").optionalText("levels").optionalText("from").optionalText("to")
+                        .optionalText("phrase").optionalText("traceId").optionalText("requestId")
+                        .optionalInteger("limit", 1, 100).build(),
+                ToolAnnotations.readOnly(true),
                 args -> searchBusinessLogs(args, catalog));
     }
 
@@ -454,34 +663,40 @@ public class McpRuntimeService {
         registry.register("send_wecom_robot_markdown",
                 "Send one markdown message to the configured WeCom group robot (system config wecom.agent.webhook, server-side only). "
                         + "content is the markdown body, UTF-8 bytes must be 1-4096; use for digital-employee patrol summaries, at most one summary per run.",
-                objectSchema(List.of("content")),
+                objectSchema(List.of("content")), ToolAnnotations.destructive(false, true),
                 args -> wecomRobotMessageSender.send(requireText(args, "content")));
     }
 
     private void registerIntakeTools(McpToolRegistry registry, McpResourceCatalog catalog) {
         registry.register("get_intake_detail", "Read one requirement-management intake detail by intakeId.",
-                objectSchema(List.of("intakeId")),
+                typedSchema().requiredInteger("intakeId", 1, null).build(), ToolAnnotations.readOnly(false),
                 args -> intakeService.detail(requireLong(args, "intakeId"), null, false));
         if (attachmentService != null && attachmentTextExtractionService != null) {
             registry.register("get_intake_attachment",
                     "Read one intake attachment's text content extracted in memory from the database (no local file cache); documents are server-side text-extracted with a size cap, images return metadata only.",
-                    objectSchema(List.of("attachmentId"), "intakeId"),
+                    typedSchema().requiredInteger("attachmentId", 1, null).optionalInteger("intakeId", 1, null).build(),
+                    ToolAnnotations.readOnly(false),
                     this::intakeAttachmentText);
         }
         registry.register("search_intakes", "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary.",
-                objectSchema(List.of(), "approvalCode", "requirementName", "keyword", "limit"),
+                typedSchema().optionalText("approvalCode").optionalText("requirementName").optionalText("keyword")
+                        .optionalInteger("limit", 1, 50).build(),
+                ToolAnnotations.readOnly(false),
                 this::searchIntakes);
         registry.register("get_requirement_test_context", "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, access endpoints, SERVER/DB and GitLab/knowledge context for testing.",
-                objectSchema(List.of(), "intakeId", "approvalCode", "requirementName", "keyword", "businessLine", "environmentCode", "systemName", "limit"),
+                typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").optionalText("requirementName")
+                        .optionalText("keyword").optionalText("businessLine").optionalText("environmentCode")
+                        .optionalText("systemName").optionalInteger("limit", 1, 50).build(),
+                ToolAnnotations.readOnly(false),
                 args -> requirementTestContext(args, catalog));
         registry.register("get_business_line_test_context", "Return access endpoints, SERVER/DB, GitLab, knowledge and involved-system context for testing a business line in one environment.",
-                objectSchema(List.of("businessLine"), "environmentCode", "systemName"),
+                objectSchema(List.of("businessLine"), "environmentCode", "systemName"), ToolAnnotations.readOnly(false),
                 args -> businessLineTestContext(args, catalog));
     }
 
     private void registerGitlabTools(McpToolRegistry registry) {
         registry.register("sync_gitlab_group_repositories", "Locate all accessible repositories in the configured repository root/{gitlabGroupName}; clone missing repositories and safely fetch existing repositories without resetting local work.",
-                objectSchema(List.of("businessLine")),
+                objectSchema(List.of("businessLine")), ToolAnnotations.additive(true, true),
                 this::syncGitlabGroupRepositories);
     }
 
@@ -491,35 +706,41 @@ public class McpRuntimeService {
             return;
         }
         registry.register("search_zentao_bugs", "Search ZenTao bugs read-only. Optional productId/executionId scopes the query (falls back to the global list with field filtering when the scoped endpoint is missing); keyword matches title/keywords/id case-insensitively.",
-                objectSchema(List.of(), "productId", "executionId", "keyword", "limit"),
+                typedSchema().optionalInteger("productId", 1, null).optionalInteger("executionId", 1, null)
+                        .optionalText("keyword").optionalInteger("limit", 1, 50).build(),
+                ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.searchZentaoBugs(
                         optionalIdLong(args, "productId"), optionalIdLong(args, "executionId"),
                         optionalText(args, "keyword"), optionalPositiveInt(args, "limit")));
         registry.register("get_zentao_bug", "Read one ZenTao bug detail by bugId.",
-                objectSchema(List.of("bugId")),
+                typedSchema().requiredInteger("bugId", 1, null).build(), ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.getZentaoBug(requireText(args, "bugId")));
         registry.register("get_zentao_story", "Read one ZenTao story detail by storyId.",
-                objectSchema(List.of("storyId")),
+                typedSchema().requiredInteger("storyId", 1, null).build(), ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.getZentaoStory(requireText(args, "storyId")));
         registry.register("get_zentao_task", "Read one ZenTao task detail by taskId.",
-                objectSchema(List.of("taskId")),
+                typedSchema().requiredInteger("taskId", 1, null).build(), ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.getZentaoTask(requireText(args, "taskId")));
         registry.register("get_zentao_execution", "Read one ZenTao execution detail by executionId, including its project and product.",
-                objectSchema(List.of("executionId")),
+                typedSchema().requiredInteger("executionId", 1, null).build(), ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.getZentaoExecution(requireText(args, "executionId")));
         registry.register("list_jenkins_jobs", "List Jenkins jobs at the instance root or below a folder path. Read-only; never triggers builds. Optional instanceId defaults to the first enabled instance configured in system integration.",
-                objectSchema(List.of(), "instanceId", "folder", "limit"),
+                typedSchema().optionalText("instanceId").optionalText("folder").optionalInteger("limit", 1, 200).build(),
+                ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.listJenkinsJobs(
                         optionalText(args, "instanceId"), optionalText(args, "folder"), optionalPositiveInt(args, "limit")));
         registry.register("get_jenkins_job", "Read one Jenkins job detail (buildable, health, last build) by jobPath like folder/job. Read-only; never triggers builds.",
-                objectSchema(List.of("jobPath"), "instanceId"),
+                objectSchema(List.of("jobPath"), "instanceId"), ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.getJenkinsJob(optionalText(args, "instanceId"), requireText(args, "jobPath")));
         registry.register("get_jenkins_build", "Read one Jenkins build detail (result, parameters, duration) by jobPath and buildNumber. Read-only; never triggers builds.",
-                objectSchema(List.of("jobPath", "buildNumber"), "instanceId"),
+                typedSchema().requiredText("jobPath").requiredInteger("buildNumber", 1, null).optionalText("instanceId").build(),
+                ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.getJenkinsBuild(
                         optionalText(args, "instanceId"), requireText(args, "jobPath"), requireText(args, "buildNumber")));
         registry.register("get_jenkins_build_log", "Read a bounded console-log tail of one Jenkins build by jobPath and buildNumber. Read-only; never triggers builds.",
-                objectSchema(List.of("jobPath", "buildNumber"), "instanceId", "lines", "maxBytes"),
+                typedSchema().requiredText("jobPath").requiredInteger("buildNumber", 1, null).optionalText("instanceId")
+                        .optionalInteger("lines", 1, 2000).optionalInteger("maxBytes", 1, 262144).build(),
+                ToolAnnotations.readOnly(true),
                 args -> integrationQueryService.getJenkinsBuildLog(
                         optionalText(args, "instanceId"), requireText(args, "jobPath"), requireText(args, "buildNumber"),
                         optionalPositiveInt(args, "lines"), optionalPositiveInt(args, "maxBytes")));
@@ -534,7 +755,7 @@ public class McpRuntimeService {
         return value;
     }
 
-    /** 可选数值参数（整数字符串）：缺省返回 null；非法、零或负数拒绝，超出上限由服务收敛。 */
+    /** 可选正整数参数（数字或整数字符串均可）：缺省返回 null；非法、零或负数拒绝，超出上限由服务收敛。 */
     private Integer optionalPositiveInt(JsonNode node, String field) {
         String value = optionalText(node, field);
         if (value == null) {
@@ -967,12 +1188,19 @@ public class McpRuntimeService {
     }
 
     private HttpResponse jsonErrorResponse(int status, JsonNode id, int code, String message) {
+        return jsonErrorResponse(status, id, code, message, null);
+    }
+
+    private HttpResponse jsonErrorResponse(int status, JsonNode id, int code, String message, Map<String, Object> data) {
         ObjectNode response = objectMapper.createObjectNode();
         response.put("jsonrpc", "2.0");
         response.set("id", id == null ? NullNode.getInstance() : id);
         ObjectNode error = objectMapper.createObjectNode();
         error.put("code", code);
         error.put("message", message);
+        if (data != null) {
+            error.set("data", objectMapper.valueToTree(data));
+        }
         response.set("error", error);
         return new HttpResponse(status, writeJson(response));
     }

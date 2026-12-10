@@ -4,6 +4,7 @@ import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.common.api.PageResponse;
 import cn.aslight.workhub.model.mcp.McpAuditEntryResponse;
 import cn.aslight.workhub.model.mcp.McpAuditPageResponse;
+import cn.aslight.workhub.model.mcp.McpAccessResponse;
 import cn.aslight.workhub.model.mcp.McpBastionConnectionTestRequest;
 import cn.aslight.workhub.model.mcp.McpBastionConnectionTestResponse;
 import cn.aslight.workhub.model.mcp.McpBastionResponse;
@@ -15,13 +16,16 @@ import cn.aslight.workhub.model.mcp.McpResourceResponse;
 import cn.aslight.workhub.model.mcp.McpResourceSaveRequest;
 import cn.aslight.workhub.model.mcp.McpServerConnectionTestRequest;
 import cn.aslight.workhub.model.mcp.McpServerConnectionTestResponse;
+import cn.aslight.workhub.service.mcp.McpAccessService;
 import cn.aslight.workhub.service.mcp.McpBastionService;
 import cn.aslight.workhub.service.mcp.McpDatabaseConnectionTestService;
 import cn.aslight.workhub.service.mcp.McpResourceService;
 import cn.aslight.workhub.service.mcp.McpServerConnectionTestService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -34,6 +38,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/api/mcp")
@@ -43,15 +49,26 @@ public class McpResourceController {
     private final McpBastionService mcpBastionService;
     private final McpDatabaseConnectionTestService databaseConnectionTestService;
     private final McpServerConnectionTestService serverConnectionTestService;
+    private final McpAccessService mcpAccessService;
 
+    @Autowired
     public McpResourceController(McpResourceService mcpResourceService,
                                  McpBastionService mcpBastionService,
                                  McpDatabaseConnectionTestService databaseConnectionTestService,
-                                 McpServerConnectionTestService serverConnectionTestService) {
+                                 McpServerConnectionTestService serverConnectionTestService,
+                                 McpAccessService mcpAccessService) {
         this.mcpResourceService = mcpResourceService;
         this.mcpBastionService = mcpBastionService;
         this.databaseConnectionTestService = databaseConnectionTestService;
         this.serverConnectionTestService = serverConnectionTestService;
+        this.mcpAccessService = mcpAccessService;
+    }
+
+    McpResourceController(McpResourceService mcpResourceService,
+                          McpBastionService mcpBastionService,
+                          McpDatabaseConnectionTestService databaseConnectionTestService,
+                          McpServerConnectionTestService serverConnectionTestService) {
+        this(mcpResourceService, mcpBastionService, databaseConnectionTestService, serverConnectionTestService, null);
     }
 
     @GetMapping("/bastions")
@@ -183,6 +200,17 @@ public class McpResourceController {
     @PreAuthorize("hasAuthority('ops:mcp-resource:view') or hasAuthority('ops:mcp-resource:manage')")
     public ApiResponse<McpCatalogResponse> catalog() {
         return ApiResponse.success(mcpResourceService.catalog());
+    }
+
+    /** AI 客户端接入信息；Token 明文是否返回由 McpAccessService 按操作人权限决定。 */
+    @GetMapping("/access")
+    @PreAuthorize("hasAuthority('ops:mcp-resource:view') or hasAuthority('ops:mcp-resource:manage')")
+    public ApiResponse<McpAccessResponse> access(Authentication authentication, HttpServletRequest request) {
+        Set<String> permissions = authentication == null ? Set.of() : authentication.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .collect(Collectors.toSet());
+        return ApiResponse.success(mcpAccessService.access(permissions,
+                authentication == null ? null : authentication.getName(), clientIp(request)));
     }
 
     @GetMapping("/audits")

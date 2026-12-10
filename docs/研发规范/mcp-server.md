@@ -6,19 +6,83 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 - `workhub-mcp-server`：[McpToolRegistry](../../workhub-mcp-server/src/main/java/cn/aslight/workhub/mcp/tool/McpToolRegistry.java)（工具注册）、`security/`（SQL、命令与文件策略及脱敏）、`db/`（数据库诊断与连接复用）、`ssh/`（连接与堡垒机隧道）、`audit/`（审计）
 - `workhub-controller`：[McpRuntimeController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/mcp/McpRuntimeController.java)（运行时端点）、[McpResourceController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/mcp/McpResourceController.java)（资源维护）、[McpAccessTokenAuthenticationFilter](../../workhub-controller/src/main/java/cn/aslight/workhub/security/McpAccessTokenAuthenticationFilter.java)
-- `workhub-service`：`McpRuntimeService`（协议处理）、`McpResourceService`（资源与审计查询）
+- `workhub-service`：`McpRuntimeService`（协议处理）、`McpResourceService`（资源与审计查询）、`McpAccessService`（接入信息）
 
 ## 接入方式
 
-- 端点：`POST /api/mcp/runtime`，JSON 请求与响应；`GET` 返回 405；携带 `Origin` 头的请求直接 403，禁止浏览器内直连。
-- 协议方法：`initialize`、`tools/list`、`tools/call`；其余方法返回不支持错误。
-- 鉴权：独立 Bearer Token。`/api/mcp/runtime` 要求 `ROLE_MCP`，该角色仅由 `McpAccessTokenAuthenticationFilter` 按配置 Token（常量时间比较）授予；资源维护等其余 `/api/mcp/**` 接口走常规登录认证与 MCP 资源维护权限。
-- 配置：`workhub.mcp.access-token`（环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先）为运行时 Token；未配置时无客户端能获得 `ROLE_MCP`。
+- 端点：`POST /api/mcp/runtime`，JSON 请求与响应，无状态、不建会话。只接受 `POST`：`GET` 返回 405，其余非 POST 方法没有单独处理（返回 500）；携带 `Origin` 头的请求直接 403，禁止浏览器内直连。
+- 协议：同一个端点并存两代 MCP 协议，按请求自动识别，行为见下文[两代协议](#两代协议)。已配置的旧版客户端不需要改配置。
+- 鉴权：Bearer Token。**当前全平台共用一个 Token，不区分调用者，持有者拥有全部已注册工具的权限**，包括发企微消息、建缺陷、改值班、写记忆这些有副作用的工具；按员工身份和业务线角色授权尚未实现。`/api/mcp/runtime` 要求 `ROLE_MCP`，该角色仅由 `McpAccessTokenAuthenticationFilter` 按配置 Token（常量时间比较）授予；资源维护等其余 `/api/mcp/**` 接口走常规登录认证与 MCP 资源维护权限。
+- 配置：`workhub.mcp.access-token`（环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先）为运行时 Token；未配置时无客户端能获得 `ROLE_MCP`。`workhub.mcp.public-base-url` 只用于页面展示接入地址，不影响端点本身。
+- 接入信息：MCP 资源页「AI 客户端接入」页签，数据来自 `GET /api/mcp/access`（需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`），返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。`token` 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人为 `null`；每次返回明文写一条操作日志，记录操作人和 IP。没有生成、写入或轮换 Token 的接口。
 - 数字员工（2026-11-10 起）：CLI 渠道运行时也经此入口访问——`AgentNativeCliAdapter` 向 Codex/ZCode 注入本端点与同一 Token（地址默认 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖；未配置 Token 时 CLI 无 MCP 运行），AI 依据职责描述自行选择工具，ZCode 会话允许清单为 `McpRuntimeService.toolNames()` 全量；工具调用计入本文件所述审计与策略守卫。
+
+各客户端的接入写法（`<地址>` 为接入地址，`<TOKEN>` 为 Bearer Token；页面「AI 客户端接入」页签可以切到对应客户端直接复制现成配置）：
+
+| 客户端 | 写法 | 资料来源 | 核对状态 |
+| --- | --- | --- | --- |
+| ZCode | `~/.zcode/cli/config.json` 的 `mcp.servers.workhub`：`type: http`、`url`、`headers.Authorization` | ZCode 配置指引 | 已核对 |
+| Codex | `codex mcp add workhub --url <地址> --bearer-token-env-var WORKHUB_MCP_TOKEN`，再把 Token 设为同名环境变量 | 本机 `codex-cli 0.80.0` 的 `codex mcp add --help` | 只核对该版本 |
+| Claude Code | `claude mcp add --transport http workhub <地址> --header "Authorization: Bearer <TOKEN>"` | 官方文档 `code.claude.com/docs/en/mcp` | 已核对 |
+| VS Code | `~/.copilot/mcp-config.json` 的 `mcpServers.workhub`：`type: http`、`url`、`headers` | VS Code 官方 MCP 配置参考 | 已核对 |
+| Cursor | `~/.cursor/mcp.json` 的 `mcpServers.workhub`：`url`、`headers` | 非官方资料，官方文档访问超时 | 未核对 |
+| 其他支持 Streamable HTTP 的客户端 | `mcpServers.workhub`：`type: http`、`url`、`headers` | 与 Claude Code、VS Code 同形 | 不适用 |
+
+「核对」指对照资料核对了配置写法，不等于做过真实连接。真实连接的验证结果记录在 REQ-44953d44 的验证证据目录。
+
+## 两代协议
+
+同一个端点并存两代 MCP 协议，按请求自动识别，互不影响：
+
+- 旧版（`2025-03-26`、`2025-06-18`、`2025-11-25`）：以 `initialize` 握手开始；请求的 `params._meta` 不带 `io.modelcontextprotocol/` 开头的键，可以带 `progressToken`。
+- 新版（`2026-07-28`）：没有握手；请求的 `params._meta` 带任一以 `io.modelcontextprotocol/` 开头的键，每个请求自带协议版本和客户端能力。
+
+两代共用：
+
+| 场景 | 行为 |
+| --- | --- |
+| 正文不是合法 JSON，或不是 JSON-RPC 2.0 对象 | 400（`-32700` 或 `-32600`） |
+| 通知（没有 `id`） | 202 空 body |
+| 响应形态 | `application/json`，不用 SSE；不生成、不回显 `Mcp-Session-Id` |
+| `Origin` 请求头 | 403 |
+
+旧版请求：
+
+| 场景 | 行为 |
+| --- | --- |
+| `initialize` 请求三个受支持版本之一 | 原样返回该版本，附 `capabilities.tools`、`serverInfo`、`instructions` |
+| `initialize` 请求其他版本 | 返回 `protocolVersion: "2025-11-25"`，由客户端决定是否继续 |
+| `ping` | `result: {}` |
+| `tools/list` | `{ tools }` |
+| `tools/call` | `{ content, isError? }`；工具不存在或缺 `name` 返回 `-32602` |
+| `MCP-Protocol-Version` 头 | 可缺省；存在但不是三个受支持版本之一时 400 加 `-32602` |
+| `Mcp-Method`、`Mcp-Name` 头 | 不校验 |
+| 未实现的方法（如 `resources/list`、`server/discover`） | HTTP 200 加 `-32601` |
+
+新版请求按以下顺序校验，命中即返回：
+
+| 顺序 | 条件 | 响应 |
+| --- | --- | --- |
+| 1 | `MCP-Protocol-Version` 头缺失，或与 `_meta` 中的版本不一致 | 400 加 `-32020` |
+| 2 | `_meta` 缺 `io.modelcontextprotocol/protocolVersion` 或 `io.modelcontextprotocol/clientCapabilities` | 400 加 `-32602` |
+| 3 | 版本不是 `2026-07-28` | 400 加 `-32022`，`data` 含 `supported`（全部受支持版本）与 `requested` |
+| 4 | `Mcp-Method` 头缺失或与正文 `method` 不一致；`tools/call` 的 `Mcp-Name` 缺失或与工具名不一致 | 400 加 `-32020` |
+| 5 | 方法未实现 | 404 加 `-32601` |
+
+- `Mcp-Name` 可以用 Base64 哨兵格式（`=?base64?…?=`）编码，服务端先解码再比较。
+- 旧版的请求头预检对新版请求不生效。
+- 新版结果都带 `resultType: "complete"`，`_meta` 中带 `io.modelcontextprotocol/serverInfo`（`name: workhub-http-mcp-runtime`、`version: 0.2.0`，与旧版 `serverInfo` 相同）：
+  - `server/discover`：`supportedVersions`、`capabilities.tools`、`instructions`、`ttlMs: 3600000`、`cacheScope: "public"`。
+  - `tools/list`：`tools`、`ttlMs: 300000`、`cacheScope: "public"`。清单对所有调用者相同，顺序固定。
+  - `tools/call`：`content`，执行失败时 `isError: true`；工具不存在返回 `-32602`。
+  - `ping`：新版规范已无此方法，保留用于探活。
+- 本期未实现的新版能力：`subscriptions/listen`、多轮交互、`x-mcp-header`、SSE、prompts、resources，调用这些方法按第 5 条返回 404 加 `-32601`。
 
 ## 工具清单
 
-实际 `targetKey`、`profileKey` 以 `list_mcp_targets` 返回为准；可选数值参数按现有契约使用整数字符串，非法、零或负数拒绝，超出上限收敛。
+实际 `targetKey`、`profileKey` 以 `list_mcp_targets` 返回为准。参数按真实类型声明：数值参数为带上下限的 `integer`，布尔为 `boolean`，枚举为 `enum`，其余为 `string`。数字和整数字符串两种传法都接受（`3` 与 `"3"` 等价），非法、零或负数拒绝，超出上限收敛。
+
+下表不是全量：需求管理、仓库读取、业务日志和数字员工相关的工具没有逐条列出，工具名称、参数和注解一律以 `tools/list` 为准。
 
 | 工具 | 必填参数 | 可选参数 | 说明 |
 | --- | --- | --- | --- |
@@ -50,6 +114,22 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 禅道/Jenkins 工具（REQ-0051c0a8）的地址与凭据取自系统集成配置（`zentao.base` 组与 `agent.jenkins/policy` 实例凭据组，加密存储），AI 不能提供地址、凭据或触发参数；全部工具只读，不创建禅道对象、不触发 Jenkins 构建——禅道建测试单仍走提测链路，Jenkins 构建仍走数字员工审批链路。查询结果经字段长度截断（单字段 4000 字符）与深度收敛；每次调用写入 MCP 审计（工具、参数摘要、结果状态、耗时），不记录返回数据与凭据。配置入口：系统集成页凭据表单（`GET/PUT /api/system/integrations/{id}/config`，凭据以"已配置"布尔表达，不回显明文；password/apiToken 留空表示不修改）。
 
 企微机器人工具（REQ-47f4429c）是数字员工唯一的外部消息出口：webhook 地址存于加密系统配置 `wecom.agent.webhook`（SECRET 类型，管理员经系统配置维护，接口只回显掩码），AI 不能提供或修改 webhook；未配置或停用时工具返回明确错误不发送。单次调用发送一条 markdown 消息，content 以 UTF-8 计 1–4096 字节，空或超限拒绝；企微返回的 errcode/errmsg 原样透传，HTTP 失败与中断返回 `sent=false` 不抛异常；工具不重试，超出企微机器人频控（约 20 条/分钟）按企微 errmsg 返回。每次调用写入 MCP 审计（内容字节数、errcode、结果、耗时），不记录内容全文与 webhook。
+
+## 工具注解
+
+`tools/list` 的每个工具都带四个注解，供客户端判断调用前是否需要向用户确认。注解只是提示，服务端的策略守卫与审计不依赖它。两代协议拿到的是同一份清单。
+
+| 类别 | 工具 | readOnlyHint | destructiveHint | idempotentHint | openWorldHint |
+| --- | --- | --- | --- | --- | --- |
+| 只读 | 其余全部工具（含启用时的 `list_workhub_documents`、`read_workhub_document`） | true | false | true | 访问数据库、服务器、ELK、禅道、Jenkins 的为 true，其余为 false |
+| 新增型 | `sync_gitlab_group_repositories` | false | false | true | true |
+| 新增型 | `create_issue` | false | false | true | false |
+| 新增型 | `submit_deliverable` | false | false | false | false |
+| 有副作用 | `send_wecom_robot_markdown` | false | true | false | true |
+| 有副作用 | `update_duty_schedule` | false | true | true | false |
+| 有副作用 | `memory_save`、`memory_delete` | false | true | true | false |
+
+`send_wecom_robot_markdown` 对外发消息，按保守口径标为有副作用，让客户端对它保持确认。
 
 ## 资源与目标模型
 
@@ -102,7 +182,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 | `read_service_logs`（logPath） | 原有日志参数 | 同一目录白名单；默认行数和超时取 profile；按验证过的描述符尾读 |
 | `search_service_logs` | 原有日志参数 | 固定字符串检索；同一目录白名单；ZIP 按描述符流式读取，条目最多 1000、单行最多 262144 字节，不解压写盘 |
 
-可选数值按现有 MCP 契约使用整数字符串，非法、零或负数拒绝；超出上限收敛。目录截断或文件 truncated=true 时不能认定已读取全部内容。明文检索无匹配保留退出码 1 与空输出。
+可选数值参数声明为 `integer`，传数字或整数字符串都可以；非法、零或负数拒绝，超出上限收敛。目录截断或文件 truncated=true 时不能认定已读取全部内容。明文检索无匹配保留退出码 1 与空输出。
 
 所有路径必须在已授权目录内。固定 Python 3 读取程序按目录描述符逐级 O_NOFOLLOW 打开，日志文件也不能通过软链接越界；软链接仅可在目录中展示元数据。拒绝特殊文件、常见敏感凭据目录、私钥和密钥库；文本接口只支持 UTF-8，拒绝二进制和控制字符。内容中的常见密码、token、认证信息及跨行敏感值脱敏，未知自定义格式仍需依赖最小目录授权。
 
@@ -119,8 +199,8 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
     "targetKey": "bl000006-test-server-10-10-116-19-22",
     "profileKey": "diagnostic",
     "path": "/mnt/etc-server",
-    "maxDepth": "3",
-    "maxEntries": "500"
+    "maxDepth": 3,
+    "maxEntries": 500
   }
 }
 ```
@@ -132,8 +212,8 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
     "targetKey": "bl000006-test-server-10-10-116-19-22",
     "profileKey": "diagnostic",
     "path": "/mnt/etc-server/<应用目录>/start.sh",
-    "lines": "300",
-    "maxBytes": "65536"
+    "lines": 300,
+    "maxBytes": 65536
   }
 }
 ```
@@ -151,12 +231,16 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - 堡垒机：`GET/POST /api/mcp/bastions`、`PUT /api/mcp/bastions/{id}`、`POST /api/mcp/bastions/test-connection`
 - 资源：`GET/POST /api/mcp/resources`、`PUT/DELETE /api/mcp/resources/{id}`、`POST /api/mcp/resources/test-database-connection`、`POST /api/mcp/resources/test-server-connection`
 - 目录与审计：`GET /api/mcp/catalog`、`GET /api/mcp/audits`
+- 接入信息：`GET /api/mcp/access`，语义见上文「接入方式」
+
+资源目录在进程内缓存：本服务的资源新增、修改、删除在事务提交后立即清除缓存；在别处修改业务线、系统配置、堡垒机时最迟 60 秒收敛。运行时的工具注册表随目录实例复用，目录不变时 `tools/list` 和工具调用不再查库。
 
 ## 配置项
 
 | 配置 | 说明 |
 | --- | --- |
-| `workhub.mcp.access-token`（env `WORKHUB_MCP_ACCESS_TOKEN`） | 运行时 Bearer Token；未配置时运行端点实际不可用 |
+| `workhub.mcp.access-token`（env `WORKHUB_MCP_ACCESS_TOKEN`） | 运行时 Bearer Token，全平台共用；未配置时运行端点实际不可用 |
+| `workhub.mcp.public-base-url`（env `WORKHUB_MCP_PUBLIC_BASE_URL`） | 页面展示的接入基地址，如 `https://workhub.example.com`；为空时页面用访问地址拼接。不影响端点本身 |
 | `workhub.mcp.master-key` | 资源凭据加密主密钥 |
 | `WORKHUB_MCP_AUDIT_LOG` | 审计文件路径，默认 `logs/mcp-audit.jsonl` |
 
@@ -166,6 +250,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-718a4a66 · 堡垒机共享连接按配置隔离](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-718a4a66-bdd6-492d-9fe5-c771ca94b2a3-堡垒机共享连接按配置隔离/proposal.md>)
 - [REQ-0051c0a8 · 禅道Jenkins连接配置与MCP按需查询](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-0051c0a8-bfb5-4f4f-86b5-51e8ca12947e-禅道Jenkins连接配置与MCP按需查询/proposal.md>)
 - [REQ-47f4429c · 数字员工企微机器人巡检推送](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47f4429c-edfd-4572-86e9-cb98647c86d2-数字员工企微机器人巡检推送/proposal.md>)
+- [REQ-44953d44 · MCP客户端兼容与便捷接入](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-44953d44-aba5-4995-8b0f-a9c0af8e2089-MCP客户端兼容与便捷接入/proposal.md>)（两代协议、工具注解与参数类型、缓存、接入信息接口和接入页签；规格为本机草案，尚未入库）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

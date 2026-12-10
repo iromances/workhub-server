@@ -6,6 +6,10 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -60,10 +64,37 @@ class McpRuntimeControllerTest {
                 .andExpect(status().isMethodNotAllowed());
     }
 
+    @Test
+    void call_shouldPassProtocolAndMethodHeadersToRuntime() throws Exception {
+        List<String> seen = new ArrayList<>();
+        McpRuntimeService recording = new McpRuntimeService(null, null, null) {
+            @Override
+            public HttpResponse handleHttp(String rawRequest, String protocolVersion, String mcpMethod, String mcpName) {
+                seen.add(protocolVersion + "|" + mcpMethod + "|" + mcpName);
+                return new HttpResponse(200, "{}");
+            }
+        };
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new McpRuntimeController(recording)).build();
+
+        mockMvc.perform(post("/api/mcp/runtime")
+                        .header("MCP-Protocol-Version", "2026-07-28")
+                        .header("Mcp-Method", "tools/call")
+                        .header("Mcp-Name", "list_mcp_targets")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}"))
+                .andExpect(status().isOk());
+        mockMvc.perform(post("/api/mcp/runtime")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+                .andExpect(status().isOk());
+
+        assertEquals(List.of("2026-07-28|tools/call|list_mcp_targets", "null|null|null"), seen);
+    }
+
     private McpRuntimeService stubService(McpRuntimeService.HttpResponse response) {
         return new McpRuntimeService(null, null, null) {
             @Override
-            public HttpResponse handleHttp(String rawRequest, String protocolVersionHeader) {
+            public HttpResponse handleHttp(String rawRequest, String protocolVersion, String mcpMethod, String mcpName) {
                 return response;
             }
         };

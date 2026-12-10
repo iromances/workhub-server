@@ -9,7 +9,9 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class McpToolRegistryTest {
 
@@ -73,6 +75,34 @@ class McpToolRegistryTest {
         assertEquals("profileKey", required.get(1).asText());
         assertEquals("logPath", required.get(2).asText());
         assertEquals("keyword", required.get(3).asText());
-        assertEquals("string", tool.path("inputSchema").path("properties").path("maxMatches").path("type").asText());
+        assertEquals("integer", tool.path("inputSchema").path("properties").path("maxMatches").path("type").asText());
+        assertEquals(1, tool.path("inputSchema").path("properties").path("maxMatches").path("minimum").asInt());
+    }
+
+    @Test
+    void fileTools_shouldBeReadOnlyWithTypedLimits() {
+        McpToolRegistry registry = McpToolRegistry.firstVersion(
+                new McpResourceCatalog(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of()),
+                new ObjectMapper()
+        );
+
+        for (String name : List.of("list_server_directory", "read_server_file", "search_service_logs", "run_readonly_query")) {
+            JsonNode tool = java.util.stream.StreamSupport.stream(registry.listTools().spliterator(), false)
+                    .filter(node -> name.equals(node.path("name").asText())).findFirst().orElseThrow();
+            assertEquals(true, tool.path("annotations").path("readOnlyHint").asBoolean(), name);
+            assertEquals(false, tool.path("annotations").path("destructiveHint").asBoolean(), name);
+            assertEquals(true, tool.path("annotations").path("idempotentHint").asBoolean(), name);
+            assertEquals(true, tool.path("annotations").path("openWorldHint").asBoolean(), name);
+        }
+        JsonNode list = java.util.stream.StreamSupport.stream(registry.listTools().spliterator(), false)
+                .filter(node -> "list_server_directory".equals(node.path("name").asText())).findFirst().orElseThrow();
+        assertEquals(3, list.at("/inputSchema/properties/maxDepth/maximum").asInt());
+        assertEquals(1000, list.at("/inputSchema/properties/maxEntries/maximum").asInt());
+        JsonNode read = java.util.stream.StreamSupport.stream(registry.listTools().spliterator(), false)
+                .filter(node -> "read_server_file".equals(node.path("name").asText())).findFirst().orElseThrow();
+        assertEquals(2000, read.at("/inputSchema/properties/lines/maximum").asInt());
+        assertEquals(262144, read.at("/inputSchema/properties/maxBytes/maximum").asInt());
+        assertTrue(registry.contains("read_server_file"));
+        assertFalse(registry.contains("no_such_tool"));
     }
 }

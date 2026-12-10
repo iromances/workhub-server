@@ -26,7 +26,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -36,6 +38,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -616,5 +619,76 @@ class McpResourceServiceTest {
         entity.setSystemName(systemName);
         entity.setEnabled(true);
         return entity;
+    }
+
+    @Test
+    void catalog_shouldBeCachedUntilResourcesChangeOrTheFallbackPeriodElapses() {
+        McpResourceMapper mapper = mock(McpResourceMapper.class);
+        when(mapper.deleteById(7L)).thenReturn(1);
+        java.time.Instant[] now = {java.time.Instant.parse("2026-12-10T08:00:00Z")};
+        McpResourceService service = new McpResourceService(
+                mapper,
+                new McpCryptoService(testProperties()),
+                mock(McpBastionService.class),
+                mock(BusinessLineMapper.class),
+                mock(ProjectInvolvedSystemMapper.class),
+                mock(SysConfigService.class),
+                new java.time.Clock() {
+                    @Override
+                    public java.time.ZoneId getZone() {
+                        return java.time.ZoneOffset.UTC;
+                    }
+
+                    @Override
+                    public java.time.Clock withZone(java.time.ZoneId zone) {
+                        return this;
+                    }
+
+                    @Override
+                    public java.time.Instant instant() {
+                        return now[0];
+                    }
+                });
+
+        // 目录没变时不重复查库，拿到的是同一个实例
+        McpCatalogResponse first = service.catalog();
+        assertSame(first, service.catalog());
+        verify(mapper, times(1)).findAll(null, null, null, null, true);
+
+        // 超过兜底有效期后重新加载
+        now[0] = now[0].plusMillis(McpResourceService.CATALOG_TTL_MILLIS + 1);
+        service.catalog();
+        verify(mapper, times(2)).findAll(null, null, null, null, true);
+
+        // 有效期内仍然命中缓存，资源变更后，下一次调用就拿到新目录
+        service.catalog();
+        verify(mapper, times(2)).findAll(null, null, null, null, true);
+        service.delete(7L);
+        assertNotSame(first, service.catalog());
+        verify(mapper, times(3)).findAll(null, null, null, null, true);
+    }
+
+    @Test
+    void catalog_shouldNotCacheAStaleLoadWhenAResourceChangesDuringTheLoad() {
+        McpResourceMapper mapper = mock(McpResourceMapper.class);
+        when(mapper.deleteById(7L)).thenReturn(1);
+        McpResourceService[] holder = new McpResourceService[1];
+        when(mapper.findAll(null, null, null, null, true)).thenAnswer(invocation -> {
+            // 模拟加载目录期间别处删除了资源：查库之后缓存即被失效
+            holder[0].delete(7L);
+            return List.of();
+        });
+        McpResourceService service = new McpResourceService(
+                mapper,
+                new McpCryptoService(testProperties()),
+                mock(McpBastionService.class),
+                mock(BusinessLineMapper.class),
+                mock(ProjectInvolvedSystemMapper.class),
+                mock(SysConfigService.class));
+        holder[0] = service;
+
+        // 加载期间读过旧数据的那一次不进缓存，下一次调用重新查库
+        assertNotSame(service.catalog(), service.catalog());
+        verify(mapper, times(2)).findAll(null, null, null, null, true);
     }
 }

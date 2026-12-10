@@ -166,15 +166,16 @@ class McpRuntimeServiceTest {
     }
 
     @Test
-    void handle_shouldReturnToolExecutionErrorsAsToolResults() throws Exception {
+    void handle_shouldReturnUnknownToolAsProtocolError() throws Exception {
         McpRuntimeService runtimeService = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(), new FakeGitlabRepositoryService());
 
         JsonNode response = runtimeService.handle(objectMapper.readTree("""
                 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}
                 """));
 
-        assertTrue(response.at("/result/isError").asBoolean());
-        assertTrue(response.at("/result/content/0/text").asText().contains("未知 MCP 工具"));
+        assertEquals(-32602, response.at("/error/code").asInt());
+        assertTrue(response.at("/error/message").asText().contains("未知 MCP 工具"));
+        assertTrue(response.at("/result").isMissingNode());
     }
 
     @Test
@@ -987,5 +988,359 @@ class McpRuntimeServiceTest {
                 """)).at("/result/tools");
         assertTrue(!tools.toString().contains("search_zentao_bugs"));
         assertTrue(!tools.toString().contains("get_jenkins_build_log"));
+    }
+
+    // ---------- REQ-44953d44：同一个端点服务两代 MCP 协议 ----------
+
+    private static final String MODERN_META = "\"_meta\":{"
+            + "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","
+            + "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"probe\",\"version\":\"0\"},"
+            + "\"io.modelcontextprotocol/clientCapabilities\":{}}";
+
+    private McpRuntimeService legacyRuntime() {
+        return new McpRuntimeService(emptyResourceService(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+    }
+
+    /** 按新版协议的形状发请求；paramsBody 是 params 花括号里的内容。 */
+    private McpRuntimeService.HttpResponse modern(McpRuntimeService runtime, String method, String paramsBody,
+                                                  String protocolVersionHeader, String methodHeader, String nameHeader) {
+        return runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{"
+                + paramsBody + "}}", protocolVersionHeader, methodHeader, nameHeader);
+    }
+
+    /** 请求头齐全的新版请求；nameHeader 为 null 时省略 Mcp-Name。 */
+    private McpRuntimeService.HttpResponse modern(McpRuntimeService runtime, String method, String paramsBody, String nameHeader) {
+        String params = paramsBody == null ? MODERN_META : MODERN_META + "," + paramsBody;
+        return modern(runtime, method, params, "2026-07-28", method, nameHeader);
+    }
+
+    private void assertJsonRpcError(McpRuntimeService.HttpResponse response, int status, int code) throws Exception {
+        assertEquals(status, response.status(), response.body());
+        assertEquals(code, objectMapper.readTree(response.body()).at("/error/code").asInt(), response.body());
+    }
+
+    private JsonNode toolNamed(JsonNode tools, String name) {
+        return java.util.stream.StreamSupport.stream(tools.spliterator(), false)
+                .filter(node -> name.equals(node.path("name").asText())).findFirst().orElseThrow();
+    }
+
+    @Test
+    void legacyPing_shouldReturnEmptyResult() throws Exception {
+        McpRuntimeService.HttpResponse response = legacyRuntime().handleHttp(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", "2025-11-25");
+
+        assertEquals(200, response.status());
+        assertEquals("{}", objectMapper.readTree(response.body()).at("/result").toString());
+    }
+
+    @Test
+    void legacyInitialize_shouldReturnLatestLegacyVersionUnlessTheRequestedVersionIsLegacy() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+
+        for (String requested : List.of("2024-11-05", "2026-07-28", "2027-01-01")) {
+            McpRuntimeService.HttpResponse response = runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                    + "\"params\":{\"protocolVersion\":\"" + requested + "\",\"capabilities\":{},"
+                    + "\"clientInfo\":{\"name\":\"probe\",\"version\":\"0\"}}}", null);
+            assertEquals(200, response.status(), requested);
+            JsonNode result = objectMapper.readTree(response.body()).at("/result");
+            assertEquals("2025-11-25", result.at("/protocolVersion").asText(), requested);
+            assertEquals("0.2.0", result.at("/serverInfo/version").asText());
+        }
+        for (String requested : List.of("2025-03-26", "2025-06-18", "2025-11-25")) {
+            McpRuntimeService.HttpResponse response = runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\","
+                    + "\"params\":{\"protocolVersion\":\"" + requested + "\",\"capabilities\":{}}}", requested);
+            assertEquals(requested, objectMapper.readTree(response.body()).at("/result/protocolVersion").asText());
+        }
+    }
+
+    @Test
+    void unknownTool_shouldBeProtocolErrorInBothEras() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+
+        assertJsonRpcError(runtime.handleHttp(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\"}}", "2025-11-25"), 200, -32602);
+        assertJsonRpcError(modern(runtime, "tools/call", "\"name\":\"no_such_tool\"", "no_such_tool"), 200, -32602);
+        // 工具执行中的参数错误仍是 isError 结果，供模型自我纠正
+        JsonNode rejected = runtime.handle(objectMapper.readTree(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_intakes\",\"arguments\":{}}}"));
+        assertTrue(rejected.at("/result/isError").asBoolean());
+    }
+
+    @Test
+    void legacyRequests_shouldKeepTheirBehaviourAlongsideModernRequests() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+        modern(runtime, "tools/list", null, null);
+
+        // 旧版请求的 _meta 只带 progressToken 时仍按旧版处理，结果不带新版的字段
+        JsonNode legacy = runtime.handle(objectMapper.readTree(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"progressToken\":7}}}")).at("/result");
+        assertTrue(legacy.at("/tools").isArray());
+        assertTrue(legacy.at("/resultType").isMissingNode());
+        assertTrue(legacy.at("/ttlMs").isMissingNode());
+        // 旧版请求带了 Mcp-Method、Mcp-Name 也不校验
+        assertEquals(200, runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+                "2025-11-25", "tools/call", "other").status());
+        // 不支持的旧版协议版本头、批量数组仍是 400
+        assertJsonRpcError(runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}", "2024-11-05"), 400, -32602);
+        assertJsonRpcError(runtime.handleHttp("[{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}]", "2025-11-25"), 400, -32600);
+        // 新版专有的方法在旧版里仍是不支持的方法
+        assertJsonRpcError(runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"server/discover\",\"params\":{}}",
+                "2025-11-25"), 200, -32601);
+        // 两代交替发送互不影响
+        JsonNode again = objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result");
+        assertEquals("complete", again.at("/resultType").asText());
+        assertEquals(legacy.at("/tools"), again.at("/tools"));
+    }
+
+    @Test
+    void modernServerDiscover_shouldAdvertiseVersionsCapabilitiesAndCacheHints() throws Exception {
+        McpRuntimeService.HttpResponse response = modern(legacyRuntime(), "server/discover", null, null);
+
+        assertEquals(200, response.status(), response.body());
+        JsonNode result = objectMapper.readTree(response.body()).at("/result");
+        assertEquals("complete", result.at("/resultType").asText());
+        assertEquals(List.of("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"),
+                objectMapper.convertValue(result.at("/supportedVersions"), new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {
+                }));
+        assertTrue(result.at("/capabilities/tools").isObject());
+        assertEquals("workhub-http-mcp-runtime",
+                result.at("/_meta").path("io.modelcontextprotocol/serverInfo").path("name").asText());
+        assertEquals("0.2.0", result.at("/_meta").path("io.modelcontextprotocol/serverInfo").path("version").asText());
+        assertTrue(result.at("/instructions").asText().contains("数据库只允许只读 SQL"));
+        assertEquals(McpRuntimeService.DISCOVER_TTL_MS, result.at("/ttlMs").asLong());
+        assertEquals("public", result.at("/cacheScope").asText());
+    }
+
+    @Test
+    void modernToolsListAndCall_shouldCarryResultTypeServerInfoAndCacheHints() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+
+        McpRuntimeService.HttpResponse first = modern(runtime, "tools/list", null, null);
+        McpRuntimeService.HttpResponse second = modern(runtime, "tools/list", null, null);
+        JsonNode result = objectMapper.readTree(first.body()).at("/result");
+        assertEquals("complete", result.at("/resultType").asText());
+        assertEquals(McpRuntimeService.TOOLS_LIST_TTL_MS, result.at("/ttlMs").asLong());
+        assertEquals("public", result.at("/cacheScope").asText());
+        assertEquals("workhub-http-mcp-runtime",
+                result.at("/_meta").path("io.modelcontextprotocol/serverInfo").path("name").asText());
+        // 工具顺序稳定，两代拿到同一份清单
+        assertEquals(result, objectMapper.readTree(second.body()).at("/result"));
+        JsonNode legacyTools = runtime.handle(objectMapper.readTree(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).at("/result/tools");
+        assertEquals(legacyTools, result.at("/tools"));
+
+        McpRuntimeService.HttpResponse call = modern(runtime, "tools/call",
+                "\"name\":\"get_knowledge_context\",\"arguments\":{}", "get_knowledge_context");
+        JsonNode callResult = objectMapper.readTree(call.body()).at("/result");
+        assertEquals("complete", callResult.at("/resultType").asText());
+        assertTrue(callResult.at("/isError").asBoolean());
+        assertTrue(callResult.at("/content/0/text").asText().contains("businessLine"));
+        assertTrue(callResult.at("/_meta").path("io.modelcontextprotocol/serverInfo").isObject());
+
+        // 新版里 ping 也返回带 resultType 的结果
+        JsonNode ping = objectMapper.readTree(modern(runtime, "ping", null, null).body()).at("/result");
+        assertEquals("complete", ping.at("/resultType").asText());
+    }
+
+    @Test
+    void modernRequests_shouldBeRejectedWhenHeadersOrMetaDoNotMatch() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+        String noCapabilities = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}";
+        String noVersion = "\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{}}";
+
+        // MCP-Protocol-Version 缺失，或与 _meta 中的版本不一致（包括旧版预检会报 -32602 的未知版本）
+        assertJsonRpcError(modern(runtime, "tools/list", MODERN_META, null, "tools/list", null), 400, -32020);
+        assertJsonRpcError(modern(runtime, "tools/list", MODERN_META, "2025-11-25", "tools/list", null), 400, -32020);
+        assertJsonRpcError(modern(runtime, "tools/list", MODERN_META, "2024-11-05", "tools/list", null), 400, -32020);
+        // Mcp-Method 缺失或不一致
+        assertJsonRpcError(modern(runtime, "tools/list", MODERN_META, "2026-07-28", null, null), 400, -32020);
+        assertJsonRpcError(modern(runtime, "tools/list", MODERN_META, "2026-07-28", "server/discover", null), 400, -32020);
+        // tools/call 的 Mcp-Name 缺失或不一致
+        assertJsonRpcError(modern(runtime, "tools/call", "\"name\":\"list_mcp_targets\"", null), 400, -32020);
+        assertJsonRpcError(modern(runtime, "tools/call", "\"name\":\"list_mcp_targets\"", "other_tool"), 400, -32020);
+        // _meta 缺必填字段
+        assertJsonRpcError(modern(runtime, "tools/list", noCapabilities, "2026-07-28", "tools/list", null), 400, -32602);
+        assertJsonRpcError(modern(runtime, "tools/list", noVersion, "2026-07-28", "tools/list", null), 400, -32602);
+        assertJsonRpcError(modern(runtime, "tools/list", noVersion, null, "tools/list", null), 400, -32020);
+    }
+
+    @Test
+    void modernRequestsWithUnsupportedVersion_shouldListSupportedVersions() throws Exception {
+        String future = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2027-01-01\","
+                + "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"probe\",\"version\":\"0\"},"
+                + "\"io.modelcontextprotocol/clientCapabilities\":{}}";
+
+        McpRuntimeService.HttpResponse response = modern(legacyRuntime(), "tools/list", future, "2027-01-01", "tools/list", null);
+
+        assertJsonRpcError(response, 400, -32022);
+        JsonNode data = objectMapper.readTree(response.body()).at("/error/data");
+        assertEquals("2027-01-01", data.at("/requested").asText());
+        assertEquals(4, data.at("/supported").size());
+        assertEquals("2026-07-28", data.at("/supported/0").asText());
+    }
+
+    @Test
+    void modernUnknownMethod_shouldReturn404AndLegacyNotificationsStayAccepted() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+
+        assertJsonRpcError(modern(runtime, "subscriptions/listen", MODERN_META, "2026-07-28", "subscriptions/listen", null), 404, -32601);
+        McpRuntimeService.HttpResponse notification = runtime.handleHttp(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{" + MODERN_META + "}}",
+                "2026-07-28", "notifications/cancelled", null);
+        assertEquals(202, notification.status());
+        assertNull(notification.body());
+    }
+
+    @Test
+    void modernMcpName_shouldAcceptBase64SentinelEncoding() throws Exception {
+        String encoded = "=?base64?" + java.util.Base64.getEncoder()
+                .encodeToString("list_mcp_targets".getBytes(java.nio.charset.StandardCharsets.UTF_8)) + "?=";
+
+        McpRuntimeService.HttpResponse response = modern(legacyRuntime(), "tools/call",
+                MODERN_META + ",\"name\":\"list_mcp_targets\",\"arguments\":{}", "2026-07-28", "tools/call", encoded);
+
+        assertEquals(200, response.status(), response.body());
+        assertEquals("complete", objectMapper.readTree(response.body()).at("/result/resultType").asText());
+    }
+
+    @Test
+    void everyTool_shouldDeclareAnnotationsAndSideEffectToolsShouldNotBeReadOnly() throws Exception {
+        // 装上所有可选服务后的全部工具：基础 10、需求 4、GitLab 1、日志 1、企微 1、记忆 2、对话桥 3、交付物 1
+        McpRuntimeService runtime = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(),
+                new FakeGitlabRepositoryService(), null, mock(BusinessLogSearchService.class));
+        runtime.setAgentMemoryService(mock(cn.aslight.workhub.service.agent.AgentMemoryService.class));
+        runtime.setAgentChatBridgeService(mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class));
+        runtime.setAgentDeliverableService(mock(cn.aslight.workhub.service.agent.AgentDeliverableService.class));
+        runtime.setWecomRobotMessageSender(mock(WecomRobotMessageSender.class));
+
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
+        Map<String, JsonNode> annotations = new java.util.HashMap<>();
+        for (JsonNode tool : tools) {
+            for (String field : List.of("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")) {
+                assertTrue(tool.at("/annotations").path(field).isBoolean(), tool.path("name").asText() + " 缺少注解 " + field);
+            }
+            annotations.put(tool.path("name").asText(), tool.at("/annotations"));
+        }
+        assertEquals(23, annotations.size());
+
+        List<String> sideEffect = annotations.entrySet().stream()
+                .filter(entry -> !entry.getValue().at("/readOnlyHint").asBoolean())
+                .map(Map.Entry::getKey).sorted().toList();
+        assertEquals(List.of("create_issue", "memory_delete", "memory_save", "send_wecom_robot_markdown",
+                "submit_deliverable", "sync_gitlab_group_repositories", "update_duty_schedule"), sideEffect);
+        assertAnnotation(annotations, "send_wecom_robot_markdown", false, true, false, true);
+        assertAnnotation(annotations, "update_duty_schedule", false, true, true, false);
+        assertAnnotation(annotations, "memory_save", false, true, true, false);
+        assertAnnotation(annotations, "memory_delete", false, true, true, false);
+        assertAnnotation(annotations, "sync_gitlab_group_repositories", false, false, true, true);
+        assertAnnotation(annotations, "create_issue", false, false, true, false);
+        assertAnnotation(annotations, "submit_deliverable", false, false, false, false);
+        assertAnnotation(annotations, "run_readonly_query", true, false, true, true);
+        assertAnnotation(annotations, "search_business_logs", true, false, true, true);
+        assertAnnotation(annotations, "read_server_file", true, false, true, true);
+        assertAnnotation(annotations, "read_workhub_guide", true, false, true, false);
+        assertAnnotation(annotations, "list_issues", true, false, true, false);
+    }
+
+    private void assertAnnotation(Map<String, JsonNode> annotations, String name, boolean readOnly,
+                                  boolean destructive, boolean idempotent, boolean openWorld) {
+        JsonNode annotation = annotations.get(name);
+        org.junit.jupiter.api.Assertions.assertNotNull(annotation, name);
+        assertEquals(readOnly, annotation.at("/readOnlyHint").asBoolean(), name);
+        assertEquals(destructive, annotation.at("/destructiveHint").asBoolean(), name);
+        assertEquals(idempotent, annotation.at("/idempotentHint").asBoolean(), name);
+        assertEquals(openWorld, annotation.at("/openWorldHint").asBoolean(), name);
+    }
+
+    @Test
+    void numericAndBooleanParameters_shouldBeTypedAndAcceptNumbersAndNumericStrings() throws Exception {
+        // search_intakes 的 limit：传数字和传整数字符串，服务端收到的都是 5
+        List<Integer> limits = new java.util.ArrayList<>();
+        IntakeService intakeService = new IntakeService(null, null, null, null, null, null, null, null, null, null) {
+            @Override
+            public List<IntakeSummaryResponse> search(String approvalCode, String requirementName, String keyword, int limit) {
+                limits.add(limit);
+                return List.of();
+            }
+        };
+        McpRuntimeService runtime = new McpRuntimeService(emptyResourceService(), intakeService, new FakeGitlabRepositoryService());
+        cn.aslight.workhub.service.agent.AgentChatBridgeService bridge =
+                mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class);
+        runtime.setAgentChatBridgeService(bridge);
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
+
+        for (String limit : List.of("5", "\"5\"")) {
+            JsonNode response = runtime.handle(objectMapper.readTree(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_intakes\",\"arguments\":{\"keyword\":\"x\",\"limit\":"
+                            + limit + "}}}"));
+            assertEquals(5, objectMapper.readTree(response.at("/result/content/0/text").asText()).at("/limit").asInt(), limit);
+        }
+        assertEquals(List.of(5, 5), limits);
+        for (String enabled : List.of("true", "\"true\"")) {
+            runtime.handle(objectMapper.readTree(
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"update_duty_schedule\",\"arguments\":{\"cron\":\"0 0 9 * * *\",\"enabled\":"
+                            + enabled + "}}}"));
+        }
+        verify(bridge, org.mockito.Mockito.times(2)).updateDutyScheduleForChatRun("0 0 9 * * *", "true");
+
+        assertEquals("integer", toolNamed(tools, "search_intakes").at("/inputSchema/properties/limit/type").asText());
+        assertEquals(1, toolNamed(tools, "search_intakes").at("/inputSchema/properties/limit/minimum").asInt());
+        assertEquals(50, toolNamed(tools, "search_intakes").at("/inputSchema/properties/limit/maximum").asInt());
+        assertEquals("integer", toolNamed(tools, "list_server_directory").at("/inputSchema/properties/maxDepth/type").asText());
+        assertEquals("integer", toolNamed(tools, "read_server_file").at("/inputSchema/properties/maxBytes/type").asText());
+        assertEquals(262144, toolNamed(tools, "read_server_file").at("/inputSchema/properties/maxBytes/maximum").asInt());
+        assertEquals("boolean", toolNamed(tools, "update_duty_schedule").at("/inputSchema/properties/enabled/type").asText());
+        assertEquals("P1", toolNamed(tools, "create_issue").at("/inputSchema/properties/severity/enum/1").asText());
+        assertEquals("integer", toolNamed(tools, "get_intake_detail").at("/inputSchema/properties/intakeId/type").asText());
+        assertEquals("string", toolNamed(tools, "run_readonly_query").at("/inputSchema/properties/sql/type").asText());
+        assertEquals(List.of("targetKey", "profileKey", "logPath", "keyword"),
+                objectMapper.convertValue(toolNamed(tools, "search_service_logs").at("/inputSchema/required"),
+                        new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {
+                        }));
+
+        // list_server_directory 的 maxDepth：数字和字符串两种形式到达服务层后走同一条校验
+        Map<String, Object> server = serverTarget("files-test", "BL000006", "TEST", "thctay-saps");
+        server.put("allowedLogPaths", List.of("/mnt"));
+        McpRuntimeService files = new McpRuntimeService(resourceService(new McpCatalogResponse(
+                List.of(Map.of("code", "BL000006", "name", "物流平台")), List.of(), List.of(), List.of(server), Map.of(), Map.of())),
+                new FakeIntakeService(), new FakeGitlabRepositoryService());
+        for (String depth : List.of("0", "\"0\"")) {
+            JsonNode response = files.handle(objectMapper.readTree(
+                    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_server_directory\",\"arguments\":"
+                            + "{\"targetKey\":\"files-test\",\"profileKey\":\"diagnostic\",\"path\":\"/mnt\",\"maxDepth\":" + depth + "}}}"));
+            assertTrue(response.at("/result/isError").asBoolean(), depth);
+            assertTrue(response.at("/result/content/0/text").asText().contains("目录深度必须大于 0"), response.toString());
+        }
+    }
+
+    @Test
+    void registry_shouldBeReusedUntilTheCatalogInstanceChanges() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<McpCatalogResponse> current =
+                new java.util.concurrent.atomic.AtomicReference<>(emptyCatalog());
+        McpResourceService resources = new FakeMcpResourceService(null) {
+            @Override
+            public McpCatalogResponse catalog() {
+                return current.get();
+            }
+        };
+        McpRuntimeService runtime = new McpRuntimeService(resources, new FakeIntakeService(), new FakeGitlabRepositoryService());
+
+        // 目录实例没变：多次请求复用同一个注册表，不重建
+        runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"));
+        var first = runtime.registry();
+        runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"));
+        runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_knowledge_context\",\"arguments\":{\"businessLine\":\"BL000006\"}}}"));
+        runtime.toolNames();
+        org.junit.jupiter.api.Assertions.assertSame(first, runtime.registry());
+        assertEquals(15, runtime.toolNames().size());
+
+        // 目录实例变了：下一次请求重建
+        current.set(emptyCatalog());
+        runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}"));
+        org.junit.jupiter.api.Assertions.assertNotSame(first, runtime.registry());
+    }
+
+    private McpCatalogResponse emptyCatalog() {
+        return new McpCatalogResponse(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of());
     }
 }

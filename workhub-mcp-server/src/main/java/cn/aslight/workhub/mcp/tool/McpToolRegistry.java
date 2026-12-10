@@ -46,32 +46,34 @@ public class McpToolRegistry {
                 auditLogger
         );
         registry.register("list_mcp_targets", "List business lines, environments, database targets and server targets.",
-                registry.emptySchema(), ignored -> registry.targetSummary(catalog));
+                registry.emptySchema(), ToolAnnotations.readOnly(false), ignored -> registry.targetSummary(catalog));
         registry.register("get_business_line_context", "Get GitLab, system, knowledge, database and server context for a business line.",
-                registry.objectSchema("businessLine"),
+                registry.objectSchema("businessLine"), ToolAnnotations.readOnly(false),
                 args -> registry.businessLineContext(catalog, registry.requireText(args, "businessLine")));
         registry.register("read_workhub_guide", "读取 WorkHub 内置指引。传 AGENTS.md 或其指向的仓库相对研发规范路径。",
-                registry.objectSchema("path"),
+                registry.objectSchema("path"), ToolAnnotations.readOnly(false),
                 args -> cn.aslight.workhub.mcp.runtime.WorkhubGuides.read(registry.requireText(args, "path")));
         registry.register("get_knowledge_context", "Get project knowledge-base location and path conventions for a business line.",
-                registry.objectSchema("businessLine"),
+                registry.objectSchema("businessLine"), ToolAnnotations.readOnly(false),
                 args -> registry.knowledgeContext(catalog, registry.requireText(args, "businessLine")));
         registry.register("run_readonly_query", "Run a guarded read-only SQL query.",
-                registry.objectSchema("targetKey", "profileKey", "sql"),
+                registry.objectSchema("targetKey", "profileKey", "sql"), ToolAnnotations.readOnly(true),
                 args -> databaseService.runReadonlyQuery(
                         registry.requireText(args, "targetKey"),
                         registry.requireText(args, "profileKey"),
                         registry.requireText(args, "sql")
                 ));
         registry.register("get_service_status", "Read status for a whitelisted service on a configured server target.",
-                registry.objectSchema("targetKey", "profileKey", "service"),
+                registry.objectSchema("targetKey", "profileKey", "service"), ToolAnnotations.readOnly(true),
                 args -> serverService.getServiceStatus(
                         registry.requireText(args, "targetKey"),
                         registry.requireText(args, "profileKey"),
                         registry.requireText(args, "service")
                 ));
         registry.register("read_service_logs", "Read recent logs from a whitelisted service or a log file below an allowed directory.",
-                registry.objectSchema(List.of("targetKey", "profileKey"), "service", "logPath", "lines"),
+                registry.typedSchema().requiredText("targetKey").requiredText("profileKey")
+                        .optionalText("service").optionalText("logPath").optionalInteger("lines", 1, null).build(),
+                ToolAnnotations.readOnly(true),
                 args -> serverService.readServiceLogs(
                         registry.requireText(args, "targetKey"),
                         registry.requireText(args, "profileKey"),
@@ -80,7 +82,9 @@ public class McpToolRegistry {
                         registry.optionalText(args, "lines")
                 ));
         registry.register("search_service_logs", "Search one allowed plain-text or ZIP log file with a fixed string and a bounded match count.",
-                registry.objectSchema(List.of("targetKey", "profileKey", "logPath", "keyword"), "maxMatches"),
+                registry.typedSchema().requiredText("targetKey").requiredText("profileKey")
+                        .requiredText("logPath").requiredText("keyword").optionalInteger("maxMatches", 1, null).build(),
+                ToolAnnotations.readOnly(true),
                 args -> serverService.searchServiceLogs(
                         registry.requireText(args, "targetKey"),
                         registry.requireText(args, "profileKey"),
@@ -89,13 +93,17 @@ public class McpToolRegistry {
                         registry.optionalText(args, "maxMatches")
                 ));
         registry.register("list_server_directory", "List files and directories below an explicit allowedLogPaths root. Bounded depth and entries; never follows symbolic links or executes files. Requires existing Python 3 on the target. Other directories require explicit user authorization; never expand the allowlist automatically.",
-                registry.objectSchema(List.of("targetKey", "profileKey", "path"), "maxDepth", "maxEntries"),
+                registry.typedSchema().requiredText("targetKey").requiredText("profileKey").requiredText("path")
+                        .optionalInteger("maxDepth", 1, 3).optionalInteger("maxEntries", 1, 1000).build(),
+                ToolAnnotations.readOnly(true),
                 args -> serverService.listServerDirectory(
                         registry.requireText(args, "targetKey"), registry.requireText(args, "profileKey"),
                         registry.requireText(args, "path"), registry.optionalText(args, "maxDepth"),
                         registry.optionalText(args, "maxEntries")));
         registry.register("read_server_file", "Read bounded UTF-8 text or a startup script below an explicit allowedLogPaths root. Masks secrets; rejects symbolic links, special files and binary data; never executes the file. Requires existing Python 3 on the target. Other directories require explicit user authorization; never expand the allowlist automatically.",
-                registry.objectSchema(List.of("targetKey", "profileKey", "path"), "lines", "maxBytes"),
+                registry.typedSchema().requiredText("targetKey").requiredText("profileKey").requiredText("path")
+                        .optionalInteger("lines", 1, 2000).optionalInteger("maxBytes", 1, 262144).build(),
+                ToolAnnotations.readOnly(true),
                 args -> serverService.readServerFile(
                         registry.requireText(args, "targetKey"), registry.requireText(args, "profileKey"),
                         registry.requireText(args, "path"), registry.optionalText(args, "lines"),
@@ -110,9 +118,19 @@ public class McpToolRegistry {
             node.put("name", tool.name());
             node.put("description", tool.description());
             node.set("inputSchema", tool.inputSchema());
+            ObjectNode annotations = objectMapper.createObjectNode();
+            annotations.put("readOnlyHint", tool.annotations().readOnlyHint());
+            annotations.put("destructiveHint", tool.annotations().destructiveHint());
+            annotations.put("idempotentHint", tool.annotations().idempotentHint());
+            annotations.put("openWorldHint", tool.annotations().openWorldHint());
+            node.set("annotations", annotations);
             nodes.add(node);
         });
         return nodes;
+    }
+
+    public boolean contains(String name) {
+        return tools.containsKey(name);
     }
 
     public Object call(String name, JsonNode arguments) {
@@ -123,8 +141,14 @@ public class McpToolRegistry {
         return tool.handler().apply(arguments == null ? objectMapper.createObjectNode() : arguments);
     }
 
-    public void register(String name, String description, JsonNode inputSchema, Function<JsonNode, Object> handler) {
-        tools.put(name, new McpTool(name, description, inputSchema, handler));
+    public void register(String name, String description, JsonNode inputSchema, ToolAnnotations annotations,
+                         Function<JsonNode, Object> handler) {
+        tools.put(name, new McpTool(name, description, inputSchema, annotations, handler));
+    }
+
+    /** 含数值、布尔或枚举参数的工具用它按真实类型声明入参。 */
+    public McpInputSchema typedSchema() {
+        return McpInputSchema.of(objectMapper);
     }
 
     private ObjectNode emptySchema() {
@@ -308,6 +332,7 @@ public class McpToolRegistry {
     private record McpTool(String name,
                            String description,
                            JsonNode inputSchema,
+                           ToolAnnotations annotations,
                            Function<JsonNode, Object> handler) {
     }
 }
