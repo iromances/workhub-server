@@ -7,6 +7,7 @@ import cn.aslight.workhub.security.JwtAuthenticationFilter;
 import cn.aslight.workhub.security.JwtTokenService;
 import cn.aslight.workhub.security.McpAccessTokenAuthenticationFilter;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import jakarta.servlet.DispatcherType;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -82,6 +83,41 @@ class SecurityConfigTest {
             assertEquals("workhub-mcp", authentication.get().getName());
             assertTrue(authentication.get().getAuthorities().stream()
                     .anyMatch(authority -> "ROLE_MCP".equals(authority.getAuthority())));
+        }
+    }
+
+    /** SSE 等异步请求的完成/错误派发再次进入过滤链时没有认证上下文（令牌过滤器只在首次请求解析），须放行；首次请求仍须认证。 */
+    @Test
+    void securityFilterChain_shouldLetAsyncDispatchThroughButStillRequireLogin() throws Exception {
+        try (AnnotationConfigWebApplicationContext context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.register(TestSecurityConfiguration.class);
+            context.refresh();
+
+            FilterChainProxy filterChain =
+                    context.getBean("springSecurityFilterChain", FilterChainProxy.class);
+            String path = "/api/agents/agent-1/conversations/conv-1/stream";
+            MockHttpServletRequest anonymous = new MockHttpServletRequest("GET", path);
+            anonymous.setServletPath(path);
+            anonymous.addHeader("Authorization", "Bearer not-a-valid-jwt");
+            MockHttpServletResponse anonymousResponse = new MockHttpServletResponse();
+            filterChain.doFilter(anonymous, anonymousResponse,
+                    (servletRequest, servletResponse) -> { throw new AssertionError("未认证的首次请求不应到达 Servlet"); });
+
+            assertEquals(401, anonymousResponse.getStatus());
+
+            for (DispatcherType dispatcher : new DispatcherType[]{DispatcherType.ASYNC, DispatcherType.ERROR}) {
+                MockHttpServletRequest dispatched = new MockHttpServletRequest("GET", path);
+                dispatched.setServletPath(path);
+                dispatched.setDispatcherType(dispatcher);
+                MockHttpServletResponse dispatchedResponse = new MockHttpServletResponse();
+                AtomicReference<String> reached = new AtomicReference<>();
+                filterChain.doFilter(dispatched, dispatchedResponse,
+                        (servletRequest, servletResponse) -> reached.set("servlet"));
+
+                assertEquals(200, dispatchedResponse.getStatus(), dispatcher.name());
+                assertEquals("servlet", reached.get(), dispatcher.name());
+            }
         }
     }
 

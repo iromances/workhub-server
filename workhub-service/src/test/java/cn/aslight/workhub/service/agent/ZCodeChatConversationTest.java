@@ -15,9 +15,13 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** REQ-5e0a9e11 T-04：ZCode 对话会话协议（create/resume、流式事件、活动回调、续接失败信号、反向请求答复）。 */
+/** REQ-5e0a9e11 T-04：ZCode 对话会话协议（create/resume、流式事件、活动回调、续接失败信号、反向请求答复、workhub_task 随会话带入）。 */
 class ZCodeChatConversationTest {
     private final ObjectMapper json = new ObjectMapper();
+    private static final String MCP_URL = "http://127.0.0.1:8080/api/mcp/runtime";
+    private static final String TOKEN = "test-mcp-token";
+    private static final String SUBSCRIBE_SESS_1 = "{\"id\":\"wh-subscribe\",\"result\":{\"sessionId\":\"sess-1\",\"events\":[],\"eventSeq\":0}}";
+    private static final String MCP_CONNECTED = "{\"id\":\"wh-mcp\",\"result\":{\"statuses\":{\"workhub_task\":{\"status\":\"connected\",\"toolCount\":36}}}}";
 
     private static Map<String, Object> selection() {
         return Map.of("providerId", "fixture", "modelId", "glm-test", "options", Map.of("reasoningLevel", "disabled"));
@@ -52,7 +56,7 @@ class ZCodeChatConversationTest {
         var createParams = createRequest.path("params");
         assertEquals("yolo", createParams.path("mode").asText());
         assertEquals(false, createParams.path("titleGenerationEnabled").asBoolean());
-        assertTrue(createParams.has("mcpServers"), "create 必须显式携带 mcpServers（空表）");
+        assertTrue(createParams.has("mcpServers"), "未配置 MCP 时 create 仍显式携带 mcpServers（空表）");
         assertTrue(createParams.path("mcpServers").isArray() && createParams.path("mcpServers").isEmpty());
         assertFalse(createParams.has("toolAllowlist"), "对话 create 绝不传 toolAllowlist（空 allowlist 会禁用工具）");
         assertFalse(createParams.has("outputSchema"));
@@ -119,6 +123,85 @@ class ZCodeChatConversationTest {
                 parse("{\"id\":\"wh-resume\",\"error\":{\"code\":-32000,\"message\":\"session not found\"}}")));
         assertTrue(conversation.resumeFailed(), "resume 失败须置兜底标记而非运行失败");
         assertTrue(error.getMessage().contains("会话续接失败"));
+    }
+
+    /** 会话的工具集只认创建/续接请求自带的 MCP 清单：创建时带上 workhub_task，预检确认后发送。 */
+    @Test
+    void createWithMcpCarriesWorkhubTaskServerThenPrechecksAndSends() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"),
+                null, selection(), "查下系统预警", MCP_URL, TOKEN, new Recorded());
+        var out = new ByteArrayOutputStream();
+        conversation.start(stub(out));
+        var createRequest = request(out);
+        assertEquals("session/create", createRequest.path("method").asText());
+        assertWorkhubServer(createRequest.path("params").path("mcpServers"));
+        assertFalse(createRequest.path("params").has("toolAllowlist"));
+        assertNull(conversation.accept(parse(createResult())));
+        assertEquals("session/subscribe", request(out).path("method").asText());
+        assertNull(conversation.accept(parse(SUBSCRIBE_SESS_1)));
+        var precheck = request(out);
+        assertEquals("mcp/list", precheck.path("method").asText());
+        assertEquals("connect", precheck.path("params").path("mode").asText());
+        assertWorkhubServer(precheck.path("params").path("mcpServers"));
+        assertNull(conversation.accept(parse(MCP_CONNECTED)));
+        var sendRequest = request(out);
+        assertEquals("session/send", sendRequest.path("method").asText());
+        assertEquals("查下系统预警", sendRequest.path("params").path("content").asText());
+    }
+
+    /** 会话级 MCP 服务器不随会话持久化：续接请求须重新带上 workhub_task，否则第二轮起模型拿不到 workhub 工具。 */
+    @Test
+    void resumeWithMcpCarriesWorkhubTaskServerAgain() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"),
+                "sess-existing", selection(), "第二轮问题", MCP_URL, TOKEN, new Recorded());
+        var out = new ByteArrayOutputStream();
+        conversation.start(stub(out));
+        var resumeRequest = request(out);
+        assertEquals("session/resume", resumeRequest.path("method").asText());
+        assertEquals("sess-existing", resumeRequest.path("params").path("sessionId").asText());
+        assertWorkhubServer(resumeRequest.path("params").path("mcpServers"));
+        assertEquals(2, resumeRequest.path("params").size(), "续接参数按严格校验只带 sessionId 与 mcpServers");
+        assertNull(conversation.accept(parse("{\"id\":\"wh-resume\",\"result\":{\"sessionId\":\"sess-existing\",\"messages\":[]}}")));
+        assertEquals("sess-existing", conversation.sessionId());
+        assertEquals("session/subscribe", request(out).path("method").asText());
+        assertNull(conversation.accept(parse("{\"id\":\"wh-subscribe\",\"result\":{\"sessionId\":\"sess-existing\",\"events\":[],\"eventSeq\":0}}")));
+        var precheck = request(out);
+        assertEquals("mcp/list", precheck.path("method").asText());
+        assertWorkhubServer(precheck.path("params").path("mcpServers"));
+        assertNull(conversation.accept(parse(MCP_CONNECTED)));
+        var sendRequest = request(out);
+        assertEquals("session/send", sendRequest.path("method").asText());
+        assertEquals("第二轮问题", sendRequest.path("params").path("content").asText());
+    }
+
+    /** 连接预检未暴露工具时终止本轮，不把消息发给一个拿不到 workhub 工具的会话。 */
+    @Test
+    void precheckWithoutToolsFailsBeforeSend() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"),
+                null, selection(), "查下系统预警", MCP_URL, TOKEN, new Recorded());
+        var out = new ByteArrayOutputStream();
+        conversation.start(stub(out));
+        request(out);
+        assertNull(conversation.accept(parse(createResult())));
+        request(out);
+        assertNull(conversation.accept(parse(SUBSCRIBE_SESS_1)));
+        assertEquals("mcp/list", request(out).path("method").asText());
+        var failure = assertThrows(IllegalArgumentException.class, () -> conversation.accept(
+                parse("{\"id\":\"wh-mcp\",\"result\":{\"statuses\":{\"workhub_task\":{\"status\":\"connected\",\"toolCount\":0}}}}")));
+        assertTrue(failure.getMessage().contains("workhub_task MCP 连接失败"), failure.getMessage());
+    }
+
+    /** 会话参数里的 workhub_task 服务器：HTTP 传输、平台令牌、会话级隔离并常驻加载。 */
+    private static void assertWorkhubServer(JsonNode servers) {
+        assertEquals(1, servers.size(), "只带 workhub_task 一个服务器");
+        var server = servers.get(0);
+        assertEquals("workhub_task", server.path("name").asText());
+        assertEquals("http", server.path("type").asText());
+        assertEquals(MCP_URL, server.path("url").asText());
+        assertEquals("Authorization", server.path("headers").get(0).path("name").asText());
+        assertEquals("Bearer " + TOKEN, server.path("headers").get(0).path("value").asText());
+        assertEquals("session", server.path("isolation").asText());
+        assertTrue(server.path("alwaysLoad").asBoolean());
     }
 
     @Test

@@ -392,7 +392,7 @@ public interface AgentMapper {
               (SELECT r2.id FROM pm_agent_run r2 WHERE r2.conversation_id=c.id AND r2.interaction='CHAT'
                  AND r2.status IN ('QUEUED','RUNNING','CANCELLING') ORDER BY r2.created_at, r2.id LIMIT 1) AS active_run_id,
               m.role AS last_message_role, m.content AS last_message_content,
-              um.content AS last_user_content
+              um.content AS last_user_content, c.version
             FROM pm_agent_conversation c
             LEFT JOIN pm_agent_message m ON m.id=(SELECT id FROM pm_agent_message WHERE conversation_id=c.id ORDER BY ordinal DESC LIMIT 1)
             LEFT JOIN pm_agent_message um ON um.id=(SELECT id FROM pm_agent_message WHERE conversation_id=c.id AND role='USER' ORDER BY ordinal DESC LIMIT 1)
@@ -514,11 +514,11 @@ public interface AgentMapper {
     @Delete("DELETE FROM pm_agent_deliverable WHERE run_id=#{runId}")
     int deleteDeliverablesByRun(@Param("runId") String runId);
 
-    /** 会话列表行（active_turns/active_run_id 为进行中的对话轮次；last_user_content 用于回复中轮次的摘要兜底）。 */
+    /** 会话列表行（active_turns/active_run_id 为进行中的对话轮次；last_user_content 用于回复中轮次的摘要兜底；version 供删除时回传）。 */
     record ConversationSummaryRow(String id, String agentId, String title, String createdBy,
                                    LocalDateTime createdAt, LocalDateTime updatedAt, long activeTurns,
                                    String activeRunId, String lastMessageRole, String lastMessageContent,
-                                   String lastUserContent) {
+                                   String lastUserContent, long version) {
     }
 
     /** 消息行（run_* 为关联运行字段，员工消息状态按运行合成，interaction=TASK 时前端渲染回执卡片）。 */

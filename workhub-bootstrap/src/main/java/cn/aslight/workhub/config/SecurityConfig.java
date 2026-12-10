@@ -2,6 +2,7 @@ package cn.aslight.workhub.config;
 
 import cn.aslight.workhub.security.JwtAuthenticationFilter;
 import cn.aslight.workhub.security.McpAccessTokenAuthenticationFilter;
+import jakarta.servlet.DispatcherType;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -36,6 +37,9 @@ public class SecurityConfig {
                         .accessDeniedHandler(restAuthenticationHandlers)
                 )
                 .authorizeHttpRequests(authorize -> authorize
+                        // SSE 等异步请求的完成/错误派发再次进入过滤链时已无认证上下文（令牌过滤器只在首次请求解析）；
+                        // 首次请求仍须通过下方规则，这里只放行已认证请求的后续派发。
+                        .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
                         .requestMatchers("/api/system/ping", "/api/auth/login", "/api/auth/avatars/**", "/api/wecom/callback/**").permitAll()
                         .requestMatchers("/api/mcp/runtime").hasRole("MCP")
                         .anyRequest().authenticated()

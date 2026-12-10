@@ -185,6 +185,10 @@ public class AgentChatExecutionService {
             throw new AgentRunStore.StopRequested("CLI 预检已中断");
         }
         store.requireActive(runId, owner);
+        if (mcpUrl() == null) {
+            // 未配置 workhub.mcp.access-token / WORKHUB_MCP_ACCESS_TOKEN：本轮不接入 workhub_task，模型只能用 CLI 原生能力。
+            log.info("Agent chat turn runs without workhub_task MCP: no access token configured. runId={}", runId);
+        }
         String cliType;
         try {
             cliType = AiCliType.resolve(provider.getCliType(), provider.getCliCommand());

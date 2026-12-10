@@ -18,7 +18,9 @@ import java.util.UUID;
  * 与任务会话的差异（T-00 实测口径）：
  * - 有原生会话标识时先 session/resume {sessionId}（第一参数形态），失败置 {@link #resumeFailed()} 由执行器改走回放兜底；
  * - session/create 绝不传 toolAllowlist（空 allowlist 会禁用工具，模型将伪造记忆写入，见 Design §1 实测第 2 条），
- *   也不传输出 schema、不要求写结果文件，关闭标题生成，mcpServers 传空（MCP 由 mcp/list connect 显式连接）；
+ *   也不传输出 schema、不要求写结果文件，关闭标题生成；
+ * - MCP：配置了 MCP 时 session/create 与 session/resume 都带上 workhub_task——会话的工具集只认这两个请求自带的
+ *   清单（会话级服务器不随会话持久化），mcp/list(connect) 仅作连接预检（CLI 0.18.3 实测）；
  * - model.streaming 的文本 delta 累积为整段快照经 {@link ChatConversation.Listener#delta} 回调（T-00 实测：流式文本
  *   为 model.streaming 事件 {assistantMessageId, delta, done, kind}，message.upserted 不出现）；
  * - tool.updated(kind=scheduled) 经 {@link ChatConversation.Listener#activity} 回调；
@@ -88,14 +90,26 @@ public final class ZCodeChatConversation implements ChatConversation {
         if (resumeSessionId != null && !resumeSessionId.isBlank()) {
             // T-00 实测：session/resume 传 {sessionId} 即可跨进程续接，不要求 workspace 参数。
             phase = "RESUME";
-            request("wh-resume", "session/resume", Map.of("sessionId", resumeSessionId));
+            request("wh-resume", "session/resume", resumeParameters());
             return;
         }
         phase = "CREATE";
         request("wh-create", "session/create", createParameters());
     }
 
-    /** 新建会话参数：模式、模型、推理档位与任务会话一致；绝不带 toolAllowlist；mcpServers 传空、后续显式连接。 */
+    /** 续接参数：会话标识；会话级 MCP 服务器不随会话持久化，配置了 MCP 时随请求重新带上，否则续接后模型拿不到 workhub 工具。 */
+    private Map<String, Object> resumeParameters() {
+        var parameters = new LinkedHashMap<String, Object>();
+        parameters.put("sessionId", resumeSessionId);
+        if (mcpUrl != null) parameters.put("mcpServers", List.of(mcpServer()));
+        return parameters;
+    }
+
+    /**
+     * 新建会话参数：模式、模型、推理档位与任务会话一致；绝不带 toolAllowlist。
+     * mcpServers 决定会话的工具集：配置了 MCP 时带上 workhub_task；传空表时 CLI 回报已连接但工具不进会话，
+     * 模型拿不到任何 workhub 工具（CLI 0.18.3 实测）。未配置 MCP 时传空表。
+     */
     private Map<String, Object> createParameters() {
         var parameters = new LinkedHashMap<String, Object>();
         parameters.put("workspace", Map.of("workspacePath", work.directory().toString(), "workspaceKey", work.directory().toString()));
@@ -105,7 +119,7 @@ public final class ZCodeChatConversation implements ChatConversation {
         parameters.put("titleGenerationEnabled", false);
         parameters.put("dynamicWorkflowEnabled", false);
         parameters.put("offPeakToolEnabled", false);
-        parameters.put("mcpServers", List.of());
+        parameters.put("mcpServers", mcpUrl == null ? List.of() : List.of(mcpServer()));
         return parameters;
     }
 
@@ -224,7 +238,7 @@ public final class ZCodeChatConversation implements ChatConversation {
                     sendMessage();
                     return;
                 }
-                // CLI 0.17 实测：session/create 的 mcpServers 只登记不连接；必须显式 mcp/list(mode=connect) 建立连接。
+                // 连接预检：会话已按创建/续接参数自带 workhub_task；显式连接一次确认可达且暴露了工具，否则终止本轮。
                 phase = "MCP_CONNECT";
                 request("wh-mcp", "mcp/list", Map.of(
                         "workspace", Map.of("workspacePath", work.directory().toString(), "workspaceKey", work.directory().toString()),

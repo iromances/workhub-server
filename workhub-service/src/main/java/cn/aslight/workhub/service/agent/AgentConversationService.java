@@ -92,7 +92,8 @@ public class AgentConversationService {
                 .map(row -> message(row, deliverables.getOrDefault(row.runId(), List.of()))).toList();
         return new AgentConversationDetailResponse(conversation.id(), conversation.agentId(), conversation.title(),
                 conversation.nativeSessionId(), conversation.cliType(), conversation.createdBy(),
-                conversation.createdAt(), conversation.updatedAt(), new AgentConversationMessagesResponse(messages, hasMore));
+                conversation.createdAt(), conversation.updatedAt(), new AgentConversationMessagesResponse(messages, hasMore),
+                conversation.version());
     }
 
     /** 删除会话及其消息与对话轮次（任务轮次不受影响）；有进行中的轮次时拒绝。 */
@@ -252,7 +253,7 @@ public class AgentConversationService {
         if (preview.isEmpty() && row.lastUserContent() != null) preview = row.lastUserContent().strip();
         if (preview.length() > PREVIEW_CHARS) preview = preview.substring(0, PREVIEW_CHARS) + "…";
         return new AgentConversationSummaryResponse(row.id(), row.agentId(), row.title(), row.activeTurns() > 0,
-                row.activeRunId(), preview, row.createdBy(), row.createdAt(), row.updatedAt());
+                row.activeRunId(), preview, row.createdBy(), row.createdAt(), row.updatedAt(), row.version());
     }
 
     /** 员工消息状态按运行合成：QUEUED/RUNNING/CANCELLING→回复中，COMPLETED→完成，FAILED→失败（可重发），CANCELLED→已停止（可重发），其余→已中断。 */

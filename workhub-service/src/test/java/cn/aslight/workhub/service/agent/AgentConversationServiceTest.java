@@ -284,6 +284,23 @@ class AgentConversationServiceTest {
         assertThrows(IllegalArgumentException.class, () -> service.detail(agent.id(), conversation.id(), null, 20, "owner"));
     }
 
+    /** 删除会话须回传乐观锁版本：列表与详情都要给出，界面据此带最新版本删除。 */
+    @Test
+    void listAndDetailExposeConversationVersionForDelete() {
+        var agent = enabledAgent("owner");
+        var conversation = service.create(agent.id(), new AgentConversationCreateRequest("带版本的会话"), "owner");
+        assertEquals(0, conversation.version());
+        assertEquals(0, service.list(agent.id(), null, 1, 20, "owner").items().getFirst().version());
+        // 首轮结束绑定原生会话、员工配置变更后的下一轮都会递增版本
+        jdbc.update("UPDATE pm_agent_conversation SET version=version+1 WHERE id=?", conversation.id());
+        assertEquals(1, service.detail(agent.id(), conversation.id(), null, 20, "owner").version());
+        assertEquals(1, service.list(agent.id(), null, 1, 20, "owner").items().getFirst().version());
+        var stale = assertThrows(IllegalStateException.class, () -> service.delete(agent.id(), conversation.id(), 0, "owner"));
+        assertEquals("版本已变化，请刷新后重试", stale.getMessage());
+        service.delete(agent.id(), conversation.id(), 1, "owner");
+        assertEquals(0, service.list(agent.id(), null, 1, 20, "owner").total());
+    }
+
     @Test
     void creationRelaxesToAgentViewAndConversationsStayIsolated() {
         // 普通用户（无 agent:manage/assign）可创建归属自己的员工；REQ-5e0a9e11 T-04 起归属人也可启停自己的员工

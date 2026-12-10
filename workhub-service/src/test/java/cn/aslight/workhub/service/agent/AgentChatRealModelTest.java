@@ -11,6 +11,8 @@ import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
 import cn.aslight.workhub.service.ai.ZCodeCliClient;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -26,14 +28,21 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -49,7 +58,8 @@ import static org.mockito.Mockito.when;
 
 /**
  * REQ-5e0a9e11 T-11 真机 E2E：真实 zcode.cjs 进程 + 真实公司 AI server 模型（glm-5.3 / glm-5.3-flash）。
- * 验证对话链路的真实行为：两轮跨进程续接（resume）、finishChat 落库与会话绑定、原生记忆写入工位 storage。
+ * 验证对话链路的真实行为：两轮跨进程续接（resume）、finishChat 落库与会话绑定、原生记忆写入工位 storage，
+ * 以及 workhub_task 工具在新建会话与续接会话的轮次里都实际可达（MCP 端点为本地桩）。
  * 门控（全部显式指定才运行，产生真实模型调用）：
  *   -Dworkhub.test.agent.realmodel=true
  *   -Dworkhub.test.zcode.command=D:/zcode/resources/glm/zcode.cjs
@@ -72,6 +82,7 @@ class AgentChatRealModelTest {
     private AgentConversationService conversations;
     private AgentRunStore store;
     private AgentMemoryService memory;
+    private AgentWorkspaceService workspaces;
     private AgentChatExecutionService chatService;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
 
@@ -151,15 +162,19 @@ class AgentChatRealModelTest {
         store = (AgentRunStore) storeProxy.getProxy();
         var configs = mock(cn.aslight.workhub.service.system.SysConfigService.class);
         when(configs.findPlainValue(any(), any())).thenReturn(null);
-        var workspaces = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
+        workspaces = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
                 new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
         memory = new AgentMemoryService(mapper, access, workspaces, json, clock);
-        var broadcaster = new AgentRunEventBroadcaster();
-        // 不配置 MCP 地址：真机对话使用 CLI 原生能力（含原生记忆），无需平台 MCP 通道。
-        chatService = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(new ZCodeAgentCliProtocol(new ZCodeCliClient(json))), broadcaster, json,
-                new cn.aslight.workhub.config.McpProperties(), "", "8080", "");
+        // 默认不配置 MCP 地址：原生记忆用例使用 CLI 原生能力；工具可达用例另行注入桩端点。
+        chatService = chatService(new cn.aslight.workhub.config.McpProperties(), "");
+    }
+
+    /** 对话执行服务：MCP 令牌与端点可注入（令牌为空时对话轮次不接入 workhub_task）。 */
+    private AgentChatExecutionService chatService(cn.aslight.workhub.config.McpProperties mcp, String cliMcpEndpoint) {
+        return new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
+                List.of(new ZCodeAgentCliProtocol(new ZCodeCliClient(json))), new AgentRunEventBroadcaster(), json,
+                mcp, "", "8080", cliMcpEndpoint);
     }
 
     @AfterEach
@@ -228,5 +243,136 @@ class AgentChatRealModelTest {
         var entries = memory.list(agent.id(), "owner");
         assertTrue(entries.stream().anyMatch(entry -> entry.content().contains(secret)),
                 "平台记忆服务应读到含哨兵句的条目，实际：" + entries.size() + " 条");
+    }
+
+    /**
+     * 对话轮次须把 workhub_task 带进会话（创建与续接两处）。此前单测用记录型桩、本类又不配 MCP，
+     * 「CLI 回报已连接但工具不进会话」一直没被发现：这里用真实 CLI + 真实模型，MCP 端点换成本地最小桩，
+     * 断言新建会话与续接会话的两轮都实际调用了桩上的工具且带对了令牌。
+     */
+    @Test
+    void realModelReachesWorkhubTaskToolsOnCreateAndResume() throws Exception {
+        try (var stub = new StubMcpServer()) {
+            var mcp = new cn.aslight.workhub.config.McpProperties();
+            mcp.setAccessToken("real-mcp-token");
+            var service = chatService(mcp, "http://127.0.0.1:" + stub.port() + "/mcp");
+            var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机工具员工",
+                    "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "owner");
+            workbench.setEnabled(agent.id(), agent.version(), true, "owner");
+            var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("真机工具验证"), "owner");
+            // 第一轮新建会话；第二轮续接同一原生会话（会话级 MCP 服务器不持久化，续接请求须重新带上）。
+            for (String key : new String[]{"tool-turn-1", "tool-turn-2"}) {
+                int callsBefore = stub.toolCalls().size();
+                var turn = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest(
+                        "请调用 workhub_task MCP 的 list_targets 工具，把工具返回的内容原样回复给我，不要做别的事。", key), "owner");
+                var claim = store.claim();
+                assertEquals(turn.run().id(), claim.id());
+                service.execute(claim.id(), claim.ownerToken());
+                var run = store.get(turn.run().id());
+                assertEquals("COMPLETED", run.status(), "轮次应正常完成，失败信息：" + run.errorMessage());
+                assertTrue(stub.toolCalls().size() > callsBefore, "本轮应实际调用 workhub 工具，桩收到的方法：" + stub.methods());
+                assertTrue(mapper.findMessage(run.conversationId(), run.messageId()).content().contains(stub.marker()),
+                        "回复应包含桩工具返回的内容");
+            }
+            assertTrue(stub.methods().containsAll(List.of("initialize", "tools/list")), stub.methods().toString());
+            assertTrue(stub.toolCalls().stream().allMatch("list_targets"::equals), stub.toolCalls().toString());
+            assertTrue(!stub.callAuthorizations().isEmpty()
+                            && stub.callAuthorizations().stream().allMatch("Bearer real-mcp-token"::equals),
+                    "工具调用应带配置的访问令牌，实际：" + stub.callAuthorizations());
+        }
+    }
+
+    /** 最小 MCP 桩（JDK HttpServer，应答形态同 McpRuntimeService）：只有一个只读工具 list_targets，返回带唯一标记的文本。 */
+    private static final class StubMcpServer implements AutoCloseable {
+        private final ObjectMapper json = new ObjectMapper();
+        private final HttpServer server;
+        private final String marker = "STUB_TARGETS_" + UUID.randomUUID().toString().substring(0, 8);
+        private final List<String> methods = java.util.Collections.synchronizedList(new ArrayList<>());
+        private final List<String> toolCalls = java.util.Collections.synchronizedList(new ArrayList<>());
+        private final List<String> callAuthorizations = java.util.Collections.synchronizedList(new ArrayList<>());
+
+        StubMcpServer() throws IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", this::handle);
+            server.start();
+        }
+
+        int port() { return server.getAddress().getPort(); }
+        String marker() { return marker; }
+        List<String> methods() { return List.copyOf(methods); }
+        List<String> toolCalls() { return List.copyOf(toolCalls); }
+        List<String> callAuthorizations() { return List.copyOf(callAuthorizations); }
+
+        private void handle(HttpExchange exchange) throws IOException {
+            try (exchange) {
+                if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                    exchange.sendResponseHeaders(405, -1);
+                    return;
+                }
+                JsonNode request = json.readTree(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                // 通知（无 id）：202 空响应
+                if (!request.has("id")) {
+                    exchange.sendResponseHeaders(202, -1);
+                    return;
+                }
+                String method = request.path("method").asText("");
+                methods.add(method);
+                if ("tools/call".equals(method)) {
+                    toolCalls.add(request.path("params").path("name").asText(""));
+                    callAuthorizations.add(exchange.getRequestHeaders().getFirst("Authorization"));
+                }
+                ObjectNode response = json.createObjectNode();
+                response.put("jsonrpc", "2.0");
+                response.set("id", request.get("id"));
+                if (RESULT_METHODS.contains(method)) response.set("result", result(method, request));
+                else response.set("error", json.createObjectNode().put("code", -32601).put("message", "MCP 桩不支持的方法: " + method));
+                byte[] body = json.writeValueAsBytes(response);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        }
+
+        private static final List<String> RESULT_METHODS = List.of("initialize", "tools/list", "tools/call");
+
+        private ObjectNode result(String method, JsonNode request) {
+            ObjectNode result = json.createObjectNode();
+            switch (method) {
+                case "initialize" -> {
+                    result.put("protocolVersion", request.path("params").path("protocolVersion").asText());
+                    ObjectNode capabilities = json.createObjectNode();
+                    capabilities.set("tools", json.createObjectNode());
+                    result.set("capabilities", capabilities);
+                    ObjectNode serverInfo = json.createObjectNode();
+                    serverInfo.put("name", "workhub-stub-mcp");
+                    serverInfo.put("version", "0.0.1");
+                    result.set("serverInfo", serverInfo);
+                }
+                case "tools/list" -> {
+                    ObjectNode schema = json.createObjectNode();
+                    schema.put("type", "object");
+                    schema.set("properties", json.createObjectNode());
+                    ObjectNode tool = json.createObjectNode();
+                    tool.put("name", "list_targets");
+                    tool.put("description", "列出当前可用的 MCP 目标（测试桩，只读）。");
+                    tool.set("inputSchema", schema);
+                    ArrayNode tools = json.createArrayNode();
+                    tools.add(tool);
+                    result.set("tools", tools);
+                }
+                case "tools/call" -> {
+                    ObjectNode text = json.createObjectNode();
+                    text.put("type", "text");
+                    text.put("text", "targets: " + marker);
+                    ArrayNode content = json.createArrayNode();
+                    content.add(text);
+                    result.set("content", content);
+                }
+                default -> throw new IllegalArgumentException("MCP 桩没有该方法的结果: " + method);
+            }
+            return result;
+        }
+
+        @Override public void close() { server.stop(0); }
     }
 }
