@@ -4,19 +4,23 @@ import cn.aslight.workhub.model.project.ProjectDetailResponse;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.ObjectMapper;
 
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -198,6 +202,27 @@ class GitlabRepositoryServiceTest {
     }
 
     @Test
+    void gitArguments_shouldPassCredentialByEnvironmentAndClearHostCredentialHelpers() {
+        GitlabRepositoryService service = new GitlabRepositoryService(null, null, null, tempDir);
+        Path repository = tempDir.resolve("scf/scf-saps");
+
+        List<String> clone = GitlabRepositoryService.gitArguments(
+                service.cloneCommand("http://gitlab/scf/scf-saps.git", "secret-token", repository));
+        List<String> fetch = GitlabRepositoryService.gitArguments(service.fetchCommand(repository, "secret-token", false));
+
+        assertEquals(List.of("-c", "credential.helper=", "-c", "http.followRedirects=false",
+                "--config-env=http.extraHeader=WORKHUB_GIT_HTTP_HEADER", "clone"), clone.subList(1, 7));
+        assertEquals(List.of("-C", repository.toString(), "-c", "credential.helper=", "-c", "http.followRedirects=false",
+                "--config-env=http.extraHeader=WORKHUB_GIT_HTTP_HEADER", "fetch", "origin"), fetch.subList(1, 10));
+        assertEquals("http.extraHeader=Authorization: Basic "
+                        + Base64.getEncoder().encodeToString("oauth2:secret-token".getBytes(StandardCharsets.UTF_8)),
+                service.cloneCommand("http://gitlab/scf/scf-saps.git", "secret-token", repository).get(2));
+        for (List<String> command : List.of(clone, fetch)) {
+            assertTrue(command.stream().noneMatch(argument -> argument.contains("secret-token")));
+        }
+    }
+
+    @Test
     void updateCurrentBranch_shouldKeepNonConflictingChangesAndRejectConflictingChanges() throws Exception {
         Path origin = tempDir.resolve("origin.git");
         Path source = tempDir.resolve("source");
@@ -322,6 +347,167 @@ class GitlabRepositoryServiceTest {
         } finally {
             http.stop(0);
         }
+    }
+
+    @Test
+    void ensureCheckout_shouldCloneWhenOnlyBasicAuthIsAccepted() throws Exception {
+        Path source = pushInitialCommit();
+        HttpServer gitlab = gitlabOverHttp(tempDir.resolve("origin.git"), "expected-token");
+        gitlab.start();
+        try {
+            GitlabRepositoryService service = serviceOver(gitlab, "expected-token");
+
+            Path checkout = service.ensureCheckout("scf/scf-saps");
+
+            assertEquals(git(source, "rev-parse", "HEAD"), git(checkout, "rev-parse", "HEAD"));
+            String config = Files.readString(checkout.resolve(".git/config"));
+            assertFalse(config.contains("expected-token"));
+            assertFalse(config.contains("Authorization"));
+        } finally {
+            gitlab.stop(0);
+        }
+    }
+
+    @Test
+    void ensureCheckout_shouldReportRejectedCredentialWithoutLeavingStagingDirectory() throws Exception {
+        pushInitialCommit();
+        HttpServer gitlab = gitlabOverHttp(tempDir.resolve("origin.git"), "expected-token");
+        gitlab.start();
+        try {
+            GitlabRepositoryService service = serviceOver(gitlab, "expired-token");
+
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> service.ensureCheckout("scf/scf-saps"));
+
+            assertTrue(failure.getMessage().contains("GitLab 认证失败"));
+            assertTrue(failure.getMessage().contains("gitlab.global.accessToken"));
+            try (var entries = Files.list(tempDir.resolve("repos/scf"))) {
+                assertEquals(0, entries.count());
+            }
+        } finally {
+            gitlab.stop(0);
+        }
+    }
+
+    @Test
+    void resolveAndFetch_shouldUpdateExistingCheckoutWhenOnlyBasicAuthIsAccepted() throws Exception {
+        Path source = pushInitialCommit();
+        HttpServer gitlab = gitlabOverHttp(tempDir.resolve("origin.git"), "expected-token");
+        gitlab.start();
+        try {
+            Path checkout = serviceOver(gitlab, "expected-token").ensureCheckout("scf/scf-saps");
+            Files.writeString(source.resolve("README.md"), "second\n");
+            git(source, "commit", "-am", "second");
+            git(source, "push", tempDir.resolve("origin.git").toString(), "main");
+
+            serviceOver(gitlab, "expected-token").resolveAndFetch("BL000001");
+
+            assertEquals(git(source, "rev-parse", "HEAD"), git(checkout, "rev-parse", "HEAD"));
+        } finally {
+            gitlab.stop(0);
+        }
+    }
+
+    @Test
+    void resolveAndFetch_shouldNotConsultCredentialHelpersWhenFetchIsRejected() throws Exception {
+        Path source = pushInitialCommit();
+        HttpServer gitlab = gitlabOverHttp(tempDir.resolve("origin.git"), "expected-token");
+        gitlab.start();
+        try {
+            Path checkout = serviceOver(gitlab, "expected-token").ensureCheckout("scf/scf-saps");
+            Path consulted = tempDir.resolve("credential-helper-consulted");
+            git(checkout, "config", "credential.helper",
+                    "!echo consulted > \"" + consulted.toString().replace('\\', '/') + "\"");
+
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> serviceOver(gitlab, "expired-token").resolveAndFetch("BL000001"));
+
+            assertTrue(failure.getMessage().contains("GitLab 认证失败"));
+            assertFalse(Files.exists(consulted));
+            assertEquals(git(source, "rev-parse", "HEAD"), git(checkout, "rev-parse", "HEAD"));
+            // 对照：不经过平台时，同一条凭据助手会被 git 调用。
+            Path emptyGlobalConfig = tempDir.resolve("empty-gitconfig");
+            Files.createFile(emptyGlobalConfig);
+            ProcessBuilder control = new ProcessBuilder("git", "-C", checkout.toString(), "ls-remote",
+                    "http://127.0.0.1:" + gitlab.getAddress().getPort() + "/scf/scf-saps.git")
+                    .redirectErrorStream(true);
+            control.environment().put("GIT_TERMINAL_PROMPT", "0");
+            control.environment().put("GIT_CONFIG_NOSYSTEM", "1");
+            control.environment().put("GIT_CONFIG_GLOBAL", emptyGlobalConfig.toString());
+            Process process = control.start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertNotEquals(0, process.waitFor(), output);
+            assertTrue(Files.exists(consulted));
+        } finally {
+            gitlab.stop(0);
+        }
+    }
+
+    /** 建一个带一次提交的裸仓库，返回提交所在的工作副本。 */
+    private Path pushInitialCommit() throws Exception {
+        Path origin = tempDir.resolve("origin.git");
+        Path source = tempDir.resolve("source");
+        git(tempDir, "init", "--bare", "-b", "main", origin.toString());
+        git(tempDir, "init", "-b", "main", source.toString());
+        git(source, "config", "user.name", "WorkHub Test");
+        git(source, "config", "user.email", "workhub-test@example.com");
+        Files.writeString(source.resolve("README.md"), "base\n");
+        git(source, "add", "README.md");
+        git(source, "commit", "-m", "base");
+        git(source, "push", origin.toString(), "main");
+        return source;
+    }
+
+    /** 仿 GitLab 的 Git over HTTP：只接受 Basic 认证，其余请求返回 401，与真实 GitLab 一致。 */
+    private static HttpServer gitlabOverHttp(Path origin, String accessToken) throws Exception {
+        String expected = "Basic " + Base64.getEncoder().encodeToString(("oauth2:" + accessToken).getBytes(StandardCharsets.UTF_8));
+        HttpServer server = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                boolean advertisement = exchange.getRequestURI().getPath().endsWith("/info/refs");
+                if (!expected.equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.getResponseHeaders().add("WWW-Authenticate", "Basic realm=\"GitLab\"");
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                List<String> command = new ArrayList<>(List.of("git", "upload-pack", "--stateless-rpc"));
+                if (advertisement) command.add("--advertise-refs");
+                command.add(origin.toString());
+                Process uploadPack = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                try (var response = exchange.getResponseBody()) {
+                    if (!advertisement) {
+                        try (var request = exchange.getRequestBody(); var input = uploadPack.getOutputStream()) {
+                            request.transferTo(input);
+                        }
+                    }
+                    exchange.getResponseHeaders().add("Content-Type", advertisement
+                            ? "application/x-git-upload-pack-advertisement"
+                            : "application/x-git-upload-pack-result");
+                    exchange.sendResponseHeaders(200, 0);
+                    if (advertisement) response.write("001e# service=git-upload-pack\n0000".getBytes(StandardCharsets.US_ASCII));
+                    uploadPack.getInputStream().transferTo(response);
+                }
+                uploadPack.onExit().join();
+            }
+        });
+        return server;
+    }
+
+    /** 业务线 BL000001 绑定仿 GitLab 上的 scf/scf-saps，全局配置指向同一个仿 GitLab。 */
+    private GitlabRepositoryService serviceOver(HttpServer gitlab, String accessToken) {
+        String webApiUrl = "http://127.0.0.1:" + gitlab.getAddress().getPort();
+        SysConfigService config = mock(SysConfigService.class);
+        BusinessLineEntity businessLine = new BusinessLineEntity();
+        businessLine.setBusinessLineCode("BL000001");
+        businessLine.setEnabled(true);
+        businessLine.setGitlabGroupName("scf");
+        BusinessLineMapper businessLines = mock(BusinessLineMapper.class);
+        when(businessLines.findByCode("BL000001")).thenReturn(businessLine);
+        when(config.findPlainValue("gitlab.BL000001", "repoUrl")).thenReturn(webApiUrl + "/scf/scf-saps.git");
+        when(config.findPlainValue("gitlab.BL000001", "accessToken")).thenReturn(accessToken);
+        when(config.requirePlainValue("gitlab.global", "webApiUrl")).thenReturn(webApiUrl);
+        when(config.requirePlainValue("gitlab.global", "accessToken")).thenReturn(accessToken);
+        return new GitlabRepositoryService(config, businessLines, new ObjectMapper(), tempDir.resolve("repos"));
     }
 
     private String git(Path workingDirectory, String... arguments) throws Exception {

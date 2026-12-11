@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -41,6 +42,10 @@ public class GitlabRepositoryService {
     private static final Duration GIT_TIMEOUT = Duration.ofMinutes(3);
     private static final Duration GITLAB_API_TIMEOUT = Duration.ofSeconds(20);
     private static final String GLOBAL_CONFIG_GROUP = "gitlab.global";
+    private static final String GIT_HEADER_OPTION = "http.extraHeader=";
+    private static final String GIT_HEADER_ENVIRONMENT = "WORKHUB_GIT_HTTP_HEADER";
+    private static final String GIT_AUTHENTICATION_FAILED =
+            "GitLab 认证失败：访问令牌无效、已过期或没有该仓库的读取权限，请检查系统配置 gitlab.global.accessToken 或 gitlab.{业务线}.accessToken";
 
     private final SysConfigService sysConfigService;
     private final BusinessLineMapper businessLineMapper;
@@ -543,7 +548,7 @@ public class GitlabRepositoryService {
                 "-C",
                 repoPath.toString(),
                 "-c",
-                "http.extraHeader=PRIVATE-TOKEN: " + accessToken,
+                GIT_HEADER_OPTION + gitHttpHeader(accessToken),
                 "fetch"
         ));
         if (shallowRepository) {
@@ -557,11 +562,32 @@ public class GitlabRepositoryService {
         return List.of(
                 "git",
                 "-c",
-                "http.extraHeader=PRIVATE-TOKEN: " + accessToken,
+                GIT_HEADER_OPTION + gitHttpHeader(accessToken),
                 "clone",
                 repoUrl,
                 repoPath.toString()
         );
+    }
+
+    /** GitLab 的 Git over HTTP 只接受 Basic 认证，PRIVATE-TOKEN 头仅对 REST API 有效。 */
+    private static String gitHttpHeader(String accessToken) {
+        return "Authorization: Basic " + Base64.getEncoder()
+                .encodeToString(("oauth2:" + accessToken).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 令牌只经环境变量传给 git；清空凭据助手后，宿主机的凭据配置不参与同步。 */
+    static List<String> gitArguments(List<String> command) {
+        var args = new ArrayList<>(command);
+        args.set(0, HostTools.git());
+        for (int index = 1; index < args.size(); index++) {
+            if (!args.get(index).startsWith(GIT_HEADER_OPTION)) continue;
+            args.set(index, "credential.helper=");
+            args.add(index + 1, "-c");
+            args.add(index + 2, "http.followRedirects=false");
+            args.add(index + 3, "--config-env=" + GIT_HEADER_OPTION + GIT_HEADER_ENVIRONMENT);
+            break;
+        }
+        return args;
     }
 
     void updateCurrentBranch(Path repoPath) throws Exception {
@@ -619,20 +645,12 @@ public class GitlabRepositoryService {
 
     private String runGit(List<String> command, Path workingDirectory) throws Exception {
         log.info("GitLab repository sync started. command={}, workingDirectory={}", sanitizeCommand(command), workingDirectory);
-        var args = new ArrayList<>(command);
-        args.set(0, HostTools.git());
-        String credential = null;
-        for (int index = 1; index < args.size(); index++) {
-            if (args.get(index).startsWith("http.extraHeader=PRIVATE-TOKEN: ")) {
-                credential = args.get(index).substring("http.extraHeader=".length());
-                args.set(index - 1, "-c");
-                args.set(index, "http.followRedirects=false");
-                args.add(index + 1, "--config-env=http.extraHeader=WORKHUB_GIT_HTTP_HEADER");
-                break;
+        ProcessBuilder processBuilder = new ProcessBuilder(gitArguments(command));
+        for (String argument : command) {
+            if (argument.startsWith(GIT_HEADER_OPTION)) {
+                processBuilder.environment().put(GIT_HEADER_ENVIRONMENT, argument.substring(GIT_HEADER_OPTION.length()));
             }
         }
-        ProcessBuilder processBuilder = new ProcessBuilder(args);
-        if (credential != null) processBuilder.environment().put("WORKHUB_GIT_HTTP_HEADER", credential);
         processBuilder.environment().put("GIT_TERMINAL_PROMPT", "0");
         processBuilder.directory(workingDirectory.toFile());
         processBuilder.redirectErrorStream(true);
@@ -659,7 +677,10 @@ public class GitlabRepositoryService {
         }
         String output = buffer.toString(StandardCharsets.UTF_8);
         if (process.exitValue() != 0) {
-            throw new IllegalStateException("git 命令失败: " + truncate(output, 1000));
+            log.warn("GitLab repository sync failed. command={}, output={}", sanitizeCommand(command), truncate(output, 1000));
+            throw new IllegalStateException(output.contains("could not read Username") || output.contains("Authentication failed")
+                    ? GIT_AUTHENTICATION_FAILED
+                    : "git 命令失败: " + truncate(output, 1000));
         }
         log.info("GitLab repository sync completed. outputPreview={}", truncate(output, 300));
         return output;
@@ -667,7 +688,7 @@ public class GitlabRepositoryService {
 
     private List<String> sanitizeCommand(List<String> command) {
         return command.stream()
-                .map(item -> item.startsWith("http.extraHeader=PRIVATE-TOKEN: ") ? "http.extraHeader=PRIVATE-TOKEN: ***" : item)
+                .map(item -> item.startsWith(GIT_HEADER_OPTION) ? GIT_HEADER_OPTION + "***" : item)
                 .toList();
     }
 
