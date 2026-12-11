@@ -295,10 +295,11 @@ class GitlabRepositoryServiceTest {
         var sources = new ArrayList<GitlabRepositoryService.GitlabRepository>();
         for (String name : List.of("一组", "二组")) {
             Path source = Files.createDirectories(cache.resolve("company").resolve(name).resolve("api"));
-            git(source, "init", "-b", "main");
-            Files.writeString(source.resolve("version.txt"), name);
-            git(source, "add", "version.txt");
-            git(source, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial");
+            git(source, "init", "-b", "master");
+            commit(source, name + " master", "master");
+            git(source, "update-ref", "refs/remotes/origin/master", "HEAD");
+            git(source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master");
+            commit(source, name, "test");
             git(source, "update-ref", "refs/remotes/origin/test", "HEAD");
             Files.writeString(source.resolve("version.txt"), "未提交材料");
             sources.add(new GitlabRepositoryService.GitlabRepository("https://example.invalid/" + name, source));
@@ -311,7 +312,103 @@ class GitlabRepositoryServiceTest {
             assertEquals(repo.commit(), git(repo.localPath(), "rev-parse", "HEAD"));
         }
         assertEquals("未提交材料", Files.readString(sources.getFirst().localPath().resolve("version.txt")));
-        assertThrows(IllegalStateException.class, () -> service.snapshot(group, "missing"));
+
+        // 分支只推到一个仓库：有分支的取分支，没有的取最新 master
+        Path first = sources.getFirst().localPath();
+        commit(first, "部分分支版本", "partial");
+        git(first, "update-ref", "refs/remotes/origin/partial", "HEAD");
+        Files.writeString(first.resolve("version.txt"), "未提交材料");
+        var partial = service.snapshot(group, "partial");
+        assertEquals(List.of("部分分支版本", "二组 master"), versions(partial));
+        assertEquals(List.of(git(first, "rev-parse", "refs/remotes/origin/partial"),
+                git(sources.get(1).localPath(), "rev-parse", "refs/remotes/origin/master")), commits(partial));
+
+        // 所有仓库都没有这条分支：每个仓库取最新 master
+        assertEquals(List.of("一组 master", "二组 master"), versions(service.snapshot(group, "missing")));
+    }
+
+    @Test
+    void fallsBackToRemoteDefaultBranchWhenRepositoryHasNoMaster() throws Exception {
+        Path cache = Files.createDirectories(tempDir.resolve("repos"));
+        var service = new GitlabRepositoryService(mock(SysConfigService.class), mock(BusinessLineMapper.class),
+                new ObjectMapper(), cache);
+        Path source = Files.createDirectories(cache.resolve("company").resolve("一组").resolve("api"));
+        git(source, "init", "-b", "develop");
+        commit(source, "develop 版本", "develop");
+        git(source, "update-ref", "refs/remotes/origin/develop", "HEAD");
+        git(source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
+        // 名字更长的下级分支不算有 missing 这条分支
+        git(source, "update-ref", "refs/remotes/origin/missing/nested", "HEAD");
+        var group = new GitlabRepositoryService.GitlabRepositoryBundle("company", cache.resolve("company"),
+                List.of(new GitlabRepositoryService.GitlabRepository("https://example.invalid/一组", source)));
+
+        var snapshot = service.snapshot(group, "missing");
+        assertEquals(List.of("develop 版本"), versions(snapshot));
+        assertEquals(snapshot, service.snapshot(group, null));
+    }
+
+    @Test
+    void namesRepositoryAndBranchWhenSnapshotCannotResolveVersion() throws Exception {
+        Path cache = Files.createDirectories(tempDir.resolve("repos"));
+        var service = new GitlabRepositoryService(mock(SysConfigService.class), mock(BusinessLineMapper.class),
+                new ObjectMapper(), cache);
+        Path source = Files.createDirectories(cache.resolve("company").resolve("一组").resolve("api"));
+        git(source, "init", "-b", "develop");
+        commit(source, "版本", "develop");
+        git(source, "update-ref", "refs/remotes/origin/dev", "HEAD");
+        var group = new GitlabRepositoryService.GitlabRepositoryBundle("company", cache.resolve("company"),
+                List.of(new GitlabRepositoryService.GitlabRepository("https://example.invalid/一组", source)));
+
+        var missing = assertThrows(IllegalStateException.class, () -> service.snapshot(group, "missing"));
+        assertTrue(missing.getMessage().startsWith(
+                "无法创建只读分析快照，分支：missing，仓库 company/一组/api：没有远端分支 missing，也没有 master，远端默认分支也读取失败"),
+                missing.getMessage());
+        var invalid = assertThrows(IllegalStateException.class, () -> service.snapshot(group, "bad..name"));
+        assertTrue(invalid.getMessage().contains("研发分支名不合法：bad..name"), invalid.getMessage());
+    }
+
+    @Test
+    void removesReadOnlyFilesWhenCleaningStagingDirectory() throws Exception {
+        var service = new GitlabRepositoryService(mock(SysConfigService.class), mock(BusinessLineMapper.class),
+                new ObjectMapper(), tempDir);
+        Path staging = Files.createDirectories(tempDir.resolve("staging/scf/api/.git/objects/pack"));
+        // git 把 pack 文件设成只读
+        Path pack = Files.writeString(staging.resolve("pack-abc.pack"), "pack");
+        Path source = Files.writeString(tempDir.resolve("staging/scf/api/version.txt"), "版本");
+        try {
+            assertTrue(pack.toFile().setReadOnly());
+            assertTrue(source.toFile().setReadOnly());
+
+            service.removeStaging(tempDir.resolve("staging"));
+
+            assertFalse(Files.exists(tempDir.resolve("staging")));
+        } finally {
+            pack.toFile().setWritable(true);
+            source.toFile().setWritable(true);
+        }
+    }
+
+    @Test
+    void waitsUntilStagingDirectoryIsReleasedBeforePublishingSnapshot() throws Exception {
+        var service = new GitlabRepositoryService(mock(SysConfigService.class), mock(BusinessLineMapper.class),
+                new ObjectMapper(), tempDir);
+        Path root = Files.createDirectories(tempDir.resolve(".workhub-analysis"));
+        Path staging = Files.createDirectories(root.resolve(".snapshot-test"));
+        Path file = Files.writeString(staging.resolve("version.txt"), "版本");
+        Path version = root.resolve("abc123");
+        // Windows 上目录里有文件被打开时改不了名；1.5 秒后关闭，模拟杀毒软件、索引服务读完刚检出的文件
+        var holder = Thread.ofVirtual().start(() -> {
+            // 只以写方式打开、不清空文件
+            try (var open = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.WRITE)) {
+                Thread.sleep(1500);
+            } catch (Exception ignored) { /* 只负责占住文件 */ }
+        });
+
+        service.moveStaging(staging, version);
+
+        holder.join();
+        assertFalse(Files.exists(staging));
+        assertEquals("版本", Files.readString(version.resolve("version.txt")));
     }
 
     @Test
@@ -521,5 +618,21 @@ class GitlabRepositoryServiceTest {
         String output = new String(process.getInputStream().readAllBytes()).trim();
         assertEquals(0, process.waitFor(), output);
         return output;
+    }
+
+    private void commit(Path repository, String content, String message) throws Exception {
+        Files.writeString(repository.resolve("version.txt"), content);
+        git(repository, "add", "version.txt");
+        git(repository, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", message);
+    }
+
+    private List<String> versions(GitlabRepositoryService.GitlabRepositoryBundle bundle) throws Exception {
+        var versions = new ArrayList<String>();
+        for (var repo : bundle.repositories()) versions.add(Files.readString(repo.localPath().resolve("version.txt")));
+        return versions;
+    }
+
+    private List<String> commits(GitlabRepositoryService.GitlabRepositoryBundle bundle) {
+        return bundle.repositories().stream().map(GitlabRepositoryService.GitlabRepository::commit).toList();
     }
 }

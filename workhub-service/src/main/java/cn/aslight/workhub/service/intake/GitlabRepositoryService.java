@@ -41,11 +41,15 @@ public class GitlabRepositoryService {
     private static final Logger log = LoggerFactory.getLogger(GitlabRepositoryService.class);
     private static final Duration GIT_TIMEOUT = Duration.ofMinutes(3);
     private static final Duration GITLAB_API_TIMEOUT = Duration.ofSeconds(20);
+    private static final int STAGING_MOVE_ATTEMPTS = 20;
+    private static final Duration STAGING_MOVE_BACKOFF = Duration.ofSeconds(1);
     private static final String GLOBAL_CONFIG_GROUP = "gitlab.global";
     private static final String GIT_HEADER_OPTION = "http.extraHeader=";
     private static final String GIT_HEADER_ENVIRONMENT = "WORKHUB_GIT_HTTP_HEADER";
     private static final String GIT_AUTHENTICATION_FAILED =
             "GitLab 认证失败：访问令牌无效、已过期或没有该仓库的读取权限，请检查系统配置 gitlab.global.accessToken 或 gitlab.{业务线}.accessToken";
+    private static final String REMOTE_DEFAULT_BRANCH = "refs/remotes/origin/HEAD";
+    private static final String REMOTE_MASTER = "refs/remotes/origin/master";
 
     private final SysConfigService sysConfigService;
     private final BusinessLineMapper businessLineMapper;
@@ -193,17 +197,22 @@ public class GitlabRepositoryService {
         return snapshot(syncGroup(project.businessLine(), false), trimToNull(branch));
     }
 
-    /** 按所有仓库提交号标识只读分析目录，同时进行的不同分支分析各自读取固定版本。 */
+    /**
+     * 按所有仓库提交号标识只读分析目录，同时进行的不同分支分析各自读取固定版本。
+     * 仓库没有指定分支时取最新 master，相当于分支刚从 master 建出来时的版本。
+     */
     synchronized GitlabRepositoryBundle snapshot(GitlabRepositoryBundle group, String branch) {
         try {
-            if (branch != null) runGit(List.of("git", "check-ref-format", "refs/heads/" + branch), group.localRoot());
+            if (branch != null) requireValidBranchName(branch, group.localRoot());
             var revisions = new java.util.TreeMap<String, String>();
+            var fallbackRepositories = new ArrayList<String>();
             for (GitlabRepository repository : group.repositories()) {
-                String ref = branch == null ? "refs/remotes/origin/HEAD" : "refs/remotes/origin/" + branch;
-                String sha = runGit(List.of("git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"),
-                        repository.localPath()).strip();
-                if (!sha.matches("[0-9a-f]{40}|[0-9a-f]{64}")) throw new IllegalStateException("Git 提交号无效");
-                revisions.put(codeWorkspaceRoot.relativize(repository.localPath()).toString().replace('\\', '/'), sha);
+                String project = codeWorkspaceRoot.relativize(repository.localPath()).toString().replace('\\', '/');
+                revisions.put(project, resolveCommit(repository, project, branch, fallbackRepositories));
+            }
+            if (!fallbackRepositories.isEmpty()) {
+                log.info("Analysis snapshot falls back to master (remote default branch if master is absent) for repositories without the branch. branch={}, repositoryCount={}, repositories={}",
+                        branch, fallbackRepositories.size(), fallbackRepositories);
             }
             byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(objectMapper.writeValueAsBytes(revisions));
@@ -214,21 +223,13 @@ public class GitlabRepositoryService {
                 Path staging = Files.createTempDirectory(root, ".snapshot-");
                 try {
                     for (var entry : revisions.entrySet()) {
-                        Path source = WorkhubPaths.namespace(codeWorkspaceRoot, entry.getKey());
-                        Path dest = WorkhubPaths.namespace(staging, entry.getKey());
-                        Files.createDirectories(dest);
-                        runGit(List.of("git", "init", "--quiet"), dest);
-                        runGit(List.of("git", "fetch", "--no-tags", "--depth=1", source.toString(), entry.getValue()), dest);
-                        runGit(List.of("git", "checkout", "--detach", entry.getValue()), dest);
+                        checkoutSnapshot(WorkhubPaths.namespace(codeWorkspaceRoot, entry.getKey()),
+                                WorkhubPaths.namespace(staging, entry.getKey()), entry.getKey(), entry.getValue());
                     }
                     Files.write(staging.resolve("revisions.json"), objectMapper.writeValueAsBytes(revisions));
-                    try {
-                        Files.move(staging, version);
-                    } catch (java.nio.file.FileSystemException ex) {
-                        if (!Files.isDirectory(version)) throw ex;
-                    }
+                    moveStaging(staging, version);
                 } finally {
-                    removeStaging(staging);
+                    removeStagingQuietly(staging);
                 }
             }
             var repositories = group.repositories().stream().map(repo -> {
@@ -242,10 +243,110 @@ public class GitlabRepositoryService {
         }
     }
 
-    private void removeStaging(Path staging) throws java.io.IOException {
+    /** check-ref-format 不通过时没有输出，这里直接说明原因。 */
+    private void requireValidBranchName(String branch, Path workingDirectory) {
+        try {
+            runGit(List.of("git", "check-ref-format", "refs/heads/" + branch), workingDirectory);
+        } catch (Exception ex) {
+            throw new IllegalStateException("研发分支名不合法：" + branch, ex);
+        }
+    }
+
+    /** 有这条远端分支取分支提交；没有的仓库取最新 master（没有 master 取远端默认分支），并记入 fallback。 */
+    private String resolveCommit(GitlabRepository repository, String project, String branch,
+                                 List<String> fallback) throws Exception {
+        if (branch == null) return commitOf(repository, project, REMOTE_DEFAULT_BRANCH, null);
+        String remoteBranch = "refs/remotes/origin/" + branch;
+        if (hasRemoteBranch(repository.localPath(), remoteBranch)) {
+            return commitOf(repository, project, remoteBranch, null);
+        }
+        fallback.add(project);
+        boolean hasMaster = hasRemoteBranch(repository.localPath(), REMOTE_MASTER);
+        return commitOf(repository, project, hasMaster ? REMOTE_MASTER : REMOTE_DEFAULT_BRANCH,
+                "没有远端分支 " + branch + (hasMaster ? "，最新的 master 也读取失败" : "，也没有 master，远端默认分支也读取失败"));
+    }
+
+    /** 模式会带出 <分支>/… 这类下级分支，所以按完整引用名逐行比较。 */
+    private boolean hasRemoteBranch(Path repository, String ref) throws Exception {
+        for (String line : runGit(List.of("git", "for-each-ref", "--format=%(refname)", ref), repository).split("\\R")) {
+            if (line.strip().equals(ref)) return true;
+        }
+        return false;
+    }
+
+    /** 解析引用指向的提交号；失败时带上仓库，fallbackFailure 说明当时是在回退。 */
+    private String commitOf(GitlabRepository repository, String project, String ref, String fallbackFailure) {
+        try {
+            String sha = runGit(List.of("git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"),
+                    repository.localPath()).strip();
+            if (!sha.matches("[0-9a-f]{40}|[0-9a-f]{64}")) throw new IllegalStateException("Git 提交号无效");
+            return sha;
+        } catch (Exception ex) {
+            throw new IllegalStateException("仓库 " + project + "：" + (fallbackFailure == null ? "" : fallbackFailure + "：")
+                    + summarizeException(ex), ex);
+        }
+    }
+
+    /**
+     * 在快照目录里检出指定提交；失败时带上仓库。
+     * 快照目录层级深，Windows 上文件路径常超过 260 字符，不为检出打开长路径时这些文件会被静默跳过。
+     */
+    private void checkoutSnapshot(Path source, Path dest, String project, String sha) {
+        try {
+            Files.createDirectories(dest);
+            runGit(List.of("git", "init", "--quiet"), dest);
+            runGit(List.of("git", "fetch", "--no-tags", "--depth=1", source.toString(), sha), dest);
+            runGit(List.of("git", "-c", "core.longpaths=true", "checkout", "--detach", sha), dest);
+        } catch (Exception ex) {
+            throw new IllegalStateException("仓库 " + project + "：" + summarizeException(ex), ex);
+        }
+    }
+
+    /**
+     * 把临时目录改成正式目录。刚检出的文件可能还在被杀毒软件、索引服务读取，Windows 上这时改名会失败，稍等后重试。
+     * 正式目录已存在（别的实例同时建出了同一版本）时沿用已存在的。
+     */
+    void moveStaging(Path staging, Path version) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                Files.move(staging, version);
+                return;
+            } catch (java.nio.file.FileSystemException ex) {
+                if (Files.isDirectory(version)) return;
+                if (attempt >= STAGING_MOVE_ATTEMPTS) {
+                    // 异常自带的说明是两段很长的路径，会挤掉真正的原因，这里只留原因
+                    throw new IllegalStateException("快照目录改名失败，重试 " + STAGING_MOVE_ATTEMPTS + " 次后仍不可用："
+                            + ex.getReason(), ex);
+                }
+                log.warn("Analysis snapshot directory is still in use, retrying. attempt={}, file={}, reason={}",
+                        attempt, ex.getFile(), ex.getReason());
+                try {
+                    Thread.sleep(STAGING_MOVE_BACKOFF.toMillis());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw interrupted;
+                }
+            }
+        }
+    }
+
+    /** 清理临时目录失败不能盖掉原始错误：记日志，目录留给人工清理。 */
+    private void removeStagingQuietly(Path staging) {
+        try {
+            removeStaging(staging);
+        } catch (Exception ex) {
+            log.warn("Git staging directory could not be removed. directory={}, reason={}", staging, truncate(ex.getMessage(), 300));
+        }
+    }
+
+    void removeStaging(Path staging) throws java.io.IOException {
         if (!Files.exists(staging)) return;
         try (var paths = Files.walk(staging)) {
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+            // git 把 pack 文件设成只读，Windows 上不清掉只读属性就删不掉
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                if (Files.isRegularFile(path) && !Files.isWritable(path)) path.toFile().setWritable(true);
+                Files.deleteIfExists(path);
+            }
         }
     }
 
