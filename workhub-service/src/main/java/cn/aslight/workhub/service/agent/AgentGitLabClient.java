@@ -58,7 +58,7 @@ public class AgentGitLabClient {
         if (!branch.equals(value.path("name").asText()) || !value.path("protected").isBoolean() || !value.path("default").isBoolean()) {
             throw new Conflict("GitLab 分支身份或保护状态不明确");
         }
-        return new Branch(branch, AgentCodeGit.sha(value.path("commit").path("id").asText()), value.path("protected").asBoolean(), value.path("default").asBoolean());
+        return new Branch(branch, AgentCodePolicy.sha(value.path("commit").path("id").asText()), value.path("protected").asBoolean(), value.path("default").asBoolean());
     }
 
     public void requireUnprotected(Target target, String branch) {
@@ -112,7 +112,7 @@ public class AgentGitLabClient {
                 || !destination.equals(value.path("target_branch").asText())) throw new Conflict("GitLab MR 的项目、分支或编号与本次交付不符");
         String url = target.webUri() + "/-/merge_requests/" + iid;
         if (!url.equals(value.path("web_url").asText())) throw new Conflict("GitLab MR 地址不属于已绑定项目");
-        String sha = value.path("sha").isString() ? AgentCodeGit.sha(value.path("sha").asText()) : null;
+        String sha = value.path("sha").isString() ? AgentCodePolicy.sha(value.path("sha").asText()) : null;
         // 新 MR 的提交字段可能异步生成，不能用请求中的 SHA 代填实际值。
         return new MergeRequest(iid, url, value.path("state").asText(), sha,
                 value.path("draft").asBoolean() || value.path("work_in_progress").asBoolean(), value.path("description").asText());
@@ -124,7 +124,7 @@ public class AgentGitLabClient {
         requireUnprotected(target, destination);
         if (branch(target, destination) != null) throw new Conflict("测试分支已存在，未覆盖");
         request(target, "/repository/branches", json.writeValueAsString(Map.of(
-                "branch", destination, "ref", AgentCodeGit.sha(baseSha))), false);
+                "branch", destination, "ref", AgentCodePolicy.sha(baseSha))), false);
     }
 
     /** 只将研发分支合入既有测试分支；保留来源分支，冲突/不确定结果均停止。 */

@@ -32,12 +32,12 @@ class AgentJenkinsPolicyTest {
         var access = mock(AgentAccessService.class);
         doAnswer(invocation -> {
             AgentToolContext value = invocation.getArgument(0);
-            if (!value.specification().scopes().contains(invocation.getArgument(1))) throw new AccessDeniedException("scope");
+            if (!value.spec().scopes().contains(invocation.getArgument(1))) throw new AccessDeniedException("scope");
             return null;
         }).when(access).requireScope(any(), any());
         var config = new AgentConfiguration("release", "prepare", 1L, "model", List.of(scope), 30, 120, 1);
-        context = new AgentToolContext("run", "task", "agent", "owner", "lease", config,
-                new AgentTaskSpecification("inspect release", "", "report", List.of("REPORT"), List.of(scope)));
+        context = new AgentToolContext("run", "agent", "owner", "lease", config,
+                new AgentRunSpec("", List.of(scope)));
     }
 
     @Test void fixedParametersIncludeExactManifestEnvironmentAndEveryRepository() {

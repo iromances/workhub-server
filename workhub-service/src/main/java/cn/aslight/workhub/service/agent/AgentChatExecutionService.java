@@ -6,7 +6,7 @@ import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentProviderBinding;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
-import cn.aslight.workhub.model.agent.AgentTaskSpecification;
+import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.service.ai.AiAgentApiRequest;
 import cn.aslight.workhub.service.ai.AiCliType;
@@ -39,11 +39,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * REQ-5e0a9e11 T-04：对话轮次执行（协调器按 interaction=CHAT 分流进入，跳过监测准备/预警/问题摄取）。
+ * 对话轮次执行（REQ-c051a911 起是唯一的执行形态）。
  * CLI 通道：优先续接会话记录的原生会话（ZCode session/resume），失败或通道不匹配时回放重建；
  * API 通道：单次网关调用，提示词=工位 AGENTS.md + 记忆注入段 + 回放 + 用户消息，无工具。
  * 文本增量与工具活动经 {@link AgentRunEventBroadcaster} 推给 SSE；工具活动同时写 CHAT_ACTIVITY 运行事件（每轮上限 200 条）。
- * 收尾：成功走 {@link AgentRunStore#finishChat}（不落报告、不做验收）；失败/取消/超时走 finish 对应状态。
+ * CLI 进程拿到带本轮工具令牌的 MCP 地址：报告、交付、监测、定时都由模型在对话里调用工具完成（AgentChatBridgeService 等）。
+ * 收尾：成功走 {@link AgentRunStore#finishChat}；失败/取消/超时走 finish 对应状态。轮次结束后的预警与工单摄取在协调器的钩子里。
  */
 @Service
 public class AgentChatExecutionService {
@@ -110,9 +111,10 @@ public class AgentChatExecutionService {
         var run = store.get(runId);
         var agent = mapper.findAgent(run.agentId());
         if (agent == null) throw new IllegalArgumentException("数字员工不存在");
-        // 工位目录与 AGENTS.md：每个对话轮次开始时比对内容，有变化才写入（Design §3 工位目录）。
+        // 工位目录、AGENTS.md 与报告结构文件：每个对话轮次开始时比对内容，有变化才写入（Design §3 工位目录）。
         workspaces.ensureWorkspace(run.agentId());
         workspaces.writeAgentsMd(agent);
+        workspaces.writeReportSchema(run.agentId());
         var conversation = mapper.findConversation(run.conversationId());
         if (conversation == null) throw new IllegalArgumentException("会话不存在");
         String userMessage = objective(run);
@@ -136,12 +138,12 @@ public class AgentChatExecutionService {
         String prompt = composePrompt(agentsMd, memory.injectionSection(agent.id()),
                 replayTranscript(conversation.id(), run.messageId()), userMessage);
         if (prompt.length() > 180_000) {
-            store.finish(runId, owner, "WAITING_INPUT", null, "对话上下文超过上限，请开启新会话或精简历史");
+            store.finish(runId, owner, "FAILED", null, "对话上下文超过上限，请开启新会话或精简历史");
             return;
         }
         int timeout = Math.toIntExact(Math.max(1, Math.min(300, context.configuration().maxRunSeconds() - run.elapsedMillis() / 1000)));
         int step = store.beginModel(runId, owner, Map.of("providerConfigId", context.configuration().providerConfigId(),
-                "model", context.configuration().model(), "timeoutSeconds", timeout, "interaction", "CHAT"));
+                "model", context.configuration().model(), "timeoutSeconds", timeout));
         var binding = json.readValue(run.providerBindingJson(), AgentProviderBinding.class);
         var answer = gateway.executeAgentApi(new AiAgentApiRequest(context.configuration().providerConfigId(),
                 context.configuration().model(), prompt, timeout, binding.configurationVersion(), binding.apiProtocol()));
@@ -185,7 +187,7 @@ public class AgentChatExecutionService {
             throw new AgentRunStore.StopRequested("CLI 预检已中断");
         }
         store.requireActive(runId, owner);
-        if (mcpUrl() == null) {
+        if (mcpToken() == null) {
             // 未配置 workhub.mcp.access-token / WORKHUB_MCP_ACCESS_TOKEN：本轮不接入 workhub_task，模型只能用 CLI 原生能力。
             log.info("Agent chat turn runs without workhub_task MCP: no access token configured. runId={}", runId);
         }
@@ -228,7 +230,7 @@ public class AgentChatExecutionService {
             var workspace = workspaces.workspaceRoot(run.agentId());
             var events = new CliEvents(runId, owner, attempt, run.messageId());
             CliTaskLaunch launch = protocol.prepareChat(provider, store.context(run).configuration().model(), workspace,
-                    directory, resumeSessionId, message, mcpUrl(), mcpToken(), events);
+                    directory, resumeSessionId, message, mcpUrl(run.toolToken()), mcpToken(), events);
             conversation = (ChatConversation) launch.conversation();
             store.beginNative(runId, owner, attempt, hostName());
             intentSaved = true;
@@ -260,7 +262,7 @@ public class AgentChatExecutionService {
                 if (System.nanoTime() >= deadline) throw new AgentRunStore.BudgetExceeded("CLI 运行时间预算已耗尽");
                 process.waitFor(200, TimeUnit.MILLISECONDS);
             }
-            processConfirmedStopped = AgentNativeCliAdapter.stopTree(process, descendants);
+            processConfirmedStopped = AgentCliProcessProbe.stopTree(process, descendants);
             reader.join(1000);
             writer.join(1000);
             if (!processConfirmedStopped || reader.isAlive() || writer.isAlive()) throw new IllegalStateException("CLI 的停止结果尚未确认");
@@ -287,7 +289,7 @@ public class AgentChatExecutionService {
             throw new AgentRunStore.StopRequested("CLI 执行已中断");
         } finally {
             boolean interrupted = Thread.interrupted();
-            if (process != null && !processConfirmedStopped) processConfirmedStopped = AgentNativeCliAdapter.stopTree(process, descendants);
+            if (process != null && !processConfirmedStopped) processConfirmedStopped = AgentCliProcessProbe.stopTree(process, descendants);
             if (intentSaved && (process == null || processConfirmedStopped)) {
                 try {
                     store.endNative(runId, owner, attempt, Map.of("processTreeStopped", true, "started", process != null,
@@ -342,9 +344,11 @@ public class AgentChatExecutionService {
         return StringUtils.hasText(token) ? token : null;
     }
 
-    private String mcpUrl() {
+    /** 平台 MCP 入口，带本轮工具令牌（turn=）：对话内工具据此定位“哪个员工的哪一轮”（REQ-c051a911）。 */
+    private String mcpUrl(String toolToken) {
         if (mcpToken() == null) return null;
-        return StringUtils.hasText(cliMcpEndpoint) ? cliMcpEndpoint : "http://127.0.0.1:" + serverPort + "/api/mcp/runtime";
+        String base = StringUtils.hasText(cliMcpEndpoint) ? cliMcpEndpoint : "http://127.0.0.1:" + serverPort + "/api/mcp/runtime";
+        return base + (base.contains("?") ? "&" : "?") + "turn=" + toolToken;
     }
 
     private static String cliTypeOf(AiProviderConfigEntity provider) {
@@ -359,9 +363,9 @@ public class AgentChatExecutionService {
         }
     }
 
-    /** 对话轮次的规格快照 objective 即用户消息（enqueueChatTurn 落库）。 */
+    /** 轮次规格快照的 objective 即本轮使用者消息（人工消息或平台为系统发起的轮次写入的消息）。 */
     private String objective(AgentRunEntity run) {
-        var specification = json.readValue(run.specificationJson(), AgentTaskSpecification.class);
+        var specification = json.readValue(run.specificationJson(), AgentRunSpec.class);
         return specification.objective() == null ? "" : specification.objective();
     }
 

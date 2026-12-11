@@ -2,7 +2,6 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
-import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,8 +23,8 @@ class AgentExecutionCoordinatorTest {
         });
         // 不调用模型；只观察本轮调度是否把所有已领取任务交给执行器。
         doThrow(new AgentRunStore.LeaseLost("test stop")).when(store).requireActive(anyString(), anyString());
-        var coordinator = new AgentExecutionCoordinator(mock(AgentMapper.class), mock(AgentWorkbenchService.class), store,
-                mock(AiProviderConfigService.class), mock(AgentRunNotifier.class), mock(AgentIssueService.class), List.of());
+        var coordinator = new AgentExecutionCoordinator(mock(AgentMapper.class), store, mock(AgentScheduleDispatcher.class),
+                mock(AgentChatExecutionService.class), mock(AgentTurnHooks.class));
         try {
             coordinator.tick();
             verify(store, times(41)).claim();

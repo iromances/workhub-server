@@ -68,21 +68,12 @@ class AgentConversationServiceTest {
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
-        // 删除员工前的过程数据核对涉及多张表；本测试只建最小结构供 COUNT 关联（同 AgentWorkbenchServiceTest）。
-        for (String[] table : new String[][]{
-                {"pm_agent_observation", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36), agent_id VARCHAR(36)"},
-                {"pm_agent_change_set", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_code_workspace", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_build_test", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_release_plan", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_deployment", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_verification", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_inspection_item", "id VARCHAR(36) PRIMARY KEY, assigned_run_id VARCHAR(36)"},
-                {"pm_autonomy_case_run", "case_id VARCHAR(36), run_id VARCHAR(36), PRIMARY KEY(case_id, run_id)"}})
-            jdbc.execute("CREATE TABLE " + table[0] + "(" + table[1] + ")");
+        AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
         configuration.addMapper(cn.aslight.workhub.dao.system.DictMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
@@ -127,7 +118,9 @@ class AgentConversationServiceTest {
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
-        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench, json, clock));
+        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench,
+                new AgentReportService(sessions.getMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class), json),
+                sessions.getMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class), json, clock));
         conversationProxy.addAdvice(interceptor);
         service = (AgentConversationService) conversationProxy.getProxy();
     }
@@ -147,7 +140,7 @@ class AgentConversationServiceTest {
         assertEquals("", turn.assistantMessage().content());
         assertEquals("QUEUED", turn.run().status());
         var run = mapper.findRun(turn.run().id());
-        assertEquals("CHAT", run.interaction());
+        assertNull(run.toolToken(), "排队中的轮次尚未签发工具令牌");
         assertEquals(conversation.id(), run.conversationId());
         assertEquals(turn.assistantMessage().id(), run.messageId());
         assertTrue(run.triggerKey().startsWith("chat:"), run.triggerKey());
@@ -156,7 +149,7 @@ class AgentConversationServiceTest {
         assertEquals(turn.run().id(), repeated.run().id());
         assertEquals(turn.userMessage().id(), repeated.userMessage().id());
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_message", Integer.class));
-        assertEquals(1, mapper.countRuns(run.taskId()));
+        assertEquals(1, mapper.countRunsByAgent(run.agentId()));
         // 同 requestKey 不同内容被拒绝
         assertThrows(IllegalArgumentException.class, () ->
                 service.send(agent.id(), conversation.id(), send("换一个问题", "req-1"), "owner"));
@@ -194,7 +187,7 @@ class AgentConversationServiceTest {
     }
 
     @Test
-    void activeTurnRejectsNewMessagesInSameConversationAndOtherConversations() {
+    void activeTurnRejectsNewMessagesInSameConversationWhileOtherConversationsQueue() {
         var agent = enabledAgent("owner");
         var first = service.create(agent.id(), new AgentConversationCreateRequest("第一会话"), "owner");
         var turn = service.send(agent.id(), first.id(), send("先处理这个", "k1"), "owner");
@@ -202,12 +195,12 @@ class AgentConversationServiceTest {
                 service.send(agent.id(), first.id(), send("再来一条", "k2"), "owner"));
         assertTrue(sameConversation.getMessage().contains("当前会话正在回复中"));
         var second = service.create(agent.id(), new AgentConversationCreateRequest("第二会话"), "owner");
-        var otherConversation = assertThrows(IllegalStateException.class, () ->
-                service.send(agent.id(), second.id(), send("另一个会话的问题", "k3"), "owner"));
-        assertTrue(otherConversation.getMessage().contains("稍后再发"));
-        // 轮次结束后（含失败终止）即可继续发送
-        jdbc.update("UPDATE pm_agent_run SET status='FAILED' WHERE id=?", turn.run().id());
+        // 同一员工的其他会话：排队而不是拒绝（派发循环按员工串行执行，REQ-c051a911）
         assertEquals("QUEUED", service.send(agent.id(), second.id(), send("另一个会话的问题", "k3"), "owner").run().status());
+        assertEquals(2, mapper.countActiveRuns(agent.id()));
+        // 轮次结束后（含失败终止）即可在同一会话继续发送
+        jdbc.update("UPDATE pm_agent_run SET status='FAILED' WHERE id=?", turn.run().id());
+        assertEquals("QUEUED", service.send(agent.id(), first.id(), send("再来一条", "k2"), "owner").run().status());
     }
 
     @Test
@@ -265,20 +258,17 @@ class AgentConversationServiceTest {
         var agent = enabledAgent("owner");
         var conversation = service.create(agent.id(), null, "owner");
         var turn = service.send(agent.id(), conversation.id(), send("将被删除的轮次", "k1"), "owner");
-        var duty = workbench.dutyTask(agent.id(), "owner");
-        // 任务轮次与对话轮次并存，删除会话只清对话轮次
-        var taskRun = workbench.run(duty.id(), new AgentRunRequest("task-side", duty.version()), "owner");
+        var other = service.create(agent.id(), null, "owner");
         var protectedDelete = assertThrows(IllegalArgumentException.class, () ->
                 service.delete(agent.id(), conversation.id(), 0, "owner"));
         assertTrue(protectedDelete.getMessage().contains("进行中"));
         jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='回复' WHERE id=?", turn.run().id());
         service.delete(agent.id(), conversation.id(), 0, "owner");
-        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_conversation", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_conversation", Integer.class), "同一员工的其他会话不受影响");
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_message", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_run WHERE conversation_id=?", Integer.class, conversation.id()));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_event WHERE run_id=?", Integer.class, turn.run().id()));
-        assertEquals("QUEUED", mapper.findRun(taskRun.id()).status(), "任务轮次不受会话删除影响");
-        assertNotNull(mapper.findTask(duty.id()));
+        assertNotNull(mapper.findConversation(other.id()));
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_audit WHERE object_type='CONVERSATION' AND action='DELETE'", Integer.class));
         // 删除后再查会话与消息：均不可见
         assertThrows(IllegalArgumentException.class, () -> service.detail(agent.id(), conversation.id(), null, 20, "owner"));
@@ -304,7 +294,7 @@ class AgentConversationServiceTest {
     @Test
     void creationRelaxesToAgentViewAndConversationsStayIsolated() {
         // 普通用户（无 agent:manage/assign）可创建归属自己的员工；REQ-5e0a9e11 T-04 起归属人也可启停自己的员工
-        var own = workbench.create(new AgentSaveRequest(null, config("我的员工")), "other");
+        var own = workbench.create(new AgentSaveRequest(null, config("我的员工"), null), "other");
         assertEquals("other", own.ownerName());
         var enabledOther = workbench.setEnabled(own.id(), own.version(), true, "other");
         var conversation = service.create(enabledOther.id(), null, "other");
@@ -312,7 +302,7 @@ class AgentConversationServiceTest {
         assertEquals("other", mapper.findRun(turn.run().id()).requestedBy());
         jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='回复' WHERE id=?", turn.run().id());
         // 员工列表按归属过滤；无归属且无管理权限的访问被拒绝
-        var owners = workbench.create(new AgentSaveRequest(null, config("管理员的员工")), "owner");
+        var owners = workbench.create(new AgentSaveRequest(null, config("管理员的员工"), null), "owner");
         workbench.setEnabled(owners.id(), owners.version(), true, "owner");
         assertEquals(1, workbench.list("other", 1, 20).total());
         assertEquals(2, workbench.list("owner", 1, 20).total());
@@ -386,17 +376,14 @@ class AgentConversationServiceTest {
     }
 
     @Test
-    void chatTurnSpecificationSnapshotMirrorsDutyDefaults() {
+    void turnSpecificationSnapshotCarriesMessageAndScopes() {
         var agent = enabledAgent("owner");
         var conversation = service.create(agent.id(), null, "owner");
         var turn = service.send(agent.id(), conversation.id(), send("用户消息成为目标", "k1"), "owner");
         var run = mapper.findRun(turn.run().id());
-        var specification = json.readValue(run.specificationJson(), AgentTaskSpecification.class);
+        var specification = json.readValue(run.specificationJson(), AgentRunSpec.class);
         assertEquals("用户消息成为目标", specification.objective());
         assertEquals(List.of(new AgentScope("BL000012", "TEST")), specification.scopes());
-        assertEquals("FULL", specification.analysisScope());
-        assertTrue(specification.expectedArtifacts().isEmpty());
-        assertTrue(specification.completionTargets().isEmpty());
         var configuration = json.readValue(run.configurationJson(), AgentConfiguration.class);
         assertEquals("first-model", configuration.model());
         assertEquals("owner", run.requestedBy());
@@ -407,13 +394,13 @@ class AgentConversationServiceTest {
                 json.writeValueAsString(new AgentConfiguration("不限范围", "职责", 1L, null, List.of(), 20, 60, 1)), agent.id());
         jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='done' WHERE id=?", run.id());
         var second = service.send(agent.id(), conversation.id(), send("第二轮", "k2"), "owner");
-        var secondSpecification = json.readValue(mapper.findRun(second.run().id()).specificationJson(), AgentTaskSpecification.class);
+        var secondSpecification = json.readValue(mapper.findRun(second.run().id()).specificationJson(), AgentRunSpec.class);
         assertEquals(List.of(new AgentScope("BL000012", "TEST"), new AgentScope("BL000012", "PROD")), secondSpecification.scopes());
     }
 
     @Test
     void disabledAgentRejectsConversationCreationAndSend() {
-        var agent = workbench.create(new AgentSaveRequest(null, config("未启用")), "owner");
+        var agent = workbench.create(new AgentSaveRequest(null, config("未启用"), null), "owner");
         assertThrows(IllegalArgumentException.class, () -> service.create(agent.id(), null, "owner"));
         var enabled = workbench.setEnabled(agent.id(), agent.version(), true, "owner");
         var conversation = service.create(enabled.id(), null, "owner");
@@ -423,8 +410,69 @@ class AgentConversationServiceTest {
                 service.send(disabled.id(), conversation.id(), send("停用后发送", "k1"), "owner"));
     }
 
+    /** 系统发起的轮次（REQ-c051a911）：平台建会话并写入首条消息；定时每次新开会话，需求开发按关联对象复用会话。 */
+    @Test
+    void systemTurnsCreateSourceConversationsAndReuseThemByReference() {
+        var agent = enabledAgent("owner");
+        var first = service.startSystemTurn(agent.id(), AgentConversationEntity.SCHEDULE, null, "定时执行", "巡检指令", "owner");
+        assertEquals("QUEUED", first.run().status());
+        jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='回复' WHERE id=?", first.run().id());
+        var second = service.startSystemTurn(agent.id(), AgentConversationEntity.SCHEDULE, null, "定时执行", "巡检指令", "owner");
+        assertNotEquals(first.conversationId(), second.conversationId(), "定时每次新开会话");
+        jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='回复' WHERE id=?", second.run().id());
+
+        var dev = service.startSystemTurn(agent.id(), AgentConversationEntity.INTAKE_DEV, "277", "需求 AI 开发", "开发指令", "owner");
+        assertEquals("277", mapper.findConversation(dev.conversationId()).sourceRef());
+        jdbc.update("UPDATE pm_agent_run SET status='FAILED' WHERE id=?", dev.run().id());
+        var retried = service.startSystemTurn(agent.id(), AgentConversationEntity.INTAKE_DEV, "277", "需求 AI 开发", "开发指令", "owner");
+        assertEquals(dev.conversationId(), retried.conversationId(), "重试在同一会话追加消息");
+
+        var detail = service.detail(agent.id(), dev.conversationId(), null, 20, "owner");
+        assertEquals("INTAKE_DEV", detail.source());
+        assertEquals(4, detail.messages().items().size());
+        assertEquals("USER", detail.messages().items().get(1).role());
+        assertEquals("开发指令", detail.messages().items().get(1).content());
+        assertEquals("SCHEDULE", service.list(agent.id(), null, 1, 20, "owner").items().stream()
+                .filter(item -> item.id().equals(first.conversationId())).findFirst().orElseThrow().source());
+        // 人工会话的来源是 USER；未知来源与人工来源不能由系统发起
+        assertEquals("USER", service.create(agent.id(), null, "owner").source());
+        assertThrows(IllegalArgumentException.class, () ->
+                service.startSystemTurn(agent.id(), "UNKNOWN", "x", "标题", "内容", "owner"));
+        assertThrows(IllegalArgumentException.class, () ->
+                service.startSystemTurn(agent.id(), AgentConversationEntity.USER, null, "标题", "内容", "owner"));
+    }
+
+    /** 消息上的报告卡片标记：本轮提交过正式报告时 reportAvailable=true。 */
+    @Test
+    void assistantMessageExposesReportCardFlag() {
+        var agent = enabledAgent("owner");
+        var conversation = service.create(agent.id(), null, "owner");
+        var turn = service.send(agent.id(), conversation.id(), send("出一份报告", "k1"), "owner");
+        assertFalse(service.detail(agent.id(), conversation.id(), null, 20, "owner").messages().items().getFirst().reportAvailable());
+        jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='报告已提交' WHERE id=?", turn.run().id());
+        jdbc.update("INSERT INTO pm_agent_report(id,run_id,agent_id,schema_version,report_type,title,conclusion,assessment,scope_json,limitations_json,payload_hash,created_at) "
+                        + "VALUES (?,?,?,2,'GENERAL','报告','结论','ISSUES_FOUND','{}','[]','h',NOW())",
+                java.util.UUID.randomUUID().toString(), turn.run().id(), agent.id());
+        var view = service.detail(agent.id(), conversation.id(), null, 20, "owner").messages().items().getFirst();
+        assertTrue(view.reportAvailable());
+        assertEquals("COMPLETED", view.status());
+    }
+
+    /** 排队中的轮次可直接停止：状态合成为 STOPPED 且可重发；轮次不属于该员工时拒绝。 */
+    @Test
+    void queuedTurnCanBeStoppedFromWorkbench() {
+        var agent = enabledAgent("owner");
+        var conversation = service.create(agent.id(), null, "owner");
+        var turn = service.send(agent.id(), conversation.id(), send("排队中", "k1"), "owner");
+        assertEquals("CANCELLED", workbench.cancel(agent.id(), turn.run().id(), turn.run().version(), "owner").status());
+        var view = service.detail(agent.id(), conversation.id(), null, 20, "owner").messages().items().getFirst();
+        assertEquals("STOPPED", view.status());
+        assertTrue(view.retryAllowed());
+        assertThrows(IllegalArgumentException.class, () -> workbench.cancel("another-agent", turn.run().id(), 0, "owner"));
+    }
+
     private AgentDefinitionResponse enabledAgent(String user) {
-        var agent = workbench.create(new AgentSaveRequest(null, config("Agent")), user);
+        var agent = workbench.create(new AgentSaveRequest(null, config("Agent"), null), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
 

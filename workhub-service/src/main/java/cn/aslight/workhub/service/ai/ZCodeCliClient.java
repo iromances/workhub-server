@@ -24,25 +24,6 @@ public class ZCodeCliClient {
     @Autowired public ZCodeCliClient(ObjectMapper json) { this(json, ZCodeLocator.host()); }
     ZCodeCliClient(ObjectMapper json, ZCodeLocator locator) { this.json = json; this.locator = locator; }
 
-    /** 数字员工保留原生配置与工具；仅会话存储、日志和 Provider 副本属于临时运行目录。 */
-    public CliTaskLaunch prepareAgent(AiProviderConfigEntity provider, String model, String reasoning, Path directory, Path output,
-                                     String prompt, String mcpUrl, String token, String finalResultSchema) throws IOException {
-        Path work = PrivateFiles.directory(directory.resolve("work"));
-        Path storage = PrivateFiles.directory(directory.resolve("storage"));
-        var personalConfig = copyConfiguration(provider, directory);
-        var command = new ArrayList<>(command(provider));
-        command.addAll(List.of("app-server", "--stdio", "--cwd", work.toString()));
-        var builder = new ProcessBuilder(command).directory(work.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
-        restrictEnvironment(builder.environment());
-        builder.environment().put("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", directory.resolve("builtin.json").toString());
-        builder.environment().put("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", directory.resolve("provider.json").toString());
-        builder.environment().put("ZCODE_STORAGE_DIR", storage.toString());
-        builder.environment().put("ZCODE_SESSION_DB_PATH", storage.resolve("session.db").toString());
-        builder.environment().put("ZCODE_LOG_DIR", PrivateFiles.directory(directory.resolve("logs")).toString());
-        return new CliTaskLaunch(builder, ZCodeTaskConversation.agent(json, work, output, prompt,
-                AiCliType.selection(model, reasoning, personalConfig), mcpUrl, token, finalResultSchema));
-    }
-
     public void preflight(AiProviderConfigEntity provider) throws IOException, InterruptedException {
         var command = new ArrayList<>(command(provider)); command.add("--help");
         var builder = new ProcessBuilder(command).redirectErrorStream(true);
@@ -66,7 +47,7 @@ public class ZCodeCliClient {
     }
 
     /**
-     * REQ-5e0a9e11 T-04：数字员工对话会话启动。与任务会话 {@link #prepareAgent} 的差异（T-00 实测）：
+     * REQ-5e0a9e11 T-04：数字员工对话会话启动（REQ-c051a911 起是数字员工唯一的运行方式）。要点（T-00 实测）：
      * - {@code ZCODE_STORAGE_DIR}/{@code ZCODE_SESSION_DB_PATH} 指向员工工位 {@code {workspace}/storage}——
      *   会话库与原生记忆随工位持久（记忆根={storage}/cli/memories/...），跨轮次 resume 与记忆沉淀同源；
      * - Provider 配置副本与 LOG_DIR 放每轮临时目录（turnDirectory，轮次结束删除）；cwd=工位 work/；

@@ -54,12 +54,20 @@ class AgentMemoryServiceTest {
         dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000");
         keepAlive = dataSource.getConnection();
         var jdbc = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
-        jdbc.execute("CREATE TABLE pm_agent_definition(id VARCHAR(36) PRIMARY KEY,name VARCHAR(200),configuration_json TEXT,enabled BIT,owner_name VARCHAR(100),version BIGINT,created_at DATETIME(6),updated_at DATETIME(6))");
-        jdbc.execute("CREATE TABLE pm_agent_run(id VARCHAR(36) PRIMARY KEY,agent_id VARCHAR(36),status VARCHAR(32),interaction VARCHAR(16))");
+        jdbc.execute("CREATE TABLE pm_agent_definition(id VARCHAR(36) PRIMARY KEY,name VARCHAR(200),configuration_json TEXT,enabled BIT,owner_name VARCHAR(100),version BIGINT,created_at DATETIME(6),updated_at DATETIME(6),"
+                // REQ-c051a911：定时挂在员工上，预警企微机器人地址也在员工表
+                + "schedule_mode VARCHAR(16),cron_expression VARCHAR(120),zone_id VARCHAR(60),misfire_policy VARCHAR(16),schedule_enabled BIT,"
+                + "next_run_at DATETIME(6),schedule_instruction TEXT,last_scheduled_at DATETIME(6),schedule_version BIGINT,alert_webhook VARCHAR(700))");
+        jdbc.execute("CREATE TABLE pm_agent_run(id VARCHAR(36) PRIMARY KEY,agent_id VARCHAR(36),trigger_key VARCHAR(128),requested_by VARCHAR(100),"
+                + "configuration_json TEXT,specification_json TEXT,provider_binding_json TEXT,status VARCHAR(32),step_count INT,elapsed_millis BIGINT,"
+                + "cancel_requested BIT,owner_token VARCHAR(64),lease_until DATETIME(6),external_handle TEXT,result_text TEXT,error_message TEXT,"
+                + "version BIGINT,created_at DATETIME(6),updated_at DATETIME(6),conversation_id VARCHAR(36),message_id VARCHAR(36),tool_token VARCHAR(64))");
         jdbc.execute("CREATE TABLE pm_agent_audit(id VARCHAR(36) PRIMARY KEY,object_type VARCHAR(50),object_id VARCHAR(64),action VARCHAR(50),actor VARCHAR(100),payload_json TEXT,created_at DATETIME(6))");
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
         factory.setConfiguration(configuration);
@@ -126,8 +134,8 @@ class AgentMemoryServiceTest {
 
     private void chatRunRow(String runId, String agentId, String status) throws Exception {
         try (var statement = keepAlive.createStatement()) {
-            statement.executeUpdate("INSERT INTO pm_agent_run(id,agent_id,status,interaction) VALUES ('"
-                    + runId + "','" + agentId + "','" + status + "','CHAT')");
+            statement.executeUpdate("INSERT INTO pm_agent_run(id,agent_id,status,step_count,elapsed_millis,cancel_requested,version) VALUES ('"
+                    + runId + "','" + agentId + "','" + status + "',0,0,0,0)");
         }
     }
 

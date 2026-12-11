@@ -26,8 +26,8 @@ public class AgentPlatformGuide {
             （内置目录为种子，可在业务监测配置详情启停、改级别或新增自定义规则组），SQL 为 func_call_sql 的 AI_* 模板；
             不能用旧 ops_account_rule_config 为空判定无规则。
             一致性场景仅手动或明确任务执行，不按 check_time 自动调度；未运行不能推断调度中断；告警关闭不等于未核验。
-            本轮 BUSINESS_MONITOR_SUBMITTED/RESULT 事件含正式批次及实际规则结果，必须引用该批次、核验范围和时间。
-            OBSERVE 仅观察已有结果，不得声称执行了 SQL；EXECUTE_CONFIGURED 由平台先执行明确选择的场景，再撰写报告。
+            需要正式监测结果时调用 run_business_monitor 工具（configId 取自下方业务监测配置清单），平台提交正式批次并返回实际规则结果；
+            引用正式批次时必须写明批次、核验范围和时间；没有调用过就不能声称执行了监测，观察已有结果与正式批次分别说明。
             场景全量与系统预警增量窗口不同，必须分别说明；FAILED、未执行、SKIPPED 不得判正常。规则异常数量及差额可能重叠，不跨规则相加为资金损失。
             """;
 
@@ -40,7 +40,7 @@ public class AgentPlatformGuide {
         String configured = configs.findPlainValue(CONFIG_GROUP, CONFIG_KEY);
         String guide = (configured == null || configured.isBlank() ? FALLBACK : configured.strip()) + "\n" + MONITOR_GUIDE;
         if (monitors != null) {
-            for (var scope : context.specification().scopes()) {
+            for (var scope : context.spec().scopes()) {
                 for (var config : monitors.listConfigs(scope.businessLineCode(), false)) {
                     if (!scope.environmentCode().equals(config.environmentCode())) continue;
                     boolean integrity = "ACCOUNTING_INTEGRITY".equals(config.scenarioType());

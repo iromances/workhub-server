@@ -72,9 +72,8 @@ class AgentChatExecutionServiceTest {
     private AgentRunEventBroadcaster broadcaster;
     private AgentChatExecutionService chatService;
     private AgentExecutionCoordinator coordinator;
-    private AgentMonitorExecutionService monitorExecution;
-    private AgentRunNotifier runNotifier;
-    private AgentIssueService issueService;
+    private AgentTurnHooks hooks;
+    private String lastMcpUrl;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
 
     @BeforeEach
@@ -90,21 +89,12 @@ class AgentChatExecutionServiceTest {
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
-        // 删除员工前的过程数据核对涉及多张表；只建最小结构供 COUNT 关联（同 AgentConversationServiceTest）。
-        for (String[] table : new String[][]{
-                {"pm_agent_observation", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36), agent_id VARCHAR(36)"},
-                {"pm_agent_change_set", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_code_workspace", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_build_test", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_release_plan", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_deployment", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_verification", "id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36)"},
-                {"pm_agent_inspection_item", "id VARCHAR(36) PRIMARY KEY, assigned_run_id VARCHAR(36)"},
-                {"pm_autonomy_case_run", "case_id VARCHAR(36), run_id VARCHAR(36), PRIMARY KEY(case_id, run_id)"}})
-            jdbc.execute("CREATE TABLE " + table[0] + "(" + table[1] + ")");
+        AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
         configuration.addMapper(cn.aslight.workhub.dao.system.DictMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
@@ -148,11 +138,12 @@ class AgentChatExecutionServiceTest {
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
-        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench, json, clock));
+        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench,
+                new AgentReportService(sessions.getMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class), json),
+                sessions.getMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class), json, clock));
         conversationProxy.addAdvice(interceptor);
         conversations = (AgentConversationService) conversationProxy.getProxy();
-        var storeProxy = new ProxyFactory(new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, clock,
-                AgentAcceptanceTestSupport.withoutCode(mapper, access, json, clock)));
+        var storeProxy = new ProxyFactory(new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, new AgentCliProcessProbe(), clock));
         storeProxy.addAdvice(interceptor);
         store = (AgentRunStore) storeProxy.getProxy();
         var configs = mock(cn.aslight.workhub.service.system.SysConfigService.class);
@@ -162,9 +153,7 @@ class AgentChatExecutionServiceTest {
                 new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
         memory = new AgentMemoryService(mapper, access, workspaces, json, clock);
         broadcaster = new AgentRunEventBroadcaster();
-        monitorExecution = mock(AgentMonitorExecutionService.class);
-        runNotifier = mock(AgentRunNotifier.class);
-        issueService = mock(AgentIssueService.class);
+        hooks = mock(AgentTurnHooks.class);
     }
 
     @AfterEach
@@ -177,13 +166,10 @@ class AgentChatExecutionServiceTest {
         var protocol = new AgentCliProtocol() {
             @Override public boolean supports(AiProviderConfigEntity provider) { return "ZCODE".equals(provider.getCliType()); }
             @Override public void preflight(AiProviderConfigEntity provider) { }
-            @Override public cn.aslight.workhub.service.ai.CliTaskLaunch prepare(AiProviderConfigEntity provider, String model, Path directory,
-                    Path schema, Path output, String mcpUrl, String token, String prompt) {
-                throw new UnsupportedOperationException("任务轮次不适用");
-            }
             @Override public cn.aslight.workhub.service.ai.CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, Path workspace,
                     Path turnDirectory, String resumeSessionId, String message, String mcpUrl, String token,
                     ChatConversation.Listener events) {
+                lastMcpUrl = mcpUrl;
                 Path transcript = transcripts.apply(resumeSessionId == null ? "create" : "resume");
                 var builder = new ProcessBuilder(List.of(
                         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -203,7 +189,7 @@ class AgentChatExecutionServiceTest {
     private AgentDefinitionResponse enabledAgent(String user, String channelType) {
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员",
                 "按职责回答", 1L, channelType.equals("CLI") ? "fixture/glm-test" : null,
-                List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), user);
+                List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
 
@@ -219,19 +205,16 @@ class AgentChatExecutionServiceTest {
     }
 
     @Test
-    void coordinatorRoutesChatTurnsToChatServiceSkippingTaskFinalizers() throws Exception {
+    void coordinatorRoutesClaimedTurnsToChatServiceThenRunsTurnHooks() throws Exception {
         var agent = enabledAgent("owner", "API");
         var run = chatRun(agent, "看下今早的账务差异", "k1", "owner");
         var chatSpy = mock(AgentChatExecutionService.class);
-        coordinator = new AgentExecutionCoordinator(mapper, workbench, store, providers, runNotifier, issueService, List.of());
-        coordinator.setMonitorExecution(monitorExecution);
-        coordinator.setChatExecution(chatSpy);
+        coordinator = new AgentExecutionCoordinator(mapper, store, mock(AgentScheduleDispatcher.class), chatSpy, hooks);
         coordinator.tick();
         var claimed = mapper.findRun(run.id());
         verify(chatSpy, timeout(5000)).execute(eq(run.id()), eq(claimed.ownerToken()));
-        // 等执行线程出口后断言任务轮次“三件套”零交互（Design §3 运行分流）
-        Thread.sleep(300);
-        verifyNoInteractions(monitorExecution, runNotifier, issueService);
+        // 轮次执行出口后执行结束钩子（预警、工单摄取、修复流转都在钩子里）
+        verify(hooks, timeout(5000)).afterTurn(run.id());
     }
 
     @Test
@@ -253,8 +236,7 @@ class AgentChatExecutionServiceTest {
         var conversation = mapper.findConversation(run.conversationId());
         assertEquals("sess-fixture-chat-0001", conversation.nativeSessionId());
         assertEquals("ZCODE", conversation.cliType());
-        // 不落 REPORT 产物、不做验收（与任务轮次收尾分流）
-        assertTrue(mapper.listArtifacts(run.id()).isEmpty());
+        // 对话收尾不做验收
         assertFalse(store.events(run.id()).stream().anyMatch(event -> "ACCEPTANCE_CHECKED".equals(event.kind())));
         // CHAT_ACTIVITY 落库、流式原文留痕
         assertTrue(store.events(run.id()).stream().anyMatch(event -> "CHAT_ACTIVITY".equals(event.kind())
@@ -271,6 +253,27 @@ class AgentChatExecutionServiceTest {
         assertTrue(transcript.contains("叉车运维员"), "组合提示词以工位 AGENTS.md 开头");
         assertTrue(transcript.contains("本次使用者消息\n看下今早的账务差异"));
         assertTrue(Files.isRegularFile(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md")));
+    }
+
+    /** 领取时签发本轮工具令牌（与租约凭据不同），CLI 拿到的 MCP 地址带 turn=令牌；轮次结束后令牌失效。 */
+    @Test
+    void claimIssuesToolTokenCarriedInMcpUrlAndClearedOnFinish() throws Exception {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI");
+        chatService = chatService(() -> "create", phase -> workspaceRoot.resolve(agent.id()).resolve("transcript-" + phase + ".txt"));
+        var run = chatRun(agent, "看下今早的账务差异", "k1", "owner");
+        assertNull(mapper.findRun(run.id()).toolToken());
+        var claim = store.claim();
+        assertNotNull(claim.toolToken());
+        assertNotEquals(claim.ownerToken(), claim.toolToken(), "工具令牌不能当租约凭据用");
+        assertEquals(run.id(), mapper.findActiveRunByToolToken(claim.toolToken()).id());
+        chatService.execute(claim.id(), claim.ownerToken());
+        assertEquals("http://127.0.0.1:8080/api/mcp/runtime?turn=" + claim.toolToken(), lastMcpUrl);
+        assertEquals("COMPLETED", store.get(run.id()).status());
+        assertNull(store.get(run.id()).toolToken(), "轮次结束后工具令牌失效");
+        assertNull(mapper.findActiveRunByToolToken(claim.toolToken()));
+        // 工位里带正式报告的结构文件
+        assertTrue(Files.isRegularFile(workspaceRoot.resolve(agent.id()).resolve(".workhub/report-schema.json")));
     }
 
     @Test
@@ -356,7 +359,7 @@ class AgentChatExecutionServiceTest {
             }
             assertNotNull(handle, "外部句柄应带 pid");
             long pid = json.readTree(handle).path("pid").asLong();
-            workbench.cancel(run.taskId(), run.id(), store.get(run.id()).version(), "owner");
+            workbench.cancel(run.agentId(), run.id(), store.get(run.id()).version(), "owner");
             var stopped = assertThrows(ExecutionException.class, () -> running.get(10, TimeUnit.SECONDS));
             assertInstanceOf(AgentRunStore.StopRequested.class, stopped.getCause());
             assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false), "CLI 进程树须已停止");
@@ -414,7 +417,6 @@ class AgentChatExecutionServiceTest {
         assertEquals("ZCODE", conversation.cliType());
         assertTrue(conversation.contextVersion() > 0, "context_version 记录最近一轮的员工配置版本");
         assertTrue(store.events(run.id()).stream().anyMatch(event -> "CHAT_USAGE".equals(event.kind())));
-        assertTrue(mapper.listArtifacts(run.id()).isEmpty(), "对话轮次不产生 REPORT artifact");
         // 已终态的运行不能再次收尾（租约口径拒绝）
         assertThrows(AgentRunStore.LeaseLost.class,
                 () -> store.finishChat(claim.id(), claim.ownerToken(), "再次", "sess-x", "ZCODE", null));
@@ -424,34 +426,34 @@ class AgentChatExecutionServiceTest {
     void chatTurnsAcceptOperatePermissionForOrdinaryOwners() {
         // 普通用户创建自己的员工并发起对话：requireRunAuthorization 的 CHAT 口径（agent:task:operate，不再要求 assign）
         var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "other");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "other");
         workbench.setEnabled(own.id(), own.version(), true, "other");
         var run = chatRun(own, "我的问题", "k1", "other");
         var claim = store.claim();
         assertEquals("other", claim.requestedBy());
         // requireActive（含 CHAT 准入）在归属人持 operate 下通过
         assertDoesNotThrow(() -> store.requireActive(claim.id(), claim.ownerToken()));
-        // TASK 口径不变：普通用户（无 assign）发起任务轮次运行仍被拒
-        var duty = workbench.dutyTask(own.id(), "other");
-        assertThrows(org.springframework.security.access.AccessDeniedException.class, () ->
-                workbench.run(duty.id(), new AgentRunRequest("task-key", duty.version()), "other"));
+        // 对话准入统一为 agent:task:operate：归属人失去该权限后不能再发起轮次
+        grants.put(2L, List.of("agent:view", "agent:task:view"));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> workbench.requireAssignable(own.id(),
+                List.of(new AgentScope("BL000012", "TEST")), "other"));
     }
 
     @Test
     void ownerCanNowUpdateEnableAndDeleteOwnAgent() {
         var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "other");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "other");
         // 归属人可启停、修改、删除自己的员工（原要求 agent:manage；停用级联取消等安全校验保留）
         var enabled = workbench.setEnabled(own.id(), own.version(), true, "other");
         var updated = workbench.update(enabled.id(), new AgentSaveRequest(enabled.version(),
-                new AgentConfiguration("改名后的员工", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "other");
+                new AgentConfiguration("改名后的员工", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "other");
         assertEquals("改名后的员工", updated.configuration().name());
         var disabled = workbench.setEnabled(updated.id(), updated.version(), false, "other");
         workbench.deleteAgent(disabled.id(), disabled.version(), "other");
         assertNull(mapper.findAgent(disabled.id()));
         // 无归属且无管理权的第三方仍被拒
         var owners = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("管理员员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "owner");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "owner");
         workbench.setEnabled(owners.id(), owners.version(), true, "owner");
         assertThrows(org.springframework.security.access.AccessDeniedException.class, () ->
                 workbench.setEnabled(owners.id(), owners.version(), false, "other"));

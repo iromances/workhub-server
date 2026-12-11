@@ -8,7 +8,7 @@ import java.time.LocalDateTime;
 public record IntakeAiDevelopmentResponse(Long intakeId,
                                           String developmentBranch,
                                           String agentId,
-                                          String agentTaskId,
+                                          String agentConversationId,
                                           String executionStatus,
                                           String executionMessage,
                                           LocalDateTime updatedAt) {

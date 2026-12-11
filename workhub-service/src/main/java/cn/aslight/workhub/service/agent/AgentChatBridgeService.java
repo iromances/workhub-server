@@ -2,104 +2,99 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentIssueResponse;
-import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentScheduleRequest;
-import cn.aslight.workhub.model.agent.AgentTaskEntity;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import tools.jackson.databind.ObjectMapper;
 
-import java.time.Clock;
-import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 
 /**
- * REQ-5e0a9e11 T-13：对话驱动闭环的三个桥——update_duty_schedule / create_issue / list_issues。
- * 只作用于"当前唯一 RUNNING 对话轮次"的员工（{@link AgentChatRunLocator} 统一解析）；归属人经运行发起人天然保证
- * （对话轮次仅员工归属人或 agent:manage 可发起），不复用页面接口的权限/版本流程，但调度校验与落库同口径
- * （AgentSchedule.validate + mapper.updateSchedule）。定时只能经本工具，模型不得经 Shell 写服务器 crontab/schtasks
+ * 对话驱动闭环的桥（REQ-5e0a9e11 T-13，REQ-c051a911 改接）：update_schedule / create_issue / list_issues。
+ * 只作用于“本轮工具令牌定位到的轮次”所属的员工（{@link AgentChatRunLocator}）；操作人即轮次发起人，
+ * 授权经 {@link AgentRunStore#toolContext} 与工作台的准入复核。定时只能经本工具，模型不得经 Shell 写服务器 crontab/schtasks
  * （工具描述明示，违规经审计可见）。
  */
 @Service
 public class AgentChatBridgeService {
+    private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     private final AgentMapper mapper;
+    private final AgentWorkbenchService workbench;
+    private final AgentRunStore store;
     private final AgentIssueService issues;
-    private final ObjectMapper json;
-    private final Clock clock;
 
-    @org.springframework.beans.factory.annotation.Autowired
-    public AgentChatBridgeService(AgentMapper mapper, AgentIssueService issues, ObjectMapper json) {
-        this(mapper, issues, json, Clock.systemUTC());
-    }
-
-    AgentChatBridgeService(AgentMapper mapper, AgentIssueService issues, ObjectMapper json, Clock clock) {
+    public AgentChatBridgeService(AgentMapper mapper, AgentWorkbenchService workbench, AgentRunStore store, AgentIssueService issues) {
         this.mapper = mapper;
+        this.workbench = workbench;
+        this.store = store;
         this.issues = issues;
-        this.json = json;
-        this.clock = clock;
     }
 
     /**
-     * MCP 工具 update_duty_schedule：调整当前运行员工的职责执行任务（request_key='duty'）调度。
-     * enabled=false 或省略 cron 恢复手动（MANUAL、清 cron、停调度）；提供 cron（且未显式停用）则启用 CRON 周期。
-     * enabled 以字符串传入（"true"/"false"，MCP 参数契约）。
+     * MCP 工具 update_schedule：调整当前员工的定时。enabled=false 恢复手动（清周期、停调度）；启用必须给出合法的六字段 cron；
+     * 只给 cron 即启用；都不给则保持现状，仅更新定时指令。instruction 给出时覆盖定时指令。
      */
     @Transactional
-    public Map<String, Object> updateDutyScheduleForChatRun(String cron, String enabled) {
+    public Map<String, Object> updateScheduleForChatTurn(String cron, String enabled, String instruction) {
+        var run = AgentChatRunLocator.requireRun(mapper, "update_schedule");
+        store.toolContext(run.id());
         Boolean enabledFlag = parseEnabled(enabled);
-        var run = AgentChatRunLocator.requireSingleActiveChatRun(mapper, "update_duty_schedule");
-        var task = mapper.findTaskByKey(run.agentId(), AgentWorkbenchService.DUTY_TASK_REQUEST_KEY);
-        if (task == null) throw new IllegalArgumentException("当前数字员工缺少职责执行任务，不能调整定时");
-        boolean restore = enabledFlag == null ? cron == null || cron.isBlank() : !enabledFlag;
-        if (!restore && (cron == null || cron.isBlank())) {
-            throw new IllegalArgumentException("启用定时必须提供 cron 表达式");
+        String normalizedCron = cron == null || cron.isBlank() ? null : cron.trim();
+        var agent = mapper.findAgent(run.agentId());
+        String mode;
+        String cronExpression;
+        boolean active;
+        if (enabledFlag != null && !enabledFlag) {
+            mode = "MANUAL";
+            cronExpression = null;
+            active = false;
+        } else if (enabledFlag != null || normalizedCron != null) {
+            mode = "CRON";
+            active = true;
+            cronExpression = normalizedCron != null ? normalizedCron : agent.cronExpression();
+            if (cronExpression == null || cronExpression.isBlank()) {
+                throw new IllegalArgumentException("启用定时必须提供 cron 表达式（六字段 Spring cron，如 0 0 9 * * *）");
+            }
+        } else {
+            // 只改指令：保持现有周期与启停
+            mode = agent.scheduleMode() == null ? "MANUAL" : agent.scheduleMode();
+            active = agent.scheduleEnabled();
+            cronExpression = agent.cronExpression();
         }
-        if (!restore && !CronExpression.isValidExpression(cron.trim())) {
-            throw new IllegalArgumentException("cron 表达式不合法：" + cron + "（须为六字段 Spring cron 表达式，如 0 0 9 * * *）");
+        if (active && !CronExpression.isValidExpression(cronExpression)) {
+            throw new IllegalArgumentException("cron 表达式不合法：" + cronExpression + "（须为六字段 Spring cron 表达式，如 0 0 9 * * *）");
         }
-        // 与 PUT /api/agent-tasks/{id}/schedule 同口径的 AgentScheduleRequest；时区与错过策略沿用任务现值。
-        var request = new AgentScheduleRequest(task.version(), restore ? "MANUAL" : "CRON",
-                restore ? null : cron.trim(),
-                task.zoneId() == null || task.zoneId().isBlank() ? "Asia/Shanghai" : task.zoneId(),
-                task.misfirePolicy() == null || task.misfirePolicy().isBlank() ? "RUN_ONCE" : task.misfirePolicy(),
-                !restore);
-        AgentSchedule.validate(request);
-        LocalDateTime nextRunAt = AgentSchedule.next(request, clock.instant());
-        var locked = mapper.lockTask(task.id());
-        if (locked == null || locked.version() != task.version()) throw new IllegalStateException("任务状态已变化，请重试");
-        checkChanged(mapper.updateSchedule(new AgentTaskEntity(locked.id(), locked.agentId(), locked.requestKey(), locked.requestHash(),
-                locked.specificationJson(), locked.requestedBy(), request.mode(), request.cronExpression(), request.zoneId(),
-                request.misfirePolicy(), request.enabled(), nextRunAt, locked.version(), locked.createdAt(), now())));
-        Map<String, Object> audit = new LinkedHashMap<>();
-        audit.put("agentId", run.agentId());
-        audit.put("initiatedBy", run.requestedBy());
-        audit.put("previous", Map.of("mode", locked.scheduleMode(), "cron", locked.cronExpression() == null ? "" : locked.cronExpression(),
-                "enabled", locked.scheduleEnabled()));
-        audit.put("schedule", Map.of("mode", request.mode(), "cron", request.cronExpression() == null ? "" : request.cronExpression(),
-                "zoneId", request.zoneId(), "misfirePolicy", request.misfirePolicy(), "enabled", request.enabled(),
-                "nextRunAt", nextRunAt == null ? "" : nextRunAt.toString()));
-        mapper.insertAudit(UUID.randomUUID().toString(), "SCHEDULE", task.id(), "UPDATE", "agent-runtime",
-                json.writeValueAsString(audit), now());
-        var result = new LinkedHashMap<String, Object>();
-        result.put("taskId", task.id());
-        result.put("mode", request.mode());
-        result.put("cronExpression", request.cronExpression());
-        result.put("enabled", request.enabled());
-        result.put("zoneId", request.zoneId());
-        result.put("nextRunAt", nextRunAt);
+        var request = new AgentScheduleRequest(agent.scheduleVersion(), mode, cronExpression,
+                agent.zoneId() == null || agent.zoneId().isBlank() ? "Asia/Shanghai" : agent.zoneId(),
+                agent.misfirePolicy() == null || agent.misfirePolicy().isBlank() ? "RUN_ONCE" : agent.misfirePolicy(), active);
+        // instruction 未给出时保留原定时指令（给出时覆盖，空串表示清除）
+        String savedInstruction = instruction == null ? agent.scheduleInstruction() : instruction;
+        var saved = workbench.updateSchedule(run.agentId(), request, savedInstruction, run.requestedBy(), run.requestedBy());
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("agentId", run.agentId());
+        result.put("enabled", saved.enabled());
+        result.put("mode", saved.mode());
+        result.put("cronExpression", saved.cronExpression());
+        result.put("zoneId", saved.zoneId());
+        result.put("nextRunAt", formatInZone(saved.nextRunAt(), saved.zoneId()));
+        result.put("instruction", saved.instruction() == null ? "" : saved.instruction());
+        result.put("note", saved.enabled()
+                ? "定时已启用：到点时平台会新开一个会话并按定时指令执行。"
+                : "定时未启用：恢复手动。需要定时执行时提供 cron 表达式。");
         return result;
     }
 
-    /** MCP 工具 create_issue：在职责执行任务上建工单；签名与结构化摄取同口径去重，重复时返回既有工单并说明。 */
+    /** MCP 工具 create_issue：在当前员工上建工单；签名与结构化摄取同口径去重（同一员工内），重复时返回既有工单并说明。 */
     @Transactional
-    public Map<String, Object> createIssueForChatRun(String title, String severity, String description, String signature) {
-        var run = AgentChatRunLocator.requireSingleActiveChatRun(mapper, "create_issue");
+    public Map<String, Object> createIssueForChatTurn(String title, String severity, String description, String signature) {
+        var run = AgentChatRunLocator.requireRun(mapper, "create_issue");
+        store.toolContext(run.id());
         var result = issues.createForChatRun(run, title, severity, description, signature);
         Map<String, Object> outcome = new LinkedHashMap<>();
         outcome.put("created", result.created());
@@ -111,9 +106,9 @@ public class AgentChatBridgeService {
     }
 
     /** MCP 工具 list_issues：只读列出当前员工的工单与当前状态（严重级别优先，最近更新在前）。 */
-    public Map<String, Object> listIssuesForChatRun() {
-        String agentId = AgentChatRunLocator.requireSingleActiveChatAgent(mapper, "list_issues");
-        List<AgentIssueResponse> items = issues.list(null, null, null, null, agentId, null, 50);
+    public Map<String, Object> listIssuesForChatTurn() {
+        var run = AgentChatRunLocator.requireRun(mapper, "list_issues");
+        List<AgentIssueResponse> items = issues.list(null, null, null, null, run.agentId(), null, 50);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("count", items.size());
         result.put("items", items.stream().map(this::issueSummary).toList());
@@ -142,7 +137,8 @@ public class AgentChatBridgeService {
         throw new IllegalArgumentException("enabled 只能为 true 或 false");
     }
 
-    private LocalDateTime now() { return LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC); }
-
-    private static void checkChanged(int rows) { if (rows != 1) throw new IllegalStateException("状态已变化，请刷新后重试"); }
+    /** 定时时间（库内为 UTC）按员工时区格式化，工具结果里不直接给 UTC 时刻，避免模型换算出错。 */
+    static String formatInZone(java.time.LocalDateTime utc, String zoneId) {
+        return utc == null ? null : utc.atOffset(ZoneOffset.UTC).atZoneSameInstant(ZoneId.of(zoneId)).format(STAMP);
+    }
 }

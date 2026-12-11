@@ -2,12 +2,16 @@ package cn.aslight.workhub.model.agent;
 
 import java.time.LocalDateTime;
 
-/** interaction 区分任务轮次（TASK，现状不变）与对话轮次（CHAT，REQ-5e0a9e11）；对话轮次回填 conversation_id/message_id。 */
-public record AgentRunEntity(String id, String taskId, String agentId, String triggerKey,
-                             String requestedBy, String configurationJson, String specificationJson, String providerBindingJson,
+/**
+ * 对话轮次（REQ-c051a911）：数字员工唯一的运行形态，必属于一个会话与一条员工消息。
+ * specificationJson 保存 {@link AgentRunSpec}（本轮消息与授权范围快照）；toolToken 是本轮专属的工具令牌，
+ * 只下发给本轮 CLI 进程，对话内工具据此定位“哪个员工的哪一轮”。
+ */
+public record AgentRunEntity(String id, String agentId, String triggerKey, String requestedBy,
+                             String configurationJson, String specificationJson, String providerBindingJson,
                              String status, int stepCount, long elapsedMillis,
                              boolean cancelRequested, String ownerToken, LocalDateTime leaseUntil,
                              String externalHandle, String resultText, String errorMessage,
                              long version, LocalDateTime createdAt, LocalDateTime updatedAt,
-                             String interaction, String conversationId, String messageId) {
+                             String conversationId, String messageId, String toolToken) {
 }

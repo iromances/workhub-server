@@ -21,10 +21,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
-/** REQ-172f8541 站内信巡检通知；REQ-2020a468 升级：按 Agent 预警级别（默认 P0）与方式（INBOX/WECOM）分发。 */
+/**
+ * REQ-172f8541 站内信巡检通知；REQ-2020a468 按数字员工预警级别（默认 P0）与方式（INBOX/WECOM）分发；
+ * REQ-c051a911 起依据本轮提交的正式报告：未解决、已核实、级别达标的发现才触发预警。
+ */
 class AgentRunNotifierTest {
     private final ObjectMapper json = new ObjectMapper();
     private final AgentMapper mapper = mock(AgentMapper.class);
+    private final AgentReportService reports = mock(AgentReportService.class);
     private final UserMapper users = mock(UserMapper.class);
     private final NotificationService notifications = mock(NotificationService.class);
     private final WecomRobotMessageSender wecom = mock(WecomRobotMessageSender.class);
@@ -35,43 +39,51 @@ class AgentRunNotifierTest {
         cryptoProperties.setMasterKey("test-master-key");
         crypto = new PaymentCryptoService(cryptoProperties);
     }
-    private final AgentRunNotifier notifier = new AgentRunNotifier(mapper, users, notifications, wecom, crypto, json);
+    private final AgentRunNotifier notifier = new AgentRunNotifier(mapper, reports, users, notifications, wecom, crypto, json);
+    private final AgentScope scope = new AgentScope("BL000001", "PROD");
 
     @Test
-    void completedRunWithP0NotifiesScopeLineMembersAtDefaultLevel() {
-        stubRun("COMPLETED", "【巡检报告】1)【P0】修复采集；其余正常");
-        stubTaskAndAgent(new AgentScope("BL000001", "PROD"), defaultConfig(new AgentScope("BL000001", "PROD")), null);
+    void completedRunWithVerifiedP0FindingNotifiesScopeLineMembersAtDefaultLevel() {
+        stubRun("COMPLETED");
+        stubAgent(defaultConfig(), null);
+        stubReport(finding("P0", "VERIFIED", "OPEN"));
         when(users.findBusinessLineMembers("BL000001")).thenReturn(List.of(new UserOptionResponse("alice", "Alice", "保费分期")));
 
         notifier.notifyCompletion("run-1");
 
-        verify(notifications).createSystemNotification(eq("alice"), eq("AGENT_PATROL"), contains("[数字员工巡检] 巡检助手"),
+        verify(notifications).createSystemNotification(eq("alice"), eq("AGENT_PATROL"), contains("[数字员工报告] 巡检助手"),
                 contains("【P0】"), eq("BL000001"), eq("PROD"), eq("AGENT_RUN:run-1"));
         verifyNoMoreInteractions(notifications);
         verifyNoInteractions(wecom);
+        // 同一轮次只处理一次：首轮已登记 report:notified 标记
+        when(mapper.findEventByKey("run-1", "report:notified")).thenReturn(new AgentEventEntity("event", "run-1",
+                "report:notified", 2, "REPORT_NOTIFIED", "{}", "agent-runtime", LocalDateTime.of(2026, 11, 12, 8, 0)));
+        notifier.notifyCompletion("run-1");
+        verify(notifications, times(1)).createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
     }
 
     @Test
-    void defaultP0LevelIgnoresP1OnlyReportWhileP1LevelNotifies() {
-        stubRun("COMPLETED", "【巡检报告】1)【P1】账务差异待确认");
-        var scope = new AgentScope("BL000001", "PROD");
-        stubTaskAndAgent(scope, defaultConfig(scope), null);
+    void defaultP0LevelIgnoresVerifiedP1WhileP1LevelNotifies() {
+        stubRun("COMPLETED");
+        stubAgent(defaultConfig(), null);
+        stubReport(finding("P1", "VERIFIED", "OPEN"));
         when(users.findBusinessLineMembers("BL000001")).thenReturn(List.of(new UserOptionResponse("alice", "Alice", "保费分期")));
         notifier.notifyCompletion("run-1");
         verifyNoInteractions(notifications); // 默认 P0：仅 P1 不触发
 
-        stubRun("COMPLETED", "【巡检报告】1)【P1】账务差异待确认");
-        stubTaskAndAgent(scope, withAlerts(scope, "P1", List.of("INBOX")), null);
+        when(mapper.findEventByKey("run-2", "report:notified")).thenReturn(null);
+        stubRun("COMPLETED");
+        stubAgent(withAlerts("P1", List.of("INBOX")), null);
         notifier.notifyCompletion("run-2");
         verify(notifications).createSystemNotification(eq("alice"), eq("AGENT_PATROL"), anyString(), contains("【P1】"),
                 eq("BL000001"), eq("PROD"), eq("AGENT_RUN:run-2"));
     }
 
     @Test
-    void p2LevelNotifiesOnAnyPriorityMark() {
-        stubRun("COMPLETED", "【巡检报告】1)【P2】低优先提示");
-        var scope = new AgentScope("BL000001", "PROD");
-        stubTaskAndAgent(scope, withAlerts(scope, "P2", List.of("INBOX")), null);
+    void p2LevelNotifiesOnP2Finding() {
+        stubRun("COMPLETED");
+        stubAgent(withAlerts("P2", List.of("INBOX")), null);
+        stubReport(finding("P2", "VERIFIED", "OPEN"));
         when(users.findBusinessLineMembers("BL000001")).thenReturn(List.of(new UserOptionResponse("alice", "Alice", "保费分期")));
 
         notifier.notifyCompletion("run-1");
@@ -81,41 +93,53 @@ class AgentRunNotifierTest {
     }
 
     @Test
-    void nonCompletedRunOrNoMarksDoNotNotify() {
-        stubRun("COMPLETED", "本轮无异常");
-        stubTaskAndAgent(new AgentScope("BL000001", "PROD"), defaultConfig(new AgentScope("BL000001", "PROD")), null);
-        notifier.notifyCompletion("run-1");
+    void unverifiedOrResolvedFindingsDoNotNotify() {
+        stubRun("COMPLETED");
+        stubAgent(withAlerts("P2", List.of("INBOX")), null);
+        stubReport(finding("P0", "UNVERIFIED", "OPEN"), finding("P0", "VERIFIED", "RESOLVED"));
 
-        stubRun("FAILED", "1)【P0】失败原因");
-        stubTaskAndAgent(new AgentScope("BL000001", "PROD"), defaultConfig(new AgentScope("BL000001", "PROD")), null);
         notifier.notifyCompletion("run-1");
 
         verifyNoInteractions(notifications, wecom);
     }
 
     @Test
-    void wecomChannelDecryptsTaskWebhookAndSendsMarkdown() {
+    void nonCompletedRunOrMissingReportDoNotNotify() {
+        stubRun("FAILED");
+        stubAgent(defaultConfig(), null);
+        stubReport(finding("P0", "VERIFIED", "OPEN"));
+        notifier.notifyCompletion("run-1");
+
+        stubRun("COMPLETED");
+        when(reports.findings("run-1")).thenReturn(null);
+        notifier.notifyCompletion("run-1");
+
+        verifyNoInteractions(notifications, wecom, users);
+    }
+
+    @Test
+    void wecomChannelDecryptsEmployeeWebhookAndSendsMarkdown() {
         String webhookUrl = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=task-token";
-        stubRun("COMPLETED", "【巡检报告】1)【P0】修复采集");
-        var scope = new AgentScope("BL000001", "PROD");
-        stubTaskAndAgent(scope, withAlerts(scope, "P0", List.of("WECOM")), encryptedWebhook(webhookUrl));
+        stubRun("COMPLETED");
+        stubAgent(withAlerts("P0", List.of("WECOM")), encryptedWebhook(webhookUrl));
+        stubReport(finding("P0", "VERIFIED", "OPEN"));
         when(wecom.sendTo(eq(webhookUrl), anyString())).thenReturn(new WecomRobotSendResult(true, 0, "ok"));
 
         notifier.notifyCompletion("run-1");
 
         var content = ArgumentCaptor.forClass(String.class);
         verify(wecom).sendTo(eq(webhookUrl), content.capture());
-        assertTrue(content.getValue().startsWith("## [数字员工巡检]"));
+        assertTrue(content.getValue().startsWith("## [数字员工报告]"));
         assertTrue(content.getValue().contains("【P0】"));
-        verifyNoInteractions(notifications); // 方式仅企微，不发站内信
+        verifyNoInteractions(notifications, users); // 方式仅企微，不发站内信
         verify(mapper).insertAudit(anyString(), eq("RUN"), eq("run-1"), eq("WEBHOOK_SENT"), eq("agent-runtime"), anyString(), any());
     }
 
     @Test
     void wecomWithoutAddressSkipsWithAudit() {
-        stubRun("COMPLETED", "【巡检报告】1)【P0】修复采集");
-        var scope = new AgentScope("BL000001", "PROD");
-        stubTaskAndAgent(scope, withAlerts(scope, "P0", List.of("WECOM")), null);
+        stubRun("COMPLETED");
+        stubAgent(withAlerts("P0", List.of("WECOM")), null);
+        stubReport(finding("P0", "VERIFIED", "OPEN"));
 
         notifier.notifyCompletion("run-1");
 
@@ -126,9 +150,9 @@ class AgentRunNotifierTest {
     @Test
     void wecomFailureDoesNotAffectInboxChannel() {
         String webhookUrl = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=task-token";
-        stubRun("COMPLETED", "【巡检报告】1)【P0】修复采集");
-        var scope = new AgentScope("BL000001", "PROD");
-        stubTaskAndAgent(scope, withAlerts(scope, "P0", List.of("INBOX", "WECOM")), encryptedWebhook(webhookUrl));
+        stubRun("COMPLETED");
+        stubAgent(withAlerts("P0", List.of("INBOX", "WECOM")), encryptedWebhook(webhookUrl));
+        stubReport(finding("P0", "VERIFIED", "OPEN"));
         when(wecom.sendTo(eq(webhookUrl), anyString())).thenThrow(new IllegalArgumentException("消息内容超出企微 markdown 上限 4096 字节"));
         when(users.findBusinessLineMembers("BL000001")).thenReturn(List.of(new UserOptionResponse("alice", "Alice", "保费分期")));
 
@@ -141,21 +165,21 @@ class AgentRunNotifierTest {
 
     @Test
     void inboxFailureDoesNotPropagate() {
-        stubRun("COMPLETED", "1)【P0】采集失败");
-        var scope = new AgentScope("BL000001", "PROD");
-        stubTaskAndAgent(scope, defaultConfig(scope), null);
+        stubRun("COMPLETED");
+        stubAgent(defaultConfig(), null);
+        stubReport(finding("P0", "VERIFIED", "OPEN"));
         when(users.findBusinessLineMembers("BL000001")).thenThrow(new IllegalStateException("用户服务不可用"));
 
         assertDoesNotThrow(() -> notifier.notifyCompletion("run-1"));
         verifyNoInteractions(notifications);
     }
 
-    /** 兼容构造器（无预警字段）等价 P0+站内信，代表存量 Agent。 */
-    private AgentConfiguration defaultConfig(AgentScope scope) {
+    /** 兼容构造器（无预警字段）等价 P0+站内信，代表存量数字员工。 */
+    private AgentConfiguration defaultConfig() {
         return new AgentConfiguration("巡检助手", "职责", 1L, null, List.of(scope), 30, 1800, 1);
     }
 
-    private AgentConfiguration withAlerts(AgentScope scope, String level, List<String> channels) {
+    private AgentConfiguration withAlerts(String level, List<String> channels) {
         return new AgentConfiguration("巡检助手", "职责", 1L, null, List.of(scope), 30, 1800, 1, level, channels);
     }
 
@@ -163,20 +187,33 @@ class AgentRunNotifierTest {
         return AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX + crypto.encrypt(webhookUrl);
     }
 
-    private void stubRun(String status, String result) {
-        var created = LocalDateTime.of(2026, 11, 12, 8, 0);
-        when(mapper.findRun(anyString())).thenReturn(new AgentRunEntity("run-1", "task-1", "agent-1", "trigger", "admin",
-                "{}", "{}", "{}", status, 1, 0, false, null, null, null, result, null, 0, created, created, "TASK", null, null));
+    private static tools.jackson.databind.node.ObjectNode finding(String severity, String verification, String disposition) {
+        var finding = new ObjectMapper().createObjectNode();
+        finding.put("key", "f-" + severity + "-" + verification + "-" + disposition).put("title", "修复采集")
+                .put("severity", severity).put("verificationStatus", verification).put("disposition", disposition)
+                .put("analysis", "根因").put("recommendation", "建议");
+        return finding;
     }
 
-    private void stubTaskAndAgent(AgentScope scope, AgentConfiguration config, String storedWebhook) {
+    private void stubRun(String status) {
         var created = LocalDateTime.of(2026, 11, 12, 8, 0);
-        var spec = new AgentTaskSpecification("巡检保费分期的监测", null, "输出报告", List.of("REPORT"),
-                List.of(scope), List.of(), "FULL", storedWebhook);
-        when(mapper.findTask("task-1")).thenReturn(new AgentTaskEntity("task-1", "agent-1", "key", "hash",
-                json.writeValueAsString(spec), "admin", "MANUAL", null, "Asia/Shanghai", "RUN_ONCE", false, null, 0,
-                created, created));
+        when(mapper.findRun(anyString())).thenReturn(new AgentRunEntity("run-1", "agent-1", "trigger", "admin",
+                "{}", json.writeValueAsString(new AgentRunSpec("巡检保费分期的监测", List.of(scope))), "{}", status, 1, 0, false,
+                null, null, null, "结论", null, 0, created, created, "conversation", "message", null));
+    }
+
+    private void stubAgent(AgentConfiguration config, String storedWebhook) {
+        var created = LocalDateTime.of(2026, 11, 12, 8, 0);
         when(mapper.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "巡检助手",
-                json.writeValueAsString(config), true, "admin", 0, created, created));
+                json.writeValueAsString(config), true, "admin", 0, created, created, "MANUAL", null, "Asia/Shanghai", "RUN_ONCE",
+                false, null, null, null, 0, storedWebhook));
+    }
+
+    private void stubReport(tools.jackson.databind.node.ObjectNode... findings) {
+        var report = json.createObjectNode();
+        report.put("title", "巡检").put("reportType", "INSPECTION");
+        var items = report.putArray("findings");
+        for (var finding : findings) items.add(finding);
+        when(reports.findings(anyString())).thenReturn(report);
     }
 }

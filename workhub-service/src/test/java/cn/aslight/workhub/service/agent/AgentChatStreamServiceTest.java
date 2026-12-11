@@ -65,9 +65,12 @@ class AgentChatStreamServiceTest {
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
+        AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
         configuration.addMapper(cn.aslight.workhub.dao.system.DictMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
@@ -110,7 +113,9 @@ class AgentChatStreamServiceTest {
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
-        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench, json, clock));
+        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench,
+                new AgentReportService(sessions.getMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class), json),
+                sessions.getMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class), json, clock));
         conversationProxy.addAdvice(interceptor);
         conversations = (AgentConversationService) conversationProxy.getProxy();
         broadcaster = new AgentRunEventBroadcaster();
@@ -152,7 +157,7 @@ class AgentChatStreamServiceTest {
 
     private AgentDefinitionResponse enabledAgent(String user) {
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员",
-                "按职责回答", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)), user);
+                "按职责回答", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1), null), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
 

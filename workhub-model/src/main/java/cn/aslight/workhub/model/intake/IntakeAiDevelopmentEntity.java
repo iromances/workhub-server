@@ -11,7 +11,7 @@ public class IntakeAiDevelopmentEntity {
     private Long intakeId;
     private String developmentBranch;
     private String agentId;
-    private String agentTaskId;
+    private String agentConversationId;
     private String requestKey;
     private String executionStatus;
     private String executionMessage;
@@ -52,12 +52,12 @@ public class IntakeAiDevelopmentEntity {
         this.agentId = agentId;
     }
 
-    public String getAgentTaskId() {
-        return agentTaskId;
+    public String getAgentConversationId() {
+        return agentConversationId;
     }
 
-    public void setAgentTaskId(String agentTaskId) {
-        this.agentTaskId = agentTaskId;
+    public void setAgentConversationId(String agentConversationId) {
+        this.agentConversationId = agentConversationId;
     }
 
     public String getRequestKey() {

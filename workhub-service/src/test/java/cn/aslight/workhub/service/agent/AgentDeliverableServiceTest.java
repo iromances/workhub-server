@@ -50,9 +50,12 @@ class AgentDeliverableServiceTest {
         createPermissionTables();
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
+        AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
         factory.setConfiguration(configuration);
@@ -67,8 +70,7 @@ class AgentDeliverableServiceTest {
                 new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
         service = new AgentDeliverableService(mapper, workspaces, json, clock);
         insertAgent();
-        String dutyTaskId = insertDutyTask();
-        chatRunId = insertChatRun(dutyTaskId);
+        chatRunId = insertChatRun();
         Files.createDirectories(workspace(agentId).resolve("work"));
     }
 
@@ -198,18 +200,17 @@ class AgentDeliverableServiceTest {
                 agentId, "员工", "{}", LocalDateTime.of(2026, 11, 28, 8, 0), LocalDateTime.of(2026, 11, 28, 8, 0));
     }
 
-    private String insertDutyTask() {
-        jdbc.update("INSERT INTO pm_agent_task(id,agent_id,request_key,request_hash,specification_json,requested_by,schedule_mode,zone_id,misfire_policy,schedule_enabled,version,created_at,updated_at) "
-                        + "VALUES ('task-duty',?, 'duty','hash','{}','owner','MANUAL','Asia/Shanghai','RUN_ONCE',0,0,?,?)",
-                agentId, LocalDateTime.of(2026, 11, 28, 8, 0), LocalDateTime.of(2026, 11, 28, 8, 0));
-        return "task-duty";
-    }
-
-    private String insertChatRun(String taskId) {
-        jdbc.update("INSERT INTO pm_agent_run(id,task_id,agent_id,trigger_key,requested_by,configuration_json,specification_json,provider_binding_json,"
-                        + "status,step_count,elapsed_millis,cancel_requested,version,created_at,updated_at,interaction,conversation_id,message_id) "
-                        + "VALUES ('run-chat',?,?,?, 'owner','{}','{}','{}','RUNNING',0,0,0,0,?,?,'CHAT',NULL,NULL)",
-                taskId, agentId, "chat:trigger", LocalDateTime.of(2026, 11, 28, 8, 30), LocalDateTime.of(2026, 11, 28, 8, 30));
+    /** 进行中的一轮对话：会话、使用者消息与 RUNNING 的轮次；没有令牌，走“全平台唯一进行中轮次”的回落定位。 */
+    private String insertChatRun() {
+        var at = LocalDateTime.of(2026, 11, 28, 8, 30);
+        jdbc.update("INSERT INTO pm_agent_conversation(id,agent_id,title,context_version,created_by,version,created_at,updated_at) VALUES ('conv-chat',?,'对话',0,'owner',0,?,?)",
+                agentId, at, at);
+        jdbc.update("INSERT INTO pm_agent_message(id,conversation_id,agent_id,ordinal,role,content,created_by,created_at) VALUES ('msg-chat','conv-chat',?,0,'USER','出一份报告','owner',?)",
+                agentId, at);
+        jdbc.update("INSERT INTO pm_agent_run(id,agent_id,trigger_key,requested_by,configuration_json,specification_json,provider_binding_json,"
+                        + "status,step_count,elapsed_millis,cancel_requested,version,created_at,updated_at,conversation_id,message_id) "
+                        + "VALUES ('run-chat',?,?,'owner','{}','{}','{}','RUNNING',0,0,0,0,?,?,'conv-chat','msg-chat')",
+                agentId, "chat:msg-chat", at, at);
         return "run-chat";
     }
 }

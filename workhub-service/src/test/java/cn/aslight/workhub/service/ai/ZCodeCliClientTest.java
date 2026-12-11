@@ -67,21 +67,6 @@ class ZCodeCliClientTest {
         assertEquals("ZCODE", AiCliType.resolve(null, "/opt/ZCode/zcode.cjs"));
         var provider = provider(); assertTrue(AiCliType.is(provider, "ZCODE")); assertFalse(AiCliType.is(provider, "CODEX"));
     }
-    @Test void agentKeepsNativeHomeAndConfigWhileAddingTaskMcp() throws Exception {
-        var provider = provider(); Path run = Files.createDirectory(directory.resolve("agent"));
-        var launch = client.prepareAgent(provider, provider.getDefaultModel(), "enabled", run, run.resolve("result.json"),
-                "task", "http://localhost/mcp", "fixture-token", "{\"type\":\"object\"}");
-        assertEquals(System.getenv("HOME"), launch.builder().environment().get("HOME"));
-        assertFalse(Files.exists(run.resolve("profile")));
-        assertFalse(launch.builder().environment().containsKey("ZCODE_MAX_TOOL_CONCURRENCY"));
-        assertFalse(launch.builder().environment().containsKey("ZCODE_DATA_BASE_DIR"));
-        assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(run.resolve("provider.json")));
-        var sent = new java.io.ByteArrayOutputStream(); launch.conversation().start(sent);
-        var params = json.readTree(sent.toString()).path("params");
-        assertFalse(params.has("toolAllowlist"));
-        assertEquals("workhub_task", params.path("mcpServers").get(0).path("name").asText());
-        assertEquals("yolo", params.path("mode").asText());
-    }
     @Test void authenticationAndDeviceStateArePrivateCopiesAndSourceIsUnchanged() throws Exception {
         var provider = provider(); Path run = Files.createDirectory(directory.resolve("run"));
         Path source = directory.resolve("credentials.json");
@@ -233,21 +218,17 @@ class ZCodeCliClientTest {
             assertNotNull(context.getBean(ZCodeCliClient.class));
         }
     }
-    @Test void chatAndAgentLaunchesResolveBareModelFromTheLocalPersonalConfig() throws Exception {
+    @Test void chatLaunchResolvesBareModelFromTheLocalPersonalConfig() throws Exception {
         Path personal = directory.resolve("personal.json");
         Files.writeString(personal, LOCAL_MODELS.replace("{\"providerId\":\"legacy\",\"config\":{\"personalModelIds\":[\"GLM-4.6\"]}}", ""));
         Path runtime = fixtureProgram();
-        for (boolean agent : List.of(true, false)) {
-            var provider = provider(); provider.setCliCommand(runtime.toString()); provider.setCliPersonalConfigPath(personal.toString());
-            Path run = Files.createTempDirectory(directory, agent ? "agent" : "chat");
-            var launch = agent
-                    ? client.prepareAgent(provider, "glm-4.6", "enabled", run, run.resolve("result.json"), "task", "http://localhost/mcp", "fixture-token", "{\"type\":\"object\"}")
-                    : client.prepareChat(provider, "glm-4.6", "enabled", run, Files.createDirectory(run.resolve("turn")), null, "message", null, null, null);
-            assertEquals(List.of(runtime.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
-            var sent = new java.io.ByteArrayOutputStream(); launch.conversation().start(sent);
-            var model = json.readTree(sent.toString()).path("params").path("model");
-            assertEquals("current", model.path("providerId").asText()); assertEquals("GLM-4.6", model.path("modelId").asText());
-        }
+        var provider = provider(); provider.setCliCommand(runtime.toString()); provider.setCliPersonalConfigPath(personal.toString());
+        Path run = Files.createTempDirectory(directory, "chat");
+        var launch = client.prepareChat(provider, "glm-4.6", "enabled", run, Files.createDirectory(run.resolve("turn")), null, "message", null, null, null);
+        assertEquals(List.of(runtime.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
+        var sent = new java.io.ByteArrayOutputStream(); launch.conversation().start(sent);
+        var model = json.readTree(sent.toString()).path("params").path("model");
+        assertEquals("current", model.path("providerId").asText()); assertEquals("GLM-4.6", model.path("modelId").asText());
     }
     @Test void sourceSymlinkIsRejectedBeforeCredentialsCanBeCopied() throws Exception {
         var provider = provider(); Path link = directory.resolve("link.json"); Files.createSymbolicLink(link, directory.resolve("source.json"));

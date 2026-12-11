@@ -115,35 +115,6 @@ class ZCodeTaskConversationTest {
         assertFalse(Files.exists(directory.resolve("result.json")));
     }
 
-    @Test void agentAcceptsNativeAndWorkhubToolsInOneSession() throws Exception {
-        conversation = ZCodeTaskConversation.agent(json, directory, directory.resolve("result.json"), "task", model,
-                "http://localhost/mcp", "fixture-token", "{\"type\":\"object\"}");
-        conversation.start(sent);
-        assertFalse(lastSent().path("params").has("toolAllowlist"));
-        response("wh-create", Map.of("protocol", Map.of("name", "ZCode Protocol", "version", 1),
-                "session", Map.of("sessionId", "session-1"), "settings", Map.of("model", Map.of("current", model))));
-        response("wh-subscribe", Map.of("sessionId", "session-1", "eventSeq", 0, "events", List.of()));
-        assertEquals("mcp/list", lastSent().path("method").asText());
-        response("wh-mcp", Map.of("statuses", Map.of("workhub_task", Map.of("status", "connected", "toolCount", 1))));
-        inputId = lastSent().path("params").path("inputId").asText();
-        started();
-        for (var entry : Map.of(2L, "Bash", 3L, "Write", 4L, "mcp__workhub_task__run_readonly_query").entrySet().stream().sorted(Map.Entry.comparingByKey()).toList()) {
-            assertNotNull(conversation.accept(event("tool.updated", entry.getKey(), Map.of("kind", "scheduled", "toolName", entry.getValue()))));
-        }
-        conversation.accept(event("turn.completed", 5, Map.of("inputId", inputId, "resultType", "success", "response", "{\"type\":\"RESULT\",\"summary\":\"完成\"}")));
-        assertTrue(Files.exists(directory.resolve("result.json")));
-    }
-
-    @Test void agentWithoutMcpKeepsNativeToolsAndNativePreferences() throws Exception {
-        conversation = ZCodeTaskConversation.agent(json, directory, directory.resolve("result.json"), "task", model, null, null, null);
-        conversation.start(sent);
-        assertFalse(lastSent().path("params").has("toolAllowlist"));
-        assertFalse(lastSent().path("params").has("mcpServers"));
-        conversation.accept(json.valueToTree(Map.of("id", "preferences", "method", "session/requestRuntimePreferences")));
-        assertTrue(lastSent().path("result").path("nativeSearchEnhancementsEnabled").asBoolean());
-        assertTrue(lastSent().path("result").path("memoryEnabled").asBoolean());
-        assertFalse(lastSent().path("result").has("subagentRuntimeConfigEnabled"));
-    }
     private long sentCount(String methodFragment) {
         return sent.toString().lines().filter(line -> line.contains(methodFragment)).count();
     }

@@ -1205,12 +1205,16 @@ class McpRuntimeServiceTest {
 
     @Test
     void everyTool_shouldDeclareAnnotationsAndSideEffectToolsShouldNotBeReadOnly() throws Exception {
-        // 装上所有可选服务后的全部工具：基础 10、需求 4、GitLab 1、日志 1、企微 1、记忆 2、对话桥 3、交付物 1
+        // 装上所有可选服务后的全部工具：基础 10、需求 4、GitLab 1、日志 1、企微 1、记忆 2、对话桥 3、交付物 1、
+        // 正式报告 1、业务监测 1、代码交付 1（REQ-c051a911）
         McpRuntimeService runtime = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(),
                 new FakeGitlabRepositoryService(), null, mock(BusinessLogSearchService.class));
         runtime.setAgentMemoryService(mock(cn.aslight.workhub.service.agent.AgentMemoryService.class));
         runtime.setAgentChatBridgeService(mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class));
         runtime.setAgentDeliverableService(mock(cn.aslight.workhub.service.agent.AgentDeliverableService.class));
+        runtime.setAgentReportToolService(mock(cn.aslight.workhub.service.agent.AgentReportToolService.class));
+        runtime.setAgentMonitorToolService(mock(cn.aslight.workhub.service.agent.AgentMonitorToolService.class));
+        runtime.setAgentDeliveryService(mock(cn.aslight.workhub.service.agent.AgentDeliveryVerificationService.class));
         runtime.setWecomRobotMessageSender(mock(WecomRobotMessageSender.class));
 
         JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
@@ -1221,20 +1225,24 @@ class McpRuntimeServiceTest {
             }
             annotations.put(tool.path("name").asText(), tool.at("/annotations"));
         }
-        assertEquals(23, annotations.size());
+        assertEquals(26, annotations.size());
 
         List<String> sideEffect = annotations.entrySet().stream()
                 .filter(entry -> !entry.getValue().at("/readOnlyHint").asBoolean())
                 .map(Map.Entry::getKey).sorted().toList();
-        assertEquals(List.of("create_issue", "memory_delete", "memory_save", "send_wecom_robot_markdown",
-                "submit_deliverable", "sync_gitlab_group_repositories", "update_duty_schedule"), sideEffect);
+        assertEquals(List.of("create_issue", "memory_delete", "memory_save", "run_business_monitor", "send_wecom_robot_markdown",
+                "submit_deliverable", "submit_delivery", "submit_report", "sync_gitlab_group_repositories", "update_schedule"), sideEffect);
         assertAnnotation(annotations, "send_wecom_robot_markdown", false, true, false, true);
-        assertAnnotation(annotations, "update_duty_schedule", false, true, true, false);
+        assertAnnotation(annotations, "update_schedule", false, true, true, false);
         assertAnnotation(annotations, "memory_save", false, true, true, false);
         assertAnnotation(annotations, "memory_delete", false, true, true, false);
         assertAnnotation(annotations, "sync_gitlab_group_repositories", false, false, true, true);
         assertAnnotation(annotations, "create_issue", false, false, true, false);
         assertAnnotation(annotations, "submit_deliverable", false, false, false, false);
+        // 正式产出都是追加写入：不具破坏性，同一轮次重复提交幂等
+        assertAnnotation(annotations, "submit_report", false, false, true, false);
+        assertAnnotation(annotations, "run_business_monitor", false, false, true, false);
+        assertAnnotation(annotations, "submit_delivery", false, false, true, false);
         assertAnnotation(annotations, "run_readonly_query", true, false, true, true);
         assertAnnotation(annotations, "search_business_logs", true, false, true, true);
         assertAnnotation(annotations, "read_server_file", true, false, true, true);
@@ -1267,6 +1275,7 @@ class McpRuntimeServiceTest {
         cn.aslight.workhub.service.agent.AgentChatBridgeService bridge =
                 mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class);
         runtime.setAgentChatBridgeService(bridge);
+        runtime.setAgentMonitorToolService(mock(cn.aslight.workhub.service.agent.AgentMonitorToolService.class));
         JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
 
         for (String limit : List.of("5", "\"5\"")) {
@@ -1278,10 +1287,10 @@ class McpRuntimeServiceTest {
         assertEquals(List.of(5, 5), limits);
         for (String enabled : List.of("true", "\"true\"")) {
             runtime.handle(objectMapper.readTree(
-                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"update_duty_schedule\",\"arguments\":{\"cron\":\"0 0 9 * * *\",\"enabled\":"
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"update_schedule\",\"arguments\":{\"cron\":\"0 0 9 * * *\",\"enabled\":"
                             + enabled + "}}}"));
         }
-        verify(bridge, org.mockito.Mockito.times(2)).updateDutyScheduleForChatRun("0 0 9 * * *", "true");
+        verify(bridge, org.mockito.Mockito.times(2)).updateScheduleForChatTurn("0 0 9 * * *", "true", null);
 
         assertEquals("integer", toolNamed(tools, "search_intakes").at("/inputSchema/properties/limit/type").asText());
         assertEquals(1, toolNamed(tools, "search_intakes").at("/inputSchema/properties/limit/minimum").asInt());
@@ -1289,7 +1298,9 @@ class McpRuntimeServiceTest {
         assertEquals("integer", toolNamed(tools, "list_server_directory").at("/inputSchema/properties/maxDepth/type").asText());
         assertEquals("integer", toolNamed(tools, "read_server_file").at("/inputSchema/properties/maxBytes/type").asText());
         assertEquals(262144, toolNamed(tools, "read_server_file").at("/inputSchema/properties/maxBytes/maximum").asInt());
-        assertEquals("boolean", toolNamed(tools, "update_duty_schedule").at("/inputSchema/properties/enabled/type").asText());
+        assertEquals("boolean", toolNamed(tools, "update_schedule").at("/inputSchema/properties/enabled/type").asText());
+        assertEquals("integer", toolNamed(tools, "run_business_monitor").at("/inputSchema/properties/configId/type").asText());
+        assertEquals(1, toolNamed(tools, "run_business_monitor").at("/inputSchema/properties/configId/minimum").asInt());
         assertEquals("P1", toolNamed(tools, "create_issue").at("/inputSchema/properties/severity/enum/1").asText());
         assertEquals("integer", toolNamed(tools, "get_intake_detail").at("/inputSchema/properties/intakeId/type").asText());
         assertEquals("string", toolNamed(tools, "run_readonly_query").at("/inputSchema/properties/sql/type").asText());

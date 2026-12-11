@@ -2,14 +2,15 @@ package cn.aslight.workhub.controller.agent;
 
 import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.model.agent.*;
-import cn.aslight.workhub.service.agent.AgentWorkbenchService;
 import cn.aslight.workhub.service.agent.AgentOptionsService;
+import cn.aslight.workhub.service.agent.AgentWorkbenchService;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
+/** 数字员工接口：员工增删改查与启停、定时（读取/暂停恢复）、轮次详情/停止/报告（REQ-c051a911）。 */
 @RestController
 @RequestMapping("/api/agents")
 public class AgentController {
@@ -19,12 +20,6 @@ public class AgentController {
     public AgentController(AgentWorkbenchService service, AgentOptionsService options) {
         this.service = service;
         this.options = options;
-    }
-
-    @GetMapping("/{id}/runs/{runId}/report")
-    @PreAuthorize("hasAuthority('agent:task:view')")
-    public ApiResponse<java.util.Map<String, Object>> report(@PathVariable String id, @PathVariable String runId, Authentication auth) {
-        return ApiResponse.success(service.report(id, runId, auth.getName()));
     }
 
     @GetMapping("/options")
@@ -46,28 +41,15 @@ public class AgentController {
         return ApiResponse.success(service.detail(id, auth.getName()));
     }
 
-    @GetMapping("/{id}/duty-task")
-    @PreAuthorize("hasAuthority('agent:task:view')")
-    public ApiResponse<AgentTaskResponse> dutyTask(@PathVariable String id, Authentication auth) {
-        return ApiResponse.success(service.dutyTask(id, auth.getName()));
-    }
-
-    @GetMapping("/{id}/runs")
-    @PreAuthorize("hasAuthority('agent:task:view')")
-    public ApiResponse<AgentPage<AgentRunResponse>> runs(@PathVariable String id, Authentication auth,
-            @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int pageSize) {
-        return ApiResponse.success(service.agentRuns(id, auth.getName(), page, pageSize));
-    }
-
     @PostMapping
-    // REQ-5e0a9e11：人人可创建归属自己的数字员工，创建入口从 agent:manage 放宽为 agent:view（归属人固定为创建者）。
+    // 人人可创建归属自己的数字员工，创建入口为 agent:view（归属人固定为创建者）。
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<AgentDefinitionResponse> create(@Valid @RequestBody AgentSaveRequest request, Authentication auth) {
         return ApiResponse.success(service.create(request, auth.getName()));
     }
 
     @PutMapping("/{id}")
-    // REQ-5e0a9e11：人人可创建——归属人可修改自己的员工（服务内 requireAgent 限定归属人或 agent:manage）。
+    // 归属人可修改自己的员工（服务内 requireAgent 限定归属人或 agent:manage）。
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<AgentDefinitionResponse> update(@PathVariable String id,
             @Valid @RequestBody AgentSaveRequest request, Authentication auth) {
@@ -75,7 +57,7 @@ public class AgentController {
     }
 
     @PostMapping("/{id}/enable")
-    // REQ-5e0a9e11：归属人可启停自己的员工（原要求 agent:manage；停用级联取消运行的安全逻辑在服务内保留）。
+    // 归属人可启停自己的员工（停用级联请求停止未结束轮次）。
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<AgentDefinitionResponse> enable(@PathVariable String id,
             @Valid @RequestBody AgentVersionRequest request, Authentication auth) {
@@ -83,29 +65,57 @@ public class AgentController {
     }
 
     @PostMapping("/{id}/disable")
-    // REQ-5e0a9e11：归属人可启停自己的员工（原要求 agent:manage）。
+    // 归属人可启停自己的员工。
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<AgentDefinitionResponse> disable(@PathVariable String id,
             @Valid @RequestBody AgentVersionRequest request, Authentication auth) {
         return ApiResponse.success(service.setEnabled(id, request.expectedVersion(), false, auth.getName()));
     }
 
-    @PostMapping("/{id}/tasks")
-    @PreAuthorize("hasAuthority('agent:task:assign')")
-    public ApiResponse<AgentTaskResponse> task(@PathVariable String id,
-            @Valid @RequestBody AgentTaskCreateRequest request, Authentication auth) {
-        return ApiResponse.success(service.createTask(id, request, auth.getName()));
-    }
-
     @DeleteMapping("/{id}")
-    // REQ-5e0a9e11：归属人可删除自己的员工（原要求 agent:manage；“删除须先停用”等安全校验在服务内保留）。
+    // 归属人可删除自己的员工（“删除须先停用、无定时、无未结束轮次”等校验在服务内）。
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<Void> delete(@PathVariable String id, @RequestParam long expectedVersion, Authentication auth) {
         service.deleteAgent(id, expectedVersion, auth.getName());
         return ApiResponse.success(null);
     }
 
-    /** REQ-5e0a9e11 v1.3：交付物内容下载（权限为员工归属人或 agent:manage，服务内校验）。 */
+    @GetMapping("/{id}/schedule")
+    @PreAuthorize("hasAuthority('agent:task:view')")
+    public ApiResponse<AgentScheduleResponse> schedule(@PathVariable String id, Authentication auth) {
+        return ApiResponse.success(service.schedule(id, auth.getName()));
+    }
+
+    /** 页面只用于暂停与恢复定时；周期与指令的内容修改在对话里经 update_schedule 工具进行。 */
+    @PutMapping("/{id}/schedule")
+    @PreAuthorize("hasAuthority('agent:task:operate')")
+    public ApiResponse<AgentScheduleResponse> setScheduleEnabled(@PathVariable String id,
+            @Valid @RequestBody AgentScheduleUpdateRequest request, Authentication auth) {
+        return ApiResponse.success(service.setScheduleEnabled(id, request, auth.getName()));
+    }
+
+    /** 轮次详情（过程明细）：运行、配置快照、范围快照、通道绑定与事件。 */
+    @GetMapping("/{id}/runs/{runId}")
+    @PreAuthorize("hasAuthority('agent:task:view')")
+    public ApiResponse<AgentRunDetailResponse> runDetail(@PathVariable String id, @PathVariable String runId, Authentication auth) {
+        return ApiResponse.success(service.runDetail(id, runId, auth.getName()));
+    }
+
+    /** 请求停止一轮对话：排队中的直接取消，执行中的在 CLI 进程树停止后收尾。 */
+    @PostMapping("/{id}/runs/{runId}/cancel")
+    @PreAuthorize("hasAuthority('agent:task:operate')")
+    public ApiResponse<AgentRunResponse> cancel(@PathVariable String id, @PathVariable String runId,
+            @Valid @RequestBody AgentVersionRequest request, Authentication auth) {
+        return ApiResponse.success(service.cancel(id, runId, request.expectedVersion(), auth.getName()));
+    }
+
+    @GetMapping("/{id}/runs/{runId}/report")
+    @PreAuthorize("hasAuthority('agent:task:view')")
+    public ApiResponse<java.util.Map<String, Object>> report(@PathVariable String id, @PathVariable String runId, Authentication auth) {
+        return ApiResponse.success(service.report(id, runId, auth.getName()));
+    }
+
+    /** 交付物内容下载（权限为员工归属人或 agent:manage，服务内校验）。 */
     @GetMapping("/{id}/runs/{runId}/deliverables/{deliverableId}/content")
     @PreAuthorize("hasAuthority('agent:task:view')")
     public ResponseEntity<byte[]> deliverableContent(@PathVariable String id, @PathVariable String runId,

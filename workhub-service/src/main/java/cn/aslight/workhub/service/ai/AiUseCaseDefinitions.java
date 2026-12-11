@@ -17,8 +17,6 @@ public final class AiUseCaseDefinitions {
     public static final String DEVELOPMENT_ADJUST = "intake.development.adjust";
     public static final String SDD_ANALYZE = "intake.development.sdd-analyze";
     public static final String SUBMIT_TEST_REVIEW = "intake.submit-test.review";
-    public static final String AGENT_API_STEP = "agent.api.step";
-    public static final String AGENT_CLI_STEP = "agent.cli.step";
     public static final String AGENT_CHAT_CONTEXT = "agent.chat.context";
     public static final String PROVIDER_SMOKE = "system.provider.smoke";
 
@@ -39,10 +37,6 @@ public final class AiUseCaseDefinitions {
             "intakeInfo", "structuredFields", "attachmentSummaries", "knowledgeBase", "rawContent");
     private static final Set<String> SUBMIT_TEST_REVIEW_VARIABLES = Set.of(
             "developmentBranch", "diffSummary", "verificationEvidence", "intakeInfo", "workItems");
-    private static final Set<String> AGENT_API_STEP_VARIABLES = Set.of(
-            "agentInstructions", "taskSpecification", "dataWindow", "platformGuide", "trajectory");
-    private static final Set<String> AGENT_CLI_STEP_VARIABLES = Set.of(
-            "agentInstructions", "taskSpecification", "dataWindow", "platformGuide", "trajectory");
     private static final Set<String> AGENT_CHAT_CONTEXT_VARIABLES = Set.of(
             "agentName", "agentInstructions", "scopeSummary", "platformGuide");
 
@@ -65,10 +59,6 @@ public final class AiUseCaseDefinitions {
                 Set.of("CLI"), allCliTypes, SDD_ANALYZE_VARIABLES));
         definitions.put(SUBMIT_TEST_REVIEW, new Definition(SUBMIT_TEST_REVIEW, "提测评审", Capability.MODEL_ONLY,
                 Set.of("API", "CLI"), allCliTypes, SUBMIT_TEST_REVIEW_VARIABLES));
-        definitions.put(AGENT_API_STEP, new Definition(AGENT_API_STEP, "Agent API 步进", Capability.MODEL_ONLY,
-                Set.of("API"), Set.of(), AGENT_API_STEP_VARIABLES));
-        definitions.put(AGENT_CLI_STEP, new Definition(AGENT_CLI_STEP, "Agent CLI 步进", Capability.MODEL_ONLY,
-                Set.of("CLI"), allCliTypes, AGENT_CLI_STEP_VARIABLES));
         definitions.put(AGENT_CHAT_CONTEXT, new Definition(AGENT_CHAT_CONTEXT, "Agent 对话工位指引", Capability.MODEL_ONLY,
                 Set.of("API", "CLI"), allCliTypes, AGENT_CHAT_CONTEXT_VARIABLES));
         DEFINITIONS = Map.copyOf(definitions);

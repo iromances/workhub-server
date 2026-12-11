@@ -28,7 +28,8 @@ public final class TestPromptTemplates {
             "V20261116_160000__agent_instructions_draft.sql",
             "V20261116_170000__agent_position.sql",
             "V20261128_170000__agent_conversation.sql",
-            "V20261202_100000__agent_description.sql");
+            "V20261202_100000__agent_description.sql",
+            "V20261210_233000__agent_chat_only.sql");
     private static final Pattern TEMPLATE_BLOCK = Pattern.compile("SET @tpl := '([\\s\\S]*?)';");
     private static final Pattern USE_CASE_CODE = Pattern.compile("'((?:intake|agent)\\.[a-z0-9.-]+)'");
 

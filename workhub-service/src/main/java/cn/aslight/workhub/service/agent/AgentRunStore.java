@@ -6,51 +6,62 @@ import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
-/** 短事务持久化执行状态。数据库锁从不跨越 AI、CLI 或企业工具调用。 */
+/**
+ * 对话轮次的短事务持久化（REQ-c051a911）：领取、租约、心跳、外部句柄与收尾。数据库锁从不跨越 AI、CLI 或企业工具调用。
+ * 每次领取同时签发执行器租约（ownerToken）与本轮工具令牌（toolToken）；令牌只用于定位轮次，不能用于租约操作，随轮次结束失效。
+ */
 @Service
 public class AgentRunStore {
     public static final int LEASE_SECONDS = 60;
     private static final Set<String> END_STATES = Set.of("COMPLETED", "FAILED", "CANCELLED", "WAITING_INPUT", "WAITING_RESOURCE");
-    private AgentReportService reports;
-    @Autowired
-    public void setReports(AgentReportService reports) { this.reports = reports; }
+    private static final Set<String> EXECUTING = Set.of("RUNNING", "CANCELLING");
+    private static final Set<String> ACTIVE = Set.of("RUNNING", "CANCELLING", "WAITING_RESOURCE");
+    /** API 调用有超时上限：超过“超时 + 宽限”仍无回执，执行器已失联，调用不会再有结果。 */
+    private static final long API_LOST_GRACE_SECONDS = 120;
+    /** 无法探测进程（未登记进程号或其他主机）时的兜底：超过运行预算加宽限仍无结果即收尾，避免轮次永久停在“已中断”。 */
+    private static final long CLI_LOST_GRACE_SECONDS = 600;
+
     private final AgentMapper mapper;
     private final ObjectMapper json;
     private final AgentAccessService access;
     private final AgentToolData data;
     private final AiProviderConfigService providers;
+    private final AgentCliProcessProbe probe;
     private final Clock clock;
-    private final AgentRunAcceptanceService acceptance;
 
     @Autowired
-    public AgentRunStore(AgentMapper mapper, ObjectMapper json, AgentAccessService access, AgentToolData data, AiProviderConfigService providers, AgentRunAcceptanceService acceptance) {
-        this(mapper, json, access, data, providers, Clock.systemUTC(), acceptance);
+    public AgentRunStore(AgentMapper mapper, ObjectMapper json, AgentAccessService access, AgentToolData data,
+                         AiProviderConfigService providers, AgentCliProcessProbe probe) {
+        this(mapper, json, access, data, providers, probe, Clock.systemUTC());
     }
 
-    AgentRunStore(AgentMapper mapper, ObjectMapper json, AgentAccessService access, AgentToolData data, AiProviderConfigService providers, Clock clock, AgentRunAcceptanceService acceptance) {
+    AgentRunStore(AgentMapper mapper, ObjectMapper json, AgentAccessService access, AgentToolData data,
+                  AiProviderConfigService providers, AgentCliProcessProbe probe, Clock clock) {
         this.mapper = mapper;
         this.json = json;
         this.access = access;
         this.data = data;
         this.providers = providers;
+        this.probe = probe;
         this.clock = clock;
-        this.acceptance = acceptance;
     }
 
+    /** 领取一个排队轮次；同一员工串行由查询保证（员工已有执行中轮次时其排队轮次不被领取）。 */
     @Transactional
     public AgentRunEntity claim() {
         mapper.lockDispatcher();
@@ -61,7 +72,7 @@ public class AgentRunStore {
             var run = mapper.lockRun(id);
             if (agent == null || !agent.enabled() || !"QUEUED".equals(run.status()) || run.ownerToken() != null || run.externalHandle() != null) continue;
             String token = UUID.randomUUID().toString();
-            changed(mapper.claimRun(id, token, now.plusSeconds(LEASE_SECONDS), now));
+            changed(mapper.claimRun(id, token, UUID.randomUUID().toString(), now.plusSeconds(LEASE_SECONDS), now));
             append(id, "claim:" + token, "RUNNING", Map.of("recoveredStepCount", run.stepCount(), "elapsedMillis", run.elapsedMillis()));
             return mapper.findRun(id);
         }
@@ -70,40 +81,26 @@ public class AgentRunStore {
 
     public AgentRunEntity get(String runId) {
         var run = mapper.findRun(runId);
-        if (run == null) throw new IllegalArgumentException("Agent 运行不存在");
+        if (run == null) throw new IllegalArgumentException("对话轮次不存在");
         return run;
     }
 
     public AgentToolContext context(AgentRunEntity run) {
-        return new AgentToolContext(run.id(), run.taskId(), run.agentId(), run.requestedBy(), run.ownerToken(),
+        return new AgentToolContext(run.id(), run.agentId(), run.requestedBy(), run.ownerToken(),
                 json.readValue(run.configurationJson(), AgentConfiguration.class),
-                // 运行上下文进入提示词，webhook 地址以"已配置"标记脱敏（REQ-2020a468）
-                AgentWorkbenchService.maskWebhook(json.readValue(run.specificationJson(), AgentTaskSpecification.class)));
+                json.readValue(run.specificationJson(), AgentRunSpec.class));
     }
 
     public List<AgentEventEntity> events(String runId) { return mapper.listEvents(runId); }
 
-    /** 数据范围窗口：增量任务=上一轮已完成运行以来的时间窗（首轮无基线），全量任务无窗口约束。 */
-    public Map<String, Object> dataWindow(AgentToolContext context) {
-        var to = clock.instant();
-        var window = new LinkedHashMap<String, Object>();
-        if (!"INCREMENTAL".equals(context.specification().analysisScope())) {
-            window.put("scope", "FULL");
-            window.put("rule", "全量分析：查询与结论不受时间窗限制");
-            return window;
-        }
-        window.put("scope", "INCREMENTAL");
-        window.put("to", to.toString());
-        var from = mapper.lastCompletedRunStart(context.taskId(), context.runId());
-        if (from == null) {
-            window.put("from", null);
-            window.put("rule", "无上一轮基线：本轮可全量分析并建立基线；后续轮次只分析窗口内新增或变化的数据");
-        } else {
-            // 宁可少量重叠也不漏：基线取上一轮运行开始时间（含边界）。
-            window.put("from", from.toInstant(ZoneOffset.UTC).toString());
-            window.put("rule", "只分析 from（含）之后至 to 新增或变化的数据；数据查询必须带时间条件，窗口外数据只作背景不改结论");
-        }
-        return window;
+    /** 对话内工具在自身事务内留痕（事件键幂等）：须在工具的事务中调用；同键事件已存在时返回它。 */
+    public AgentEventEntity recordToolEvent(String runId, String key, String kind, Object payload) {
+        var existing = mapper.findEventByKey(runId, key);
+        if (existing != null) return existing;
+        var event = new AgentEventEntity(UUID.randomUUID().toString(), runId, key, mapper.nextEventOrdinal(runId),
+                kind, json.writeValueAsString(eventPayload(kind, payload)), "agent-runtime", now());
+        mapper.insertEvent(event);
+        return event;
     }
 
     /** 与场景提交共用事务锁，租约变化不能穿过提交边界。 */
@@ -111,7 +108,7 @@ public class AgentRunStore {
     public AgentToolContext lockActiveContext(String runId, String owner) {
         var run = owned(mapper.lockRun(runId), owner, true);
         requireBudget(run);
-        access.requireRunAuthorization(context(run), run.interaction());
+        access.requireRunAuthorization(context(run));
         requireProvider(run);
         return context(run);
     }
@@ -122,17 +119,32 @@ public class AgentRunStore {
 
     public AgentEventEntity event(String runId, String key) { return mapper.findEventByKey(runId, key); }
 
+    /**
+     * 对话内工具（MCP 请求线程，无租约凭据）取运行上下文：轮次须仍在执行，授权与 AI 接入按当前状态复核。
+     * 工具调用由 CLI 进程发起，不受执行器租约约束，但轮次结束后令牌即失效，这里再校验一次状态。
+     */
+    public AgentToolContext toolContext(String runId) {
+        var run = mapper.findRun(runId);
+        if (run == null || !EXECUTING.contains(run.status())) {
+            throw new IllegalArgumentException("当前对话轮次已结束，工具只能在轮次进行中使用");
+        }
+        requireBudget(run);
+        access.requireRunAuthorization(context(run));
+        requireProvider(run);
+        return context(run);
+    }
+
     public void requireActive(String runId, String owner) {
         var run = owned(get(runId), owner, false);
         requireBudget(run);
-        access.requireRunAuthorization(context(run), run.interaction());
+        access.requireRunAuthorization(context(run));
         requireProvider(run);
     }
 
     public AiProviderConfigEntity requireProvider(AgentRunEntity run) {
         var binding = json.readValue(run.providerBindingJson(), AgentProviderBinding.class);
         var provider = providers.getEnabledById(binding.providerConfigId());
-        if (!binding.equals(AgentProviderBinding.from(provider))) throw new IllegalStateException("AI 接入配置已变化，请按新配置重新运行；未切换本次任务的 AI");
+        if (!binding.equals(AgentProviderBinding.from(provider))) throw new IllegalStateException("AI 接入配置已变化，请按新配置重新运行；未切换本次轮次的 AI");
         return provider;
     }
 
@@ -146,17 +158,9 @@ public class AgentRunStore {
     /** 持久化调用意图后才能发出请求；未知回执不会被重启或重试隐式重发。 */
     @Transactional
     public int beginModel(String runId, String owner, Object providerMetadata) {
-        return beginModel(runId, owner, providerMetadata, null);
-    }
-
-    @Transactional
-    public int beginModel(String runId, String owner, Object providerMetadata, Long inputThroughOrdinal) {
         var run = owned(mapper.lockRun(runId), owner, false);
-        if (inputThroughOrdinal != null && mapper.listEvents(runId).stream().anyMatch(event -> "HUMAN_INPUT".equals(event.kind()) && event.ordinal() > inputThroughOrdinal)) {
-            throw new InputChanged("准备调用期间收到新指令，请重新构造上下文");
-        }
         requireBudget(run);
-        access.requireRunAuthorization(context(run), run.interaction());
+        access.requireRunAuthorization(context(run));
         requireNoExternal(run);
         requireProvider(run);
         if (run.stepCount() >= context(run).configuration().maxSteps()) throw new BudgetExceeded("Agent 行动步数已达上限");
@@ -184,18 +188,10 @@ public class AgentRunStore {
 
     @Transactional
     public void beginNative(String runId, String owner, String attempt, String host) {
-        beginNative(runId, owner, attempt, host, null);
-    }
-
-    @Transactional
-    public void beginNative(String runId, String owner, String attempt, String host, Long inputThroughOrdinal) {
         var run = owned(mapper.lockRun(runId), owner, false);
-        if (inputThroughOrdinal != null && mapper.listEvents(runId).stream().anyMatch(event -> "HUMAN_INPUT".equals(event.kind()) && event.ordinal() > inputThroughOrdinal)) {
-            throw new InputChanged("准备 CLI 任务期间收到新指令，请重新构造上下文");
-        }
         requireBudget(run);
         requireNoExternal(run);
-        access.requireRunAuthorization(context(run), run.interaction());
+        access.requireRunAuthorization(context(run));
         requireProvider(run);
         if (run.stepCount() >= context(run).configuration().maxSteps()) throw new BudgetExceeded("Agent 行动步数已达上限");
         changed(mapper.incrementStep(runId, owner, now()));
@@ -220,117 +216,33 @@ public class AgentRunStore {
         requireHandle(run, "CLI", attempt);
         if (!json.valueToTree(receipt).path("processTreeStopped").asBoolean()) throw new IllegalArgumentException("缺少 CLI 进程树已停止的确认，不能解除外部句柄");
         appendReceipt(runId, attempt + ":result", "CLI_RESULT", receipt);
-        if (liveReceipt(run) && !json.readTree(run.externalHandle()).hasNonNull("activeTool")) changed(mapper.setExternalHandle(runId, owner, null, now()));
+        if (liveReceipt(run)) changed(mapper.setExternalHandle(runId, owner, null, now()));
     }
 
-    /** 回读原生 CLI 已落盘的结果；消费标记与完成状态同事务，重启不重跑完整任务。 */
-    @Transactional(isolation = Isolation.READ_COMMITTED)
-    public boolean finishSavedNative(String runId, String owner) {
-        owned(mapper.lockRun(runId), owner, true);
-        var saved = mapper.listEvents(runId).reversed().stream().filter(event -> "CLI_RESULT".equals(event.kind())
-                && event.eventKey().endsWith(":result") && mapper.findEventByKey(runId, event.eventKey().replaceFirst(":result$", ":handled")) == null).findFirst().orElse(null);
-        if (saved == null) return false;
-        requireNoExternal(get(runId));
-        String attempt = saved.eventKey().substring(0, saved.eventKey().length() - ":result".length());
-        var payload = json.readTree(saved.payloadJson());
-        var result = payload.path("result");
-        if (payload.path("replanRequested").asBoolean() && hasNewInputSince(runId, attempt + ":request")) {
-            append(runId, attempt + ":handled", "INPUT_CHANGED", Map.of("message", "原 CLI 已停止，将携带新指令和既有工具回执重新规划"));
-            return false;
-        } else if (!payload.has("exitCode") || payload.path("exitCode").asInt(-1) != 0 || !result.isObject()
-                || !Set.of("RESULT", "NEEDS_INPUT").contains(result.path("type").asText()) || AgentReportContract.summary(result).isBlank()) {
-            finish(runId, owner, "FAILED", null, "CLI 已确认停止，但没有有效最终结果；已有工具回执保留，请核对后重试");
-        } else if (hasNewInputSince(runId, attempt + ":request")) {
-            append(runId, attempt + ":handled", "INPUT_CHANGED", Map.of("message", "已收到新指令，将依据已有工具结果继续规划"));
-            return false;
-        } else {
-            AgentReportContract.validate(result);
-            if (AgentReportContract.isV2(result) && !get(runId).cancelRequested()) {
-                if (reports == null) throw new IllegalStateException("结构化报告存储不可用");
-                var raw = mapper.listEvents(runId).reversed().stream()
-                        .filter(e -> Set.of("CLI_RAW_RESULT", "CLI_FORMAT_RECOVERY").contains(e.kind())).findFirst().orElse(saved);
-                reports.save(get(runId), data.sanitizeReport(result), raw.id());
-            }
-            finish(runId, owner, "RESULT".equals(result.path("type").asText()) ? "COMPLETED" : "WAITING_INPUT", AgentReportContract.summary(result), null);
-        }
-        append(runId, attempt + ":handled", "STEP_COMPLETED", Map.of("source", "CLI_RESULT"));
-        return true;
-    }
-
-    @Transactional(isolation = Isolation.READ_COMMITTED)
-    public void finishDecision(String runId, String owner, String modelRequestKey, String status, String result) {
-        finishDecision(runId, owner, modelRequestKey, status, result, null);
-    }
-
-    @Transactional(isolation = Isolation.READ_COMMITTED)
-    public void finishDecision(String runId, String owner, String modelRequestKey, String status, String result, JsonNode structured) {
-        var run = owned(mapper.lockRun(runId), owner, true);
-        requireUnchangedInput(runId, modelRequestKey);
-        if (structured != null && !structured.isNull() && !run.cancelRequested()) {
-            AgentReportContract.validate(structured);
-            var raw = mapper.listEvents(runId).reversed().stream().filter(e -> "API_RAW_RESULT".equals(e.kind())).findFirst().orElseThrow();
-            reports.save(run, data.sanitizeReport(structured), raw.id());
-            append(runId, "report:api-result", "STRUCTURED_RESULT", Map.of("result", structured));
-        }
-        finish(runId, owner, status, result, null);
-    }
-
-    /** 新指令在 AI 开始执行后到达时，不能让旧答案直接结束任务。 */
-    public boolean hasNewInputSince(String runId, String requestEventKey) {
-        var request = mapper.findEventByKey(runId, requestEventKey);
-        return request != null && mapper.listEvents(runId).stream().anyMatch(event -> "HUMAN_INPUT".equals(event.kind()) && event.ordinal() > request.ordinal());
-    }
-
+    /** 失败、取消、等待输入与资源不可用的收尾；对话回复完成只走 {@link #finishChat}。 */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void finish(String runId, String owner, String status, String result, String error) {
-        if (!END_STATES.contains(status)) throw new IllegalArgumentException("不支持的结束状态");
+        if ("COMPLETED".equals(status) || !END_STATES.contains(status)) throw new IllegalArgumentException("不支持的结束状态");
         var run = owned(mapper.lockRun(runId), owner, true);
         requireNoExternal(run);
-        var claim = mapper.findEventByKey(runId, "claim:" + owner);
-        if (claim != null) {
-            long elapsed = json.readTree(claim.payloadJson()).path("elapsedMillis").asLong()
-                    + Math.max(0, java.time.Duration.between(claim.createdAt(), now()).toMillis());
-            changed(mapper.heartbeat(runId, owner, now().plusSeconds(LEASE_SECONDS), Math.max(elapsed, run.elapsedMillis()), now()));
-        }
         String actual = run.cancelRequested() ? "CANCELLED" : status;
         String safeResult = result == null ? null : data.sanitizeReport(result).asText();
         String safeError = error == null ? null : data.sanitize(error).asText();
-        if ("COMPLETED".equals(status) && !run.cancelRequested()) {
-            if (safeResult == null || safeResult.isBlank()) throw new IllegalArgumentException("完成任务必须提供实际产物");
-            String artifactKey = "report:" + owner;
-            String payload = json.writeValueAsString(Map.of("text", safeResult));
-            if (mapper.findArtifact(runId, artifactKey) == null) {
-                mapper.insertArtifact(new AgentArtifactEntity(UUID.randomUUID().toString(), runId, artifactKey,
-                        "REPORT", "AI_REPORT", payload, digest(payload), now()));
-            }
-        }
-        if ("COMPLETED".equals(actual)) {
-            access.requireRunAuthorization(context(run));
-            var checked = acceptance.record(run);
-            append(runId, "acceptance:" + owner, "ACCEPTANCE_CHECKED", checked);
-            if (!checked.satisfied()) {
-                actual = "WAITING_INPUT";
-                safeError = "尚未取得所要求的全部产物：" + checked.items().stream()
-                        .filter(item -> !"SATISFIED".equals(item.status())).map(AgentRunAcceptance.Item::message)
-                        .collect(java.util.stream.Collectors.joining("；"));
-            }
-        }
+        long elapsed = elapsedSinceClaim(run, owner);
         if (safeError != null && safeError.length() > 2000) safeError = safeError.substring(0, 2000);
         if (run.stepCount() > 0) append(runId, "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", actual));
         append(runId, "finish:" + owner, actual, Map.of("result", safeResult == null ? "" : safeResult, "reason", safeError == null ? "" : safeError));
-        changed(mapper.finishRun(runId, owner, actual, safeResult, safeError, now()));
+        changed(mapper.finishRun(runId, owner, actual, safeResult, safeError, elapsed, now()));
     }
 
     /**
-     * REQ-5e0a9e11 T-04：对话轮次成功收尾——员工消息内容落库（经 data.sanitize 脱敏）、会话回填原生会话标识/通道/
-     * 配置版本与最近活动时间、运行置 COMPLETED（result=脱敏文本）并写 finish 事件。
-     * 不走 {@link #finish} 的 COMPLETED 分支：无 REPORT artifact、无 acceptance.record、无报告落库（Design §3 运行分流）。
-     * 失败/取消/超时仍走 {@code finish(...)} 的对应状态（FAILED/CANCELLED/WAITING_INPUT）。
+     * 对话轮次成功收尾——员工消息内容落库（经 data.sanitize 脱敏）、本轮交付物挂接消息、会话回填原生会话标识/通道/
+     * 配置版本与最近活动时间、运行置 COMPLETED 并写 finish 事件。
+     * 失败/取消/超时仍走 {@link #finish} 的对应状态。
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void finishChat(String runId, String owner, String text, String nativeSessionId, String cliType, String usageJson) {
         var run = owned(mapper.lockRun(runId), owner, true);
-        if (!"CHAT".equals(run.interaction())) throw new IllegalArgumentException("finishChat 只用于对话轮次");
         requireNoExternal(run);
         if (run.cancelRequested()) {
             // 竞态下收到停止请求：按取消收尾，回复不落员工消息（前端可重发）。
@@ -340,22 +252,17 @@ public class AgentRunStore {
         String safeText = data.sanitize(text).asText();
         if (safeText == null || safeText.isBlank()) throw new IllegalArgumentException("对话回复为空，不能标记完成");
         if (run.messageId() == null || run.conversationId() == null) throw new IllegalArgumentException("对话轮次缺少消息与会话关联");
-        var claim = mapper.findEventByKey(runId, "claim:" + owner);
-        if (claim != null) {
-            long elapsed = json.readTree(claim.payloadJson()).path("elapsedMillis").asLong()
-                    + Math.max(0, java.time.Duration.between(claim.createdAt(), now()).toMillis());
-            changed(mapper.heartbeat(runId, owner, now().plusSeconds(LEASE_SECONDS), Math.max(elapsed, run.elapsedMillis()), now()));
-        }
+        long elapsed = elapsedSinceClaim(run, owner);
         // 员工消息内容回填（此时消息为空文占位）。
         changed(mapper.updateMessageContent(run.messageId(), safeText));
-        // REQ-5e0a9e11 T-15：本轮交付物回填消息关联（submit_deliverable 落库时 message_id 为空，收尾统一挂接）。
+        // 本轮交付物回填消息关联（submit_deliverable 落库时 message_id 为空，收尾统一挂接）。
         mapper.updateDeliverablesMessageId(runId, run.messageId());
         // 会话回填原生会话标识与通道：nativeSessionId 为 null（API 通道）时清空绑定，通道更换后下一轮自然回放重建。
         bindConversation(run, nativeSessionId, cliType);
         if (usageJson != null && !usageJson.isBlank()) append(runId, "chat:usage:" + owner, "CHAT_USAGE", json.readTree(usageJson));
         if (run.stepCount() > 0) append(runId, "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", "COMPLETED"));
         append(runId, "finish:" + owner, "COMPLETED", Map.of("result", safeText, "reason", ""));
-        changed(mapper.finishRun(runId, owner, "COMPLETED", safeText, null, now()));
+        changed(mapper.finishRun(runId, owner, "COMPLETED", safeText, null, elapsed, now()));
     }
 
     /** 会话绑定幂等：同值不重写；(agent_id, native_session_id) 唯一键冲突且为同值时忽略（另一会话已绑定同一原生会话）。 */
@@ -364,8 +271,8 @@ public class AgentRunStore {
         if (conversation == null || !run.agentId().equals(conversation.agentId())) return;
         var agent = mapper.findAgent(run.agentId());
         long contextVersion = agent == null ? conversation.contextVersion() : agent.version();
-        if (java.util.Objects.equals(conversation.nativeSessionId(), nativeSessionId)
-                && java.util.Objects.equals(conversation.cliType(), cliType)
+        if (Objects.equals(conversation.nativeSessionId(), nativeSessionId)
+                && Objects.equals(conversation.cliType(), cliType)
                 && conversation.contextVersion() == contextVersion) {
             changed(mapper.touchConversation(conversation.id(), now()));
             return;
@@ -377,67 +284,93 @@ public class AgentRunStore {
         }
     }
 
-    /** 只有同一调用的实际回执才能消除未知句柄；无回执则保留所有权与并发占位。 */
+    /**
+     * 租约过期后的恢复（Design §3.7）：先看执行器是否已确定失联——CLI 进程在本机已不存在、API 调用超过超时宽限、
+     * 或超过运行预算加宽限仍无结果时，登记“已停止、无结果”并按失败（或已请求的取消）收尾；
+     * 否则回到排队（无未决外部调用）或保持待确认（保留持有者、租约与未结束的外部句柄，下一轮再探测）。
+     */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void recoverExpired(String runId) {
         var initial = get(runId);
         mapper.lockAgent(initial.agentId());
         var run = mapper.lockRun(runId);
         if (run.ownerToken() == null || run.leaseUntil() == null || run.leaseUntil().isAfter(now())
-                || !Set.of("RUNNING", "CANCELLING", "WAITING_RESOURCE").contains(run.status())) return;
+                || !ACTIVE.contains(run.status())) return;
+        if (settleLostExecutor(run)) return;
         String remainingHandle = unresolvedHandle(run);
         boolean unresolved = remainingHandle != null;
         String status = unresolved ? "WAITING_RESOURCE" : run.cancelRequested() ? "CANCELLED" : "QUEUED";
-        String error = unresolved ? "执行器失去租约，外部调用结果待核实；保留执行句柄，未自动重发或宣告停止" : null;
-        if (status.equals(run.status()) && java.util.Objects.equals(remainingHandle, run.externalHandle())) return;
+        String error = unresolved ? "执行器失去租约，外部执行结果待核实；保留执行句柄，未自动重发或宣告停止" : null;
+        if (status.equals(run.status()) && Objects.equals(remainingHandle, run.externalHandle())) return;
         changed(mapper.recoverRun(runId, run.version(), status, unresolved ? run.ownerToken() : null,
-                unresolved ? run.leaseUntil() : null, remainingHandle, error, now()));
+                unresolved ? run.leaseUntil() : null, unresolved ? run.toolToken() : null, remainingHandle, error, run.elapsedMillis(), now()));
         append(runId, "recovery:" + run.ownerToken() + ":" + run.version(), "RECOVERY", Map.of("status", status, "unresolvedExternalCall", unresolved));
     }
 
+    /** @return true=已按终态收尾。收尾后令牌与句柄一并清空，失联进程迟到的工具调用会被拒绝。 */
+    private boolean settleLostExecutor(AgentRunEntity run) {
+        if (run.externalHandle() == null) return false;
+        var handle = json.readTree(run.externalHandle());
+        String kind = handle.path("kind").asText(), key = handle.path("key").asText();
+        if (key.isBlank()) return false;
+        // 调用已有回执（执行器在回执之后失联）：没有未决的外部调用，按原逻辑回到排队或取消，不按“没有取得回复”收尾。
+        if (unresolvedHandle(run) == null) return false;
+        String reason;
+        if ("CLI".equals(kind)) {
+            if (handle.hasNonNull("pid")) {
+                String observation = probe.observe(handle.path("host").asText(null), handle.path("pid").asLong(), handle.path("startedAt").asText(null));
+                if ("PARENT_NOT_FOUND".equals(observation) || "PID_REUSED".equals(observation)) {
+                    append(run.id(), key + ":result", "CLI_RESULT", Map.of("processTreeStopped", true, "started", true,
+                            "resultAvailable", false, "executorLost", true, "processObservation", observation));
+                    finishLost(run, "执行器失联，CLI 进程已结束但没有取得回复；过程记录保留");
+                    return true;
+                }
+            }
+            // 探测不到进程（未登记进程号或其他主机）：超过运行预算加宽限仍无结果即收尾。
+            if (!exceeded(run, key, context(run).configuration().maxRunSeconds() + CLI_LOST_GRACE_SECONDS)) return false;
+            reason = "执行器失联且超过运行预算仍无结果；已按无结果收尾";
+        } else if ("API".equals(kind)) {
+            var request = mapper.findEventByKey(run.id(), key + ":request");
+            long timeout = request == null ? 300 : json.readTree(request.payloadJson()).path("timeoutSeconds").asLong(300);
+            if (!exceeded(run, key, timeout + API_LOST_GRACE_SECONDS)) return false;
+            reason = "执行器失联，AI 调用已超时，没有取得回复";
+        } else return false;
+        // 按时间收尾：没有取得进程树停止的确认，如实记录。
+        append(run.id(), key + ":result", kind + "_RESULT", Map.of("processTreeStopped", false, "started", true,
+                "resultAvailable", false, "executorLost", true, "processObservation", "TIME_SETTLED"));
+        finishLost(run, reason);
+        return true;
+    }
+
+    /** 调用意图登记至今是否已超过“预算 + 宽限”。 */
+    private boolean exceeded(AgentRunEntity run, String key, long budgetSeconds) {
+        var request = mapper.findEventByKey(run.id(), key + ":request");
+        return request != null && Duration.between(request.createdAt(), now()).getSeconds() > budgetSeconds;
+    }
+
+    /** 失联收尾：不经过租约校验（租约已过期），直接清空持有者、租约、工具令牌与外部句柄。 */
+    private void finishLost(AgentRunEntity run, String reason) {
+        String status = run.cancelRequested() ? "CANCELLED" : "FAILED";
+        long elapsed = elapsedSinceClaim(run, run.ownerToken());
+        if (run.stepCount() > 0) append(run.id(), "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", status));
+        append(run.id(), "finish:" + run.ownerToken(), status, Map.of("result", "", "reason", reason));
+        changed(mapper.recoverRun(run.id(), run.version(), status, null, null, null, null, reason, elapsed, now()));
+    }
+
+    /** 仍有未确认结束的外部调用时返回其句柄（原样或剔除已回执的部分），否则 null。 */
     private String unresolvedHandle(AgentRunEntity run) {
         if (run.externalHandle() == null) return null;
         var handle = json.readTree(run.externalHandle());
         String kind = handle.path("kind").asText(), key = handle.path("key").asText();
         if (key.isBlank()) return run.externalHandle();
         if ("API".equals(kind) && hasReceipt(run.id(), key + ":response", "MODEL_RESPONSE")) return null;
-        if ("TOOL".equals(kind)) {
-            restoreCommittedToolResult(run, handle, false);
-            if (hasReceipt(run.id(), key + ":result", "TOOL_RESULT")) return null;
-        }
         if ("CLI".equals(kind)) {
-            var active = handle.path("activeTool");
-            if ("TOOL".equals(active.path("kind").asText())) restoreCommittedToolResult(run, active, true);
-            if (!active.isMissingNode() && hasReceipt(run.id(), active.path("key").asText() + ":result", "TOOL_RESULT")) {
-                ((tools.jackson.databind.node.ObjectNode) handle).remove("activeTool");
-            }
             var stopped = mapper.findEventByKey(run.id(), key + ":result");
-            if (!handle.hasNonNull("activeTool") && stopped != null && "CLI_RESULT".equals(stopped.kind())
+            if (stopped != null && "CLI_RESULT".equals(stopped.kind())
                     && json.readTree(stopped.payloadJson()).path("processTreeStopped").asBoolean()) return null;
-            return json.writeValueAsString(handle);
+            return run.externalHandle();
         }
         return run.externalHandle();
-    }
-
-    private void restoreCommittedToolResult(AgentRunEntity run, JsonNode handle, boolean nativeProtocol) {
-        String key = handle.path("key").asText(), tool = handle.path("tool").asText();
-        boolean inspection = Set.of("inspection.next", "inspection.ack").contains(tool);
-        boolean buildTest = AgentBuildTestStore.START.equals(tool);
-        if (key.isBlank() || (!inspection && !buildTest && !AgentVerificationService.MUTATIONS.contains(tool))
-                || mapper.findEventByKey(run.id(), key + ":result") != null) return;
-        var intent = mapper.findEventByKey(run.id(), key + ":request");
-        if (intent == null || !"TOOL_REQUEST".equals(intent.kind()) || !tool.equals(json.readTree(intent.payloadJson()).path("tool").asText())) return;
-        // 生产者已在同一事务验证当前运行/owner/工具键并保存结果；缺失记录不是“没有执行”的证明。
-        String committed = inspection ? mapper.findInspectionCallResult(run.id(), key) : buildTest ? mapper.findBuildTestCallResult(run.id(),key,tool) : mapper.findVerificationCallResult(run.id(), key, tool);
-        if (committed == null) return;
-        var value = json.readTree(committed);
-        if (!value.isObject()) throw new IllegalStateException("已持久化的工具结果格式无效，保留原调用等待核对");
-        Object receipt = nativeProtocol
-                ? AgentToolReplies.nativeSuccess(json, data, value, mapper.listEvents(run.id()).stream()
-                    .filter(event -> "HUMAN_INPUT".equals(event.kind())).map(event -> json.readTree(event.payloadJson())).toList())
-                : AgentToolReplies.apiSuccess(data, value);
-        appendReceipt(run.id(), key + ":result", "TOOL_RESULT", receipt);
-        append(run.id(), key + ":receipt-recovered", "TOOL_RECEIPT_RECOVERED", Map.of("tool", tool, "source", inspection ? "COMMITTED_INSPECTION_TRANSACTION" : buildTest ? "COMMITTED_BUILD_TEST_TRANSACTION" : "COMMITTED_VERIFICATION_TRANSACTION"));
     }
 
     private boolean hasReceipt(String runId, String key, String kind) {
@@ -445,21 +378,23 @@ public class AgentRunStore {
         return event != null && kind.equals(event.kind());
     }
 
+    private long elapsedSinceClaim(AgentRunEntity run, String owner) {
+        var claim = mapper.findEventByKey(run.id(), "claim:" + owner);
+        if (claim == null) return run.elapsedMillis();
+        return Math.max(run.elapsedMillis(), json.readTree(claim.payloadJson()).path("elapsedMillis").asLong()
+                + Math.max(0, Duration.between(claim.createdAt(), now()).toMillis()));
+    }
+
     private AgentRunEntity receiptOwner(AgentRunEntity run, String owner) {
         if (run == null || owner == null || !owner.equals(run.ownerToken()) || run.externalHandle() == null
-                || !Set.of("RUNNING", "CANCELLING", "WAITING_RESOURCE").contains(run.status())) {
+                || !ACTIVE.contains(run.status())) {
             throw new LeaseLost("回执不属于仍待核对的原执行者，不能更改新运行");
         }
         return run;
     }
 
     private boolean liveReceipt(AgentRunEntity run) {
-        return run.leaseUntil() != null && run.leaseUntil().isAfter(now()) && Set.of("RUNNING", "CANCELLING").contains(run.status());
-    }
-
-    private void requireUnchangedInput(String runId, String requestKey) {
-        if (mapper.findEventByKey(runId, requestKey) == null) throw new IllegalArgumentException("缺少本次模型调用的输入版本");
-        if (hasNewInputSince(runId, requestKey)) throw new InputChanged("已有新指令，旧行动需要重新规划");
+        return run.leaseUntil() != null && run.leaseUntil().isAfter(now()) && EXECUTING.contains(run.status());
     }
 
     private void appendReceipt(String runId, String key, String kind, Object payload) {
@@ -474,8 +409,8 @@ public class AgentRunStore {
         if (run == null || owner == null || !owner.equals(run.ownerToken()) || run.leaseUntil() == null || !run.leaseUntil().isAfter(now())) {
             throw new LeaseLost("执行租约失效，旧执行器不能继续更新运行");
         }
-        if (!stoppingAllowed && run.cancelRequested()) throw new StopRequested("任务已请求取消");
-        if (!("RUNNING".equals(run.status()) || stoppingAllowed && "CANCELLING".equals(run.status()))) throw new LeaseLost("运行已不处于执行状态");
+        if (!stoppingAllowed && run.cancelRequested()) throw new StopRequested("轮次已请求停止");
+        if (!("RUNNING".equals(run.status()) || stoppingAllowed && "CANCELLING".equals(run.status()))) throw new LeaseLost("轮次已不处于执行状态");
         return run;
     }
 
@@ -500,35 +435,14 @@ public class AgentRunStore {
     }
 
     private JsonNode eventPayload(String kind, Object payload) {
-        return Set.of("CLI_RAW_RESULT", "CLI_FORMAT_RECOVERY", "CLI_RESULT", "API_RAW_RESULT", "MODEL_RESPONSE", "STRUCTURED_RESULT", "COMPLETED", "WAITING_INPUT").contains(kind)
+        return Set.of("CLI_RAW_RESULT", "CLI_RESULT", "REPORT_SUBMITTED", "DELIVERY_VERIFIED", "BUSINESS_MONITOR_RESULT").contains(kind)
                 ? data.sanitizeReport(payload) : data.sanitize(payload);
     }
 
-    /** 新指令使旧原文失效；恢复绝不能把旧结论当作新任务结果。 */
-    public String recoverableNativeResult(String runId) {
-        var raw = recoverableNativeEvent(mapper.listEvents(runId), json);
-        return raw == null ? null : json.readTree(raw.payloadJson()).path("text").asText(null);
-    }
-
-    static cn.aslight.workhub.model.agent.AgentEventEntity recoverableNativeEvent(
-            List<cn.aslight.workhub.model.agent.AgentEventEntity> events, ObjectMapper json) {
-        var raw = events.stream().filter(e -> Set.of("CLI_RAW_RESULT", "CLI_FORMAT_RECOVERY").contains(e.kind()))
-                .reduce((a, b) -> b).orElse(null);
-        if (raw == null) return null;
-        // 原文保存前也可能已收到新指令，必须对照业务调用的输入快照，而非原文落盘时间。
-        long inputOrdinal = "CLI_RAW_RESULT".equals(raw.kind())
-                ? json.readTree(raw.payloadJson()).path("inputThroughOrdinal").asLong(raw.ordinal()) : raw.ordinal();
-        return events.stream().anyMatch(e -> "HUMAN_INPUT".equals(e.kind()) && e.ordinal() > inputOrdinal) ? null : raw;
-    }
-
     private LocalDateTime now() { return LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC); }
-    private static String digest(String value) {
-        try { return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8))); }
-        catch (java.security.NoSuchAlgorithmException ex) { throw new IllegalStateException(ex); }
-    }
+
     private static void changed(int count) { if (count != 1) throw new LeaseLost("运行状态已改变"); }
     public static class LeaseLost extends IllegalStateException { public LeaseLost(String message) { super(message); } }
     public static class StopRequested extends IllegalStateException { public StopRequested(String message) { super(message); } }
     public static class BudgetExceeded extends IllegalStateException { public BudgetExceeded(String message) { super(message); } }
-    public static class InputChanged extends IllegalStateException { public InputChanged(String message) { super(message); } }
 }

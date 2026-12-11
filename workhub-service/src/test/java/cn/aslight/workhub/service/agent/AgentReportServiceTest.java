@@ -22,6 +22,7 @@ import java.time.LocalDateTime;
 import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
+/** 正式报告存档（REQ-c051a911）：对话内 submit_report 提交后的落库、幂等、回滚与随会话/员工级联删除。 */
 class AgentReportServiceTest {
     private Connection connection;
     private JdbcTemplate jdbc;
@@ -32,6 +33,10 @@ class AgentReportServiceTest {
         var ds=new JdbcDataSource(); ds.setURL("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=MySQL");
         connection=ds.getConnection(); jdbc=new JdbcTemplate(ds);
         ScriptUtils.executeSqlScript(connection,new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261122_150000__agent_structured_reports.sql"));
+        // 对话化收口迁移去掉了报告的任务键；这里只建了报告表，直接改到迁移后的形态
+        jdbc.execute("DROP INDEX IF EXISTS idx_report_task");
+        jdbc.execute("ALTER TABLE pm_agent_report DROP COLUMN task_id");
+        jdbc.execute("CREATE TABLE pm_agent_run(id VARCHAR(64) PRIMARY KEY,agent_id VARCHAR(64),conversation_id VARCHAR(64))");
         var config=new Configuration(); config.setMapUnderscoreToCamelCase(true); config.addMapper(AgentReportMapper.class);
         var factory=new SqlSessionFactoryBean(); factory.setDataSource(ds);factory.setConfiguration(config);
         mapper=new SqlSessionTemplate(factory.getObject()).getMapper(AgentReportMapper.class);
@@ -41,13 +46,20 @@ class AgentReportServiceTest {
     }
     @AfterEach void close() throws Exception { connection.close(); }
     private AgentRunEntity run(String id) {
-        return new AgentRunEntity(id,"task","agent","manual","user","{}","{}","{}","RUNNING",1,1,false,"owner",LocalDateTime.now().plusMinutes(1),null,null,null,0,LocalDateTime.now(),LocalDateTime.now(),"TASK",null,null);
+        var now=LocalDateTime.now();
+        return new AgentRunEntity(id,"agent","chat:"+id,"user","{}","{}","{}","RUNNING",1,1,false,"owner",now.plusMinutes(1),null,null,null,0,now,now,"conversation","message",null);
     }
     @Test void roundTripFiveTablesAndIdempotentSave() throws Exception {
         var result=AgentReportContractTest.fixture();
-        tx.executeWithoutResult(s -> service.save(run("r"),result,"raw"));
-        tx.executeWithoutResult(s -> service.save(run("r"),result,"raw"));
+        assertEquals(true,tx.execute(s -> service.save(run("r"),result,"raw")));
+        assertEquals(false,tx.execute(s -> service.save(run("r"),result,"raw")));
         assertEquals(result.path("report").path("conclusion"),service.read("r").path("conclusion"));
+        assertEquals(1,service.count("r"));
+        assertEquals(0,service.count("missing"));
+        // 预警与工单摄取读取的报告头：含发现与检查项
+        var findings=service.findings("r");
+        assertEquals(result.path("report").path("findings").size(),findings.path("findings").size());
+        assertEquals(result.path("report").path("checks").size(),findings.path("checks").size());
         for(String suffix:new String[]{"","_check","_finding","_evidence","_action"}) assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report"+suffix,Integer.class));
         var restored=new ObjectMapper().createObjectNode().put("schemaVersion",2).put("type","RESULT");restored.set("report",service.read("r"));
         AgentReportContract.validate(restored);
@@ -60,6 +72,8 @@ class AgentReportServiceTest {
         ((ObjectNode)result.path("report")).put("conclusion","different");
         assertThrows(IllegalStateException.class,()->tx.executeWithoutResult(s -> service.save(run("r"),result,"raw")));
         assertNotEquals("different",service.read("r").path("conclusion").asText());
+        // 只接受 report-v2 结构
+        assertThrows(IllegalArgumentException.class,()->tx.executeWithoutResult(s -> service.save(run("legacy"),new ObjectMapper().createObjectNode().put("type","RESULT").put("summary","旧版"),"raw")));
     }
     @Test void databaseFailureRollsBackAllFiveTables() throws Exception {
         var result=AgentReportContractTest.fixture();
@@ -67,13 +81,16 @@ class AgentReportServiceTest {
         assertThrows(RuntimeException.class,()->tx.executeWithoutResult(s -> service.save(run("r"),result,"raw")));
         for(String suffix:new String[]{"","_check","_finding","_evidence","_action"}) assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report"+suffix,Integer.class));
     }
-    @Test void deletionCleansChildrenForRunTaskAndAgent() throws Exception {
+    @Test void deletionCleansChildrenForConversationAndAgent() throws Exception {
         var result=AgentReportContractTest.fixture();
-        for(String kind:new String[]{"run","task","agent"}) {
-            tx.executeWithoutResult(s -> service.save(run("r"),result,"raw"));
-            int removed=tx.execute(s -> switch(kind) {case "run" -> service.deleteRun("r");case "task" -> service.deleteTask("task");default -> service.deleteAgent("agent");});
-            assertEquals(5,removed); assertNull(service.read("r"));
-            for(String suffix:new String[]{"_check","_finding","_evidence","_action"}) assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report"+suffix,Integer.class));
-        }
+        jdbc.update("INSERT INTO pm_agent_run VALUES ('r','agent','conversation')");
+        tx.executeWithoutResult(s -> service.save(run("r"),result,"raw"));
+        assertEquals(5,(int) tx.execute(s -> service.deleteConversation("conversation")));
+        assertNull(service.read("r"));
+        for(String suffix:new String[]{"_check","_finding","_evidence","_action"}) assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report"+suffix,Integer.class));
+        tx.executeWithoutResult(s -> service.save(run("r"),result,"raw"));
+        assertEquals(5,(int) tx.execute(s -> service.deleteAgent("agent")));
+        assertNull(service.read("r"));
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report",Integer.class));
     }
 }

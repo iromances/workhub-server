@@ -15,25 +15,20 @@ import java.time.ZoneOffset;
 import java.util.Set;
 
 /**
- * REQ-4d361388 工单审核与两段式发版：
- * 审核通过→合并 MR+触发 Jenkins TEST→TESTING；人工确认 TEST 通过→发 PROD→FIXED；拒绝→REJECTED 回开放。
+ * REQ-4d361388 工单审核与测试确认（人工流程）：审核通过→TESTING；人工确认 TEST 通过→FIXED；拒绝→REJECTED 回开放。
+ * 合并 MR 与测试、生产部署由人在 GitLab 和发布流程里完成，平台只记录结论（受控发版脚手架已随 REQ-c051a911 删除）。
  */
 @Service
 public class AgentIssueReviewService {
     private final AgentIssueMapper issues;
     private final AgentMapper mapper;
-    private final AgentGitLabPolicy gitLabPolicies;
-    private final AgentGitLabClient gitLab;
     private final AgentFixService.AgentNotifier notifier;
     private final ObjectMapper json;
 
-    public AgentIssueReviewService(AgentIssueMapper issues, AgentMapper mapper,
-                                   AgentGitLabPolicy gitLabPolicies, AgentGitLabClient gitLab,
-                                   AgentFixService.AgentNotifier notifier, ObjectMapper json) {
+    public AgentIssueReviewService(AgentIssueMapper issues, AgentMapper mapper, AgentFixService.AgentNotifier notifier,
+                                   ObjectMapper json) {
         this.issues = issues;
         this.mapper = mapper;
-        this.gitLabPolicies = gitLabPolicies;
-        this.gitLab = gitLab;
         this.notifier = notifier;
         this.json = json;
     }
@@ -98,7 +93,7 @@ public class AgentIssueReviewService {
     }
 
     private AgentIssueResponse toResponse(AgentIssueEntity entity) {
-        return new AgentIssueResponse(entity.id(), entity.taskId(), entity.agentId(), entity.businessLineCode(),
+        return new AgentIssueResponse(entity.id(), entity.agentId(), entity.businessLineCode(),
                 entity.environmentCode(), entity.domain(), entity.signature(), entity.title(), entity.severity(),
                 entity.status(), json.readValue(entity.analysisJson(), AgentIssueResponse.Analysis.class),
                 json.readValue(entity.evidenceJson(), AgentIssueResponse.Evidence.class),

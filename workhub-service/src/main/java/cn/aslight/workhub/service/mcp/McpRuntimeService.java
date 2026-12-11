@@ -188,6 +188,30 @@ public class McpRuntimeService {
         this.agentChatBridgeService = agentChatBridgeService;
     }
 
+    private cn.aslight.workhub.service.agent.AgentReportToolService agentReportToolService;
+
+    /** REQ-c051a911：正式报告工具 submit_report 由报告工具服务装配；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentReportToolService(cn.aslight.workhub.service.agent.AgentReportToolService agentReportToolService) {
+        this.agentReportToolService = agentReportToolService;
+    }
+
+    private cn.aslight.workhub.service.agent.AgentMonitorToolService agentMonitorToolService;
+
+    /** REQ-c051a911：业务监测正式批次工具 run_business_monitor；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentMonitorToolService(cn.aslight.workhub.service.agent.AgentMonitorToolService agentMonitorToolService) {
+        this.agentMonitorToolService = agentMonitorToolService;
+    }
+
+    private cn.aslight.workhub.service.agent.AgentDeliveryVerificationService agentDeliveryService;
+
+    /** REQ-c051a911：代码交付核验工具 submit_delivery；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentDeliveryService(cn.aslight.workhub.service.agent.AgentDeliveryVerificationService agentDeliveryService) {
+        this.agentDeliveryService = agentDeliveryService;
+    }
+
     private cn.aslight.workhub.service.agent.AgentDeliverableService agentDeliverableService;
 
     /** REQ-5e0a9e11 T-15：交付物通道工具由交付服务装配；未装配时 tools/list 不出现 submit_deliverable。 */
@@ -509,40 +533,81 @@ public class McpRuntimeService {
     }
 
     /**
-     * REQ-5e0a9e11 T-13：对话驱动闭环工具——只作用于当前正在执行对话轮次的员工（唯一 RUNNING 轮次定位）；
-     * 定时只能经 update_duty_schedule 写平台调度配置，模型不得经 Shell 写服务器 crontab/schtasks。
+     * REQ-5e0a9e11 T-13、REQ-c051a911：对话内企业能力——定时、正式报告、业务监测、代码交付与工单。
+     * 都只作用于“本轮工具令牌定位到的轮次”所属的员工；定时只能经 update_schedule 写平台调度配置，
+     * 模型不得经 Shell 写服务器 crontab/schtasks。按工具所在服务逐个装配，未装配的工具不出现。
      */
     private void registerAgentChatBridgeTools(McpToolRegistry registry) {
-        if (agentChatBridgeService == null) {
-            return;
+        if (agentChatBridgeService != null) {
+            registry.register("update_schedule",
+                    "Adjust the schedule of the current digital employee. Provide cron (six-field Spring expression like '0 0 9 * * *') "
+                            + "to enable scheduled runs; enabled=false restores manual mode and stops scheduling; "
+                            + "instruction is what the employee must do on each scheduled run (plain text, overwrites the previous instruction). "
+                            + "Omitting both cron and enabled keeps the current schedule and only updates the instruction. "
+                            + "Scheduling MUST only go through this tool; never write server crontab/schtasks or any OS-level timers via Shell. "
+                            + "Only usable inside a running conversation turn of the employee's owner or an agent manager.",
+                    typedSchema().optionalText("cron").optionalBoolean("enabled").optionalText("instruction").build(),
+                    ToolAnnotations.destructive(true, false),
+                    args -> agentChatBridgeService.updateScheduleForChatTurn(
+                            optionalText(args, "cron"),
+                            optionalText(args, "enabled"),
+                            optionalText(args, "instruction")));
+            registry.register("create_issue",
+                    "Create one issue (ticket) for the current digital employee with title, severity (P0/P1/P2) and description. "
+                            + "Optional signature deduplicates against existing issues with the same signature (a duplicate returns the existing issue). "
+                            + "Repair, review and deployment of the issue remain human workflows in the issue center and are not provided as tools.",
+                    typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2")
+                            .optionalText("description").optionalText("signature").build(),
+                    ToolAnnotations.additive(true, false),
+                    args -> agentChatBridgeService.createIssueForChatTurn(
+                            requireText(args, "title"),
+                            requireText(args, "severity"),
+                            optionalText(args, "description"),
+                            optionalText(args, "signature")));
+            registry.register("list_issues",
+                    "List the current digital employee's issues with their latest status (read-only, most severe and recently updated first, up to 50).",
+                    objectSchema(List.of()), ToolAnnotations.readOnly(false),
+                    args -> agentChatBridgeService.listIssuesForChatTurn());
         }
-        registry.register("update_duty_schedule",
-                "Update the schedule of the current digital employee's duty task (request_key='duty'). "
-                        + "Provide cron (six-field Spring expression like '0 0 9 * * *') to enable scheduled runs; "
-                        + "enabled=false or omitting cron restores manual mode and stops scheduling. "
-                        + "Scheduling MUST only go through this tool; never write server crontab/schtasks or any OS-level timers via Shell. "
-                        + "Only usable inside a running conversation turn of the employee's owner.",
-                typedSchema().optionalText("cron").optionalBoolean("enabled").build(),
-                ToolAnnotations.destructive(true, false),
-                args -> agentChatBridgeService.updateDutyScheduleForChatRun(
-                        optionalText(args, "cron"),
-                        optionalText(args, "enabled")));
-        registry.register("create_issue",
-                "Create one issue (ticket) for the current digital employee with title, severity (P0/P1/P2) and description. "
-                        + "Optional signature deduplicates against existing issues with the same signature (a duplicate returns the existing issue). "
-                        + "Repair, review and deployment of the issue remain human workflows in the issue center and are not provided as tools.",
-                typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2")
-                        .optionalText("description").optionalText("signature").build(),
-                ToolAnnotations.additive(true, false),
-                args -> agentChatBridgeService.createIssueForChatRun(
-                        requireText(args, "title"),
-                        requireText(args, "severity"),
-                        optionalText(args, "description"),
-                        optionalText(args, "signature")));
-        registry.register("list_issues",
-                "List the current digital employee's issues with their latest status (read-only, most severe and recently updated first, up to 50).",
-                objectSchema(List.of()), ToolAnnotations.readOnly(false),
-                args -> agentChatBridgeService.listIssuesForChatRun());
+        if (agentReportToolService != null) {
+            registry.register("submit_report",
+                    "Submit the formal report of this conversation turn. Write the report JSON first (structure: "
+                            + ".workhub/report-schema.json in the employee workspace; either the full document with schemaVersion or just the report object), "
+                            + "then pass its path. path must stay inside the employee workspace (normalized, no symbolic links or directories). "
+                            + "One report per turn: resubmitting identical content is accepted, different content is rejected. "
+                            + "Unresolved verified findings at or above the employee's alert level trigger alerts and inspection findings become issues.",
+                    objectSchema(List.of("path")), ToolAnnotations.additive(true, false),
+                    args -> agentReportToolService.submitForChatTurn(requireText(args, "path")));
+        }
+        if (agentMonitorToolService != null) {
+            registry.register("run_business_monitor",
+                    "Submit one formal business monitoring batch (configId from the workspace guide's scenario list) and wait for its result "
+                            + "(up to 120 seconds per call). Idempotent per turn and scenario: calling again returns the same batch. "
+                            + "checkDate is optional (defaults to the scenario default). Report strictly from the returned rule results: "
+                            + "FAILED, not-executed or no-sample results must never be reported as normal.",
+                    typedSchema().requiredInteger("configId", 1, Integer.MAX_VALUE).optionalText("checkDate").build(),
+                    ToolAnnotations.additive(true, false),
+                    args -> {
+                        String checkDate = optionalText(args, "checkDate");
+                        return agentMonitorToolService.runForChatTurn(
+                                requireLong(args, "configId"),
+                                checkDate == null ? null : java.time.LocalDate.parse(checkDate));
+                    });
+        }
+        if (agentDeliveryService != null) {
+            registry.register("submit_delivery",
+                    "Declare the delivery of ONE repository of this conversation turn. The platform reads GitLab back: the declaration is verified "
+                            + "only when the head commit of the remote branch equals the declared commit (full 40-character SHA). "
+                            + "projectPath is the GitLab project path (group/project) inside an authorized business line group; "
+                            + "mrUrl is the merge request address when there is one. A verified repository cannot be declared twice in the same turn; "
+                            + "an unverified one can be declared again after pushing.",
+                    objectSchema(List.of("projectPath", "branch", "commit"), "mrUrl"), ToolAnnotations.additive(true, false),
+                    args -> agentDeliveryService.submitForChatTurn(
+                            requireText(args, "projectPath"),
+                            requireText(args, "branch"),
+                            requireText(args, "commit"),
+                            optionalText(args, "mrUrl")));
+        }
     }
 
     /** REQ-5e0a9e11 T-15：交付物通道工具——只收当前员工工位目录内的普通文件（拒绝越界、符号链接与目录）。 */

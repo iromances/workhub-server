@@ -2,7 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
-import cn.aslight.workhub.model.agent.AgentTaskSpecification;
+import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.service.ai.AiPromptTemplateRenderer;
 import cn.aslight.workhub.service.ai.AiUseCaseConfigService;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
@@ -98,6 +98,25 @@ public class AgentWorkspaceService {
                 AiUseCaseDefinitions.require(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT));
     }
 
+    /**
+     * 把正式报告的结构契约写到工位 {@code .workhub/report-schema.json}（REQ-c051a911）：模型照它写报告 JSON，
+     * 再经 submit_report 提交。内容与现有文件一致时不重写。
+     */
+    public Path writeReportSchema(String agentId) {
+        Path directory = ensureWorkspace(agentId).resolve(".workhub");
+        Path target = directory.resolve("report-schema.json");
+        try {
+            Files.createDirectories(directory);
+            if (Files.isRegularFile(target) && AgentReportContract.SCHEMA.equals(Files.readString(target, StandardCharsets.UTF_8))) {
+                return target;
+            }
+            Files.writeString(target, AgentReportContract.SCHEMA, StandardCharsets.UTF_8);
+        } catch (IOException ex) {
+            throw new IllegalStateException("无法写入工位报告结构文件: " + target, ex);
+        }
+        return target;
+    }
+
     /** 随员工删除清理工位目录（尽力删除）：失败不抛出，返回结果说明供审计记录。 */
     public String deleteWorkspace(String agentId) {
         Path workspace = root.resolve(agentId);
@@ -121,12 +140,11 @@ public class AgentWorkspaceService {
         Files.deleteIfExists(directory);
     }
 
-    /** 平台数据指南的上下文：范围口径与职责执行任务一致（员工授权范围，未限定时为全部启用业务线及其环境）。 */
+    /** 平台数据指南的上下文：范围取员工授权范围，未限定时为全部启用业务线及其环境。 */
     private AgentToolContext platformGuideContext(AgentDefinitionEntity agent, AgentConfiguration configuration) {
         var scopes = configuration.scopes() == null || configuration.scopes().isEmpty()
                 ? access.allEnabledScopes() : configuration.scopes();
-        var specification = new AgentTaskSpecification("", null, "", List.of(), scopes, List.of(), "FULL", null);
-        return new AgentToolContext(null, null, agent.id(), agent.ownerName(), configuration, specification);
+        return new AgentToolContext(null, agent.id(), agent.ownerName(), configuration, new AgentRunSpec("", scopes));
     }
 
     private String scopeSummary(AgentConfiguration configuration) {

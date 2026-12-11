@@ -8,11 +8,13 @@ import cn.aslight.workhub.service.auth.PermissionContextService;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
+
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+/** 数字员工的访问口径（REQ-c051a911 统一为对话口径，不再区分任务与对话）。 */
 @Service
 public class AgentAccessService {
     private final PermissionContextService permissions;
@@ -34,9 +36,9 @@ public class AgentAccessService {
     }
 
     public void requireAgent(Actor actor, AgentDefinitionEntity agent) {
-        if (agent == null) throw new IllegalArgumentException("Agent 不存在");
+        if (agent == null) throw new IllegalArgumentException("数字员工不存在");
         if (!agent.ownerName().equals(actor.name()) && !actor.has("agent:manage")) {
-            throw new AccessDeniedException("无权访问该 Agent");
+            throw new AccessDeniedException("无权访问该数字员工");
         }
     }
 
@@ -66,69 +68,54 @@ public class AgentAccessService {
 
     /** 多步骤外部操作在每次写入前复核同一操作授权，不能只依赖入口时的权限。 */
     public void requireExecution(AgentToolContext context, String toolCode, Set<String> requiredPermissions) {
-        String interaction = resolveInteraction(context);
-        requireRunAuthorization(context, interaction);
+        requireRunAuthorization(context);
         AgentDefinitionEntity current = mapper.findAgent(context.agentId());
         Actor requester = actor(context.requestedBy());
         requireAgent(requester, current);
-        // REQ-5e0a9e11：对话轮次的 MCP 工具与对话准入同口径——发起人持 agent:task:operate 且为归属人（或 agent:manage），
-        // 否则普通人创建的员工在对话里一调用工具就会被拒（Design §3 员工可见性）。
-        if ("CHAT".equals(interaction)) requester.require("agent:task:operate");
-        else requester.require("agent:task:assign");
-        if (!current.enabled()) throw new AccessDeniedException("Agent 已停用");
+        requester.require("agent:task:operate");
+        if (!current.enabled()) throw new AccessDeniedException("数字员工已停用");
         if (requiredPermissions.stream().noneMatch(requester::has) || requiredPermissions.stream().noneMatch(actor(current.ownerName())::has)) {
             throw new AccessDeniedException("无权使用工具: " + toolCode);
         }
     }
 
-    /** 执行前重新检查账号、Agent 和所选 Provider；快照不能延续被撤销的授权。 */
+    /**
+     * 轮次准入：发起人是员工归属人或持 agent:manage，持 agent:task:operate，员工归属人持 agent:view，员工启用，AI 接入未变更。
+     * 执行前重新检查账号、员工和所选 AI 接入；快照不能延续被撤销的授权。
+     */
     public void requireRunAuthorization(AgentToolContext context) {
-        requireRunAuthorization(context, resolveInteraction(context));
-    }
-
-    /** REQ-5e0a9e11：交互感知准入——CHAT 轮次要求发起人持 agent:task:operate（而非 agent:task:assign）且为归属人或 agent:manage；TASK 不变。 */
-    public void requireRunAuthorization(AgentToolContext context, String interaction) {
         var current = mapper.findAgent(context.agentId());
         var requester = actor(context.requestedBy());
         requireAgent(requester, current);
-        if ("CHAT".equals(interaction)) requester.require("agent:task:operate");
-        else requester.require("agent:task:assign");
-        // REQ-5e0a9e11：创建入口放开后员工归属人是普通用户（仅 agent:view），
-        // 归属人校验从 agent:manage 放宽为 agent:view，否则普通人创建的员工一运行就会被拒（Design §3）。
+        requester.require("agent:task:operate");
+        // 员工归属人可以是仅持 agent:view 的普通用户，放宽为 agent:view。
         actor(current.ownerName()).require("agent:view");
-        if (!current.enabled()) throw new AccessDeniedException("Agent 已停用");
+        if (!current.enabled()) throw new AccessDeniedException("数字员工已停用");
         var configuration = json.readValue(current.configurationJson(), AgentConfiguration.class);
         if (!configuration.providerConfigId().equals(context.configuration().providerConfigId())) {
-            throw new AccessDeniedException("Agent 的 AI 接入已修改，请以新配置重新运行；未切换本次任务的 AI");
+            throw new AccessDeniedException("数字员工的 AI 接入已修改，请以新配置重新运行；未切换本次轮次的 AI");
         }
-    }
-
-    /** 只有上下文（无运行行在手）时从数据库解析交互类型；运行不存在按 TASK 口径（现状行为）。 */
-    private String resolveInteraction(AgentToolContext context) {
-        if (context == null || context.runId() == null) return "TASK";
-        var run = mapper.findRun(context.runId());
-        return run == null || run.interaction() == null ? "TASK" : run.interaction();
     }
 
     public void requireScope(AgentToolContext context, AgentScope scope) {
         AgentDefinitionEntity current = mapper.findAgent(context.agentId());
-        if (current == null || !current.enabled()) throw new AccessDeniedException("Agent 已停用");
+        if (current == null || !current.enabled()) throw new AccessDeniedException("数字员工已停用");
         AgentConfiguration currentConfig = json.readValue(current.configurationJson(), AgentConfiguration.class);
-        if (!context.configuration().allowsScope(scope) || !context.specification().scopes().contains(scope)
+        if (!context.configuration().allowsScope(scope) || !context.spec().scopes().contains(scope)
                 || !currentConfig.allowsScope(scope)) {
-            throw new AccessDeniedException("业务线或环境超出本次任务授权");
+            throw new AccessDeniedException("业务线或环境超出本轮授权");
         }
         validateScopes(List.of(scope));
     }
 
-    /** 无环境字段的工作项只按真实业务线读取；不把可用任务范围当作该缺陷的发生环境。 */
+    /** 无环境字段的工作项只按真实业务线读取；不把可用范围当作该缺陷的发生环境。 */
     public void requireBusinessLine(AgentToolContext context, String line) {
         var current = mapper.findAgent(context.agentId());
-        if (current == null || !current.enabled()) throw new AccessDeniedException("Agent 已停用");
+        if (current == null || !current.enabled()) throw new AccessDeniedException("数字员工已停用");
         var configuration = json.readValue(current.configurationJson(), AgentConfiguration.class);
-        var permitted = context.specification().scopes().stream().filter(scope -> line.equals(scope.businessLineCode()))
+        var permitted = context.spec().scopes().stream().filter(scope -> line.equals(scope.businessLineCode()))
                 .filter(context.configuration()::allowsScope).filter(configuration::allowsScope).toList();
-        if (permitted.isEmpty()) throw new AccessDeniedException("业务线超出本次任务授权");
+        if (permitted.isEmpty()) throw new AccessDeniedException("业务线超出本轮授权");
         validateScopes(permitted);
     }
 

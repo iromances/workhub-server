@@ -2,10 +2,12 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentIssueMapper;
 import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.model.agent.AgentIssueEntity;
 import cn.aslight.workhub.model.agent.AgentIssueResponse;
-import cn.aslight.workhub.model.agent.AgentIssueReviewRequest;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
+import cn.aslight.workhub.model.agent.AgentRunSpec;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
@@ -19,8 +21,9 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * REQ-4d361388：巡检问题工单域。跨轮聚合（task+signature 唯一）：复发更新观测不重建；
+ * REQ-4d361388：巡检问题工单域。同一员工内按签名跨轮聚合（REQ-c051a911 起 (agent_id, signature) 唯一）：复发更新观测不重建；
  * FIXED 后再出现自动重开；状态机 OPEN→ANALYZED→FIXING→PENDING_REVIEW→TESTING→FIXED（拒绝回开放）。
+ * 摄取来源是本轮提交的正式报告（巡检类报告里已核实的 P0–P2 发现）。
  */
 @Service
 public class AgentIssueService {
@@ -28,10 +31,14 @@ public class AgentIssueService {
     public static final Set<String> TERMINAL = Set.of("OPEN", "ANALYZED", "FIXING", "PENDING_REVIEW", "TESTING", "FIXED", "REJECTED", "CLOSED");
     /** 对话内手动建单的域值：非巡检摄取三域，标记工单来自数字员工会话（create_issue 工具，REQ-5e0a9e11 T-13）。 */
     public static final String CHAT_ISSUE_DOMAIN = "CHAT";
+    private static final String INGESTED = "report:issues-ingested";
 
-    private cn.aslight.workhub.dao.agent.AgentReportMapper reportMapper;
-    @org.springframework.beans.factory.annotation.Autowired
-    public void setReportMapper(cn.aslight.workhub.dao.agent.AgentReportMapper mapper) { this.reportMapper = mapper; }
+    private AgentReportMapper reportMapper;
+    @Autowired
+    public void setReportMapper(AgentReportMapper mapper) { this.reportMapper = mapper; }
+    private AgentReportService reports;
+    @Autowired
+    public void setReports(AgentReportService service) { this.reports = service; }
     private final AgentIssueMapper issues;
     private final AgentMapper mapper;
     private final ObjectMapper json;
@@ -42,95 +49,68 @@ public class AgentIssueService {
         this.json = json;
     }
 
-    /** 巡检运行完成后摄取结构化问题：按去重键聚合；FIXED 复现自动重开。 */
+    /** 轮次完成后摄取正式报告里的巡检问题：按签名聚合；FIXED 复现自动重开。同一轮次只摄取一次。 */
     @Transactional
     public void ingest(String runId) {
         var run = mapper.lockRun(runId);
         if (run == null || !"COMPLETED".equals(run.status())) return;
-        if (mapper.findEventByKey(runId, "report:issues-ingested") != null) return;
-        JsonNode problems = extractProblems(run.resultText());
-        if (problems == null || !problems.isArray()) problems = cliResultProblems(runId);
-        if (problems == null || !problems.isArray()) return;
-        var context = mapper.findTask(run.taskId());
-        if (context == null) return;
+        if (mapper.findEventByKey(runId, INGESTED) != null || reports == null) return;
+        var report = reports.findings(runId);
+        if (report == null) return;
+        var result = json.createObjectNode();
+        result.put("schemaVersion", 2);
+        result.set("report", report);
+        JsonNode problems = AgentReportContract.problems(result);
         var seen = new ArrayList<String>();
-        for (JsonNode problem : problems) {
-            ingestOne(run, context.agentId(), problem, seen);
-            if (reportMapper != null && seen.contains(text(problem, "signature"))) {
-                var issue = issues.findBySignature(run.taskId(), text(problem, "signature"));
-                if (issue != null) reportMapper.linkIssue(run.id(), issue.signature(), issue.id());
+        if (problems.isArray()) {
+            for (JsonNode problem : problems) {
+                String signature = ingestOne(run, problem);
+                if (signature == null) continue;
+                seen.add(signature);
+                var issue = issues.findBySignature(run.agentId(), signature);
+                if (reportMapper != null && issue != null) reportMapper.linkIssue(run.id(), signature, issue.id());
             }
         }
-        if (completeCoverage(runId)) markUnseen(run.taskId(), run.id(), seen);
+        if (completeCoverage(report)) markUnseen(run.agentId(), run.id(), seen);
         mapper.insertEvent(new cn.aslight.workhub.model.agent.AgentEventEntity(UUID.randomUUID().toString(), runId,
-                "report:issues-ingested", mapper.nextEventOrdinal(runId), "REPORT_ISSUES_INGESTED", "{}", "agent-runtime", LocalDateTime.now(ZoneOffset.UTC)));
+                INGESTED, mapper.nextEventOrdinal(runId), "REPORT_ISSUES_INGESTED",
+                json.writeValueAsString(java.util.Map.of("ingested", seen.size())), "agent-runtime", LocalDateTime.now(ZoneOffset.UTC)));
     }
 
-    private boolean completeCoverage(String runId) {
-        for (var event : mapper.listEvents(runId).reversed()) {
-            if (!Set.of("CLI_RESULT", "STRUCTURED_RESULT").contains(event.kind())) continue;
-            var result = json.readTree(event.payloadJson()).path("result");
-            if (!AgentReportContract.isV2(result)) continue;
-            var report = result.path("report");
-            if ("INCONCLUSIVE".equals(report.path("assessment").asText()) || !report.path("limitations").isEmpty() || report.path("checks").isEmpty()) return false;
-            for (var check : report.path("checks")) if (!Set.of("PASS", "FAIL", "NOT_APPLICABLE").contains(check.path("outcome").asText())) return false;
-            return true;
-        }
+    /** 覆盖完整（结论可信、无未验证事项、检查项都有结论）时才累计“未复现轮数”。 */
+    private boolean completeCoverage(JsonNode report) {
+        if ("INCONCLUSIVE".equals(report.path("assessment").asText()) || !report.path("limitations").isEmpty() || report.path("checks").isEmpty()) return false;
+        for (var check : report.path("checks")) if (!Set.of("PASS", "FAIL", "NOT_APPLICABLE").contains(check.path("outcome").asText())) return false;
         return true;
     }
 
-    /** 结果中的结构化问题块：兼容 CLI 最终输出 {"type","summary","problems":[...]}。 */
-    private JsonNode extractProblems(String resultText) {
-        if (resultText == null || resultText.isBlank()) return null;
-        try {
-            JsonNode root = json.reader().with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(resultText.strip());
-            return root.path("problems");
-        } catch (RuntimeException ex) {
-            return null;
-        }
-    }
-
-    /**
-     * 原生 CLI 完成时 result_text 只落 summary，完整结果（含 problems）留在最近的 CLI_RESULT 事件里；
-     * 从后往前找最近一次带 problems 数组的结果，多轮 CLI 重规划时对应最终结果。
-     */
-    private JsonNode cliResultProblems(String runId) {
-        for (var event : mapper.listEvents(runId).reversed()) {
-            if (!Set.of("CLI_RESULT", "STRUCTURED_RESULT").contains(event.kind()) || event.payloadJson() == null) continue;
-            try {
-                JsonNode problems = AgentReportContract.problems(json.readTree(event.payloadJson()).path("result"));
-                if (problems.isArray()) return problems;
-            } catch (RuntimeException ignored) { /* 坏事件不阻断，继续找上一条 */ }
-        }
-        return null;
-    }
-
-    private void ingestOne(AgentRunEntity run, String agentId, JsonNode problem, List<String> seen) {
+    /** 摄取一条发现；@return 入库用的签名（截断到 200 字符），发现不合规时返回 null。 */
+    private String ingestOne(AgentRunEntity run, JsonNode problem) {
         String domain = text(problem, "domain");
         String signature = text(problem, "signature");
         String title = text(problem, "title");
         String severity = text(problem, "severity");
         if (!DOMAINS.contains(domain) || signature.isBlank() || title.isBlank()
-                || !Set.of("P0", "P1", "P2").contains(severity)) return;
+                || !Set.of("P0", "P1", "P2").contains(severity)) return null;
         signature = signature.length() > 200 ? signature.substring(0, 200) : signature;
         title = title.length() > 500 ? title.substring(0, 500) : title;
-        seen.add(signature);
-        var existing = issues.findBySignature(run.taskId(), signature);
-        LocalDateTime now = LocalDateTime.ofInstant(java.time.Instant.now(), ZoneOffset.UTC);
+        var existing = issues.findBySignature(run.agentId(), signature);
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         if (existing == null) {
-            var entity = new AgentIssueEntity(UUID.randomUUID().toString(), run.taskId(), agentId,
+            var entity = new AgentIssueEntity(UUID.randomUUID().toString(), run.agentId(),
                     scopeLine(run), scopeEnvironment(run), domain, signature, title, severity, "ANALYZED",
                     json.writeValueAsString(analysisOf(problem)), json.writeValueAsString(evidenceOf(problem, run)),
                     null, null, null, run.id(), run.id(), now, now, 1, 0, 0, 0, now, now);
             issues.insert(entity);
             mapper.insertAudit(UUID.randomUUID().toString(), "ISSUE", entity.id(), "CREATE", "agent-runtime",
                     json.writeValueAsString(java.util.Map.of("title", title, "severity", severity, "domain", domain)), now);
-            return;
+            return signature;
         }
-        if (run.id().equals(existing.lastRunId())) return;
+        // 同一轮次里已按该签名建过单（如对话内 create_issue）：不重复累计。
+        if (run.id().equals(existing.lastRunId())) return signature;
         // 复发：更新观测；FIXED/TESTING 后再出现自动重开（修复无效信号）。
         boolean reopen = Set.of("FIXED", "CLOSED").contains(existing.status());
-        var updated = new AgentIssueEntity(existing.id(), existing.taskId(), existing.agentId(),
+        var updated = new AgentIssueEntity(existing.id(), existing.agentId(),
                 existing.businessLineCode(), existing.environmentCode(), existing.domain(), existing.signature(),
                 title, severity, reopen ? "OPEN" : existing.status(),
                 hasAnalysis(problem) ? json.writeValueAsString(analysisOf(problem)) : existing.analysisJson(),
@@ -143,15 +123,16 @@ public class AgentIssueService {
             mapper.insertAudit(UUID.randomUUID().toString(), "ISSUE", existing.id(), "REOPEN", "agent-runtime",
                     json.writeValueAsString(java.util.Map.of("reason", "已修复问题再次出现", "reopenCount", existing.reopenCount() + 1)), now);
         }
+        return signature;
     }
 
     /** 本轮未出现且仍开放的工单：累计未复现轮数（不自动关闭）。 */
-    private void markUnseen(String taskId, String runId, List<String> seen) {
-        for (var issue : issues.list(null, null, null, null, null, null, 500)) {
-            if (!taskId.equals(issue.taskId()) || !Set.of("OPEN", "ANALYZED", "REJECTED").contains(issue.status())) continue;
+    private void markUnseen(String agentId, String runId, List<String> seen) {
+        for (var issue : issues.list(null, null, null, null, agentId, null, 500)) {
+            if (!Set.of("OPEN", "ANALYZED", "REJECTED").contains(issue.status())) continue;
             if (seen.contains(issue.signature()) || runId.equals(issue.lastRunId())) continue;
             LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-            var updated = new AgentIssueEntity(issue.id(), issue.taskId(), issue.agentId(),
+            var updated = new AgentIssueEntity(issue.id(), issue.agentId(),
                     issue.businessLineCode(), issue.environmentCode(), issue.domain(), issue.signature(),
                     issue.title(), issue.severity(), issue.status(), issue.analysisJson(), issue.evidenceJson(),
                     issue.fixJson(), issue.reviewJson(), issue.deployJson(), issue.firstRunId(), issue.lastRunId(),
@@ -166,8 +147,8 @@ public class AgentIssueService {
     }
 
     /**
-     * REQ-5e0a9e11 T-13：对话内手动建单——签名去重与结构化摄取同口径（(task_id, signature) 唯一，task 为当前对话轮次
-     * 所挂的职责执行任务）；字段口径照摄取路径（标题截断 500、签名截断 200、初始状态 ANALYZED）；description 落证据摘要。
+     * 对话内手动建单——签名去重与结构化摄取同口径（同一员工内 signature 唯一）；字段口径照摄取路径
+     * （标题截断 500、签名截断 200、初始状态 ANALYZED）；description 落证据摘要。
      */
     @Transactional
     public ManualIssueResult createForChatRun(AgentRunEntity run, String title, String severity,
@@ -180,13 +161,13 @@ public class AgentIssueService {
         }
         String safeDescription = description == null ? "" : description.strip();
         if (safeDescription.length() > 4000) safeDescription = safeDescription.substring(0, 4000);
-        // 签名缺省按标题派生：同名工单自然去重，与摄取路径"同签名聚合"口径一致。
+        // 签名缺省按标题派生：同名工单自然去重，与摄取路径“同签名聚合”口径一致。
         String effective = signature == null || signature.isBlank() ? "chat:" + hash(safeTitle) : signature.strip();
         if (effective.length() > 200) effective = effective.substring(0, 200);
-        var existing = issues.findBySignature(run.taskId(), effective);
+        var existing = issues.findBySignature(run.agentId(), effective);
         if (existing != null) return new ManualIssueResult(false, existing);
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-        var entity = new AgentIssueEntity(UUID.randomUUID().toString(), run.taskId(), run.agentId(),
+        var entity = new AgentIssueEntity(UUID.randomUUID().toString(), run.agentId(),
                 scopeLine(run), scopeEnvironment(run), CHAT_ISSUE_DOMAIN, effective, safeTitle, severity, "ANALYZED",
                 json.writeValueAsString(new AgentIssueResponse.Analysis("", "", "", "", "", List.of())),
                 json.writeValueAsString(new AgentIssueResponse.Evidence(safeDescription, List.of(run.id()), "")),
@@ -221,7 +202,7 @@ public class AgentIssueService {
     }
 
     public AgentIssueResponse response(AgentIssueEntity entity) {
-        return new AgentIssueResponse(entity.id(), entity.taskId(), entity.agentId(), entity.businessLineCode(),
+        return new AgentIssueResponse(entity.id(), entity.agentId(), entity.businessLineCode(),
                 entity.environmentCode(), entity.domain(), entity.signature(), entity.title(), entity.severity(),
                 entity.status(), parse(entity.analysisJson(), AgentIssueResponse.Analysis.class),
                 parse(entity.evidenceJson(), AgentIssueResponse.Evidence.class),
@@ -257,24 +238,21 @@ public class AgentIssueService {
         return new AgentIssueResponse.Evidence(text(problem, "evidence"), List.of(run.id()), text(problem, "window"));
     }
 
+    /** 工单的业务线与环境取本轮授权范围的首个（报告发现本身不带环境）。 */
     private String scopeLine(AgentRunEntity run) {
-        return run.agentId() != null ? lineOf(run) : "";
-    }
-
-    private String lineOf(AgentRunEntity run) {
-        try {
-            var task = mapper.findTask(run.taskId());
-            var spec = json.readValue(task.specificationJson(), cn.aslight.workhub.model.agent.AgentTaskSpecification.class);
-            return spec.scopes().isEmpty() ? "" : spec.scopes().getFirst().businessLineCode();
-        } catch (RuntimeException ex) { return ""; }
+        var scopes = scopes(run);
+        return scopes.isEmpty() ? "" : scopes.getFirst().businessLineCode();
     }
 
     private String scopeEnvironment(AgentRunEntity run) {
+        var scopes = scopes(run);
+        return scopes.isEmpty() ? "" : scopes.getFirst().environmentCode();
+    }
+
+    private List<cn.aslight.workhub.model.agent.AgentScope> scopes(AgentRunEntity run) {
         try {
-            var task = mapper.findTask(run.taskId());
-            var spec = json.readValue(task.specificationJson(), cn.aslight.workhub.model.agent.AgentTaskSpecification.class);
-            return spec.scopes().isEmpty() ? "" : spec.scopes().getFirst().environmentCode();
-        } catch (RuntimeException ex) { return ""; }
+            return json.readValue(run.specificationJson(), AgentRunSpec.class).scopes();
+        } catch (RuntimeException ex) { return List.of(); }
     }
 
     private static String text(JsonNode node, String field) {

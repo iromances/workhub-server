@@ -161,7 +161,7 @@ public class AgentMemoryService {
     /** 平台同时只有一个员工在执行对话轮次时取其 agentId；并发对话轮次间无法从共享 MCP 令牌区分归属，明确拒绝。
      * 解析口径抽至 {@link AgentChatRunLocator}，与其他对话内 MCP 工具共用同一做法（REQ-5e0a9e11 T-13/T-15）。 */
     private String requireSingleActiveChatAgent() {
-        return AgentChatRunLocator.requireSingleActiveChatAgent(mapper, "memory");
+        return AgentChatRunLocator.requireAgentId(mapper, "memory");
     }
 
     // ---- 注入（API 与 Codex 通道；ZCode 原生加载不注入）----
@@ -375,7 +375,7 @@ public class AgentMemoryService {
 
     /** UI 写操作并发保护：该员工有进行中的对话轮次时拒绝（Design §3 记忆；409 语义由接口层映射）。 */
     private void requireNoActiveTurn(String agentId) {
-        if (mapper.countActiveChatRuns(agentId) > 0) {
+        if (mapper.countActiveRuns(agentId) > 0) {
             throw new IllegalStateException("该数字员工正在对话中，为避免与 CLI 写入互相覆盖，请等待本轮结束后再修改记忆");
         }
     }

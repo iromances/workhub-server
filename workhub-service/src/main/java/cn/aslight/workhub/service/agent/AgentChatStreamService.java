@@ -78,13 +78,13 @@ public class AgentChatStreamService {
     private AgentRunEntity resolveRun(String conversationId, String runId) {
         if (runId != null && !runId.isBlank()) {
             var run = mapper.findRun(runId);
-            if (run == null || !conversationId.equals(run.conversationId()) || !"CHAT".equals(run.interaction())) {
+            if (run == null || !conversationId.equals(run.conversationId())) {
                 throw new IllegalArgumentException("对话轮次不存在");
             }
             return run;
         }
         // 无 runId 时只跟进行中的轮次；没有则返回 null 让连接立即结束。
-        return mapper.findActiveChatRunByConversation(conversationId);
+        return mapper.findActiveRunByConversation(conversationId);
     }
 
     Connection connect(Wire wire, AgentRunEntity run) {

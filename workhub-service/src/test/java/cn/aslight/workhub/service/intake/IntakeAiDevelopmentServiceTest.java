@@ -1,13 +1,17 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.intake.DevelopmentAnalysisMapper;
 import cn.aslight.workhub.dao.intake.IntakeAiDevelopmentMapper;
 import cn.aslight.workhub.dao.intake.IntakeHistoryMapper;
 import cn.aslight.workhub.dao.intake.IntakeMapper;
-import cn.aslight.workhub.model.agent.AgentTaskCreateRequest;
-import cn.aslight.workhub.model.agent.AgentTaskResponse;
+import cn.aslight.workhub.dao.project.BusinessLineMapper;
+import cn.aslight.workhub.model.agent.AgentConversationEntity;
+import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.intake.DevelopmentAnalysisEntity;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
+import cn.aslight.workhub.service.agent.AgentConversationService;
+import cn.aslight.workhub.service.agent.AgentDeliveryVerificationService;
 import cn.aslight.workhub.service.agent.AgentWorkbenchService;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.apache.ibatis.session.Configuration;
@@ -25,7 +29,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Connection;
+import java.time.LocalDateTime;
 import java.util.ArrayDeque;
+import java.util.Map;
 import java.util.Queue;
 import java.util.UUID;
 
@@ -33,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+/** 需求 AI 开发（REQ-c051a911）：启动 = 建 INTAKE_DEV 会话并写入首条消息；回写依据会话最新轮次与交付核验结果。 */
 class IntakeAiDevelopmentServiceTest {
     private final Queue<Runnable> queued = new ArrayDeque<>();
     private final IntakeRecordEntity intake = new IntakeRecordEntity();
@@ -41,20 +48,24 @@ class IntakeAiDevelopmentServiceTest {
     private TransactionTemplate stageTransaction;
     private IntakeAiDevelopmentService service;
     private AgentWorkbenchService agents;
+    private AgentConversationService conversations;
+    private AgentDeliveryVerificationService deliveries;
+    private AgentMapper agentMapper;
     private IntakeMapper intakes;
     private IntakeHistoryMapper history;
+    private final ObjectMapper json = new ObjectMapper();
 
     @Test void designPreflightRejectsMissingAgentBeforeCreatingAnyExecution() {
         intake.setAiAgentId(null);
         assertTrue(assertThrows(IllegalArgumentException.class, () -> service.validateBeforeDesignConfirmed(277L, "admin")).getMessage().contains("请先选择数字员工"));
         assertTrue(queued.isEmpty());
-        verifyNoInteractions(agents);
+        verifyNoInteractions(agents, conversations);
     }
 
-    @Test void designPreflightChecksSelectedAgentsScopeWithoutCreatingTask() {
+    @Test void designPreflightChecksSelectedAgentsScopeWithoutStartingConversation() {
         service.validateBeforeDesignConfirmed(277L, "admin");
         verify(agents).requireAssignable(eq("agent"), any(), eq("admin"));
-        verify(agents, never()).createTask(any(), any(), any());
+        verify(conversations, never()).startSystemTurn(any(), any(), any(), any(), any(), any());
         assertTrue(queued.isEmpty());
     }
 
@@ -67,13 +78,13 @@ class IntakeAiDevelopmentServiceTest {
         jdbc.execute("""
                 CREATE TABLE pm_intake_ai_development (
                     id BIGINT AUTO_INCREMENT PRIMARY KEY, intake_id BIGINT UNIQUE NOT NULL,
-                    development_branch VARCHAR(128), agent_id VARCHAR(64), agent_task_id VARCHAR(64),
+                    development_branch VARCHAR(128), agent_id VARCHAR(64), agent_conversation_id VARCHAR(64),
                     request_key VARCHAR(64) NOT NULL, execution_status VARCHAR(32) NOT NULL,
                     execution_message VARCHAR(512), created_by VARCHAR(64), updated_by VARCHAR(64),
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
                 """);
-        jdbc.execute("CREATE TABLE pm_agent_run (id VARCHAR(64) PRIMARY KEY, task_id VARCHAR(64), status VARCHAR(32), created_at DATETIME)");
+        jdbc.execute("CREATE TABLE pm_agent_run (id VARCHAR(64) PRIMARY KEY, agent_id VARCHAR(64), conversation_id VARCHAR(64), status VARCHAR(32), created_at DATETIME)");
 
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
@@ -96,23 +107,20 @@ class IntakeAiDevelopmentServiceTest {
         when(intakes.findById(277L)).thenReturn(intake);
         var draft = new DevelopmentAnalysisEntity();
         draft.setDraftJson("""
-                {"workItems":[{"title":"实现接口"}]}
+                {"workItems":[{"title":"实现接口","systemTags":["scf-api"]}]}
                 """);
         var drafts = mock(DevelopmentAnalysisMapper.class);
         when(drafts.findLatestByIntakeId(277L)).thenReturn(draft);
         agents = mock(AgentWorkbenchService.class);
-        var task = mock(AgentTaskResponse.class);
-        when(task.id()).thenReturn("task");
-        when(agents.createTask(eq("agent"), any(), eq("admin"))).thenAnswer(invocation -> {
-            AgentTaskCreateRequest request = invocation.getArgument(1);
-            assertTrue(request.runImmediately());
-            assertEquals("MANUAL", request.schedule().mode());
-            assertFalse(request.schedule().enabled());
-            return task;
-        });
+        conversations = mock(AgentConversationService.class);
+        deliveries = mock(AgentDeliveryVerificationService.class);
+        agentMapper = mock(AgentMapper.class);
+        when(conversations.startSystemTurn(eq("agent"), eq(AgentConversationEntity.INTAKE_DEV), eq("277"), anyString(), anyString(), eq("admin")))
+                .thenReturn(new AgentConversationService.SystemTurn("conversation", "user-message", run("conversation", "run", "QUEUED")));
+        var businessLines = mock(BusinessLineMapper.class);
 
         service = new IntakeAiDevelopmentService(intakes, mapper, drafts, history,
-                agents, mock(SysConfigService.class), new ObjectMapper(), command -> {
+                agents, conversations, deliveries, agentMapper, businessLines, mock(SysConfigService.class), json, command -> {
                     try (var connection = dataSource.getConnection();
                          var statement = connection.createStatement();
                          var rows = statement.executeQuery("SELECT execution_status FROM pm_intake_ai_development WHERE intake_id=277")) {
@@ -143,11 +151,11 @@ class IntakeAiDevelopmentServiceTest {
         queued.remove().run();
         var result = service.detail(277L);
         assertEquals("SUCCEEDED", result.executionStatus());
-        assertEquals("task", result.agentTaskId());
+        assertEquals("conversation", result.agentConversationId());
     }
 
     @Test
-    void existingPendingCanBeRetriedAndDuplicateSubmissionsCreateOneTask() {
+    void existingPendingCanBeRetriedAndDuplicateSubmissionsStartOneTurn() {
         insertRecord("PENDING");
         service.retry(277L, "admin");
         service.retry(277L, "admin");
@@ -155,14 +163,25 @@ class IntakeAiDevelopmentServiceTest {
         queued.remove().run();
 
         assertEquals("SUCCEEDED", service.detail(277L).executionStatus());
-        verify(agents, times(1)).createTask(eq("agent"), any(), eq("admin"));
+        verify(conversations, times(1)).startSystemTurn(eq("agent"), eq(AgentConversationEntity.INTAKE_DEV), eq("277"), anyString(), anyString(), eq("admin"));
     }
 
     @Test
-    void taskCreationFailureIsReportedAndCanBeRetried() {
+    void startMessageCarriesBranchTasksRepositoriesAndDeliveryInstructions() {
+        service.retry(277L, "admin");
+        queued.remove().run();
+
+        verify(conversations).startSystemTurn(eq("agent"), eq(AgentConversationEntity.INTAKE_DEV), eq("277"), contains("还款计划查询"),
+                argThat(message -> message.contains("feature/repay-plan") && message.contains("实现接口")
+                        && message.contains("submit_delivery") && message.contains("scf-api")), eq("admin"));
+        verify(agents).requireAssignable(eq("agent"), argThat(scopes -> scopes.size() == 1 && "BL000011".equals(scopes.getFirst().businessLineCode())), eq("admin"));
+    }
+
+    @Test
+    void turnStartFailureIsReportedAndCanBeRetried() {
         insertRecord("PENDING");
         doThrow(new IllegalArgumentException("数字员工不可用"))
-                .when(agents).createTask(eq("agent"), any(), eq("admin"));
+                .when(conversations).startSystemTurn(eq("agent"), anyString(), anyString(), anyString(), anyString(), eq("admin"));
 
         service.retry(277L, "admin");
         queued.remove().run();
@@ -170,7 +189,7 @@ class IntakeAiDevelopmentServiceTest {
         var result = service.detail(277L);
         assertEquals("FAILED", result.executionStatus());
         assertEquals("数字员工不可用", result.executionMessage());
-        assertNull(result.agentTaskId());
+        assertNull(result.agentConversationId());
         assertEquals("PENDING", service.retry(277L, "admin").executionStatus());
     }
 
@@ -182,9 +201,9 @@ class IntakeAiDevelopmentServiceTest {
 
         var result = service.detail(277L);
         assertEquals("SUCCEEDED", result.executionStatus());
-        assertEquals("task", result.agentTaskId());
+        assertEquals("conversation", result.agentConversationId());
         assertEquals("feature/repay-plan", result.developmentBranch());
-        verify(agents, times(1)).createTask(eq("agent"), any(), eq("admin"));
+        verify(conversations, times(1)).startSystemTurn(eq("agent"), anyString(), eq("277"), anyString(), anyString(), eq("admin"));
     }
 
     @Test
@@ -194,7 +213,18 @@ class IntakeAiDevelopmentServiceTest {
         assertTrue(error.getMessage().contains("仅开发中的需求可以启动 AI 开发"));
         assertEquals(0, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM pm_intake_ai_development WHERE intake_id=277", Integer.class));
-        verifyNoInteractions(agents);
+        verifyNoInteractions(agents, conversations);
+    }
+
+    @Test
+    void failedRecordIsRetriedInTheSameConversation() {
+        insertRecord("FAILED");
+        jdbc.update("UPDATE pm_intake_ai_development SET agent_conversation_id='conversation', development_branch='feature/repay-plan' WHERE intake_id=277");
+        service.retry(277L, "admin");
+        queued.remove().run();
+
+        assertEquals("SUCCEEDED", service.detail(277L).executionStatus());
+        verify(conversations).startSystemTurn(eq("agent"), eq(AgentConversationEntity.INTAKE_DEV), eq("277"), anyString(), anyString(), eq("admin"));
     }
 
     private void insertRecord(String status) {
@@ -205,40 +235,83 @@ class IntakeAiDevelopmentServiceTest {
     }
 
     @Test
-    void retriedAgentRunRestoresIntakeTrackingAndCompletesWithoutCreatingAnotherTask() {
-        insertLinkedFailedRun();
-        jdbc.update("INSERT INTO pm_agent_run VALUES ('retry', 'task', 'RUNNING', '2026-11-17 14:32:00')");
-        service.watchProgress();
-        assertEquals("SUCCEEDED", service.detail(277L).executionStatus());
-        assertEquals("task", service.detail(277L).agentTaskId());
-        jdbc.update("UPDATE pm_agent_run SET status='COMPLETED' WHERE id='retry'");
+    void completedReplyWithoutDeliveryDeclarationFailsTheIntakeOnce() {
+        insertInProgress();
+        when(agentMapper.latestRunOfConversation("conversation")).thenReturn(run("conversation", "run", "COMPLETED"));
+        when(deliveries.finalDeclarations("run")).thenReturn(Map.of());
+
         service.watchProgress();
         service.watchProgress();
-        assertEquals("COMPLETED", service.detail(277L).executionStatus());
-        verify(intakes, times(1)).updateManagementFields(eq(277L), isNull(), isNull(), eq(IntakeDemandStatusRules.DEVELOPMENT_COMPLETED));
-        verifyNoInteractions(agents);
+
+        var result = service.detail(277L);
+        assertEquals("FAILED", result.executionStatus());
+        assertTrue(result.executionMessage().contains("没有声明代码交付"));
+        verify(history, times(1)).insert(any());
+        verify(intakes, never()).updateManagementFields(anyLong(), any(), any(), any());
     }
 
     @Test
-    void retryCompletedBetweenPollsStillUpdatesFailedIntake() {
-        insertLinkedFailedRun();
-        jdbc.update("INSERT INTO pm_agent_run VALUES ('retry', 'task', 'COMPLETED', '2026-11-17 14:32:00')");
-        service.watchProgress();
-        assertEquals("COMPLETED", service.detail(277L).executionStatus());
-    }
+    void completedReplyWithUnverifiedDeliveryFailsTheIntake() {
+        insertInProgress();
+        when(agentMapper.latestRunOfConversation("conversation")).thenReturn(run("conversation", "run", "COMPLETED"));
+        when(deliveries.finalDeclarations("run")).thenReturn(Map.of("group/scf-api", json.readTree("{\"status\":\"MISMATCH\"}")));
 
-    @Test
-    void unchangedCancelledRunDoesNotRewriteFailureOrHistory() {
-        insertLinkedFailedRun();
         service.watchProgress();
-        service.watchProgress();
+
         assertEquals("FAILED", service.detail(277L).executionStatus());
-        verifyNoInteractions(history, agents);
+        assertTrue(service.detail(277L).executionMessage().contains("未通过平台核验"));
+        verify(intakes, never()).updateManagementFields(anyLong(), any(), any(), any());
     }
 
-    private void insertLinkedFailedRun() {
-        insertRecord("FAILED");
-        jdbc.update("UPDATE pm_intake_ai_development SET agent_task_id='task', development_branch='feature/repay-plan' WHERE intake_id=277");
-        jdbc.update("INSERT INTO pm_agent_run VALUES ('previous', 'task', 'CANCELLED', '2026-11-17 13:47:18')");
+    @Test
+    void completedReplyWithVerifiedDeliveriesCompletesIntakeAndAdvancesStageOnce() {
+        insertInProgress();
+        when(agentMapper.latestRunOfConversation("conversation")).thenReturn(run("conversation", "run", "COMPLETED"));
+        when(deliveries.finalDeclarations("run")).thenReturn(Map.of("group/scf-api", json.readTree("{\"status\":\"VERIFIED\"}")));
+
+        service.watchProgress();
+        service.watchProgress();
+
+        var result = service.detail(277L);
+        assertEquals("COMPLETED", result.executionStatus());
+        assertTrue(result.executionMessage().contains("1 个仓库经平台核验"));
+        verify(intakes, times(1)).updateManagementFields(eq(277L), isNull(), isNull(), eq(IntakeDemandStatusRules.DEVELOPMENT_COMPLETED));
+        verifyNoInteractions(agents, conversations);
+    }
+
+    @Test
+    void cancelledTurnFailsTheIntakeWithoutRewritingOnLaterPolls() {
+        insertInProgress();
+        when(agentMapper.latestRunOfConversation("conversation")).thenReturn(run("conversation", "run", "CANCELLED"));
+
+        service.watchProgress();
+        service.watchProgress();
+
+        assertEquals("FAILED", service.detail(277L).executionStatus());
+        assertTrue(service.detail(277L).executionMessage().contains("已停止"));
+        verify(history, times(1)).insert(any());
+    }
+
+    @Test
+    void runningTurnDoesNotChangeTheRecord() {
+        insertInProgress();
+        when(agentMapper.latestRunOfConversation("conversation")).thenReturn(run("conversation", "run", "RUNNING"));
+
+        service.watchProgress();
+
+        assertEquals("SUCCEEDED", service.detail(277L).executionStatus());
+        verifyNoInteractions(history);
+    }
+
+    private void insertInProgress() {
+        insertRecord("SUCCEEDED");
+        jdbc.update("UPDATE pm_intake_ai_development SET agent_conversation_id='conversation', development_branch='feature/repay-plan' WHERE intake_id=277");
+        jdbc.update("INSERT INTO pm_agent_run VALUES ('run', 'agent', 'conversation', 'RUNNING', '2026-12-11 01:00:00')");
+    }
+
+    private static AgentRunEntity run(String conversationId, String id, String status) {
+        var at = LocalDateTime.of(2026, 12, 11, 1, 0);
+        return new AgentRunEntity(id, "agent", "system:" + id, "admin", null, null, null, status, 0, 0, false,
+                null, null, null, null, null, 0, at, at, conversationId, "message", null);
     }
 }

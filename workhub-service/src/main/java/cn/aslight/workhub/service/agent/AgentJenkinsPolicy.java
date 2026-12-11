@@ -94,7 +94,7 @@ public class AgentJenkinsPolicy {
         var binding = snapshot.binding();
         if (!binding.commitParameters().keySet().equals(commits.keySet())) throw new IllegalArgumentException("提交清单与 Jenkins 绑定仓库不一致");
         var result = new TreeMap<>(binding.fixedParameters());
-        commits.forEach((repo, sha) -> result.put(binding.commitParameters().get(repo), AgentCodeGit.sha(sha)));
+        commits.forEach((repo, sha) -> result.put(binding.commitParameters().get(repo), AgentCodePolicy.sha(sha)));
         result.put(binding.correlationParameter(), requestId);
         result.put(binding.manifestParameter(), manifestHash);
         result.put(binding.environmentParameter(), binding.scope().environmentCode());

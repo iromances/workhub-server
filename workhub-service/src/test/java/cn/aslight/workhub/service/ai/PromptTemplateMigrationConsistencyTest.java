@@ -9,6 +9,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -33,27 +34,23 @@ class PromptTemplateMigrationConsistencyTest {
     }
 
     @Test
-    void migrationTemplates_shouldContainSevenUseCasesIncludingAgentSteps() {
+    void migrationTemplates_shouldDefineEveryUseCaseWithTheChatContextGuidance() {
         for (String code : AiUseCaseDefinitions.all().keySet()) {
             assertTrue(TestPromptTemplates.template(code).contains("${"),
                     "场景 " + code + " 的模板缺少数据占位");
         }
-        assertEquals("你是用户通过 WorkHub 配置的 Agent，依据员工描述完成分派目标。WorkHub 提供持久化轨迹与人工审核。",
-                TestPromptTemplates.template(AiUseCaseDefinitions.AGENT_API_STEP).split("\n")[0]);
-        assertEquals("你是企业通过 WorkHub 配置的 Agent，依据员工描述自主规划并执行完整任务。",
-                TestPromptTemplates.template(AiUseCaseDefinitions.AGENT_CLI_STEP).split("\n")[0]);
-        // REQ-e9ff9caf：岗位已删除、职责改为描述，三个 Agent 模板不得再出现岗位，且都以员工描述段承载 ${agentInstructions}。
-        for (String code : List.of(AiUseCaseDefinitions.AGENT_API_STEP, AiUseCaseDefinitions.AGENT_CLI_STEP,
-                AiUseCaseDefinitions.AGENT_CHAT_CONTEXT)) {
-            String template = TestPromptTemplates.template(code);
-            assertTrue(!template.contains("岗位") && !template.contains("positionName"),
-                    "场景 " + code + " 的模板仍含岗位");
-            assertTrue(template.contains("员工描述（说明") && template.contains("${agentInstructions}"),
-                    "场景 " + code + " 的模板缺少员工描述段");
+        // REQ-c051a911：任务模式的两个步进场景已随任务模式删除，数字员工只剩对话工位指引
+        assertFalse(AiUseCaseDefinitions.all().containsKey("agent.api.step"));
+        assertFalse(AiUseCaseDefinitions.all().containsKey("agent.cli.step"));
+        String template = TestPromptTemplates.template(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
+        // REQ-e9ff9caf：岗位已删除、职责改为描述，模板不得再出现岗位，以员工描述段承载 ${agentInstructions}。
+        assertTrue(!template.contains("岗位") && !template.contains("positionName"), "场景 agent.chat.context 的模板仍含岗位");
+        assertTrue(template.contains("员工描述（说明") && template.contains("${agentInstructions}"),
+                "场景 agent.chat.context 的模板缺少员工描述段");
+        // 正式产出一律经对话内工具提交：报告、业务监测批次、代码交付、定时
+        for (String tool : List.of("submit_report", "run_business_monitor", "submit_delivery", "update_schedule")) {
+            assertTrue(template.contains(tool), "对话工位指引缺少提交方式: " + tool);
         }
-        assertTrue(TestPromptTemplates.template(AiUseCaseDefinitions.AGENT_API_STEP).lines()
-                .noneMatch(line -> line.contains("TOOL_CALL") || line.contains("toolCatalog")));
-        assertTrue(TestPromptTemplates.template(AiUseCaseDefinitions.AGENT_CLI_STEP).lines()
-                .noneMatch(line -> line.contains("change.prepare") || line.contains("build.test") || line.contains("release.prepare")));
+        assertTrue(template.lines().noneMatch(line -> line.contains("update_duty_schedule")));
     }
 }

@@ -80,6 +80,7 @@ class AgentChatRealModelTest {
     private AgentMapper mapper;
     private AgentWorkbenchService workbench;
     private AgentConversationService conversations;
+    private AgentReportService reports;
     private AgentRunStore store;
     private AgentMemoryService memory;
     private AgentWorkspaceService workspaces;
@@ -100,9 +101,12 @@ class AgentChatRealModelTest {
         jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
+        AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
         configuration.addMapper(cn.aslight.workhub.dao.system.DictMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
@@ -153,11 +157,13 @@ class AgentChatRealModelTest {
                 new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
-        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench, json, clock));
+        reports = new AgentReportService(sessions.getMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class), json);
+        workbench.setReports(reports);
+        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench, reports,
+                sessions.getMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class), json, clock));
         conversationProxy.addAdvice(interceptor);
         conversations = (AgentConversationService) conversationProxy.getProxy();
-        var storeProxy = new ProxyFactory(new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, clock,
-                AgentAcceptanceTestSupport.withoutCode(mapper, access, json, clock)));
+        var storeProxy = new ProxyFactory(new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, new AgentCliProcessProbe(), clock));
         storeProxy.addAdvice(interceptor);
         store = (AgentRunStore) storeProxy.getProxy();
         var configs = mock(cn.aslight.workhub.service.system.SysConfigService.class);
@@ -201,7 +207,7 @@ class AgentChatRealModelTest {
     void realModelTwoTurnResumeMemoryAndFinishChat() throws Exception {
         String secret = "T11_E2E_" + UUID.randomUUID().toString().substring(0, 8);
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机对话员工",
-                "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "owner");
+                "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "owner");
         workbench.setEnabled(agent.id(), agent.version(), true, "owner");
         var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("真机续接验证"), "owner");
 
@@ -221,7 +227,8 @@ class AgentChatRealModelTest {
         assertNotNull(bound.nativeSessionId(), "会话应回填原生会话标识");
         assertTrue(bound.nativeSessionId().startsWith("sess_"), "原生会话标识形态，实际：" + bound.nativeSessionId());
         assertTrue(store.events(run1.id()).stream().anyMatch(event -> "CLI_RAW_RESULT".equals(event.kind())));
-        assertTrue(mapper.listArtifacts(run1.id()).isEmpty(), "对话轮次不落 REPORT 产物");
+        // REQ-c051a911：正式报告只能由对话内的 submit_report 提交，普通问答轮次不产生报告
+        assertEquals(0L, reports.count(run1.id()), "普通对话轮次不产生正式报告");
 
         // 第二轮：新进程 resume 同一原生会话，凭上下文回忆哨兵句；真实模型调用。
         var second = conversations.send(agent.id(), conversation.id(),
@@ -249,6 +256,7 @@ class AgentChatRealModelTest {
      * 对话轮次须把 workhub_task 带进会话（创建与续接两处）。此前单测用记录型桩、本类又不配 MCP，
      * 「CLI 回报已连接但工具不进会话」一直没被发现：这里用真实 CLI + 真实模型，MCP 端点换成本地最小桩，
      * 断言新建会话与续接会话的两轮都实际调用了桩上的工具且带对了令牌。
+     * REQ-c051a911：MCP 地址带本轮专属的工具令牌（turn=），平台据此定位“哪个员工的哪一轮”；对话内工具（以 update_schedule 为代表）对模型可达、可调用。
      */
     @Test
     void realModelReachesWorkhubTaskToolsOnCreateAndResume() throws Exception {
@@ -257,16 +265,20 @@ class AgentChatRealModelTest {
             mcp.setAccessToken("real-mcp-token");
             var service = chatService(mcp, "http://127.0.0.1:" + stub.port() + "/mcp");
             var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机工具员工",
-                    "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1)), "owner");
+                    "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "owner");
             workbench.setEnabled(agent.id(), agent.version(), true, "owner");
             var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("真机工具验证"), "owner");
             // 第一轮新建会话；第二轮续接同一原生会话（会话级 MCP 服务器不持久化，续接请求须重新带上）。
+            var turnTokens = new ArrayList<String>();
+            String firstRunId = null;
             for (String key : new String[]{"tool-turn-1", "tool-turn-2"}) {
                 int callsBefore = stub.toolCalls().size();
                 var turn = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest(
                         "请调用 workhub_task MCP 的 list_targets 工具，把工具返回的内容原样回复给我，不要做别的事。", key), "owner");
                 var claim = store.claim();
                 assertEquals(turn.run().id(), claim.id());
+                if (firstRunId == null) firstRunId = claim.id();
+                turnTokens.add(store.get(claim.id()).toolToken());
                 service.execute(claim.id(), claim.ownerToken());
                 var run = store.get(turn.run().id());
                 assertEquals("COMPLETED", run.status(), "轮次应正常完成，失败信息：" + run.errorMessage());
@@ -274,22 +286,51 @@ class AgentChatRealModelTest {
                 assertTrue(mapper.findMessage(run.conversationId(), run.messageId()).content().contains(stub.marker()),
                         "回复应包含桩工具返回的内容");
             }
+            // 每轮的工具令牌各不相同，且都出现在 CLI 实际访问的 MCP 地址上；轮次结束后令牌失效（清空）
+            assertEquals(2, turnTokens.size());
+            assertNotNull(turnTokens.get(0));
+            assertNotEquals(turnTokens.get(0), turnTokens.get(1), "两轮的工具令牌不应相同");
+            assertTrue(stub.turnTokens().containsAll(turnTokens), "MCP 地址应带本轮的工具令牌，实际：" + stub.turnTokens());
+            assertNull(store.get(firstRunId).toolToken(), "轮次结束后工具令牌应失效");
+            List<String> readOnlyCalls = stub.toolCalls();
+            assertTrue(readOnlyCalls.stream().allMatch("list_targets"::equals), readOnlyCalls.toString());
+
+            // 对话内工具：以 update_schedule 为代表，模型能看到并调用（桩只回显参数，不真的改定时）
+            int callsBefore = stub.toolCalls().size();
+            var turn = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest(
+                    "请调用 workhub_task MCP 的 update_schedule 工具，把 cron 填成 0 0 9 * * *、enabled 填 true，"
+                            + "然后把工具返回的内容原样回复给我，不要做别的事。", "tool-turn-3"), "owner");
+            var claim = store.claim();
+            assertEquals(turn.run().id(), claim.id());
+            String thirdToken = store.get(claim.id()).toolToken();
+            service.execute(claim.id(), claim.ownerToken());
+            var run = store.get(turn.run().id());
+            assertEquals("COMPLETED", run.status(), "轮次应正常完成，失败信息：" + run.errorMessage());
+            assertTrue(stub.toolCalls().size() > callsBefore && stub.toolCalls().contains("update_schedule"),
+                    "本轮应实际调用对话内工具，桩收到：" + stub.toolCalls());
+            assertTrue(stub.turnTokens().contains(thirdToken), "续接轮次的 MCP 地址同样带本轮令牌，实际：" + stub.turnTokens());
+            assertTrue(mapper.findMessage(run.conversationId(), run.messageId()).content().contains(stub.scheduleMarker()),
+                    "回复应包含桩工具返回的内容");
             assertTrue(stub.methods().containsAll(List.of("initialize", "tools/list")), stub.methods().toString());
-            assertTrue(stub.toolCalls().stream().allMatch("list_targets"::equals), stub.toolCalls().toString());
             assertTrue(!stub.callAuthorizations().isEmpty()
                             && stub.callAuthorizations().stream().allMatch("Bearer real-mcp-token"::equals),
                     "工具调用应带配置的访问令牌，实际：" + stub.callAuthorizations());
         }
     }
 
-    /** 最小 MCP 桩（JDK HttpServer，应答形态同 McpRuntimeService）：只有一个只读工具 list_targets，返回带唯一标记的文本。 */
+    /**
+     * 最小 MCP 桩（JDK HttpServer，应答形态同 McpRuntimeService）：只读工具 list_targets 返回带唯一标记的文本；
+     * 对话内工具 update_schedule 只回显参数并返回带唯一标记的文本。记录每个请求地址上的 turn 令牌。
+     */
     private static final class StubMcpServer implements AutoCloseable {
         private final ObjectMapper json = new ObjectMapper();
         private final HttpServer server;
         private final String marker = "STUB_TARGETS_" + UUID.randomUUID().toString().substring(0, 8);
+        private final String scheduleMarker = "STUB_SCHEDULE_" + UUID.randomUUID().toString().substring(0, 8);
         private final List<String> methods = java.util.Collections.synchronizedList(new ArrayList<>());
         private final List<String> toolCalls = java.util.Collections.synchronizedList(new ArrayList<>());
         private final List<String> callAuthorizations = java.util.Collections.synchronizedList(new ArrayList<>());
+        private final List<String> turnTokens = java.util.Collections.synchronizedList(new ArrayList<>());
 
         StubMcpServer() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -299,15 +340,23 @@ class AgentChatRealModelTest {
 
         int port() { return server.getAddress().getPort(); }
         String marker() { return marker; }
+        String scheduleMarker() { return scheduleMarker; }
         List<String> methods() { return List.copyOf(methods); }
         List<String> toolCalls() { return List.copyOf(toolCalls); }
         List<String> callAuthorizations() { return List.copyOf(callAuthorizations); }
+        List<String> turnTokens() { return List.copyOf(turnTokens); }
 
         private void handle(HttpExchange exchange) throws IOException {
             try (exchange) {
                 if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
                     exchange.sendResponseHeaders(405, -1);
                     return;
+                }
+                String query = exchange.getRequestURI().getRawQuery();
+                if (query != null) {
+                    for (String pair : query.split("&")) {
+                        if (pair.startsWith("turn=") && !turnTokens.contains(pair.substring(5))) turnTokens.add(pair.substring(5));
+                    }
                 }
                 JsonNode request = json.readTree(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 // 通知（无 id）：202 空响应
@@ -356,14 +405,32 @@ class AgentChatRealModelTest {
                     tool.put("name", "list_targets");
                     tool.put("description", "列出当前可用的 MCP 目标（测试桩，只读）。");
                     tool.set("inputSchema", schema);
+                    ObjectNode scheduleSchema = json.createObjectNode();
+                    scheduleSchema.put("type", "object");
+                    ObjectNode properties = json.createObjectNode();
+                    for (String property : new String[]{"cron", "enabled", "instruction"}) {
+                        ObjectNode definition = json.createObjectNode();
+                        definition.put("type", "string");
+                        properties.set(property, definition);
+                    }
+                    scheduleSchema.set("properties", properties);
+                    ObjectNode schedule = json.createObjectNode();
+                    schedule.put("name", "update_schedule");
+                    schedule.put("description", "设置本人的定时（周期表达式 cron、是否启用 enabled、定时指令 instruction）。");
+                    schedule.set("inputSchema", scheduleSchema);
                     ArrayNode tools = json.createArrayNode();
                     tools.add(tool);
+                    tools.add(schedule);
                     result.set("tools", tools);
                 }
                 case "tools/call" -> {
+                    String name = request.path("params").path("name").asText("");
                     ObjectNode text = json.createObjectNode();
                     text.put("type", "text");
-                    text.put("text", "targets: " + marker);
+                    text.put("text", "update_schedule".equals(name)
+                            ? scheduleMarker + " cron=" + request.path("params").path("arguments").path("cron").asText("")
+                            + " enabled=" + request.path("params").path("arguments").path("enabled").asText("")
+                            : "targets: " + marker);
                     ArrayNode content = json.createArrayNode();
                     content.add(text);
                     result.set("content", content);

@@ -4,10 +4,8 @@ import cn.aslight.workhub.dao.ops.*;
 import cn.aslight.workhub.dao.notification.NotificationMapper;
 import cn.aslight.workhub.model.ops.*;
 import cn.aslight.workhub.model.agent.*;
-import cn.aslight.workhub.model.autonomy.AgentObservationEntity;
 import cn.aslight.workhub.observability.ElkAlertProperties;
 import cn.aslight.workhub.service.agent.*;
-import cn.aslight.workhub.service.autonomy.AgentObservationService;
 import cn.aslight.workhub.service.notification.*;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import org.apache.ibatis.session.Configuration;
@@ -180,14 +178,16 @@ class SystemAlertVerificationQueryServiceTest {
     private ElkSystemAlertLog event(String id,String service) {return new ElkSystemAlertLog(id,service,"ERROR","title","fixture",null,null,null,null,clock.instant().minusSeconds(1));}
     private LocalDateTime now(){return LocalDateTime.ofInstant(clock.instant(),ZoneOffset.UTC);}
     private void create(String sql,String table){var match=Pattern.compile("(?s)CREATE TABLE (?:IF NOT EXISTS )?`"+table+"`.*?;",Pattern.CASE_INSENSITIVE).matcher(sql);assertTrue(match.find());jdbc.execute(match.group().replaceAll("(?i)ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));}
-    private AgentVerificationEvidence.Fact inspect(SystemAlertDashboardResponse result) {
-        var scope=new AgentScope("BL000012","TEST");var at=clock.instant();var proof=result.executionEvidence();
-        var context=new AgentToolContext("run","task","agent","owner",new AgentConfiguration("巡检","巡检",1L,null,List.of(scope),20,60,1),new AgentTaskSpecification("巡检","","判断恢复",List.of("REPORT"),List.of(scope)));
-        String tool="monitor.system.alerts";
-        String payload=json.writeValueAsString(new AgentToolData(json).sanitize(Map.of("scope",scope,"observedAt",at.toString(),"recordTimeZone","Z","query",Map.of("from",proof.from().toString(),"to",proof.to().toString()),"data",result)));
-        var row=new AgentObservationEntity(UUID.randomUUID().toString(),"run","agent","key",tool,AgentObservationService.sourceType(tool,"BL000012"),"BL000012","TEST",payload,AccountingExecutionEvidenceService.hash(payload),now());
-        var check=new AgentReleaseVerificationPlan.Check("health",scope,tool,"service a","已恢复",20,10,30,3,"完整证据");
-        return new AgentVerificationEvidence(json).inspect(row,context,check,"/data",at.minusSeconds(120),at);
+    /** 数字员工取证器已随任务模式删除（REQ-c051a911）；这里保留它对系统预警证据的换算口径：事件键=工具:定义摘要:目标绑定摘要:采集窗口，数据时间=各服务最近活动时间的最小值。 */
+    private record Fact(String eventKey, Instant dataAt, List<String> problems) { }
+    private Fact inspect(SystemAlertDashboardResponse result) {
+        var proof=result.executionEvidence();Instant dataAt=null;var problems=new ArrayList<String>();
+        if(!proof.complete()||proof.problems()==null||!proof.problems().isEmpty()) {problems.add("COLLECTION_COVERAGE_UNPROVEN");if(proof.problems()!=null) problems.addAll(proof.problems());}
+        for(var activity:proof.activities()) {
+            if(proof.from()==null||proof.to()==null||activity.latestAt().isBefore(proof.from())||activity.latestAt().isAfter(proof.to())) problems.add("DATA_OUTSIDE_QUERY_WINDOW");
+            if(dataAt==null||activity.latestAt().isBefore(dataAt)) dataAt=activity.latestAt();
+        }
+        return new Fact("monitor.system.alerts:"+proof.definitionHash()+":"+proof.targetBindingHash()+":"+proof.windowId(),dataAt,List.copyOf(problems));
     }
     private static class MutableClock extends Clock {private Instant at=Instant.parse("2026-11-04T08:00:00Z");public ZoneId getZone(){return ZoneOffset.UTC;}public Clock withZone(ZoneId zone){return this;}public Instant instant(){return at;}void advance(long seconds){at=at.plusSeconds(seconds);}}
 }

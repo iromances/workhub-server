@@ -19,7 +19,6 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
     private final String prompt;
     private final Map<String, Object> selection;
     private final List<String> toolNames;
-    private final boolean nativeTools;
     private final String mcpUrl;
     private final String token;
     private final String finalResultSchema;
@@ -41,7 +40,7 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
     private boolean recoverableAnalysis;
     private String recoveryOriginal;
     private java.util.function.Consumer<String> saveOriginal = ignored -> { };
-    private AgentResultFormatter agentFormatter;
+    private AgentResultFormatter nativeFormatter;
     private String requestPrefix = "";
     private TextCompletion textCompletion;
     private final StringBuilder continuedText = new StringBuilder();
@@ -63,28 +62,19 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
 
     @Override public boolean unlimitedResultMessages() { return true; }
 
-    @Override public void resultRecovery(String original, java.util.function.Consumer<String> save) {
-        if (!nativeTools) throw invalid("普通 AI 会话不支持数字员工结果恢复");
-        recoveryOriginal = original;
-        saveOriginal = save;
-    }
-
+    /** 分析结果恢复：原文已保存，启动后不重跑分析，直接进入原生整理（无工具、无企业 MCP）。 */
     public void analysisRecovery(AiResultRecovery.Session recovery) {
         recoverableAnalysis = true;
         recoveryOriginal = recovery.original();
         saveOriginal = recovery.save();
     }
 
-    private void formatAgentResult(String original) throws IOException {
+    private void formatNativeResult(String original) throws IOException {
         saveOriginal.accept(original);
         phase = "FORMATTING";
-        agentFormatter = new AgentResultFormatter(json, directory, output,
-                selection, finalResultSchema, original, input, nativeTools);
-        if (nativeTools && finalResultSchema != null && finalResultSchema.contains("schemaVersion"))
-            agentFormatter.requireV2(recoveryOriginal == null);
-        agentFormatter.start();
+        nativeFormatter = new AgentResultFormatter(json, directory, output, selection, finalResultSchema, original, input);
+        nativeFormatter.start();
     }
-
 
     public ZCodeTaskConversation(ObjectMapper json, Path directory, Path output, String prompt,
                                  Map<String, Object> selection, List<String> toolNames, String mcpUrl, String token) {
@@ -110,28 +100,13 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
         this(json, directory, output, prompt, selection, toolNames, mcpUrl, token, finalResultSchema, imagePaths, false, false);
     }
 
-    public static ZCodeTaskConversation agent(ObjectMapper json, Path directory, Path output, String prompt,
-                                               Map<String, Object> selection, String mcpUrl, String token, String finalResultSchema) {
-        return new ZCodeTaskConversation(json, directory, output, prompt, selection, List.of(), mcpUrl, token,
-                finalResultSchema, List.of(), true, false, true);
-    }
-
     private ZCodeTaskConversation(ObjectMapper json, Path directory, Path output, String prompt,
                                   Map<String, Object> selection, List<String> toolNames, String mcpUrl, String token,
                                   String finalResultSchema, List<String> imagePaths, boolean expectJsonObject,
                                   boolean requireToolInvestigation) {
-        this(json, directory, output, prompt, selection, toolNames, mcpUrl, token, finalResultSchema, imagePaths,
-                expectJsonObject, requireToolInvestigation, false);
-    }
-
-    private ZCodeTaskConversation(ObjectMapper json, Path directory, Path output, String prompt,
-                                  Map<String, Object> selection, List<String> toolNames, String mcpUrl, String token,
-                                  String finalResultSchema, List<String> imagePaths, boolean expectJsonObject,
-                                  boolean requireToolInvestigation, boolean nativeTools) {
         this.json = json; this.directory = directory; this.output = output; this.prompt = prompt;
         this.selection = selection; this.toolNames = toolNames == null ? List.of() : toolNames.stream().map(ZCodeTaskConversation::exposedToolName).toList();
         this.mcpUrl = mcpUrl; this.token = token;
-        this.nativeTools = nativeTools;
         this.finalResultSchema = finalResultSchema;
         this.expectJsonObject = expectJsonObject;
         this.requireToolInvestigation = requireToolInvestigation;
@@ -142,21 +117,19 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
     public synchronized void start(OutputStream stream) throws IOException {
         if (!"NEW".equals(phase)) throw invalid("会话已启动");
         input = stream;
-        if (recoveryOriginal != null) { formatAgentResult(recoveryOriginal); return; }
+        // 恢复整理：原文已有，只做无工具的原生格式整理，不再调用业务工具。
+        if (recoveryOriginal != null) { formatNativeResult(recoveryOriginal); return; }
         var parameters = new LinkedHashMap<String, Object>();
         parameters.put("workspace", Map.of("workspacePath", directory.toString(), "workspaceKey", directory.toString()));
-        // 数字员工使用原生完整工具；普通 AI 会话仍使用精确白名单。
         parameters.put("mode", "yolo"); parameters.put("model", selection);
         parameters.put("thoughtLevel", json.valueToTree(selection).path("options").path("reasoningLevel").asText());
         parameters.put("titleGenerationEnabled", false);
-        if (!nativeTools) {
-            parameters.put("dynamicWorkflowEnabled", false); parameters.put("offPeakToolEnabled", false);
-            parameters.put("toolAllowlist", toolNames);
-        }
+        parameters.put("dynamicWorkflowEnabled", false); parameters.put("offPeakToolEnabled", false);
+        parameters.put("toolAllowlist", toolNames);
         if (mcpUrl != null) parameters.put("mcpServers", List.of(Map.of("name", "workhub_task", "type", "http", "url", mcpUrl,
                 "headers", List.of(Map.of("name", "Authorization", "value", "Bearer " + token)),
                 "isolation", "session", "timeoutMs", 300000, "alwaysLoad", true)));
-        else if (!nativeTools) parameters.put("mcpServers", List.of());
+        else parameters.put("mcpServers", List.of());
         phase = "CREATE";
         request("wh-create", "session/create", parameters);
     }
@@ -164,8 +137,8 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
     @Override
     public synchronized String accept(JsonNode message) throws IOException {
         if (!message.isObject()) throw invalid("协议消息不是对象");
-        if (agentFormatter != null && (agentFormatter.owns(message) || message.has("method") && message.has("id"))) {
-            agentFormatter.accept(message);
+        if (nativeFormatter != null && (nativeFormatter.owns(message) || message.has("method") && message.has("id"))) {
+            nativeFormatter.accept(message);
             return null;
         }
         if (!requestPrefix.isEmpty() && message.has("id") && !message.has("method")) {
@@ -223,10 +196,6 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
                 textCompletion.accept(continuedText + result);
                 return null;
             }
-            if (nativeTools) {
-                formatAgentResult(result);
-                return "正在整理报告：原始答复已保存，可单独恢复整理";
-            }
             if (requireToolInvestigation && toolCalls == 0 && !investigationContinued) {
                 investigationContinued = true;
                 phase = "SEND";
@@ -245,11 +214,11 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
             }
             if (recoverableAnalysis) {
                 if (requireToolInvestigation && toolCalls == 0) throw invalid("未完成授权代码调查，不能保存或恢复分析结果");
-                formatAgentResult(result);
+                formatNativeResult(result);
                 return "原始分析已保存，正在整理完整结果";
             }
             if ((finalResultSchema != null || expectJsonObject) && !isJsonObject(result)) {
-                formatAgentResult(result);
+                formatNativeResult(result);
                 return "ZCode 正在通过原生会话整理最终结果";
             }
             complete(result);
@@ -257,7 +226,7 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
         }
         if ("tool.updated".equals(type) && "scheduled".equals(payload.path("kind").asText())) {
             String name = payload.path("toolName").asText();
-            if ("FORMATTING".equals(phase) || (!nativeTools && !toolNames.contains(name))) throw invalid("CLI 尝试调用未授权工具");
+            if ("FORMATTING".equals(phase) || !toolNames.contains(name)) throw invalid("CLI 尝试调用未授权工具");
             toolCalls++;
             return "ZCode 正在调用 " + name;
         }
@@ -266,12 +235,6 @@ public final class ZCodeTaskConversation implements CliTaskConversation {
 
     private void reverseRequest(JsonNode request) throws IOException {
         if ("session/requestRuntimePreferences".equals(request.path("method").asText())) {
-            if (nativeTools) {
-                // 子代理使用 CLI 自带配置；不声明桌面宿主专属的配置回调。
-                send(Map.of("id", request.get("id"), "result", Map.of("nativeSearchEnhancementsEnabled", true,
-                        "memoryEnabled", true, "askUserQuestionAutoResolutionEnabled", true, "toolSearchMode", "auto")));
-                return;
-            }
             send(Map.of("id", request.get("id"), "result", Map.of("nativeSearchEnhancementsEnabled", false, "subagentRuntimeConfigEnabled", false,
                     "memoryEnabled", false, "askUserQuestionAutoResolutionEnabled", false, "toolSearchMode", "off", "additionalDirectories", List.of())));
             return;

@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.ops;
 
-import cn.aslight.workhub.dao.agent.AgentMonitorReadMapper;
 import cn.aslight.workhub.dao.ops.AccountingExecutionEvidenceMapper;
 import cn.aslight.workhub.dao.ops.AccountingRunMapper;
 import cn.aslight.workhub.model.ops.AccountingExecutionEvidenceEntity;
@@ -39,7 +38,6 @@ class AccountingExecutionEvidenceServiceTest {
     private JdbcTemplate jdbc;
     private AccountingRunMapper runs;
     private AccountingExecutionEvidenceMapper records;
-    private AgentMonitorReadMapper history;
     private AccountingExecutionEvidenceService evidence;
     private final LocalDateTime start = LocalDateTime.of(2026, 11, 4, 10, 0);
 
@@ -84,12 +82,11 @@ class AccountingExecutionEvidenceServiceTest {
                     'OPS_SCN_WITHHOLD_EXPECTED',NULL,'OPS_SCN_WITHHOLD_ACTUAL','OPS_SCN_WITHHOLD_SUCCESS',0.0050,1,1)
                 """);
         var configuration = new Configuration(); configuration.setMapUnderscoreToCamelCase(true);
-        for (var type : List.of(AccountingRunMapper.class, AccountingExecutionEvidenceMapper.class, AgentMonitorReadMapper.class)) configuration.addMapper(type);
+        for (var type : List.of(AccountingRunMapper.class, AccountingExecutionEvidenceMapper.class)) configuration.addMapper(type);
         var factory = new SqlSessionFactoryBean(); factory.setDataSource(db); factory.setConfiguration(configuration);
         var sql = new SqlSessionTemplate(factory.getObject());
         runs = sql.getMapper(AccountingRunMapper.class);
         records = sql.getMapper(AccountingExecutionEvidenceMapper.class);
-        history = sql.getMapper(AgentMonitorReadMapper.class);
         evidence = new AccountingExecutionEvidenceService(records, json);
     }
     @AfterEach void close() throws Exception { if (connection != null) connection.close(); }
@@ -99,9 +96,6 @@ class AccountingExecutionEvidenceServiceTest {
         var row = runs.findById(id);
         assertNull(evidence.read(row));
         assertFalse(evidence.describe(row).path("executionEvidence").path("scopeVerified").asBoolean());
-        assertEquals(List.of(id), history.accountingRuns("BL000012", "TEST", null, 0, 10).stream().map(AccountingRunEntity::id).toList());
-        assertTrue(history.accountingRuns("BL000001", "TEST", null, 0, 10).isEmpty());
-        assertEquals(id, history.accountingUpper("BL000012", "TEST"));
         // 配置删除后历史运行仍可经凭据兜底读取；无凭据的历史运行业务线为空但不报错。
         jdbc.update("DELETE FROM ops_account_monitor_config WHERE id=1");
         assertNull(runs.findById(id).businessLineCode());

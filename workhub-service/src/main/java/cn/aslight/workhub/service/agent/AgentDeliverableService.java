@@ -62,7 +62,7 @@ public class AgentDeliverableService {
     /** MCP 工具 submit_deliverable：把工位目录内当前轮次生成的文件校验入库并交付给用户。 */
     @Transactional
     public Map<String, Object> submitForChatRun(String path, String filename, String description) {
-        var run = AgentChatRunLocator.requireSingleActiveChatRun(mapper, "submit_deliverable");
+        var run = AgentChatRunLocator.requireRun(mapper, "submit_deliverable");
         if (path == null || path.isBlank()) throw new IllegalArgumentException("交付路径不能为空");
         Path workspace = workspaces.workspaceRoot(run.agentId()).toAbsolutePath().normalize();
         Path file = workspace.resolve(path.trim()).toAbsolutePath().normalize();
