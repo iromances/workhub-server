@@ -46,7 +46,7 @@ public class ElkSystemAlertCollector {
             if(claim==null) return;
             var fixed=claim.definition().scope(); var state=claim.state();
             var page=source.readErrorPage(fixed.getIndexPatternExpression(),SystemAlertCollectionStore.selected(fixed),fixed.getEnvironmentCode(),
-                    state.fromTime().toInstant(ZoneOffset.UTC),state.toTime().toInstant(ZoneOffset.UTC),store.position(state));
+                    state.fromTime().toInstant(ZoneOffset.UTC),SystemAlertCollectionStore.readTo(state).toInstant(ZoneOffset.UTC),store.position(state));
             store.commit(claim,page);
         } catch(Exception ex) {
             String message=safeError(ex);

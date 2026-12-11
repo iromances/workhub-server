@@ -46,7 +46,7 @@ public class SystemAlertCollectionStore {
                     .minusMinutes(Math.max(1,lookbackMinutes)).truncatedTo(ChronoUnit.MILLIS);
             if (prior.isBefore(from)) from=prior;
         }
-        mapper.ensure(new SystemAlertCollectionState(scope.getId(),UUID.randomUUID().toString(),definition,hash,from,to,null,null,null,"ACTIVE",null,null,0,0,0,at,0,null));
+        mapper.ensure(new SystemAlertCollectionState(scope.getId(),UUID.randomUUID().toString(),definition,hash,from,to,null,null,null,"ACTIVE",null,null,0,0,0,at,0,null,null));
         var row=mapper.lock(scope.getId());
         if (row.ownerToken()!=null && row.leaseUntil()!=null && row.leaseUntil().isAfter(at)) return null;
         if (!hash(row.definitionJson()).equals(row.definitionHash())) throw new IllegalStateException("采集定义摘要不一致");
@@ -58,7 +58,7 @@ public class SystemAlertCollectionStore {
         var next=new SystemAlertCollectionState(row.scopeId(),fresh?UUID.randomUUID().toString():row.windowId(),definition,hash,
                 from,fresh?to:row.toTime(),fresh?null:row.positionJson(),fresh?null:row.latestOccurredAt(),covered,"ACTIVE",
                 UUID.randomUUID().toString(),at.plusSeconds(4L*Math.max(1,timeoutSeconds)+30),fresh?0:row.issueCount(),fresh?0:row.pageNumber(),
-                row.version(),at,fresh?0:row.consecutiveFailures(),fresh?null:row.lastFailureMessage());
+                row.version(),at,fresh?0:row.consecutiveFailures(),fresh?null:row.lastFailureMessage(),fresh?null:row.readDownTo());
         update(next);
         return new Claim(mapper.find(row.scopeId()),json.readValue(definition,Definition.class));
     }
@@ -120,7 +120,8 @@ public class SystemAlertCollectionStore {
         mapper.insertPage(new SystemAlertCollectionMapper.Page(UUID.randomUUID().toString(),row.scopeId(),row.windowId(),row.pageNumber()+1,
                 row.definitionHash(),row.fromTime(),row.toTime(),page.complete(),receipt,hash(receipt),now()));
         update(new SystemAlertCollectionState(row.scopeId(),row.windowId(),row.definitionJson(),row.definitionHash(),row.fromTime(),row.toTime(),nextPosition,
-                latest,page.complete()?row.toTime():row.coveredUntil(),page.complete()?"COMPLETE":"ACTIVE",null,null,issues,row.pageNumber()+1,row.version(),now(),0,null));
+                latest,page.complete()?row.toTime():row.coveredUntil(),page.complete()?"COMPLETE":"ACTIVE",null,null,issues,row.pageNumber()+1,row.version(),now(),0,null,
+                resumePoint(page,row)));
         String message="本页处理"+page.events().size()+"条，过滤"+ignored+"条，缺少服务名"+missing+"条；"+(page.complete()?"区间已读完":"区间未读完，等待续读")+"，累计证据缺项"+issues;
         if(page.complete() && issues==0) ingestionMapper.saveSuccess(row.scopeId(),latest==null?null:LocalDateTime.ofInstant(latest.toInstant(ZoneOffset.UTC),zoneId),message);
         else ingestionMapper.savePartial(row.scopeId(),message);
@@ -130,10 +131,24 @@ public class SystemAlertCollectionStore {
     public void fail(Claim claim,String message,boolean restart) {
         var row=mapper.lock(claim.state().scopeId());
         if(!matches(row,claim)) return;
+        // REQ-20763a6c：有续读位置说明窗口顶部已提交过，重开时保留那部分的最新事件时间与证据缺项，读取时从续读位置接着往回读。
+        boolean fromTop=restart && row.readDownTo()==null;
         update(new SystemAlertCollectionState(row.scopeId(),restart?UUID.randomUUID().toString():row.windowId(),row.definitionJson(),row.definitionHash(),
-                row.fromTime(),row.toTime(),restart?null:row.positionJson(),restart?null:row.latestOccurredAt(),row.coveredUntil(),"ERROR",null,null,
-                restart?0:row.issueCount(),restart?0:row.pageNumber(),row.version(),now(),row.consecutiveFailures()+1,abbreviate(message,1_000)));
+                row.fromTime(),row.toTime(),restart?null:row.positionJson(),fromTop?null:row.latestOccurredAt(),row.coveredUntil(),"ERROR",null,null,
+                fromTop?0:row.issueCount(),restart?0:row.pageNumber(),row.version(),now(),row.consecutiveFailures()+1,abbreviate(message,1_000),row.readDownTo()));
         ingestionMapper.saveFailure(row.scopeId(),message);
+    }
+    /** REQ-20763a6c：本轮读取终点。没有游标且有续读位置时从续读位置接着往回读，下限为窗口起点加边界容差；其余情况仍是窗口终点。 */
+    public static LocalDateTime readTo(SystemAlertCollectionState row) {
+        if (row.positionJson()!=null || row.readDownTo()==null) return row.toTime();
+        LocalDateTime floor=row.fromTime().plusNanos(SystemAlertLogSource.BOUNDARY_TOLERANCE_MS*1_000_000L);
+        return row.readDownTo().isAfter(floor)?row.readDownTo():floor;
+    }
+    /** 未读完的页以本页最旧一条日志的时间作为续读位置；页内没有日志时不推进。 */
+    private LocalDateTime resumePoint(SystemAlertLogSource.ErrorPage page,SystemAlertCollectionState row) {
+        if (page.complete()) return null;
+        if (page.events().isEmpty()) return row.readDownTo();
+        return LocalDateTime.ofInstant(page.events().stream().map(ElkSystemAlertLog::occurredAt).min(Instant::compareTo).orElseThrow(),ZoneOffset.UTC);
     }
     private SystemAlertCollectionState owned(Claim claim) {
         var row=mapper.lock(claim.state().scopeId());

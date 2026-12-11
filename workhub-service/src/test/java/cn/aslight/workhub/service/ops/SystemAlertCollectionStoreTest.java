@@ -41,6 +41,7 @@ class SystemAlertCollectionStoreTest {
         jdbc.update("INSERT INTO ops_system_alert_scope(id,business_line_code,environment_code,watch_mode,enabled) VALUES(1,'BL000012','TEST','ALL',1)");
         jdbc.execute(Files.readString(schema.resolve("V20261104_155928__add_system_alert_collection_progress.sql")));
         jdbc.execute(Files.readString(schema.resolve("V20261112_140809__add_system_alert_collection_failure_escalation.sql")));
+        jdbc.execute(Files.readString(schema.resolve("V20261211_001500__system_alert_collection_resume_point.sql")));
         var config=new Configuration();config.setMapUnderscoreToCamelCase(true);
         for(var type:List.of(SystemAlertCollectionMapper.class,SystemAlertScopeIngestionMapper.class,NotificationMapper.class))config.addMapper(type);
         var factory=new SqlSessionFactoryBean();factory.setDataSource(db);factory.setConfiguration(config);var sql=new SqlSessionTemplate(factory.getObject());
@@ -64,19 +65,57 @@ class SystemAlertCollectionStoreTest {
         assertEquals("SUCCESS",ingestion.findSyncState(1L).lastStatus());
         for(var receipt:mapper.pages(one.state().windowId())) { assertEquals(AccountingExecutionEvidenceService.hash(receipt.receiptJson()),receipt.receiptHash());assertFalse(receipt.receiptJson().contains("private-pit")); }
     }
-    @Test void expiredSnapshotRestartsOriginalRangeAndDeduplicatesAlreadyCommittedEvents() {
+    @Test void expiredSnapshotResumesFromLastCommittedPageAndDeduplicatesBoundaryEvents() {
         var first=claim();var event=event("one","a",clock.instant().minusSeconds(10));store.commit(first,page(List.of(event),false,false));
+        var committed=mapper.find(1L);assertEquals(LocalDateTime.ofInstant(event.occurredAt(),ZoneOffset.UTC),committed.readDownTo());
         var interrupted=claim();store.fail(interrupted,"expired",true);var restarted=claim();
         assertEquals(first.state().fromTime(),restarted.state().fromTime());assertEquals(first.state().toTime(),restarted.state().toTime());assertNotEquals(first.state().windowId(),restarted.state().windowId());assertNull(store.position(restarted.state()));
+        // REQ-20763a6c：窗口不变、游标清空，本轮读取终点是已提交的续读位置。
+        assertEquals(committed.readDownTo(),restarted.state().readDownTo());assertEquals(committed.readDownTo(),SystemAlertCollectionStore.readTo(restarted.state()));assertEquals(0,restarted.state().pageNumber());
         store.commit(restarted,page(List.of(event),true,false));assertEquals(1,count("ops_system_alert_event"));assertEquals(0,count("sys_notification"));
+        var done=mapper.find(1L);assertEquals("COMPLETE",done.status());assertEquals(first.state().toTime(),done.coveredUntil());assertNull(done.readDownTo());
         assertFalse(mapper.pages(first.state().windowId()).getFirst().complete());
+    }
+    @Test void partialPageRecordsOldestEventAsResumePointAndFinalPageClearsIt() {
+        var first=claim();assertNull(first.state().readDownTo());
+        store.commit(first,page(List.of(event("new","a",clock.instant().minusSeconds(10)),event("old","a",clock.instant().minusSeconds(30))),false,false));
+        var middle=mapper.find(1L);assertEquals(now().minusSeconds(30),middle.readDownTo());assertNull(middle.coveredUntil());
+        assertEquals(first.state().toTime(),SystemAlertCollectionStore.readTo(middle));
+        store.commit(claim(),page(List.of(),true,false));
+        var done=mapper.find(1L);assertNull(done.readDownTo());assertEquals("COMPLETE",done.status());
+    }
+    @Test void interruptedBeforeAnyCommittedPageReadsFromWindowTop() {
+        var first=claim();store.fail(first,"expired",true);
+        var restarted=claim();assertNull(restarted.state().readDownTo());assertEquals(first.state().toTime(),SystemAlertCollectionStore.readTo(restarted.state()));
+        assertNull(restarted.state().latestOccurredAt());assertEquals(0,restarted.state().issueCount());
+    }
+    @Test void resumeKeepsLatestAndIssuesFromCommittedPages() {
+        var first=claim();store.commit(first,page(List.of(event("unknown",null,clock.instant().minusSeconds(10))),false,false));
+        var committed=mapper.find(1L);assertEquals(1,committed.issueCount());assertEquals(now().minusSeconds(10),committed.latestOccurredAt());
+        store.fail(claim(),"expired",true);var resumed=claim();
+        assertEquals(committed.latestOccurredAt(),resumed.state().latestOccurredAt());assertEquals(1,resumed.state().issueCount());
+        assertEquals(committed.readDownTo(),resumed.state().readDownTo());assertEquals(committed.readDownTo(),SystemAlertCollectionStore.readTo(resumed.state()));assertEquals(0,resumed.state().pageNumber());
+    }
+    @Test void resumePointNeverReadsBeforeWindowStartPlusTolerance() {
+        var first=claim();
+        store.commit(first,page(List.of(event("edge","a",first.state().fromTime().toInstant(ZoneOffset.UTC))),false,false));
+        store.fail(claim(),"expired",true);var resumed=claim();
+        assertEquals(first.state().fromTime().plusNanos(1_000_000L),SystemAlertCollectionStore.readTo(resumed.state()));
+    }
+    @Test void changedDefinitionAndEscalationClearResumePoint() {
+        var first=claim();store.commit(first,page(List.of(event("one","a",clock.instant().minusSeconds(10))),false,false));
+        scope.setEnvironmentCode("PROD");var changed=claim();
+        assertNotEquals(first.state().windowId(),changed.state().windowId());assertNull(changed.state().readDownTo());assertEquals(changed.state().toTime(),SystemAlertCollectionStore.readTo(changed.state()));
+        store.commit(changed,page(List.of(event("two","a",clock.instant().minusSeconds(10))),false,false));assertNotNull(mapper.find(1L).readDownTo());
+        for(int i=0;i<5;i++) store.fail(claim(),"poison",false);
+        var escalated=claim();assertNull(escalated.state().readDownTo());assertEquals(escalated.state().toTime(),SystemAlertCollectionStore.readTo(escalated.state()));
     }
     @Test void failedReceiptRollsBackEventsNotificationsAndPosition() {
         var claim=claim();var once=new AtomicBoolean();
         doAnswer(call->{if(!once.getAndSet(true))throw new IllegalStateException("fixture write failure");return realMapper.insertPage(call.getArgument(0));}).when(mapper).insertPage(any());
         var page=page(List.of(event("one","a",clock.instant().minusSeconds(10))),false,false);
         assertThrows(IllegalStateException.class,()->store.commit(claim,page));assertEquals(0,count("ops_system_alert_event"));assertEquals(0,count("sys_notification"));assertEquals(0,count("ops_system_alert_collection_page"));
-        assertNull(mapper.find(1L).positionJson());assertEquals(claim.state().version(),mapper.find(1L).version());
+        assertNull(mapper.find(1L).positionJson());assertEquals(claim.state().version(),mapper.find(1L).version());assertNull(mapper.find(1L).readDownTo());
         store.commit(claim,page);assertEquals(1,count("ops_system_alert_event"));
     }
     @Test void nonDuplicateInsertFailureRollsBackTheWholePage() {
