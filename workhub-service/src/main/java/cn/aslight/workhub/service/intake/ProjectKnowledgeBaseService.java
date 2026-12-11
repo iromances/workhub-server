@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.service.runtime.HostTools;
 import cn.aslight.workhub.service.runtime.InstanceDirectories;
 
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
@@ -149,8 +150,8 @@ public class ProjectKnowledgeBaseService {
         Path root = directories.standards;
         String project = System.getenv("WORKHUB_STANDARDS_PROJECT");
         Path synced = project == null || project.isBlank() ? null : repositorySync.syncStandards(root, project,
-                System.getenv().getOrDefault("WORKHUB_STANDARDS_REF", "HEAD"),
-                System.getenv().getOrDefault("WORKHUB_STANDARDS_PATH", "docs/研发规范/SDD"));
+                HostTools.environment("WORKHUB_STANDARDS_REF", "HEAD"),
+                HostTools.environment("WORKHUB_STANDARDS_PATH", "docs/研发规范/SDD"));
         return readSddSnapshot(root, synced);
     }
 

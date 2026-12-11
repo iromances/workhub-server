@@ -18,7 +18,7 @@ IDEA 的工作目录设为后端仓库根，Active profiles 选择 `dev`。开�
 | 需求归档 | 自身需求文档保存在数据库，缓存由 `workhub.paths.documents` 指定，默认 `workhub-cache/docs/`。协作业务线默认使用 `engineering/agents-playbook`，可通过 `WORKHUB_PLAYBOOK_PATH` 或既有系统配置指定检出位置。 |
 | 规范 | JAR 内置仓库指引及 `docs/研发规范/`。外部规范为可选覆盖，可通过 `WORKHUB_STANDARDS_ROOT` 单独覆盖。将自定义的 `流程.md`、`proposal.md`、`design.md`、`tasks.md`、`adr.md` 放在其 `研发规范/SDD/` 子目录。 |
 | GitLab 规范来源 | 可选 `WORKHUB_STANDARDS_PROJECT`。分支 `WORKHUB_STANDARDS_REF` 默认 `HEAD`，仓库内目录 `WORKHUB_STANDARDS_PATH` 默认 `docs/研发规范/SDD`。按提交号缓存至规范根下的 `.gitlab/`。同名文件优先使用手工维护版。配置的远端读取失败时本次评估报告错误。 |
-| Git、AI 与 SSH | Git 使用 `WORKHUB_GIT_EXECUTABLE` 或账号 PATH。Codex、ZCode 在 AI 接入配置中填写可执行程序，ZCode 的 CJS 入口同时填写 Node 运行时。Windows 堡垒机使用 JSch，主机公钥校验与 OpenSSH `accept-new` 一致：未登记的公钥在首次连接时追加到运行账号的 `.ssh/known_hosts` 并记入应用日志（WARNING，含 SHA-256 指纹），公钥变化拒绝连接，追加失败时连接失败并明确报错；非默认端口使用 `[host]:port`。 |
+| Git、AI 与 SSH | Git 从运行账号的 PATH 查找。Codex、ZCode 在 AI 接入配置中填写可执行程序，ZCode 的 CJS 入口同时填写 Node 运行时。Windows 堡垒机使用 JSch，主机公钥校验与 OpenSSH `accept-new` 一致：未登记的公钥在首次连接时追加到运行账号的 `.ssh/known_hosts` 并记入应用日志（WARNING，含 SHA-256 指纹），公钥变化拒绝连接，追加失败时连接失败并明确报错；非默认端口使用 `[host]:port`。 |
 | 打开文件夹 | `workhub.desktop.open-folder-enabled` 在 dev 开启，在 prod 和未选环境时关闭。开发模式下，打开需求材料定位到该需求的原始材料目录，打开方案则定位到正式归档目录。 |
 
 研发评估与澄清会在仓库根的 `.workhub-analysis/<快照编号>/` 下读取固定版本。目录中的 `revisions.json` 记录各项目及提交号。指定开发分支时，参与分析的仓库须提供对应远端分支。新任务可以读取更新后的代码和规范，在途任务继续使用原有快照。归档仓库可能持有未提交的需求材料，备份或清理时按项目处理。

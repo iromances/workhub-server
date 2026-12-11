@@ -18,6 +18,7 @@ import cn.aslight.workhub.service.intake.ProjectKnowledgeBaseService;
 import cn.aslight.workhub.service.system.SysConfigService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import cn.aslight.workhub.service.runtime.HostTools;
 import cn.aslight.workhub.service.runtime.InstanceDirectories;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -221,7 +222,7 @@ public class McpResourceService {
     }
 
     public McpAuditPageResponse auditEntries(int pageNum, int pageSize) {
-        Path path = Path.of(System.getenv().getOrDefault("WORKHUB_MCP_AUDIT_LOG", "logs/mcp-audit.jsonl"));
+        Path path = Path.of(HostTools.environment("WORKHUB_MCP_AUDIT_LOG", "logs/mcp-audit.jsonl"));
         return auditEntries(path, pageNum, pageSize);
     }
 

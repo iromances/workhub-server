@@ -34,12 +34,11 @@ public class InstanceDirectories {
     }
 
     public static InstanceDirectories defaults() {
-        var environment = System.getenv();
-        return new InstanceDirectories(environment.getOrDefault("WORKHUB_REPOSITORIES_ROOT", "workhub-cache/repos"),
-                environment.getOrDefault("WORKHUB_STANDARDS_ROOT", "config/standards"),
-                environment.getOrDefault("WORKHUB_DOCS_ROOT", "workhub-cache/docs"),
-                environment.getOrDefault("WORKHUB_MATERIALS_ROOT", ""),
-                WorkhubPaths.PLAYBOOK_PROJECT, environment.getOrDefault("WORKHUB_PLAYBOOK_PATH", ""));
+        return new InstanceDirectories(HostTools.environment("WORKHUB_REPOSITORIES_ROOT", "workhub-cache/repos"),
+                HostTools.environment("WORKHUB_STANDARDS_ROOT", "config/standards"),
+                HostTools.environment("WORKHUB_DOCS_ROOT", "workhub-cache/docs"),
+                HostTools.environment("WORKHUB_MATERIALS_ROOT", ""),
+                WorkhubPaths.PLAYBOOK_PROJECT, HostTools.environment("WORKHUB_PLAYBOOK_PATH", ""));
     }
 
     public Path legacyMaterials(SysConfigService config) {
