@@ -60,6 +60,8 @@ public class McpResourceService {
     /** 目录缓存的兜底有效期（毫秒）。 */
     static final long CATALOG_TTL_MILLIS = 60_000;
 
+    // 有两个构造方法时须指明 Spring 用哪一个，否则容器找不到默认构造方法、应用启动失败
+    @org.springframework.beans.factory.annotation.Autowired
     public McpResourceService(McpResourceMapper mcpResourceMapper,
                               McpCryptoService mcpCryptoService,
                               McpBastionService mcpBastionService,
