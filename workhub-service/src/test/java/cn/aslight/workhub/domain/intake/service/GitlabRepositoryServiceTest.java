@@ -6,6 +6,8 @@ import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.ObjectMapper;
 
@@ -197,8 +199,9 @@ class GitlabRepositoryServiceTest {
         );
 
         assertFalse(command.contains("--depth"));
-        assertEquals("clone", command.get(3));
-        assertEquals("http://gitlab/ca-assets/assets-payment.git", command.get(4));
+        // 长路径参数写在 clone 后面，git 会把它记进新仓库的配置
+        assertEquals(List.of("clone", "-c", "core.longpaths=true", "http://gitlab/ca-assets/assets-payment.git"),
+                command.subList(3, 7));
     }
 
     @Test
@@ -214,6 +217,7 @@ class GitlabRepositoryServiceTest {
                 "--config-env=http.extraHeader=WORKHUB_GIT_HTTP_HEADER", "clone"), clone.subList(1, 7));
         assertEquals(List.of("-C", repository.toString(), "-c", "credential.helper=", "-c", "http.followRedirects=false",
                 "--config-env=http.extraHeader=WORKHUB_GIT_HTTP_HEADER", "fetch", "origin"), fetch.subList(1, 10));
+        assertEquals(List.of("clone", "-c", "core.longpaths=true"), clone.subList(6, 9));
         assertEquals("http.extraHeader=Authorization: Basic "
                         + Base64.getEncoder().encodeToString("oauth2:secret-token".getBytes(StandardCharsets.UTF_8)),
                 service.cloneCommand("http://gitlab/scf/scf-saps.git", "secret-token", repository).get(2));
@@ -487,6 +491,39 @@ class GitlabRepositoryServiceTest {
     }
 
     @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void ensureCheckout_shouldCloneAndUpdateRepositoryWithLongPaths() throws Exception {
+        // 克隆先进临时目录 .workhub-clone-<20 位数字>，它比正式目录深 27 个字符：
+        // 让文件在临时目录里是 265 个字符（超过上限 259），在正式目录里是 238 个字符
+        Path source = pushInitialCommit();
+        String staged = longFileInside(tempDir.resolve("repos/scf/.workhub-clone-00000000000000000000"), 265);
+        commitLongFile(source, staged, "long");
+        HttpServer gitlab = gitlabOverHttp(tempDir.resolve("origin.git"), "expected-token");
+        gitlab.start();
+        try {
+            GitlabRepositoryService service = serviceOver(gitlab, "expected-token");
+
+            Path checkout = service.ensureCheckout("scf/scf-saps");
+
+            // 检出可能按 core.autocrlf 换行，比较时去掉行尾
+            assertEquals("long", Files.readString(checkout.resolve(staged)).strip());
+            assertEquals("true", git(checkout, "config", "core.longpaths"));
+            try (var entries = Files.list(tempDir.resolve("repos/scf"))) {
+                assertEquals(List.of("scf-saps"), entries.map(path -> path.getFileName().toString()).toList());
+            }
+
+            // 之后仓库里来了更长的文件：业务线仓库每次同步都会 fetch 加 merge --ff-only，靠克隆时记进配置的长路径设置
+            String longer = longFileInside(checkout, 280);
+            commitLongFile(source, longer, "longer");
+            serviceOver(gitlab, "expected-token").resolveAndFetch("BL000001");
+
+            assertEquals("longer", Files.readString(checkout.resolve(longer)).strip());
+        } finally {
+            gitlab.stop(0);
+        }
+    }
+
+    @Test
     void resolveAndFetch_shouldUpdateExistingCheckoutWhenOnlyBasicAuthIsAccepted() throws Exception {
         Path source = pushInitialCommit();
         HttpServer gitlab = gitlabOverHttp(tempDir.resolve("origin.git"), "expected-token");
@@ -553,6 +590,29 @@ class GitlabRepositoryServiceTest {
         git(source, "commit", "-m", "base");
         git(source, "push", origin.toString(), "main");
         return source;
+    }
+
+    /** 一个相对路径：放在 base 目录下时，完整路径正好 length 个字符（用几层很长的目录名拼出来）。 */
+    private static String longFileInside(Path base, int length) {
+        String file = "long.txt";
+        int directories = length - file.length() - base.toString().length() - 1;
+        assertTrue(directories >= 2, "临时目录太长，构造不出这个长度的路径");
+        var relative = new StringBuilder();
+        while (directories > 0) {
+            int name = Math.min(100, directories - 1);
+            relative.append("d".repeat(name)).append('/');
+            directories -= name + 1;
+        }
+        return relative + file;
+    }
+
+    /** 在工作副本里加一个提交，只含这一个文件，并推到仿 GitLab。 */
+    private void commitLongFile(Path source, String relative, String content) throws Exception {
+        Files.createDirectories(source.resolve(relative).getParent());
+        Files.writeString(source.resolve(relative), content + "\n");
+        git(source, "-c", "core.longpaths=true", "add", "-A");
+        git(source, "-c", "core.longpaths=true", "commit", "-m", content);
+        git(source, "-c", "core.longpaths=true", "push", tempDir.resolve("origin.git").toString(), "main");
     }
 
     /** 仿 GitLab 的 Git over HTTP：只接受 Basic 认证，其余请求返回 401，与真实 GitLab 一致。 */

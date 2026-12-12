@@ -303,8 +303,8 @@ public class GitlabRepositoryService {
     }
 
     /**
-     * 把临时目录改成正式目录。刚检出的文件可能还在被杀毒软件、索引服务读取，Windows 上这时改名会失败，稍等后重试。
-     * 正式目录已存在（别的实例同时建出了同一版本）时沿用已存在的。
+     * 把临时目录改成正式目录（快照与克隆共用）。刚检出的文件可能还在被杀毒软件、索引服务读取，Windows 上这时改名会失败，稍等后重试。
+     * 正式目录已存在（别的实例同时建出了同一份）时沿用已存在的。
      */
     void moveStaging(Path staging, Path version) throws Exception {
         for (int attempt = 1; ; attempt++) {
@@ -313,13 +313,13 @@ public class GitlabRepositoryService {
                 return;
             } catch (java.nio.file.FileSystemException ex) {
                 if (Files.isDirectory(version)) return;
+                // 异常自带的说明是两段很长的路径，会挤掉真正的原因；拒绝访问一类没有 reason，用异常名代替
+                String reason = ex.getReason() == null ? ex.getClass().getSimpleName() : ex.getReason();
                 if (attempt >= STAGING_MOVE_ATTEMPTS) {
-                    // 异常自带的说明是两段很长的路径，会挤掉真正的原因，这里只留原因
-                    throw new IllegalStateException("快照目录改名失败，重试 " + STAGING_MOVE_ATTEMPTS + " 次后仍不可用："
-                            + ex.getReason(), ex);
+                    throw new IllegalStateException("Git 临时目录改名失败，重试 " + STAGING_MOVE_ATTEMPTS + " 次后仍不可用：" + reason, ex);
                 }
-                log.warn("Analysis snapshot directory is still in use, retrying. attempt={}, file={}, reason={}",
-                        attempt, ex.getFile(), ex.getReason());
+                log.warn("Git staging directory is still in use, retrying. attempt={}, file={}, reason={}",
+                        attempt, ex.getFile(), reason);
                 try {
                     Thread.sleep(STAGING_MOVE_BACKOFF.toMillis());
                 } catch (InterruptedException interrupted) {
@@ -626,9 +626,9 @@ public class GitlabRepositoryService {
             Path staging = Files.createTempDirectory(repoPath.getParent(), ".workhub-clone-");
             try {
                 runGit(cloneCommand(repoUrl, accessToken, staging), repoPath.getParent());
-                Files.move(staging, repoPath);
+                moveStaging(staging, repoPath);
             } finally {
-                removeStaging(staging);
+                removeStagingQuietly(staging);
             }
         } catch (Exception ex) {
             throw new IllegalStateException("GitLab 工作区仓库更新失败：" + summarizeException(ex), ex);
@@ -659,12 +659,15 @@ public class GitlabRepositoryService {
         return List.copyOf(command);
     }
 
+    /** 写在 clone 后面会记进新仓库的配置：克隆进的临时目录路径深，检出时要用它，之后的拉取更新也靠它。 */
     List<String> cloneCommand(String repoUrl, String accessToken, Path repoPath) {
         return List.of(
                 "git",
                 "-c",
                 GIT_HEADER_OPTION + gitHttpHeader(accessToken),
                 "clone",
+                "-c",
+                "core.longpaths=true",
                 repoUrl,
                 repoPath.toString()
         );
