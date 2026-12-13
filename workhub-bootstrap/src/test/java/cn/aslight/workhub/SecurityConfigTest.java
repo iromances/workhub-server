@@ -121,6 +121,50 @@ class SecurityConfigTest {
         }
     }
 
+    @Test
+    void securityFilterChain_shouldExposeOAuthMetadataAndReturnWwwAuthenticateOnMcp401() throws Exception {
+        try (AnnotationConfigWebApplicationContext context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.register(TestSecurityConfiguration.class);
+            context.refresh();
+
+            FilterChainProxy filterChain =
+                    context.getBean("springSecurityFilterChain", FilterChainProxy.class);
+
+            // 未认证请求 /api/mcp/runtime 返回 401 且包含 RFC 9728 WWW-Authenticate 发现头
+            MockHttpServletRequest unauthMcp = new MockHttpServletRequest("POST", "/api/mcp/runtime");
+            unauthMcp.setServletPath("/api/mcp/runtime");
+            unauthMcp.setScheme("http");
+            unauthMcp.setServerName("10.10.1.9");
+            unauthMcp.setServerPort(8080);
+            MockHttpServletResponse unauthResp = new MockHttpServletResponse();
+            filterChain.doFilter(unauthMcp, unauthResp, (req, resp) -> {
+                throw new AssertionError("未认证 MCP 请求不应放行");
+            });
+            assertEquals(401, unauthResp.getStatus());
+            assertEquals("Bearer resource_metadata=\"http://10.10.1.9:8080/.well-known/oauth-protected-resource\"",
+                    unauthResp.getHeader("WWW-Authenticate"));
+
+            // OAuth 公开端点匿名放行
+            for (String publicPath : new String[]{
+                    "/.well-known/oauth-protected-resource",
+                    "/.well-known/oauth-authorization-server",
+                    "/oauth2/register",
+                    "/oauth2/authorize",
+                    "/oauth2/token",
+                    "/oauth2/revoke"
+            }) {
+                MockHttpServletRequest req = new MockHttpServletRequest("GET", publicPath);
+                req.setServletPath(publicPath);
+                MockHttpServletResponse resp = new MockHttpServletResponse();
+                AtomicReference<Boolean> passed = new AtomicReference<>(false);
+                filterChain.doFilter(req, resp, (r, s) -> passed.set(true));
+                assertEquals(200, resp.getStatus(), publicPath);
+                assertTrue(passed.get(), publicPath);
+            }
+        }
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableWebSecurity
     @Import(SecurityConfig.class)

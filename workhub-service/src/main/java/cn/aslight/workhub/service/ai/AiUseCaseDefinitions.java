@@ -18,6 +18,7 @@ public final class AiUseCaseDefinitions {
     public static final String SDD_ANALYZE = "intake.development.sdd-analyze";
     public static final String SUBMIT_TEST_REVIEW = "intake.submit-test.review";
     public static final String AGENT_CHAT_CONTEXT = "agent.chat.context";
+    public static final String MCP_RISK_REVIEW = "mcp.risk.review";
     public static final String PROVIDER_SMOKE = "system.provider.smoke";
 
     private static final Set<String> STRUCTURED_EXTRACT_VARIABLES = Set.of(
@@ -39,6 +40,9 @@ public final class AiUseCaseDefinitions {
             "developmentBranch", "diffSummary", "verificationEvidence", "intakeInfo", "workItems");
     private static final Set<String> AGENT_CHAT_CONTEXT_VARIABLES = Set.of(
             "agentName", "agentInstructions", "scopeSummary", "platformGuide");
+    private static final Set<String> MCP_RISK_REVIEW_VARIABLES = Set.of(
+            "callerName", "clientName", "clientTier", "toolName", "capabilityGroup",
+            "businessLine", "environment", "argumentsJson", "customPolicy");
 
     private static final Map<String, Definition> DEFINITIONS;
 
@@ -61,6 +65,8 @@ public final class AiUseCaseDefinitions {
                 Set.of("API", "CLI"), allCliTypes, SUBMIT_TEST_REVIEW_VARIABLES));
         definitions.put(AGENT_CHAT_CONTEXT, new Definition(AGENT_CHAT_CONTEXT, "Agent 对话工位指引", Capability.MODEL_ONLY,
                 Set.of("API", "CLI"), allCliTypes, AGENT_CHAT_CONTEXT_VARIABLES));
+        definitions.put(MCP_RISK_REVIEW, new Definition(MCP_RISK_REVIEW, "MCP 高风险调用审查", Capability.MODEL_ONLY,
+                Set.of("API", "CLI"), allCliTypes, MCP_RISK_REVIEW_VARIABLES));
         DEFINITIONS = Map.copyOf(definitions);
     }
 

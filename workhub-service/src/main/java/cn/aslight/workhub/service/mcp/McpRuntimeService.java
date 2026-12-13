@@ -6,12 +6,20 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import cn.aslight.workhub.dao.project.BusinessLineAccessConfigMapper;
+import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
 import cn.aslight.workhub.mcp.tool.ToolAnnotations;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
+import cn.aslight.workhub.model.mcp.McpApprovalRequestEntity;
+import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
 import cn.aslight.workhub.model.intake.IntakeSummaryResponse;
@@ -218,6 +226,46 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setAgentDeliverableService(cn.aslight.workhub.service.agent.AgentDeliverableService agentDeliverableService) {
         this.agentDeliverableService = agentDeliverableService;
+    }
+
+    private McpAuthorizationService mcpAuthorizationService;
+    private McpRiskGovernanceService mcpRiskGovernanceService;
+    private McpApprovalService mcpApprovalService;
+    private McpExternalOutputMasker mcpExternalOutputMasker;
+    private McpGovernanceConfigService mcpGovernanceConfigService;
+    private McpAuditLogger gatewayAuditLogger;
+    private final ThreadLocal<McpCallerContext> frozenCallerOverride = new ThreadLocal<>();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMcpAuthorizationService(McpAuthorizationService mcpAuthorizationService) {
+        this.mcpAuthorizationService = mcpAuthorizationService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMcpRiskGovernanceService(McpRiskGovernanceService mcpRiskGovernanceService) {
+        this.mcpRiskGovernanceService = mcpRiskGovernanceService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMcpApprovalService(McpApprovalService mcpApprovalService) {
+        this.mcpApprovalService = mcpApprovalService;
+        if (mcpApprovalService != null) {
+            mcpApprovalService.registerFrozenToolExecutor(this::executeFrozenApprovedTool);
+        }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMcpExternalOutputMasker(McpExternalOutputMasker mcpExternalOutputMasker) {
+        this.mcpExternalOutputMasker = mcpExternalOutputMasker;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMcpGovernanceConfigService(McpGovernanceConfigService mcpGovernanceConfigService) {
+        this.mcpGovernanceConfigService = mcpGovernanceConfigService;
+    }
+
+    void setGatewayAuditLogger(McpAuditLogger gatewayAuditLogger) {
+        this.gatewayAuditLogger = gatewayAuditLogger;
     }
 
     public String handle(String rawRequest) {
@@ -439,17 +487,34 @@ public class McpRuntimeService {
 
     private ObjectNode toolsListResult() {
         ObjectNode result = objectMapper.createObjectNode();
-        result.set("tools", registry().listTools());
+        result.set("tools", visibleToolsForCurrentCaller());
         return result;
     }
 
-    /** 新版规范要求 tools/list 带缓存提示；工具清单对所有调用者相同，所以是 public。 */
+    /** 新版规范要求 tools/list 带缓存提示；外部身份调用按角色动态裁剪，必须标为 private 防缓存串权。 */
     private ObjectNode modernToolsListResult() {
         ObjectNode result = modernResult();
-        result.set("tools", registry().listTools());
+        McpCallerContext caller = currentCaller();
+        result.set("tools", visibleToolsForCurrentCaller());
         result.put("ttlMs", TOOLS_LIST_TTL_MS);
-        result.put("cacheScope", "public");
+        result.put("cacheScope", caller.isExternal() ? "private" : "public");
         return result;
+    }
+
+    private ArrayNode visibleToolsForCurrentCaller() {
+        ArrayNode all = registry().listTools();
+        McpCallerContext caller = currentCaller();
+        if (!caller.isExternal() || mcpAuthorizationService == null) {
+            return all;
+        }
+        ArrayNode filtered = objectMapper.createArrayNode();
+        for (JsonNode tool : all) {
+            String toolName = tool.path("name").asText();
+            if (mcpAuthorizationService.isToolVisible(caller, toolName)) {
+                filtered.add(tool);
+            }
+        }
+        return filtered;
     }
 
     /** 数字员工 CLI 运行时按此清单放开平台 MCP 工具，AI 依据职责描述自行选择。 */
@@ -464,16 +529,89 @@ public class McpRuntimeService {
         ArrayNode content = objectMapper.createArrayNode();
         ObjectNode text = objectMapper.createObjectNode();
         text.put("type", "text");
+        McpCallerContext caller = currentCaller();
+        String name = null;
+        long startedAt = System.currentTimeMillis();
+        McpAuthorizationService.AuthorizedScope authorizedScope = null;
         try {
-            String name = requireText(params, "name");
+            name = requireText(params, "name");
             JsonNode arguments = params.path("arguments");
-            long startedAt = System.currentTimeMillis();
+            if (caller.isExternal()) {
+                if (mcpAuthorizationService == null) {
+                    throw new org.springframework.security.access.AccessDeniedException("外部 MCP 权限服务尚未就绪");
+                }
+                authorizedScope = mcpAuthorizationService.authorizeToolCall(caller, name, arguments, currentCatalog());
+                validateRequiredArguments(name, arguments);
+                if (mcpRiskGovernanceService != null) {
+                    String canonicalArgs = McpCryptoSupport.canonicalJson(arguments);
+                    McpRiskGovernanceService.RiskEvaluation risk = mcpRiskGovernanceService.evaluate(
+                            caller,
+                            name,
+                            authorizedScope.capabilityGroup(),
+                            authorizedScope.businessLineCode(),
+                            authorizedScope.environmentCode(),
+                            canonicalArgs
+                    );
+                    if ("DENY".equals(risk.action())) {
+                        String reason = risk.reason() == null ? "调用触发安全风控红线，已被拒绝" : risk.reason();
+                        recordExternalAudit(caller, name, authorizedScope, "DENIED", risk.riskLevel(), null,
+                                "FAILED", System.currentTimeMillis() - startedAt, reason);
+                        text.put("text", reason);
+                        result.put("isError", true);
+                        content.add(text);
+                        result.set("content", content);
+                        return result;
+                    }
+                    if ("REQUIRE_APPROVAL".equals(risk.action())) {
+                        if (mcpApprovalService == null) {
+                            throw new IllegalStateException("该调用需人工二次授权，但审批服务尚未就绪");
+                        }
+                        McpApprovalService.AwaitResult awaitResult = mcpApprovalService.createAndAwait(
+                                caller,
+                                name,
+                                authorizedScope.capabilityGroup(),
+                                authorizedScope.businessLineCode(),
+                                authorizedScope.environmentCode(),
+                                arguments,
+                                risk,
+                                resolveCurrentBaseUrl()
+                        );
+                        recordExternalAudit(caller, name, authorizedScope, awaitResult.status(), risk.riskLevel(),
+                                awaitResult.approvalNo(),
+                                "EXECUTED".equals(awaitResult.status()) || "PENDING_APPROVAL".equals(awaitResult.status()) ? "SUCCEEDED" : "FAILED",
+                                System.currentTimeMillis() - startedAt,
+                                awaitResult.errorMessage());
+                        if ("EXECUTED".equals(awaitResult.status()) || "PENDING_APPROVAL".equals(awaitResult.status())) {
+                            text.put("text", awaitResult.payloadText() == null ? "" : awaitResult.payloadText());
+                        } else {
+                            text.put("text", awaitResult.errorMessage() == null ? "人工二次授权未通过" : awaitResult.errorMessage());
+                            result.put("isError", true);
+                        }
+                        content.add(text);
+                        result.set("content", content);
+                        return result;
+                    }
+                }
+            }
             Object outcome = registry().call(name, arguments);
-            log.info("MCP tool call completed. tool={}, argsSize={}, durationMs={}",
-                    name, arguments == null ? 0 : arguments.size(), System.currentTimeMillis() - startedAt);
-            text.put("text", renderText(outcome));
+            String rendered = renderText(outcome);
+            if (caller.isExternal() && mcpExternalOutputMasker != null) {
+                rendered = mcpExternalOutputMasker.maskExternalResult(rendered);
+            }
+            long duration = System.currentTimeMillis() - startedAt;
+            log.info("MCP tool call completed. caller={}, tool={}, argsSize={}, durationMs={}",
+                    caller.userName(), name, arguments == null ? 0 : arguments.size(), duration);
+            if (caller.isExternal()) {
+                recordExternalAudit(caller, name, authorizedScope, "ALLOWED", "LOW", null, "SUCCEEDED", duration, null);
+            }
+            text.put("text", rendered);
         } catch (Exception ex) {
-            text.put("text", ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage());
+            long duration = System.currentTimeMillis() - startedAt;
+            String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
+            if (caller.isExternal()) {
+                recordExternalAudit(caller, name, authorizedScope, "ERROR", "LOW", null, "FAILED", duration, msg);
+            }
+            text.put("text", msg);
             result.put("isError", true);
         }
         content.add(text);
@@ -481,7 +619,124 @@ public class McpRuntimeService {
         return result;
     }
 
-    private record CachedRegistry(McpCatalogResponse source, McpToolRegistry registry) {
+    private String executeFrozenApprovedTool(McpApprovalRequestEntity approval, JsonNode frozenArguments) {
+        McpCallerContext.ClientTier tier = "EXTERNAL_CLOUD_AI".equalsIgnoreCase(approval.getClientTier())
+                ? McpCallerContext.ClientTier.EXTERNAL_CLOUD_AI
+                : McpCallerContext.ClientTier.INTERNAL_CLIENT;
+        McpCallerContext requester = new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH,
+                tier,
+                approval.getRequesterUserId(),
+                approval.getRequesterUserName(),
+                approval.getRequesterUserName(),
+                List.of(),
+                List.of(),
+                approval.getClientId(),
+                approval.getClientName(),
+                null
+        );
+        if (mcpAuthorizationService != null) {
+            mcpAuthorizationService.authorizeToolCall(requester, approval.getToolName(), frozenArguments, currentCatalog());
+        }
+        frozenCallerOverride.set(requester);
+        try {
+            Object outcome = registry().call(approval.getToolName(), frozenArguments);
+            return renderText(outcome);
+        } finally {
+            frozenCallerOverride.remove();
+        }
+    }
+
+    private void validateRequiredArguments(String toolName, JsonNode arguments) {
+        if (toolName == null) {
+            return;
+        }
+        for (JsonNode tool : registry().listTools()) {
+            if (!toolName.equals(tool.path("name").asText())) {
+                continue;
+            }
+            JsonNode required = tool.path("inputSchema").path("required");
+            if (required.isArray()) {
+                for (JsonNode fieldNode : required) {
+                    String field = fieldNode.asText();
+                    if (field == null || field.isBlank()) {
+                        continue;
+                    }
+                    if (arguments == null || !arguments.hasNonNull(field)
+                            || (arguments.path(field).isTextual() && arguments.path(field).asText().isBlank())) {
+                        throw new IllegalArgumentException("MCP 参数缺少字段：" + field);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    private McpCallerContext currentCaller() {
+        McpCallerContext overridden = frozenCallerOverride.get();
+        if (overridden != null) {
+            return overridden;
+        }
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.getDetails() instanceof McpCallerContext callerContext) {
+            return callerContext;
+        }
+        return McpCallerContext.internalService();
+    }
+
+    private String resolveCurrentBaseUrl() {
+        if (mcpGovernanceConfigService == null) {
+            return "http://127.0.0.1:8080";
+        }
+        RequestAttributes attrs = RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof ServletRequestAttributes servletAttrs) {
+            return mcpGovernanceConfigService.resolveBaseUrl(servletAttrs.getRequest());
+        }
+        return mcpGovernanceConfigService.resolveBaseUrl(null);
+    }
+
+    private void recordExternalAudit(McpCallerContext caller,
+                                     String toolName,
+                                     McpAuthorizationService.AuthorizedScope scope,
+                                     String decision,
+                                     String riskLevel,
+                                     String approvalNo,
+                                     String status,
+                                     long durationMillis,
+                                     String error) {
+        try {
+            McpAuditLogger logger = this.gatewayAuditLogger;
+            if (logger == null) {
+                logger = McpAuditLogger.defaultLogger(objectMapper);
+                this.gatewayAuditLogger = logger;
+            }
+            Map<String, Object> fields = new LinkedHashMap<>();
+            fields.put("tool", toolName == null ? "unknown" : toolName);
+            fields.put("resourceType", scope == null ? "MCP" : scope.capabilityGroup());
+            fields.put("targetKey", scope != null && scope.businessLineCode() != null ? scope.businessLineCode() : "-");
+            fields.put("profileKey", scope != null && scope.environmentCode() != null ? scope.environmentCode() : "-");
+            fields.put("callerType", caller.callerType().name());
+            fields.put("userName", caller.userName());
+            fields.put("clientId", caller.clientId());
+            fields.put("clientName", caller.clientName());
+            fields.put("clientTier", caller.clientTier().name());
+            fields.put("decision", decision);
+            fields.put("riskLevel", riskLevel);
+            if (approvalNo != null) {
+                fields.put("approvalNo", approvalNo);
+            }
+            fields.put("status", status);
+            fields.put("durationMillis", durationMillis);
+            if (error != null) {
+                fields.put("error", error);
+            }
+            logger.record(fields);
+        } catch (Exception ignored) {
+            // 审计落盘失败不阻断工具响应
+        }
+    }
+
+    private record CachedRegistry(McpCatalogResponse source, McpResourceCatalog catalog, McpToolRegistry registry) {
     }
 
     private volatile CachedRegistry cachedRegistry;
@@ -493,16 +748,33 @@ public class McpRuntimeService {
         if (cached != null && cached.source() == source) {
             return cached.registry();
         }
-        McpToolRegistry registry = buildRegistry(objectMapper.convertValue(source, McpResourceCatalog.class));
-        cachedRegistry = new CachedRegistry(source, registry);
+        McpResourceCatalog catalog = objectMapper.convertValue(source, McpResourceCatalog.class);
+        McpToolRegistry registry = buildRegistry(catalog);
+        cachedRegistry = new CachedRegistry(source, catalog, registry);
         return registry;
+    }
+
+    private McpResourceCatalog currentCatalog() {
+        registry();
+        CachedRegistry cached = cachedRegistry;
+        return cached == null ? null : cached.catalog();
     }
 
     private McpToolRegistry buildRegistry(McpResourceCatalog catalog) {
         McpToolRegistry registry = McpToolRegistry.firstVersion(catalog, objectMapper);
+        registry.register("list_mcp_targets", "List business lines, environments, database targets and server targets.",
+                objectSchema(List.of()), ToolAnnotations.readOnly(false),
+                args -> listTargetsForCurrentCaller(catalog));
         registry.register("get_business_line_context", "Get GitLab, access endpoints, system, knowledge, database and server context for a business line.",
                 objectSchema(List.of("businessLine")), ToolAnnotations.readOnly(false),
                 args -> businessLineContext(args, catalog));
+        if (mcpApprovalService != null) {
+            registry.register(McpCapabilityCatalog.APPROVAL_RESULT_TOOL,
+                    "Query status and sanitized execution result of a pending MCP human secondary-approval request created for the current user.",
+                    typedSchema().requiredText("approvalNo").build(),
+                    ToolAnnotations.readOnly(false),
+                    args -> mcpApprovalService.pollResultForAi(currentCaller(), requireText(args, "approvalNo"), resolveCurrentBaseUrl()));
+        }
         registerIntakeTools(registry, catalog);
         registerGitlabTools(registry);
         registerBusinessLogTools(registry, catalog);
@@ -911,21 +1183,40 @@ public class McpRuntimeService {
         return context;
     }
 
+    private Map<String, Object> listTargetsForCurrentCaller(McpResourceCatalog catalog) {
+        McpCallerContext caller = currentCaller();
+        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
+                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
+                : catalog;
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("businessLines", effective.businessLines().stream().map(this::businessLineSummary).toList());
+        result.put("environments", effective.environments());
+        result.put("databaseTargets", effective.databaseTargets().stream().map(this::databaseTargetSummary).toList());
+        result.put("serverTargets", effective.serverTargets().stream().map(this::serverTargetSummary).toList());
+        result.put("knowledge", effective.knowledge());
+        result.put("gitlab", effective.gitlab());
+        return result;
+    }
+
     private Map<String, Object> businessLineContext(JsonNode args, McpResourceCatalog catalog) {
-        McpResourceCatalog.BusinessLine matched = findBusinessLine(catalog, requireText(args, "businessLine"));
+        McpCallerContext caller = currentCaller();
+        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
+                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
+                : catalog;
+        McpResourceCatalog.BusinessLine matched = findBusinessLine(effective, requireText(args, "businessLine"));
         if (matched == null) {
-            throw new IllegalArgumentException("业务线不存在：" + requireText(args, "businessLine"));
+            throw new IllegalArgumentException("业务线不存在或无权访问：" + requireText(args, "businessLine"));
         }
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("businessLine", businessLineSummary(matched));
         context.put("accessEndpoints", accessEndpointSummaries(matched.code(), null));
-        context.put("gitlab", gitlabContext(catalog, matched));
-        context.put("knowledge", knowledgeContext(catalog, matched));
-        context.put("databaseTargets", catalog.databaseTargets().stream()
+        context.put("gitlab", gitlabContext(effective, matched));
+        context.put("knowledge", knowledgeContext(effective, matched));
+        context.put("databaseTargets", effective.databaseTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .map(this::databaseTargetSummary)
                 .toList());
-        context.put("serverTargets", catalog.serverTargets().stream()
+        context.put("serverTargets", effective.serverTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .map(this::serverTargetSummary)
                 .toList());
@@ -975,12 +1266,16 @@ public class McpRuntimeService {
                                                              String businessLine,
                                                              String environmentCode,
                                                              List<String> requestedSystems) {
+        McpCallerContext caller = currentCaller();
+        McpResourceCatalog effectiveCatalog = (caller.isExternal() && mcpAuthorizationService != null)
+                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
+                : catalog;
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("requestedBusinessLine", businessLine);
         context.put("environmentCode", environmentCode);
         context.put("requestedSystems", requestedSystems);
 
-        McpResourceCatalog.BusinessLine matched = findBusinessLine(catalog, businessLine);
+        McpResourceCatalog.BusinessLine matched = findBusinessLine(effectiveCatalog, businessLine);
         context.put("businessLineLookupStatus", matched == null ? "NOT_FOUND" : "FOUND");
         if (matched == null) {
             context.put("businessLine", null);
@@ -990,17 +1285,17 @@ public class McpRuntimeService {
         }
 
         context.put("businessLine", businessLineSummary(matched));
-        context.put("environment", environmentSummary(catalog, environmentCode));
+        context.put("environment", environmentSummary(effectiveCatalog, environmentCode));
         context.put("accessEndpoints", accessEndpointSummaries(matched.code(), environmentCode));
-        context.put("gitlab", gitlabContext(catalog, matched));
-        context.put("knowledge", knowledgeContext(catalog, matched));
-        context.put("databaseTargets", catalog.databaseTargets().stream()
+        context.put("gitlab", gitlabContext(effectiveCatalog, matched));
+        context.put("knowledge", knowledgeContext(effectiveCatalog, matched));
+        context.put("databaseTargets", effectiveCatalog.databaseTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .filter(target -> matchesEnvironment(target.environmentCode(), environmentCode))
                 .filter(target -> matchesSystems(target.systemNames(), requestedSystems))
                 .map(this::databaseTargetSummary)
                 .toList());
-        context.put("serverTargets", catalog.serverTargets().stream()
+        context.put("serverTargets", effectiveCatalog.serverTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .filter(target -> matchesEnvironment(target.environmentCode(), environmentCode))
                 .filter(target -> matchesSystems(target.systemNames(), requestedSystems))
@@ -1033,11 +1328,16 @@ public class McpRuntimeService {
         summary.put("endpointUrl", config.getEndpointUrl());
         summary.put("pathPrefix", config.getPathPrefix());
         summary.put("effectiveUrl", resolveEffectiveUrl(config.getEndpointUrl(), config.getPathPrefix()));
-        if (config.getLoginUsername() != null) {
-            summary.put("loginUsername", config.getLoginUsername());
-        }
-        if (config.getLoginPasswordEncrypted() != null && mcpCryptoService != null) {
-            summary.put("loginPassword", mcpCryptoService.decrypt(config.getLoginPasswordEncrypted()));
+        boolean externalCaller = currentCaller().isExternal();
+        boolean passwordConfigured = config.getLoginPasswordEncrypted() != null && !config.getLoginPasswordEncrypted().isBlank();
+        summary.put("loginPasswordConfigured", passwordConfigured);
+        if (!externalCaller) {
+            if (config.getLoginUsername() != null) {
+                summary.put("loginUsername", config.getLoginUsername());
+            }
+            if (passwordConfigured && mcpCryptoService != null) {
+                summary.put("loginPassword", mcpCryptoService.decrypt(config.getLoginPasswordEncrypted()));
+            }
         }
         return summary;
     }

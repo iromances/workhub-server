@@ -40,7 +40,20 @@ public class SecurityConfig {
                         // SSE 等异步请求的完成/错误派发再次进入过滤链时已无认证上下文（令牌过滤器只在首次请求解析）；
                         // 首次请求仍须通过下方规则，这里只放行已认证请求的后续派发。
                         .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
-                        .requestMatchers("/api/system/ping", "/api/auth/login", "/api/auth/avatars/**", "/api/wecom/callback/**").permitAll()
+                        .requestMatchers(
+                                "/api/system/ping",
+                                "/api/auth/login",
+                                "/api/auth/avatars/**",
+                                "/api/wecom/callback/**",
+                                "/.well-known/oauth-protected-resource",
+                                "/.well-known/oauth-protected-resource/**",
+                                "/.well-known/oauth-authorization-server",
+                                "/oauth2/register",
+                                "/oauth2/authorize",
+                                "/oauth2/authorize/decision",
+                                "/oauth2/token",
+                                "/oauth2/revoke"
+                        ).permitAll()
                         .requestMatchers("/api/mcp/runtime").hasRole("MCP")
                         .anyRequest().authenticated()
                 )

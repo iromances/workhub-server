@@ -1,0 +1,20 @@
+{
+  "name": "workhub-enterprise-marketplace",
+  "description": "公司内部 WorkHub AI 开放能力私有插件市场（免填密钥，服务端能力自动热更新）",
+  "plugins": [
+    {
+      "name": "workhub-mcp",
+      "source": "./plugins/workhub-mcp",
+      "version": "1.0.0",
+      "description": "连接 WorkHub 企业开放能力网关（自动 OAuth 2.1 登录，角色级只读权限，服务端新增能力免重装生效）",
+      "displayName": "WorkHub MCP",
+      "displayName_i18n": {
+        "zh-CN": "WorkHub 企业开放能力"
+      },
+      "description_i18n": {
+        "zh-CN": "一次安装，随 WorkHub 服务端自动更新企业集成与研发运维能力"
+      },
+      "category": "developer-tools"
+    }
+  ]
+}

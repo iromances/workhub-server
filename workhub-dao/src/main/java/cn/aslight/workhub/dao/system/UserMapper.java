@@ -42,4 +42,18 @@ public interface UserMapper {
             ORDER BY m.id ASC
             """)
     List<UserOptionResponse> findBusinessLineMembers(@Param("businessLine") String businessLine);
+
+    /**
+     * 查询指定用户已启用的业务线编码列表（用于角色 MCP 授权的 MEMBER_ONLY 业务线范围判定）。
+     */
+    @Select("""
+            SELECT DISTINCT m.business_line_code
+            FROM pm_business_line_member m
+            JOIN pm_business_line bl ON bl.business_line_code = m.business_line_code
+            WHERE m.member_user_name = #{userName}
+              AND m.enabled = 1
+              AND bl.enabled = 1
+            ORDER BY m.business_line_code ASC
+            """)
+    List<String> findEnabledBusinessLineCodesByUserName(@Param("userName") String userName);
 }

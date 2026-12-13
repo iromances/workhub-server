@@ -1,0 +1,179 @@
+package cn.aslight.workhub.service.mcp;
+
+import cn.aslight.workhub.mcp.security.SensitiveDataMasker;
+import cn.aslight.workhub.mcp.security.ServerFileContentMasker;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 外部 AI 强制脱敏管道。
+ *
+ * <p>职责：
+ * 1. 递归剥离/掩蔽所有明文凭据字段（如业务线登录密码 {@code loginPassword}、API Key、私钥、Token）；
+ * 2. 对全部文本输出执行手机号、身份证、银行卡、邮箱、密钥片段脱敏；
+ * 3. 应用管理员在后台配置的额外自定义脱敏正则。</p>
+ */
+@Component
+public class McpExternalOutputMasker {
+
+    private static final Pattern BANK_CARD_PATTERN = Pattern.compile("(?<!\\d)(62\\d{14,17}|[345]\\d{15})(?!\\d)");
+    private static final Set<String> SECRET_KEY_KEYWORDS = Set.of(
+            "password", "passwd", "pwd", "secret", "apikey", "api_key", "accesskey", "access_key",
+            "privatekey", "private_key", "accesstoken", "access_token", "refreshtoken", "refresh_token",
+            "loginpassword", "login_password", "credential", "authorization", "webhook"
+    );
+    private static final Set<String> NON_SECRET_SUFFIXES = Set.of(
+            "configured", "enabled", "status", "type", "count", "hint"
+    );
+
+    private final McpGovernanceConfigService governanceConfigService;
+    private final SensitiveDataMasker sensitiveDataMasker;
+    private final ServerFileContentMasker fileContentMasker;
+    private final ObjectMapper objectMapper;
+
+    @Autowired
+    public McpExternalOutputMasker(McpGovernanceConfigService governanceConfigService) {
+        this.governanceConfigService = governanceConfigService;
+        this.sensitiveDataMasker = new SensitiveDataMasker();
+        this.fileContentMasker = new ServerFileContentMasker();
+        this.objectMapper = new ObjectMapper();
+    }
+
+    /**
+     * 对外部 AI 返回的结果文本执行强制脱敏（无论结果是 JSON 还是纯文本）。
+     */
+    public String maskExternalResult(String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            return rawText;
+        }
+        boolean forceMask = governanceConfigService == null
+                || governanceConfigService.getEntity().getForceMaskExternal() == null
+                || governanceConfigService.getEntity().getForceMaskExternal();
+        List<String> extraPatterns = governanceConfigService == null
+                ? List.of()
+                : governanceConfigService.extraMaskPatterns();
+
+        // 即使强制脱敏开关关闭，凭据字段也必须永久屏蔽，绝不向外部 AI 吐明文密码
+        String trimmed = rawText.trim();
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            try {
+                JsonNode root = objectMapper.readTree(trimmed);
+                JsonNode sanitized = sanitizeJsonNode(root, forceMask, extraPatterns);
+                return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(sanitized);
+            } catch (Exception ignored) {
+                // 非合法 JSON，走纯文本脱敏
+            }
+        }
+        return maskPlainText(rawText, forceMask, extraPatterns);
+    }
+
+    private JsonNode sanitizeJsonNode(JsonNode node, boolean forceMask, List<String> extraPatterns) {
+        if (node == null || node.isNull()) {
+            return node;
+        }
+        if (node.isObject()) {
+            ObjectNode copy = objectMapper.createObjectNode();
+            Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> entry = fields.next();
+                String key = entry.getKey();
+                JsonNode value = entry.getValue();
+                if (isSecretFieldName(key)) {
+                    // 外部 AI 永久屏蔽明文密码/密钥字段，保留存在性语义
+                    if (!value.isNull() && !value.asText("").isBlank()) {
+                        copy.put(key, "[REDACTED]");
+                    } else {
+                        copy.set(key, value);
+                    }
+                    continue;
+                }
+                if (forceMask && value.isTextual()) {
+                    Object columnMasked = sensitiveDataMasker.mask(key, key, value.asText());
+                    String textMasked = maskPlainText(String.valueOf(columnMasked), true, extraPatterns);
+                    copy.put(key, textMasked);
+                } else {
+                    copy.set(key, sanitizeJsonNode(value, forceMask, extraPatterns));
+                }
+            }
+            return copy;
+        }
+        if (node.isArray()) {
+            ArrayNode copy = objectMapper.createArrayNode();
+            for (JsonNode item : node) {
+                copy.add(sanitizeJsonNode(item, forceMask, extraPatterns));
+            }
+            return copy;
+        }
+        if (node.isTextual() && forceMask) {
+            return TextNode.valueOf(maskPlainText(node.asText(), true, extraPatterns));
+        }
+        return node;
+    }
+
+    private String maskPlainText(String input, boolean forceMask, List<String> extraPatterns) {
+        if (input == null || input.isEmpty()) {
+            return input;
+        }
+        String result = fileContentMasker.mask(input);
+        if (!forceMask) {
+            return result;
+        }
+        result = sensitiveDataMasker.maskText(result);
+        result = maskBankCards(result);
+        if (extraPatterns != null) {
+            for (String regex : extraPatterns) {
+                try {
+                    result = Pattern.compile(regex).matcher(result).replaceAll("[MASKED]");
+                } catch (Exception ignored) {
+                    // 忽略异常正则
+                }
+            }
+        }
+        return result;
+    }
+
+    private String maskBankCards(String input) {
+        Matcher matcher = BANK_CARD_PATTERN.matcher(input);
+        StringBuffer sb = new StringBuffer();
+        while (matcher.find()) {
+            String card = matcher.group(1);
+            String masked = "*".repeat(Math.max(4, card.length() - 4)) + card.substring(card.length() - 4);
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(masked));
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private boolean isSecretFieldName(String fieldName) {
+        if (fieldName == null || fieldName.isBlank()) {
+            return false;
+        }
+        String normalized = fieldName.replaceAll("([a-z0-9])([A-Z])", "$1_$2")
+                .toLowerCase(Locale.ROOT);
+        for (String suffix : NON_SECRET_SUFFIXES) {
+            if (normalized.endsWith("_" + suffix) || normalized.endsWith(suffix)) {
+                return false;
+            }
+        }
+        String compact = normalized.replace("_", "");
+        for (String keyword : SECRET_KEY_KEYWORDS) {
+            if (normalized.contains(keyword) || compact.contains(keyword.replace("_", ""))) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

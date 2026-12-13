@@ -1,21 +1,26 @@
 # WorkHub MCP 能力总览
 
-WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维与诊断能力：目标发现、业务线上下文、只读 SQL、服务状态与日志、服务器目录与文件读取，以及需求、GitLab 同步与系统集成（禅道/Jenkins 只读查询），另有数字员工企微群机器人 markdown 通知（`send_wecom_robot_markdown`，唯一外部消息出口）。所有工具调用经独立 Token 鉴权、策略守卫与审计；本文描述源码已实现的能力，运行环境是否加载以发布后的 `list_mcp_targets` 为准。
+WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维与诊断能力：目标发现、业务线上下文、只读 SQL、服务状态与日志、服务器目录与文件读取，以及需求、GitLab 同步与系统集成（禅道/Jenkins 只读查询），另有数字员工企微群机器人 markdown 通知（`send_wecom_robot_markdown`，唯一外部消息出口）。所有工具调用经令牌鉴权、策略守卫与审计；本文描述源码已实现的能力，运行环境是否加载以发布后的 `list_mcp_targets` 为准。
 
 模块入口：
 
 - `workhub-mcp-server`：[McpToolRegistry](../../workhub-mcp-server/src/main/java/cn/aslight/workhub/mcp/tool/McpToolRegistry.java)（工具注册）、`security/`（SQL、命令与文件策略及脱敏）、`db/`（数据库诊断与连接复用）、`ssh/`（连接与堡垒机隧道）、`audit/`（审计）
 - `workhub-controller`：[McpRuntimeController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/mcp/McpRuntimeController.java)（运行时端点）、[McpResourceController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/mcp/McpResourceController.java)（资源维护）、[McpAccessTokenAuthenticationFilter](../../workhub-controller/src/main/java/cn/aslight/workhub/security/McpAccessTokenAuthenticationFilter.java)
-- `workhub-service`：`McpRuntimeService`（协议处理）、`McpResourceService`（资源与审计查询）、`McpAccessService`（接入信息）
+- `workhub-service`：`McpRuntimeService`（协议处理）、`McpResourceService`（资源与审计查询）、`McpAccessService`（接入信息）；开放治理相关类见下文[开放认证、授权与风控](#开放认证授权与风控)
+- `plugins/workhub-mcp-marketplace`：[私有插件市场壳](../../plugins/workhub-mcp-marketplace/README.md)（不含密钥，只指向统一远程 MCP 地址）
 
 ## 接入方式
 
 - 端点：`POST /api/mcp/runtime`，JSON 请求与响应，无状态、不建会话。只接受 `POST`：`GET` 返回 405，其余非 POST 方法没有单独处理（返回 500）；携带 `Origin` 头的请求直接 403，禁止浏览器内直连。
 - 协议：同一个端点并存两代 MCP 协议，按请求自动识别，行为见下文[两代协议](#两代协议)。已配置的旧版客户端不需要改配置。
-- 鉴权：Bearer Token。**当前全平台共用一个 Token，不区分调用者，持有者拥有全部已注册工具的权限**，包括发企微消息、建缺陷、改值班、写记忆这些有副作用的工具；按员工身份和业务线角色授权尚未实现。`/api/mcp/runtime` 要求 `ROLE_MCP`，该角色仅由 `McpAccessTokenAuthenticationFilter` 按配置 Token（常量时间比较）授予；资源维护等其余 `/api/mcp/**` 接口走常规登录认证与 MCP 资源维护权限。
-- 配置：`workhub.mcp.access-token`（环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先）为运行时 Token；未配置时无客户端能获得 `ROLE_MCP`。`workhub.mcp.public-base-url` 只用于页面展示接入地址，不影响端点本身。
-- 接入信息：MCP 资源页「AI 客户端接入」页签，数据来自 `GET /api/mcp/access`（需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`），返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。`token` 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人为 `null`；每次返回明文写一条操作日志，记录操作人和 IP。没有生成、写入或轮换 Token 的接口。
-- 数字员工（2026-11-10 起）：CLI 渠道运行时也经此入口访问——`AgentNativeCliAdapter` 向 Codex/ZCode 注入本端点与同一 Token（地址默认 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖；未配置 Token 时 CLI 无 MCP 运行），AI 依据职责描述自行选择工具，ZCode 会话允许清单为 `McpRuntimeService.toolNames()` 全量；工具调用计入本文件所述审计与策略守卫。
+- 鉴权（三类调用者，REQ-12f7aadf）：
+  1. **内部共享 Token**：`workhub.mcp.access-token`（环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先），供平台数字员工 CLI 与内部系统调用，身份为 `workhub-mcp`，拥有全部已注册工具，行为与此前一致；未配置时该通道关闭。
+  2. **OAuth 2.1 Access Token**（`wh_at_` 前缀）：员工经浏览器登录授权后由客户端持有，识别到具体员工与角色，按角色授权裁剪工具与数据范围。默认关闭，需管理员在「开放治理」打开总开关。
+  3. **个人访问令牌 PAT**（`wh_pat_` 前缀）：可选兜底，默认关闭，由员工本人在页面创建、随时吊销。
+  后两类统称「外部调用」。未带或带了无效凭据访问 `/api/mcp/runtime` 返回 `401` 并带 `WWW-Authenticate: Bearer resource_metadata=…`，客户端据此发现 OAuth 入口。资源维护等其余 `/api/mcp/**` 接口走常规登录认证与相应权限。
+- 配置：`workhub.mcp.public-base-url` 为页面展示与 OAuth 对外地址的默认值；页面上配置的「对外访问地址」优先，其次本配置，留空时按请求的协议、主机与端口拼接（兼容内网 `http://IP:端口`，将来换公网 HTTPS 域名只改配置）。`workhub.mcp.oauth.authorize-page-url` 可选，配置后 `/oauth2/authorize` 转到该前端页面，否则由后端直出同源登录授权页。
+- 接入信息：MCP 页「AI 客户端接入」页签，数据来自 `GET /api/mcp/access`（需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`），返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。`token`（内部共享 Token）明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人为 `null`；每次返回明文写一条操作日志，记录操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。
+- 数字员工（2026-11-10 起）：CLI 渠道运行时也经此入口访问，注入本端点与同一内部共享 Token（地址默认 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖；未配置 Token 时 CLI 无 MCP 运行），AI 依据职责描述自行选择工具，ZCode 会话允许清单为 `McpRuntimeService.toolNames()` 全量；工具调用计入本文件所述审计与策略守卫。
 
 各客户端的接入写法（`<地址>` 为接入地址，`<TOKEN>` 为 Bearer Token；页面「AI 客户端接入」页签可以切到对应客户端直接复制现成配置）：
 
@@ -77,6 +82,19 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
   - `tools/call`：`content`，执行失败时 `isError: true`；工具不存在返回 `-32602`。
   - `ping`：新版规范已无此方法，保留用于探活。
 - 本期未实现的新版能力：`subscriptions/listen`、多轮交互、`x-mcp-header`、SSE、prompts、resources，调用这些方法按第 5 条返回 404 加 `-32601`。
+- 外部调用（OAuth/PAT）时 `server/discover` 与 `tools/list` 的 `cacheScope` 为 `private`，`tools` 只含该调用者角色可用的工具；内部共享 Token 的清单与缓存标识不变。
+
+### 开放认证、授权与风控
+
+- **登录身份源**：接口 `McpIdentityProvider`，首版为 WorkHub 账号密码（`WorkhubPasswordIdentityProvider`，沿用后台登录的停用与连续输错锁定规则）；企业微信自建应用登录为预留实现（`WecomOAuthIdentityProviderPlaceholder`，未启用）。
+- **OAuth 2.1 端点**（免登录）：`/.well-known/oauth-protected-resource`（RFC 9728）、`/.well-known/oauth-authorization-server`（RFC 8414）、`/oauth2/register`（动态客户端注册）、`/oauth2/authorize`（登录授权页）、`/oauth2/authorize/decision`、`/oauth2/token`、`/oauth2/revoke`。授权码与令牌在库中只存 SHA-256；授权码一次性、5 分钟有效，强制 PKCE `S256`；访问令牌 60 分钟，刷新令牌 30 天且每次刷新轮换。`/oauth2/token` 同时接受表单与 JSON。已登录前端可用 `GET /api/mcp/oauth/authorize/context` 与 `POST /api/mcp/oauth/authorize/decision` 免输密码同意。
+- **角色授权**：`mcp_role_policy` 按角色配置能力分组、业务线范围（`MEMBER_ONLY` 仅本人所属业务线 / `SPECIFIED` 指定 / `ALL` 全部）、是否允许生产环境、是否允许写工具、适用的客户端等级；多角色取并集，未配置的角色没有任何外部能力。客户端等级分 `INTERNAL_CLIENT`（内网/本地客户端）与 `EXTERNAL_CLOUD_AI`（云端 AI），由管理员在「开放治理」调整。
+- **放行清单与写开关**：`外部 MCP 总开关`、`外部写操作`、`个人令牌` 三个开关默认关闭。写操作关闭时，写类工具与数字员工内部工具（记忆、日程、报告、监测、交付）对外部不出现也不可调用。`外部放行清单`为空表示放行角色已授的全部只读工具；非空时取交集。`云端 AI 放行清单`只对 `EXTERNAL_CLOUD_AI` 生效。
+- **脱敏**：外部调用的工具结果统一经 `McpExternalOutputMasker`：业务线登录密码等凭据字段对任何外部调用都不返回明文（只给 `loginPasswordConfigured`）；`强制脱敏`开启时再对全部文本做手机号、身份证、邮箱、银行卡与密钥片段脱敏，并应用后台配置的额外正则。
+- **风控**：外部调用先过 `mcp_risk_rule` 硬性规则（按工具或能力分组、环境、客户端等级、参数正则匹配，处置为放行、需二次授权或拒绝），再过可配置的 AI 风险审查（AI 场景 `mcp.risk.review`，需在「AI 配置」绑定模型后启用；超时或失败按降级策略处理，默认转为需二次授权）。
+- **人工二次授权**：命中后生成 `mcp_approval_request`，冻结完整参数并记录 SHA-256。调用线程最多等待「短等待秒数」（默认 30 秒）；期间在「二次授权」页或独立确认页 `/mcp/approvals/{approvalNo}` 点同意，服务端用冻结参数执行并把结果返回；超时则返回 `PENDING_APPROVAL` 与审批单号，人确认后 AI 用工具 `get_mcp_approval_result` 回查。拒绝或超时未处理不执行。`SELF_CONFIRM` 模式由发起人本人确认，`ROLE_APPROVER` 模式由指定角色确认，`SUPER_ADMIN` 始终可确认。
+- **管理接口**（登录态，按权限码控制）：`/api/mcp/governance/**`（配置、能力目录、角色策略、风控规则、OAuth 客户端与会话）、`/api/mcp/approvals/**`、`/api/mcp/personal-tokens/**`。新增权限码 `ops:mcp-governance:manage`、`ops:mcp-approval:view`、`ops:mcp-approval:approve`，迁移时授予 `SUPER_ADMIN` 与 `SYSTEM_ADMIN`。
+- **审计**：外部调用每次在 `logs/mcp-audit.jsonl` 记一条，含调用者类型、员工、客户端、等级、风控决策、风险级别与审批单号。
 
 ## 工具清单
 
@@ -240,7 +258,8 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 | 配置 | 说明 |
 | --- | --- |
 | `workhub.mcp.access-token`（env `WORKHUB_MCP_ACCESS_TOKEN`） | 运行时 Bearer Token，全平台共用；未配置时运行端点实际不可用 |
-| `workhub.mcp.public-base-url`（env `WORKHUB_MCP_PUBLIC_BASE_URL`） | 页面展示的接入基地址，如 `https://workhub.example.com`；为空时页面用访问地址拼接。不影响端点本身 |
+| `workhub.mcp.public-base-url`（env `WORKHUB_MCP_PUBLIC_BASE_URL`） | 页面展示的接入基地址与 OAuth 发现地址的默认值，如 `https://workhub.example.com`；为空时页面用访问地址拼接。不影响端点本身 |
+| `workhub.mcp.oauth.authorize-page-url` | 可选。填写前端授权页完整地址后，`/oauth2/authorize` 转到该页；留空由后端直出同源登录授权页 |
 | `workhub.mcp.master-key` | 资源凭据加密主密钥 |
 | `WORKHUB_MCP_AUDIT_LOG` | 审计文件路径，默认 `logs/mcp-audit.jsonl` |
 
@@ -251,6 +270,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-0051c0a8 · 禅道Jenkins连接配置与MCP按需查询](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-0051c0a8-bfb5-4f4f-86b5-51e8ca12947e-禅道Jenkins连接配置与MCP按需查询/proposal.md>)
 - [REQ-47f4429c · 数字员工企微机器人巡检推送](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47f4429c-edfd-4572-86e9-cb98647c86d2-数字员工企微机器人巡检推送/proposal.md>)
 - [REQ-44953d44 · MCP客户端兼容与便捷接入](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-44953d44-aba5-4995-8b0f-a9c0af8e2089-MCP客户端兼容与便捷接入/proposal.md>)（两代协议、工具注解与参数类型、缓存、接入信息接口和接入页签；规格为本机草案，尚未入库）
+- [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权；规格为本机草案，尚未入库）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

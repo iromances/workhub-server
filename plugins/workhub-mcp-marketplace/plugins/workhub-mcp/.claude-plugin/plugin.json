@@ -1,0 +1,9 @@
+{
+  "name": "workhub-mcp",
+  "version": "1.0.0",
+  "description": "WorkHub 统一远程 MCP 壳插件（无密钥，自动 OAuth 2.1 登录与角色鉴权）",
+  "author": {
+    "name": "WorkHub"
+  },
+  "mcpServers": "./.mcp.json"
+}

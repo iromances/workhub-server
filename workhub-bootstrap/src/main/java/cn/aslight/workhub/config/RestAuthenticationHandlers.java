@@ -1,11 +1,14 @@
 package cn.aslight.workhub.config;
 
 import cn.aslight.workhub.common.api.ApiResponse;
+import cn.aslight.workhub.service.mcp.McpGovernanceConfigService;
 import tools.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
@@ -20,16 +23,40 @@ import org.springframework.stereotype.Component;
 public class RestAuthenticationHandlers implements AuthenticationEntryPoint, AccessDeniedHandler {
 
     private final ObjectMapper objectMapper;
+    private McpGovernanceConfigService mcpGovernanceConfigService;
 
     public RestAuthenticationHandlers(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
+    }
+
+    @Autowired(required = false)
+    public void setMcpGovernanceConfigService(McpGovernanceConfigService mcpGovernanceConfigService) {
+        this.mcpGovernanceConfigService = mcpGovernanceConfigService;
     }
 
     @Override
     public void commence(HttpServletRequest request,
                          HttpServletResponse response,
                          AuthenticationException authException) throws IOException {
+        if (request != null && "/api/mcp/runtime".equals(request.getRequestURI())) {
+            String baseUrl = resolveBaseUrl(request);
+            response.setHeader(HttpHeaders.WWW_AUTHENTICATE,
+                    "Bearer resource_metadata=\"" + baseUrl + "/.well-known/oauth-protected-resource\"");
+        }
         writeResponse(response, HttpServletResponse.SC_UNAUTHORIZED, "登录已失效，请重新登录");
+    }
+
+    private String resolveBaseUrl(HttpServletRequest request) {
+        if (mcpGovernanceConfigService != null) {
+            return mcpGovernanceConfigService.resolveBaseUrl(request);
+        }
+        String scheme = request.getScheme();
+        String host = request.getServerName();
+        int port = request.getServerPort();
+        boolean defaultPort = ("http".equalsIgnoreCase(scheme) && port == 80)
+                || ("https".equalsIgnoreCase(scheme) && port == 443)
+                || port <= 0;
+        return defaultPort ? scheme + "://" + host : scheme + "://" + host + ":" + port;
     }
 
     @Override

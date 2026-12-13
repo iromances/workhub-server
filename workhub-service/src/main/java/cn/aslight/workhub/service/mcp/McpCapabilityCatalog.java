@@ -1,0 +1,188 @@
+package cn.aslight.workhub.service.mcp;
+
+import cn.aslight.workhub.model.mcp.McpCapabilityGroup;
+import cn.aslight.workhub.model.mcp.McpPluginBundleResponse;
+import cn.aslight.workhub.model.mcp.McpToolMetadata;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * 统一 MCP 能力与工具元数据目录（WorkHub 自身能力与公司集成能力合并治理）。
+ */
+@Component
+public class McpCapabilityCatalog {
+
+    public static final String APPROVAL_RESULT_TOOL = "get_mcp_approval_result";
+
+    private final Map<String, McpToolMetadata> tools;
+
+    public McpCapabilityCatalog() {
+        Map<String, McpToolMetadata> map = new LinkedHashMap<>();
+        // 基础元信息与指引
+        register(map, "list_mcp_targets", McpCapabilityGroup.DISCOVERY, "发现目标与业务线目录", false, false, "LOW");
+        register(map, "get_business_line_context", McpCapabilityGroup.DISCOVERY, "获取业务线上下文", false, false, "LOW");
+        register(map, "get_knowledge_context", McpCapabilityGroup.DISCOVERY, "获取知识库路径上下文", false, false, "LOW");
+        register(map, "read_workhub_guide", McpCapabilityGroup.DISCOVERY, "读取 WorkHub 规范指引", false, false, "LOW");
+        register(map, APPROVAL_RESULT_TOOL, McpCapabilityGroup.DISCOVERY, "查询人工二次授权结果", false, false, "LOW");
+
+        // 工作台文档
+        register(map, "list_workhub_documents", McpCapabilityGroup.WORKHUB_DOCS, "列出工作台归档文档", false, false, "LOW");
+        register(map, "read_workhub_document", McpCapabilityGroup.WORKHUB_DOCS, "读取工作台归档文档", false, false, "LOW");
+
+        // 数据库只读
+        register(map, "run_readonly_query", McpCapabilityGroup.DATABASE_READ, "执行受控只读 SQL 查询", false, false, "MEDIUM");
+
+        // 服务器运维只读
+        register(map, "get_service_status", McpCapabilityGroup.SERVER_OPS_READ, "查询服务状态", false, false, "LOW");
+        register(map, "read_service_logs", McpCapabilityGroup.SERVER_OPS_READ, "尾读服务或日志文件内容", false, false, "MEDIUM");
+        register(map, "search_service_logs", McpCapabilityGroup.SERVER_OPS_READ, "检索服务器日志文件", false, false, "MEDIUM");
+        register(map, "list_server_directory", McpCapabilityGroup.SERVER_OPS_READ, "浏览服务器白名单目录", false, false, "MEDIUM");
+        register(map, "read_server_file", McpCapabilityGroup.SERVER_OPS_READ, "读取服务器白名单文本文件", false, false, "MEDIUM");
+
+        // 业务日志 (ELK)
+        register(map, "search_business_logs", McpCapabilityGroup.BUSINESS_LOGS_READ, "实时检索业务 ELK 日志", false, false, "MEDIUM");
+
+        // 代码仓库只读
+        register(map, "list_repository_files", McpCapabilityGroup.GIT_REPO_READ, "浏览代码仓库文件列表", false, false, "LOW");
+        register(map, "read_repository_text_file", McpCapabilityGroup.GIT_REPO_READ, "读取代码仓库文本文件", false, false, "LOW");
+        register(map, "search_repository_text", McpCapabilityGroup.GIT_REPO_READ, "检索代码仓库文本关键字", false, false, "LOW");
+
+        // 需求管理只读
+        register(map, "get_intake_detail", McpCapabilityGroup.INTAKE_READ, "查询需求详情", false, false, "LOW");
+        register(map, "get_intake_attachment", McpCapabilityGroup.INTAKE_READ, "读取需求附件内容", false, false, "LOW");
+        register(map, "search_intakes", McpCapabilityGroup.INTAKE_READ, "检索需求清单", false, false, "LOW");
+        register(map, "get_requirement_test_context", McpCapabilityGroup.INTAKE_READ, "获取需求测试上下文", false, false, "LOW");
+        register(map, "get_business_line_test_context", McpCapabilityGroup.INTAKE_READ, "获取业务线测试上下文", false, false, "LOW");
+
+        // 禅道只读
+        register(map, "search_zentao_bugs", McpCapabilityGroup.ZENTAO_READ, "检索禅道缺陷", false, false, "LOW");
+        register(map, "get_zentao_bug", McpCapabilityGroup.ZENTAO_READ, "查询禅道缺陷详情", false, false, "LOW");
+        register(map, "get_zentao_story", McpCapabilityGroup.ZENTAO_READ, "查询禅道需求详情", false, false, "LOW");
+        register(map, "get_zentao_task", McpCapabilityGroup.ZENTAO_READ, "查询禅道任务详情", false, false, "LOW");
+        register(map, "get_zentao_execution", McpCapabilityGroup.ZENTAO_READ, "查询禅道迭代详情", false, false, "LOW");
+
+        // Jenkins 只读
+        register(map, "list_jenkins_jobs", McpCapabilityGroup.JENKINS_READ, "列出 Jenkins 任务", false, false, "LOW");
+        register(map, "get_jenkins_job", McpCapabilityGroup.JENKINS_READ, "查询 Jenkins 任务详情", false, false, "LOW");
+        register(map, "get_jenkins_build", McpCapabilityGroup.JENKINS_READ, "查询 Jenkins 构建详情", false, false, "LOW");
+        register(map, "get_jenkins_build_log", McpCapabilityGroup.JENKINS_READ, "尾读 Jenkins 控制台日志", false, false, "LOW");
+
+        // 写操作与外部动作（默认对外部关闭）
+        register(map, "sync_gitlab_group_repositories", McpCapabilityGroup.WRITE_AND_EXTERNAL, "同步 GitLab 业务线代码仓库", true, false, "HIGH");
+        register(map, "send_wecom_robot_markdown", McpCapabilityGroup.WRITE_AND_EXTERNAL, "发送企业微信群机器人消息", true, false, "HIGH");
+        register(map, "create_issue", McpCapabilityGroup.WRITE_AND_EXTERNAL, "创建数字员工问题单", true, false, "HIGH");
+        register(map, "submit_deliverable", McpCapabilityGroup.WRITE_AND_EXTERNAL, "提交交付物", true, false, "HIGH");
+
+        // 数字员工内部专用（永不对外部 AI 暴露）
+        register(map, "update_schedule", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "调整数字员工定时计划", true, true, "HIGH");
+        register(map, "list_issues", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出数字员工问题单", false, true, "LOW");
+        register(map, "submit_report", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工报告", true, true, "HIGH");
+        register(map, "run_business_monitor", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "触发数字员工业务监测", true, true, "HIGH");
+        register(map, "submit_delivery", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工交付验证", true, true, "HIGH");
+        register(map, "memory_save", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "保存数字员工记忆", true, true, "HIGH");
+        register(map, "memory_delete", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "删除数字员工记忆", true, true, "HIGH");
+
+        this.tools = Collections.unmodifiableMap(map);
+    }
+
+    private static void register(Map<String, McpToolMetadata> map,
+                                 String toolName,
+                                 McpCapabilityGroup group,
+                                 String displayName,
+                                 boolean writeOperation,
+                                 boolean internalAgentOnly,
+                                 String defaultRiskLevel) {
+        map.put(toolName, new McpToolMetadata(toolName, group, displayName, writeOperation, internalAgentOnly, defaultRiskLevel));
+    }
+
+    public Collection<McpToolMetadata> allTools() {
+        return tools.values();
+    }
+
+    public Optional<McpToolMetadata> find(String toolName) {
+        if (toolName == null) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(tools.get(toolName));
+    }
+
+    public McpToolMetadata resolveOrDefault(String toolName) {
+        return find(toolName).orElse(new McpToolMetadata(
+                toolName,
+                McpCapabilityGroup.WRITE_AND_EXTERNAL,
+                toolName,
+                true,
+                false,
+                "HIGH"
+        ));
+    }
+
+    public boolean isWriteTool(String toolName) {
+        return resolveOrDefault(toolName).writeOperation();
+    }
+
+    public boolean isInternalOnly(String toolName) {
+        return resolveOrDefault(toolName).internalAgentOnly();
+    }
+
+    public Set<String> externalReadOnlyToolNames() {
+        Set<String> result = new LinkedHashSet<>();
+        for (McpToolMetadata meta : tools.values()) {
+            if (!meta.writeOperation() && !meta.internalAgentOnly()) {
+                result.add(meta.toolName());
+            }
+        }
+        return result;
+    }
+
+    public Set<String> toolsInGroups(Collection<String> groupCodes) {
+        if (groupCodes == null || groupCodes.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> normalized = new LinkedHashSet<>();
+        for (String code : groupCodes) {
+            if (code != null && !code.isBlank()) {
+                normalized.add(code.trim().toUpperCase());
+            }
+        }
+        Set<String> result = new LinkedHashSet<>();
+        for (McpToolMetadata meta : tools.values()) {
+            if (normalized.contains(meta.capabilityGroup().name())) {
+                result.add(meta.toolName());
+            }
+        }
+        return result;
+    }
+
+    public List<McpPluginBundleResponse.CapabilityGroupSummary> groupSummaries() {
+        Map<McpCapabilityGroup, List<McpToolMetadata>> grouped = new LinkedHashMap<>();
+        for (McpCapabilityGroup group : McpCapabilityGroup.values()) {
+            grouped.put(group, new ArrayList<>());
+        }
+        for (McpToolMetadata meta : tools.values()) {
+            grouped.computeIfAbsent(meta.capabilityGroup(), ignored -> new ArrayList<>()).add(meta);
+        }
+        List<McpPluginBundleResponse.CapabilityGroupSummary> summaries = new ArrayList<>();
+        for (Map.Entry<McpCapabilityGroup, List<McpToolMetadata>> entry : grouped.entrySet()) {
+            McpCapabilityGroup group = entry.getKey();
+            summaries.add(new McpPluginBundleResponse.CapabilityGroupSummary(
+                    group.name(),
+                    group.getDisplayName(),
+                    group.getDescription(),
+                    group.isWriteGroup(),
+                    group.isInternalAgentOnly(),
+                    List.copyOf(entry.getValue())
+            ));
+        }
+        return summaries;
+    }
+}
