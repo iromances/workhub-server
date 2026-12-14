@@ -48,4 +48,14 @@ class AgentReportContractTest {
         ((ObjectNode)result.path("report").path("findings").get(0)).put("verificationStatus","UNVERIFIED");
         assertEquals(0,AgentReportContract.problems(result).size());
     }
+    @Test void schemaCarriesChineseWritingGuidelinesForKeyFields() throws Exception {
+        var schema = new ObjectMapper().readTree(AgentReportContract.SCHEMA);
+        assertFalse(schema.path("description").asText().isBlank());
+        var reportProps = schema.path("properties").path("report").path("properties");
+        for (String field : new String[]{"title", "conclusion", "checks", "findings", "evidence", "actions", "limitations"}) {
+            assertFalse(reportProps.path(field).path("description").asText().isBlank(), "missing description for report." + field);
+        }
+        assertFalse(reportProps.path("findings").path("items").path("properties").path("title").path("description").asText().isBlank());
+        assertFalse(reportProps.path("evidence").path("items").path("properties").path("targetType").path("description").asText().isBlank());
+    }
 }

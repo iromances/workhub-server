@@ -843,8 +843,9 @@ public class McpRuntimeService {
         }
         if (agentReportToolService != null) {
             registry.register("submit_report",
-                    "Submit the formal report of this conversation turn. Write the report JSON first (structure: "
-                            + ".workhub/report-schema.json in the employee workspace; either the full document with schemaVersion or just the report object), "
+                    "Submit the formal report of this conversation turn. Write the report JSON first (structure and field writing guidelines: "
+                            + ".workhub/report-schema.json in the employee workspace; follow each field's description for concise, human-readable reporting; "
+                            + "either the full document with schemaVersion or just the report object), "
                             + "then pass its path. path must stay inside the employee workspace (normalized, no symbolic links or directories). "
                             + "One report per turn: resubmitting identical content is accepted, different content is rejected. "
                             + "Unresolved verified findings at or above the employee's alert level trigger alerts and inspection findings become issues.",

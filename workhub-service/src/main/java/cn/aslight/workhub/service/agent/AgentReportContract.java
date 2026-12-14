@@ -9,12 +9,6 @@ import java.util.regex.Pattern;
 /** A single contract for generation, validation and persistence. No model calls during parsing. */
 public final class AgentReportContract {
     private static final ObjectMapper JSON = new ObjectMapper();
-    public static final String PRESENTATION_GUIDE = "报告使用简明中文，不使用冗长比喻。report.conclusion 先用一句话给出总体结论，"
-            + "再将重点问题、待核实事项分别换行列出；不重复检查明细、样例、术语长解释或证据全文。"
-            + "完整事实分别写入 checks/findings/evidence/actions，不截断或省略风险和不确定性。"
-            + "每种情况、每个例子独立换行，以清晰序号组织；结论、分析、影响、建议和验收条件均遵守此规则。"
-            + "全量分析且没有统一起止范围时，scope.window.from/to 可为 null，basis 明确写出 FULL 全量分析、不限制时间范围，"
-            + "并分行列出各来源实际覆盖范围；不能把执行时刻或局部抽样窗口当作整体数据范围。";
     public static final String SCHEMA;
     private static final JsonNode CONTRACT;
     private static final Pattern FENCE = Pattern.compile("(?m)^\\s*```(?:json)?[ \\t]*\\R([\\s\\S]*?)^\\s*```[ \\t]*$");
