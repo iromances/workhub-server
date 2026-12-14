@@ -53,6 +53,7 @@ class AgentConversationServiceTest {
     private AgentWorkbenchService workbench;
     private AgentConversationService service;
     private BusinessLineMapper lines;
+    private AiProviderConfigEntity provider;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
 
     @BeforeEach
@@ -102,7 +103,7 @@ class AgentConversationServiceTest {
         when(lines.findByCode("BL000012")).thenReturn(line);
         var access = new AgentAccessService(permissions, lines, mapper, json);
         var providers = mock(AiProviderConfigService.class);
-        var provider = new AiProviderConfigEntity();
+        provider = new AiProviderConfigEntity();
         provider.setId(1L);
         provider.setEnabled(true);
         provider.setChannelType("API");
@@ -187,20 +188,32 @@ class AgentConversationServiceTest {
     }
 
     @Test
-    void activeTurnRejectsNewMessagesInSameConversationWhileOtherConversationsQueue() {
+    void activeTurnQueuesNewMessagesInSameConversationAndPreservesIdempotency() {
         var agent = enabledAgent("owner");
         var first = service.create(agent.id(), new AgentConversationCreateRequest("第一会话"), "owner");
-        var turn = service.send(agent.id(), first.id(), send("先处理这个", "k1"), "owner");
-        var sameConversation = assertThrows(IllegalStateException.class, () ->
-                service.send(agent.id(), first.id(), send("再来一条", "k2"), "owner"));
-        assertTrue(sameConversation.getMessage().contains("当前会话正在回复中"));
+        var turn1 = service.send(agent.id(), first.id(), send("先处理这个", "k1"), "owner");
+        // REQ-a94537c5：同一会话有进行中轮次时继续发送进入排队，而不是拒绝
+        var turn2 = service.send(agent.id(), first.id(), send("再来一条", "k2"), "owner");
+        assertEquals("QUEUED", turn2.run().status());
+        assertNotEquals(turn1.run().id(), turn2.run().id());
+        assertEquals(turn1.assistantMessage().ordinal() + 2, turn2.assistantMessage().ordinal());
+        // 后续消息已排队后，旧 requestKey 幂等重放仍须返回第一轮，不能误取最新一条
+        var replayFirst = service.send(agent.id(), first.id(), send("先处理这个", "k1"), "owner");
+        assertEquals(turn1.run().id(), replayFirst.run().id());
+        assertEquals(turn1.assistantMessage().id(), replayFirst.assistantMessage().id());
+        // 会话的活跃轮次与排队顺序以第一条为先
+        assertEquals(turn1.run().id(), mapper.findActiveRunByConversation(first.id()).id());
+        assertEquals(List.of(turn1.run().id(), turn2.run().id()), mapper.findQueuedRunIds());
+        // 同一员工的其他会话同样排队
         var second = service.create(agent.id(), new AgentConversationCreateRequest("第二会话"), "owner");
-        // 同一员工的其他会话：排队而不是拒绝（派发循环按员工串行执行，REQ-c051a911）
-        assertEquals("QUEUED", service.send(agent.id(), second.id(), send("另一个会话的问题", "k3"), "owner").run().status());
-        assertEquals(2, mapper.countActiveRuns(agent.id()));
-        // 轮次结束后（含失败终止）即可在同一会话继续发送
-        jdbc.update("UPDATE pm_agent_run SET status='FAILED' WHERE id=?", turn.run().id());
-        assertEquals("QUEUED", service.send(agent.id(), first.id(), send("再来一条", "k2"), "owner").run().status());
+        var turn3 = service.send(agent.id(), second.id(), send("另一个会话的问题", "k3"), "owner");
+        assertEquals("QUEUED", turn3.run().status());
+        assertEquals(3, mapper.countActiveRuns(agent.id()));
+        // 存在排队中的轮次时仍禁止删除会话
+        assertThrows(IllegalArgumentException.class, () -> service.delete(agent.id(), first.id(), first.version(), "owner"));
+        // 队列中第二条可直接取消，不影响第一条
+        assertEquals("CANCELLED", workbench.cancel(agent.id(), turn2.run().id(), turn2.run().version(), "owner").status());
+        assertEquals(turn1.run().id(), mapper.findActiveRunByConversation(first.id()).id());
     }
 
     @Test
@@ -469,6 +482,80 @@ class AgentConversationServiceTest {
         assertEquals("STOPPED", view.status());
         assertTrue(view.retryAllowed());
         assertThrows(IllegalArgumentException.class, () -> workbench.cancel("another-agent", turn.run().id(), 0, "owner"));
+    }
+
+    /** REQ-a94537c5：CLI 接入支持按会话覆盖模型与推理档位，入队时快照到轮次；清空后回落默认；不破坏删除版本号。 */
+    @Test
+    void cliConversationOverridesModelAndReasoningInRunSnapshot() {
+        provider.setChannelType("CLI");
+        provider.setCliType("ZCODE");
+        provider.setDefaultModel("new-provider/glm-5.3");
+        provider.setDefaultReasoningLevel("medium");
+        var agent = enabledAgent("owner");
+
+        // 新建会话时可带初始模型与推理档位
+        var created = service.create(agent.id(), new AgentConversationCreateRequest("选模型会话", "new-provider/glm-5.4", "high"), "owner");
+        assertEquals("new-provider/glm-5.4", created.model());
+        assertEquals("high", created.reasoningLevel());
+        var first = service.send(agent.id(), created.id(), send("第一条", "m1"), "owner");
+        var firstRun = mapper.findRun(first.run().id());
+        assertEquals("new-provider/glm-5.4", json.readValue(firstRun.configurationJson(), AgentConfiguration.class).model());
+        assertEquals("high", json.readValue(firstRun.specificationJson(), AgentRunSpec.class).reasoningLevel());
+
+        // 对话进行中可随时修改：仅影响之后新发送的消息，不改已排队轮次的快照，也不改变删除用 version
+        var updated = service.updateModel(agent.id(), created.id(), new AgentConversationModelRequest("new-provider/glm-5.3", "low"), "owner");
+        assertEquals("new-provider/glm-5.3", updated.model());
+        assertEquals("low", updated.reasoningLevel());
+        assertEquals(created.version(), updated.version());
+        var second = service.send(agent.id(), created.id(), send("第二条", "m2"), "owner");
+        var secondRun = mapper.findRun(second.run().id());
+        assertEquals("new-provider/glm-5.3", json.readValue(secondRun.configurationJson(), AgentConfiguration.class).model());
+        assertEquals("low", json.readValue(secondRun.specificationJson(), AgentRunSpec.class).reasoningLevel());
+        // 第一轮快照保持原值
+        assertEquals("new-provider/glm-5.4", json.readValue(mapper.findRun(first.run().id()).configurationJson(), AgentConfiguration.class).model());
+
+        // 清空覆盖：恢复员工配置的模型与接入默认推理档位
+        var reset = service.updateModel(agent.id(), created.id(), new AgentConversationModelRequest("  ", ""), "owner");
+        assertNull(reset.model());
+        assertNull(reset.reasoningLevel());
+        var third = service.send(agent.id(), created.id(), send("第三条", "m3"), "owner");
+        var thirdRun = mapper.findRun(third.run().id());
+        assertEquals("first-model", json.readValue(thirdRun.configurationJson(), AgentConfiguration.class).model());
+        assertEquals("medium", json.readValue(thirdRun.specificationJson(), AgentRunSpec.class).reasoningLevel());
+
+        // 非法格式被拒绝；只读或越权账号被拒绝
+        assertThrows(IllegalArgumentException.class, () ->
+                service.updateModel(agent.id(), created.id(), new AgentConversationModelRequest("bad model$1", "high"), "owner"));
+        assertThrows(AccessDeniedException.class, () ->
+                service.updateModel(agent.id(), created.id(), new AgentConversationModelRequest("new-provider/glm-5.4", "high"), "third"));
+        // 审计留痕
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_audit WHERE object_type='CONVERSATION' AND action='UPDATE_MODEL'", Integer.class));
+        // 删除用旧版本号依然有效
+        jdbc.update("UPDATE pm_agent_run SET status='COMPLETED' WHERE conversation_id=?", created.id());
+        service.delete(agent.id(), created.id(), created.version(), "owner");
+    }
+
+    /** REQ-a94537c5：API 接入拒绝设置会话级模型或推理覆盖，入队也忽略任何遗留覆盖值。 */
+    @Test
+    void apiConversationRejectsModelOverrideAndIgnoresLegacyValues() {
+        var agent = enabledAgent("owner");
+        var conversation = service.create(agent.id(), new AgentConversationCreateRequest("API 会话"), "owner");
+        assertNull(conversation.model());
+        assertNull(conversation.reasoningLevel());
+        var error = assertThrows(IllegalArgumentException.class, () ->
+                service.updateModel(agent.id(), conversation.id(), new AgentConversationModelRequest("other-model", "high"), "owner"));
+        assertTrue(error.getMessage().contains("CLI"));
+        assertThrows(IllegalArgumentException.class, () ->
+                service.create(agent.id(), new AgentConversationCreateRequest("带覆盖", "other-model", null), "owner"));
+        // 即使库里已有遗留覆盖值，API 接入入队也忽略且可清空
+        jdbc.update("UPDATE pm_agent_conversation SET model='legacy-model',reasoning_level='high' WHERE id=?", conversation.id());
+        var turn = service.send(agent.id(), conversation.id(), send("API 消息", "api-1"), "owner");
+        var run = mapper.findRun(turn.run().id());
+        assertEquals("first-model", json.readValue(run.configurationJson(), AgentConfiguration.class).model());
+        assertNull(json.readValue(run.specificationJson(), AgentRunSpec.class).reasoningLevel());
+        var cleared = service.updateModel(agent.id(), conversation.id(), new AgentConversationModelRequest(null, null), "owner");
+        assertNull(cleared.model());
+        assertNull(cleared.reasoningLevel());
     }
 
     private AgentDefinitionResponse enabledAgent(String user) {

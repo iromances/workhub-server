@@ -224,12 +224,15 @@ public class AgentChatExecutionService {
         boolean intentSaved = false;
         boolean processConfirmedStopped = false;
         ChatConversation conversation = null;
+        CliEvents events = null;
         try {
             directory = PrivateFiles.tempDirectory("workhub-agent-chat-");
             var run = store.get(runId);
             var workspace = workspaces.workspaceRoot(run.agentId());
-            var events = new CliEvents(runId, owner, attempt, run.messageId());
-            CliTaskLaunch launch = protocol.prepareChat(provider, store.context(run).configuration().model(), workspace,
+            events = new CliEvents(runId, owner, attempt, run.messageId());
+            var context = store.context(run);
+            CliTaskLaunch launch = protocol.prepareChat(provider, context.configuration().model(),
+                    context.spec().reasoningLevel(), workspace,
                     directory, resumeSessionId, message, mcpUrl(run.toolToken()), mcpToken(), events);
             conversation = (ChatConversation) launch.conversation();
             store.beginNative(runId, owner, attempt, hostName());
@@ -272,7 +275,8 @@ public class AgentChatExecutionService {
             }
             if (process.exitValue() != 0) throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue());
             String text = conversation.resultText();
-            // 原文事件留痕（事件负载在 store 内统一脱敏），随后回执与对话收尾。
+            // 原文与思维链事件留痕（事件负载在 store 内统一脱敏），随后回执与对话收尾。
+            events.persistThinking();
             store.record(runId, owner, attempt + ":raw", "CLI_RAW_RESULT", Map.of("text", text));
             store.endNative(runId, owner, attempt, Map.of("exitCode", 0, "response", text, "processTreeStopped", true));
             intentSaved = false;
@@ -291,6 +295,7 @@ public class AgentChatExecutionService {
             boolean interrupted = Thread.interrupted();
             if (process != null && !processConfirmedStopped) processConfirmedStopped = AgentCliProcessProbe.stopTree(process, descendants);
             if (intentSaved && (process == null || processConfirmedStopped)) {
+                if (events != null) events.persistThinking();
                 try {
                     store.endNative(runId, owner, attempt, Map.of("processTreeStopped", true, "started", process != null,
                             "resultAvailable", false, "replanRequested", false,
@@ -314,11 +319,23 @@ public class AgentChatExecutionService {
         return sb.toString();
     }
 
-    /** 回放文本：该会话 USER/ASSISTANT 消息按时间正序输出，字符预算从新到旧取完整轮次（当前轮的空员工消息除外）。 */
+    /** 回放文本：该会话在当前轮次之前的 USER/ASSISTANT 消息按时间正序输出，字符预算从新到旧取完整轮次；
+     * 排除当前轮次自身（空员工消息与紧邻其前的本轮使用者消息）及后续已排队消息（REQ-a94537c5）。 */
     String replayTranscript(String conversationId, String currentMessageId) {
+        var all = mapper.listConversationMessages(conversationId);
+        int endExclusive = all.size();
+        if (currentMessageId != null) {
+            for (int i = 0; i < all.size(); i++) {
+                if (currentMessageId.equals(all.get(i).id())) {
+                    endExclusive = i;
+                    if (i > 0 && "USER".equals(all.get(i - 1).role())) endExclusive = i - 1;
+                    break;
+                }
+            }
+        }
         var turns = new ArrayList<String[]>();
-        for (var message : mapper.listConversationMessages(conversationId)) {
-            if (currentMessageId != null && currentMessageId.equals(message.id())) continue;
+        for (int i = 0; i < endExclusive; i++) {
+            var message = all.get(i);
             if (!"USER".equals(message.role()) && !"ASSISTANT".equals(message.role())) continue;
             if (message.content() == null || message.content().isBlank()) continue;
             turns.add(new String[]{message.role(), message.content()});
@@ -388,13 +405,17 @@ public class AgentChatExecutionService {
         } catch (IOException ignored) { }
     }
 
-    /** CLI 协议事件 → SSE 广播 + CHAT_ACTIVITY 落库（每轮上限 200 条，超出丢弃；文本增量只广播不落库）。 */
+    /** CLI 协议事件 → SSE 广播 + CHAT_ACTIVITY/CHAT_THINKING 落库（活动每轮上限 200 条；思维链收尾写入一条，上限 60000 字符）。 */
     private final class CliEvents implements ChatConversation.Listener {
+        private static final int MAX_THINKING_CHARS = 60_000;
         private final String runId;
         private final String owner;
         private final String attempt;
         private final String messageId;
         private final AtomicInteger activities = new AtomicInteger();
+        private volatile String latestThinking = "";
+        private volatile long latestThinkingDurationMs;
+        private volatile boolean thinkingPersisted;
 
         private CliEvents(String runId, String owner, String attempt, String messageId) {
             this.runId = runId;
@@ -405,6 +426,27 @@ public class AgentChatExecutionService {
 
         @Override public void delta(String text) {
             broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.delta(messageId, text));
+        }
+
+        @Override public void thinking(String text, long durationMillis) {
+            String value = text == null ? "" : text;
+            latestThinking = value;
+            latestThinkingDurationMs = Math.max(0L, durationMillis);
+            broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.thinking(messageId, value, latestThinkingDurationMs));
+        }
+
+        void persistThinking() {
+            if (thinkingPersisted) return;
+            String value = latestThinking;
+            if (value == null || value.isBlank()) return;
+            thinkingPersisted = true;
+            String capped = value.length() > MAX_THINKING_CHARS ? value.substring(0, MAX_THINKING_CHARS) + "\n…（已截断）" : value;
+            try {
+                store.record(runId, owner, attempt + ":thinking", "CHAT_THINKING",
+                        Map.of("text", capped, "durationMs", latestThinkingDurationMs));
+            } catch (RuntimeException ex) {
+                log.debug("Agent chat thinking persist failed. runId={}", runId);
+            }
         }
 
         @Override public void activity(String kind, String label, String detail) {

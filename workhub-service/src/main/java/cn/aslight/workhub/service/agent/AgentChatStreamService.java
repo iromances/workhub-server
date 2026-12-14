@@ -160,13 +160,20 @@ public class AgentChatStreamService {
             this.runId = runId;
         }
 
-        /** 连接建立时的员工消息当前文本、状态与已发生的活动（活动来自 CHAT_ACTIVITY 运行事件）。 */
+        /** 连接建立时的员工消息当前文本、思维链、状态与已发生的活动（执行中优先读本实例实时快照，结束后回落落库事件）。 */
         private boolean sendSnapshot() {
             var run = mapper.findRun(runId);
             if (run == null) return false;
+            var live = broadcaster.liveState(runId);
+            String text = live != null && !live.text().isEmpty() ? live.text() : messageText(run);
+            var persistedThinking = live == null ? persistedThinking(run) : null;
+            String thinking = live != null ? live.thinking() : persistedThinking.text();
+            long thinkingDurationMs = live != null ? live.thinkingDurationMs() : persistedThinking.durationMs();
             var payload = new LinkedHashMap<String, Object>();
             payload.put("messageId", run.messageId());
-            payload.put("text", messageText(run));
+            payload.put("text", text);
+            payload.put("thinking", thinking);
+            payload.put("thinkingDurationMs", thinkingDurationMs);
             payload.put("status", messageStatus(run.status()));
             payload.put("activities", activities(run));
             return wire.event("snapshot", payload);
@@ -248,6 +255,24 @@ public class AgentChatStreamService {
         if ("COMPLETED".equals(run.status()) && run.resultText() != null) return run.resultText();
         var message = mapper.findMessage(run.conversationId(), run.messageId());
         return message == null ? "" : message.content();
+    }
+
+    private record ThinkingSnapshot(String text, long durationMs) { }
+
+    /** 已落库的思维链（CHAT_THINKING 事件，多条取最后一条）。 */
+    private ThinkingSnapshot persistedThinking(AgentRunEntity run) {
+        String text = "";
+        long durationMs = 0L;
+        for (var event : mapper.listEvents(run.id())) {
+            if (!"CHAT_THINKING".equals(event.kind())) continue;
+            JsonNode payload = parse(event.payloadJson());
+            String value = payload.path("text").asText("");
+            if (!value.isBlank()) {
+                text = value;
+                durationMs = payload.path("durationMs").asLong(0L);
+            }
+        }
+        return new ThinkingSnapshot(text, durationMs);
     }
 
     /** 已发生的活动：读该运行的 CHAT_ACTIVITY 事件（执行器每个工具活动同时广播与落库，每轮上限 200 条）。 */

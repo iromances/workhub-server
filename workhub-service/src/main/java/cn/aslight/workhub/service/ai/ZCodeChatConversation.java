@@ -44,6 +44,9 @@ public final class ZCodeChatConversation implements ChatConversation {
     private String phase = "NEW";
     private long lastSequence;
     private final StringBuilder streamedText = new StringBuilder();
+    private final StringBuilder streamedThinking = new StringBuilder();
+    private long thinkingSegmentStartedNanos;
+    private long thinkingAccumulatedMillis;
     private String finalText;
     private boolean resumeFailed;
 
@@ -157,11 +160,37 @@ public final class ZCodeChatConversation implements ChatConversation {
             complete(payload);
             return null;
         }
-        // T-00 实测：流式文本为 model.streaming，负载 {assistantMessageId, delta, done, kind}；只累积文本类 delta。
+        // 流式文本与思维链：model.streaming 负载 {assistantMessageId, delta, done, kind}；
+        // text_delta 累积正文，reasoning_start/reasoning_delta/reasoning_end 累积思考内容与思考耗时（不含工具执行间隙）。
         if ("model.streaming".equals(type)) {
             if (!"RUNNING".equals(phase) && !"SEND".equals(phase)) throw invalid("未提交消息却收到流式事件");
             JsonNode delta = payload.path("delta");
             String kind = payload.path("kind").asText("");
+            if ("reasoning_start".equals(kind)) {
+                if (thinkingSegmentStartedNanos == 0L) thinkingSegmentStartedNanos = System.nanoTime();
+                if (!streamedThinking.isEmpty() && streamedThinking.charAt(streamedThinking.length() - 1) != '\n') {
+                    streamedThinking.append("\n\n");
+                }
+                return null;
+            }
+            if ("reasoning_delta".equals(kind)) {
+                if (delta.isString() && !delta.asText().isEmpty()) {
+                    if (thinkingSegmentStartedNanos == 0L) thinkingSegmentStartedNanos = System.nanoTime();
+                    streamedThinking.append(delta.asText());
+                    listener.thinking(streamedThinking.toString(), currentThinkingMillis());
+                }
+                return null;
+            }
+            if ("reasoning_end".equals(kind)) {
+                if (thinkingSegmentStartedNanos > 0L) {
+                    thinkingAccumulatedMillis += Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L);
+                    thinkingSegmentStartedNanos = 0L;
+                }
+                if (!streamedThinking.isEmpty()) {
+                    listener.thinking(streamedThinking.toString(), Math.max(1L, thinkingAccumulatedMillis));
+                }
+                return null;
+            }
             if (delta.isString() && (kind.isBlank() || kind.contains("text"))) {
                 streamedText.append(delta.asText());
                 listener.delta(streamedText.toString());
@@ -178,8 +207,18 @@ public final class ZCodeChatConversation implements ChatConversation {
         return null;
     }
 
+    private long currentThinkingMillis() {
+        long live = thinkingSegmentStartedNanos > 0L ? Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L) : 0L;
+        return Math.max(1L, thinkingAccumulatedMillis + live);
+    }
+
     /** turn.completed 的 response 与已收到的流式文本合并为回复：优先终值 response，缺省回落累积快照。 */
     private void complete(JsonNode payload) throws IOException {
+        if (thinkingSegmentStartedNanos > 0L) {
+            thinkingAccumulatedMillis += Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L);
+            thinkingSegmentStartedNanos = 0L;
+            if (!streamedThinking.isEmpty()) listener.thinking(streamedThinking.toString(), Math.max(1L, thinkingAccumulatedMillis));
+        }
         String response = payload.has("response") && payload.path("response").isString() ? payload.path("response").asText() : null;
         String text = response != null && !response.isBlank() ? response : streamedText.toString();
         if (text.isBlank()) throw invalid("对话回复为空");

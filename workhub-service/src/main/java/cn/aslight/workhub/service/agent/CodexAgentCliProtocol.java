@@ -44,7 +44,7 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
      * 注意：续接未经真实实测（本机 Codex 不可用，2026-11-28）；MCP 与沙箱参数沿用既有口径。
      */
     @Override
-    public CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, Path workspace,
+    public CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, String reasoningLevel, Path workspace,
                                      Path turnDirectory, String resumeSessionId, String message,
                                      String mcpUrl, String token, ChatConversation.Listener events) {
         Path work = workspace.resolve("work");
@@ -61,8 +61,10 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
             config(args, "mcp_servers.workhub_task.default_tools_approval_mode", "approve");
             args.addAll(List.of("-c", "mcp_servers.workhub_task.required=true", "-c", "mcp_servers.workhub_task.tool_timeout_sec=300"));
         }
-        if (provider.getDefaultReasoningLevel() != null && !provider.getDefaultReasoningLevel().isBlank()) {
-            config(args, "model_reasoning_effort", provider.getDefaultReasoningLevel());
+        String effectiveReasoning = reasoningLevel != null && !reasoningLevel.isBlank()
+                ? reasoningLevel : provider.getDefaultReasoningLevel();
+        if (effectiveReasoning != null && !effectiveReasoning.isBlank()) {
+            config(args, "model_reasoning_effort", effectiveReasoning);
         }
         args.add("-");
         var builder = new ProcessBuilder(List.copyOf(args)).directory(work.toFile())
@@ -76,6 +78,7 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
     static final class CodexChatConversation implements ChatConversation {
         private final String message;
         private final ChatConversation.Listener listener;
+        private final StringBuilder thinkingText = new StringBuilder();
         private volatile String sessionId;
         private volatile String finalText;
 
@@ -103,11 +106,21 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
             if (!thread.isBlank() && sessionId == null) sessionId = thread;
             if ("item.completed".equals(type)) {
                 var item = event.path("item");
-                if ("agent_message".equals(item.path("type").asText())) {
+                String itemType = item.path("type").asText();
+                if ("agent_message".equals(itemType)) {
                     finalText = item.path("text").asText();
                     return null;
                 }
-                if (listener != null) listener.activity("TOOL", item.path("type").asText(type), "");
+                if ("reasoning".equals(itemType)) {
+                    String text = item.path("text").asText("");
+                    if (!text.isBlank()) {
+                        if (!thinkingText.isEmpty()) thinkingText.append("\n\n");
+                        thinkingText.append(text);
+                        if (listener != null) listener.thinking(thinkingText.toString(), 0L);
+                    }
+                    return null;
+                }
+                if (listener != null) listener.activity("TOOL", itemType.isBlank() ? type : itemType, "");
             }
             return null;
         }

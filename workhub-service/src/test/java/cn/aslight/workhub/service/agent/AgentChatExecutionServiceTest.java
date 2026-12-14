@@ -74,6 +74,8 @@ class AgentChatExecutionServiceTest {
     private AgentExecutionCoordinator coordinator;
     private AgentTurnHooks hooks;
     private String lastMcpUrl;
+    private String lastModel;
+    private String lastReasoningLevel;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
 
     @BeforeEach
@@ -166,10 +168,12 @@ class AgentChatExecutionServiceTest {
         var protocol = new AgentCliProtocol() {
             @Override public boolean supports(AiProviderConfigEntity provider) { return "ZCODE".equals(provider.getCliType()); }
             @Override public void preflight(AiProviderConfigEntity provider) { }
-            @Override public cn.aslight.workhub.service.ai.CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, Path workspace,
+            @Override public cn.aslight.workhub.service.ai.CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, String reasoningLevel, Path workspace,
                     Path turnDirectory, String resumeSessionId, String message, String mcpUrl, String token,
                     ChatConversation.Listener events) {
                 lastMcpUrl = mcpUrl;
+                lastModel = model;
+                lastReasoningLevel = reasoningLevel;
                 Path transcript = transcripts.apply(resumeSessionId == null ? "create" : "resume");
                 var builder = new ProcessBuilder(List.of(
                         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -177,7 +181,8 @@ class AgentChatExecutionServiceTest {
                         FakeZCodeChatCliProcess.class.getName(), mode.get(), transcript.toString()));
                 return new cn.aslight.workhub.service.ai.CliTaskLaunch(builder,
                         new cn.aslight.workhub.service.ai.ZCodeChatConversation(json, workspace.resolve("work"), resumeSessionId,
-                                AiCliType.selection(model, "disabled"), message, mcpUrl, token, events));
+                                AiCliType.selection(model, reasoningLevel != null && !reasoningLevel.isBlank() ? reasoningLevel : "disabled"),
+                                message, mcpUrl, token, events));
             }
         };
         var properties = new cn.aslight.workhub.config.McpProperties();
@@ -202,6 +207,7 @@ class AgentChatExecutionServiceTest {
     private void useCliChannel() {
         providers.getEnabledById(1L).setChannelType("CLI");
         providers.getEnabledById(1L).setCliType("ZCODE");
+        providers.getEnabledById(1L).setDefaultReasoningLevel("medium");
     }
 
     @Test
@@ -401,6 +407,66 @@ class AgentChatExecutionServiceTest {
         assertTrue(prompt.contains("本次使用者消息\n第二轮问题"));
         // API 通道清空原生会话绑定（通道更换后下一轮自然回放重建）
         assertNull(mapper.findConversation(conversation.id()).nativeSessionId());
+    }
+
+    /** REQ-a94537c5：同会话排队发送时，前一轮回放不串入后续排队消息，且执行顺序严格按消息顺序。 */
+    @Test
+    void queuedTurnsExecuteInOrderWithoutLeakingFutureMessagesIntoReplay() throws Exception {
+        var agent = enabledAgent("owner", "API");
+        var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("排队会话"), "owner");
+        var first = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("第一条消息", "q1"), "owner");
+        var second = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("第二条排队消息", "q2"), "owner");
+        var prompts = new ArrayList<String>();
+        var gateway = mock(AiGatewayClient.class);
+        when(gateway.executeAgentApi(any())).thenAnswer(invocation -> {
+            prompts.add(((AiAgentApiRequest) invocation.getArgument(0)).prompt());
+            return AiGatewayResult.succeeded("回复-" + prompts.size(), "configured", "configured-model", 10);
+        });
+        chatService = new AgentChatExecutionService(mapper, store, workspaces, memory, gateway, List.of(),
+                broadcaster, json, new cn.aslight.workhub.config.McpProperties(), "", "8080", "");
+
+        var claim1 = store.claim();
+        assertEquals(first.run().id(), claim1.id(), "先发的消息须先被领取");
+        chatService.execute(claim1.id(), claim1.ownerToken());
+        assertEquals("COMPLETED", store.get(first.run().id()).status());
+        assertFalse(prompts.getFirst().contains("第二条排队消息"), "第一轮回放不得串入后续排队消息");
+        assertFalse(prompts.getFirst().contains("此前对话回放"), "首轮不应把自己重复放进回放段");
+        assertTrue(prompts.getFirst().contains("本次使用者消息\n第一条消息"));
+
+        var claim2 = store.claim();
+        assertEquals(second.run().id(), claim2.id(), "第一轮结束后按顺序领取第二条");
+        chatService.execute(claim2.id(), claim2.ownerToken());
+        assertEquals("COMPLETED", store.get(second.run().id()).status());
+        assertTrue(prompts.get(1).contains("使用者：第一条消息") && prompts.get(1).contains("数字员工：回复-1"));
+        assertTrue(prompts.get(1).contains("本次使用者消息\n第二条排队消息"));
+    }
+
+    /** REQ-a94537c5：CLI 对话轮次把会话覆盖的模型与推理档位传给协议适配器，并实时广播与持久化思维链。 */
+    @Test
+    void cliChatPassesConversationModelAndReasoningToProtocol() throws Exception {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI");
+        chatService = chatService(() -> "ok", phase -> workspaceRoot.resolve(agent.id()).resolve("transcript-" + phase + ".txt"));
+        var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("模型切换会话"), "owner");
+        conversations.updateModel(agent.id(), conversation.id(), new AgentConversationModelRequest("fixture/glm-5.4", "high"), "owner");
+        var turn = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("用高推理回答", "c1"), "owner");
+        var thinkingEvents = new ArrayList<AgentRunEventBroadcaster.ChatEvent>();
+        try (var ignored = broadcaster.subscribe(turn.run().id(), event -> {
+            if ("thinking".equals(event.name())) thinkingEvents.add(event);
+        })) {
+            var claim = store.claim();
+            chatService.execute(claim.id(), claim.ownerToken());
+        }
+        assertEquals("COMPLETED", store.get(turn.run().id()).status());
+        assertEquals("fixture/glm-5.4", lastModel);
+        assertEquals("high", lastReasoningLevel);
+        assertFalse(thinkingEvents.isEmpty(), "应实时广播 thinking 事件");
+        assertEquals("先核对规则范围，再汇总差异结论", thinkingEvents.getLast().payload().get("text"));
+        var detail = conversations.detail(agent.id(), conversation.id(), null, 20, "owner");
+        var assistant = detail.messages().items().getFirst();
+        assertEquals("先核对规则范围，再汇总差异结论", assistant.thinking());
+        assertNotNull(assistant.thinkingDurationMs());
+        assertTrue(assistant.thinkingDurationMs() > 0);
     }
 
     @Test

@@ -28,6 +28,14 @@ public class AgentController {
         return ApiResponse.success(options.options(auth.getName()));
     }
 
+    /** 对话页可选模型与推理强度（REQ-a94537c5，仅 CLI 接入返回可选列表）。 */
+    @GetMapping("/{id}/model-options")
+    @PreAuthorize("hasAuthority('agent:task:view')")
+    public ApiResponse<AgentModelOptionsResponse> modelOptions(@PathVariable String id,
+            @RequestParam(defaultValue = "false") boolean forceRefresh, Authentication auth) {
+        return ApiResponse.success(options.modelOptions(id, forceRefresh, auth.getName()));
+    }
+
     @GetMapping
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<AgentPage<AgentDefinitionResponse>> list(Authentication auth,

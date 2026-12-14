@@ -18,7 +18,7 @@ public interface AgentMapper {
             + "status, step_count, elapsed_millis, cancel_requested, owner_token, lease_until, external_handle, "
             + "result_text, error_message, version, created_at, updated_at, conversation_id, message_id, tool_token";
     String CONVERSATION_COLUMNS = "id, agent_id, title, native_session_id, cli_type, context_version, created_by, version, "
-            + "created_at, updated_at, source, source_ref";
+            + "created_at, updated_at, source, source_ref, model, reasoning_level";
     String MESSAGE_COLUMNS = "id, conversation_id, agent_id, ordinal, role, content, run_id, request_key, created_by, created_at";
 
     // ---- 员工 ----
@@ -140,13 +140,16 @@ public interface AgentMapper {
     String lockDispatcher();
 
     /**
-     * 待领取的轮次。同一员工串行：员工已有执行中的轮次时，它排队中的轮次不被领取（定时与系统发起的轮次因此排队而不是被拒绝）。
+     * 待领取的轮次。同一员工串行：员工已有执行中的轮次时，它排队中的轮次不被领取（定时与系统发起的轮次、同会话排队消息因此顺序执行）。
+     * 按 created_at、消息序号（同会话固定时钟/同微秒下保序）、id 排序。
      */
     @Select("""
-            SELECT id FROM pm_agent_run r WHERE r.status='QUEUED' AND r.owner_token IS NULL AND r.external_handle IS NULL AND r.cancel_requested=0
+            SELECT r.id FROM pm_agent_run r
+            LEFT JOIN pm_agent_message m ON m.id=r.message_id
+            WHERE r.status='QUEUED' AND r.owner_token IS NULL AND r.external_handle IS NULL AND r.cancel_requested=0
               AND EXISTS (SELECT 1 FROM pm_agent_definition a WHERE a.id=r.agent_id AND a.enabled=1)
               AND NOT EXISTS (SELECT 1 FROM pm_agent_run active WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING'))
-            ORDER BY r.created_at,r.id LIMIT 100
+            ORDER BY r.created_at, COALESCE(m.ordinal, 0), r.id LIMIT 100
             """)
     List<String> findQueuedRunIds();
 
@@ -212,6 +215,17 @@ public interface AgentMapper {
     @Select("SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at FROM pm_agent_event WHERE run_id=#{runId} ORDER BY ordinal LIMIT 5000")
     List<AgentEventEntity> listEvents(String runId);
 
+    /** 批量取多轮的思维链持久化事件（REQ-a94537c5，免迁移）：会话详情分页一次回填。 */
+    @Select("""
+            <script>
+            SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at
+            FROM pm_agent_event WHERE kind='CHAT_THINKING' AND run_id IN
+            <foreach collection="runIds" item="runId" open="(" separator="," close=")">#{runId}</foreach>
+            ORDER BY ordinal
+            </script>
+            """)
+    List<AgentEventEntity> listThinkingEventsByRuns(@Param("runIds") List<String> runIds);
+
     @Select("SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at FROM pm_agent_event WHERE run_id=#{runId} AND event_key=#{key}")
     AgentEventEntity findEventByKey(@Param("runId") String runId, @Param("key") String key);
 
@@ -235,10 +249,15 @@ public interface AgentMapper {
     // ---- 会话、消息、交付物 ----
 
     @Insert("""
-            INSERT INTO pm_agent_conversation(id,agent_id,title,native_session_id,cli_type,context_version,created_by,version,created_at,updated_at,source,source_ref)
-            VALUES (#{id},#{agentId},#{title},#{nativeSessionId},#{cliType},#{contextVersion},#{createdBy},#{version},#{createdAt},#{updatedAt},#{source},#{sourceRef})
+            INSERT INTO pm_agent_conversation(id,agent_id,title,native_session_id,cli_type,context_version,created_by,version,created_at,updated_at,source,source_ref,model,reasoning_level)
+            VALUES (#{id},#{agentId},#{title},#{nativeSessionId},#{cliType},#{contextVersion},#{createdBy},#{version},#{createdAt},#{updatedAt},#{source},#{sourceRef},#{model},#{reasoningLevel})
             """)
     int insertConversation(AgentConversationEntity entity);
+
+    /** 会话级模型与推理档位覆盖（REQ-a94537c5）：仅写覆盖值与活动时间，不递增删除用 version。 */
+    @Update("UPDATE pm_agent_conversation SET model=#{model},reasoning_level=#{reasoningLevel},updated_at=#{now} WHERE id=#{id}")
+    int updateConversationModel(@Param("id") String id, @Param("model") String model,
+                                @Param("reasoningLevel") String reasoningLevel, @Param("now") LocalDateTime now);
 
     @Select("SELECT " + CONVERSATION_COLUMNS + " FROM pm_agent_conversation WHERE id=#{id}")
     AgentConversationEntity findConversation(String id);
@@ -255,8 +274,9 @@ public interface AgentMapper {
             SELECT c.id, c.agent_id, c.title, c.created_by, c.created_at, c.updated_at, c.source,
               (SELECT COUNT(*) FROM pm_agent_run r WHERE r.conversation_id=c.id
                  AND r.status IN ('QUEUED','RUNNING','CANCELLING')) AS active_turns,
-              (SELECT r2.id FROM pm_agent_run r2 WHERE r2.conversation_id=c.id
-                 AND r2.status IN ('QUEUED','RUNNING','CANCELLING') ORDER BY r2.created_at, r2.id LIMIT 1) AS active_run_id,
+              (SELECT r2.id FROM pm_agent_run r2 LEFT JOIN pm_agent_message m2 ON m2.id=r2.message_id
+                 WHERE r2.conversation_id=c.id AND r2.status IN ('QUEUED','RUNNING','CANCELLING')
+                 ORDER BY CASE WHEN r2.status IN ('RUNNING','CANCELLING') THEN 0 ELSE 1 END, r2.created_at, COALESCE(m2.ordinal, 0), r2.id LIMIT 1) AS active_run_id,
               m.role AS last_message_role, m.content AS last_message_content,
               um.content AS last_user_content, c.version
             FROM pm_agent_conversation c
@@ -401,9 +421,15 @@ public interface AgentMapper {
     @Select("SELECT " + RUN_COLUMNS + " FROM pm_agent_run WHERE agent_id=#{agentId} AND status='RUNNING' ORDER BY created_at,id")
     List<AgentRunEntity> listActiveRunsByAgent(@Param("agentId") String agentId);
 
-    /** 会话最近的进行中轮次（SSE 未带 runId 时定位）。 */
-    @Select("SELECT " + RUN_COLUMNS + " FROM pm_agent_run WHERE conversation_id=#{conversationId} "
-            + "AND status IN ('QUEUED','RUNNING','CANCELLING') ORDER BY created_at,id LIMIT 1")
+    /** 会话最近的进行中轮次（SSE 未带 runId 时定位）：优先执行中，其次最早排队。 */
+    @Select("""
+            SELECT r.id, r.agent_id, r.trigger_key, r.requested_by, r.configuration_json, r.specification_json, r.provider_binding_json,
+              r.status, r.step_count, r.elapsed_millis, r.cancel_requested, r.owner_token, r.lease_until, r.external_handle,
+              r.result_text, r.error_message, r.version, r.created_at, r.updated_at, r.conversation_id, r.message_id, r.tool_token
+            FROM pm_agent_run r LEFT JOIN pm_agent_message m ON m.id=r.message_id
+            WHERE r.conversation_id=#{conversationId} AND r.status IN ('QUEUED','RUNNING','CANCELLING')
+            ORDER BY CASE WHEN r.status IN ('RUNNING','CANCELLING') THEN 0 ELSE 1 END, r.created_at, COALESCE(m.ordinal, 0), r.id LIMIT 1
+            """)
     AgentRunEntity findActiveRunByConversation(@Param("conversationId") String conversationId);
 
     // ---- 交付物 ----

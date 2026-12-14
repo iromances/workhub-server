@@ -52,6 +52,14 @@ public class AgentConversationController {
         return ApiResponse.success(null);
     }
 
+    /** 设置当前会话的模型与推理档位覆盖（REQ-a94537c5，仅 CLI 接入有效）。 */
+    @PutMapping("/{id}/model")
+    @PreAuthorize("hasAuthority('agent:task:operate')")
+    public ApiResponse<AgentConversationModelResponse> updateModel(@PathVariable String agentId, @PathVariable String id,
+            @Valid @RequestBody(required = false) AgentConversationModelRequest request, Authentication auth) {
+        return ApiResponse.success(service.updateModel(agentId, id, request, auth.getName()));
+    }
+
     @PostMapping("/{id}/messages")
     @PreAuthorize("hasAuthority('agent:task:operate')")
     public ApiResponse<AgentConversationTurnResponse> send(@PathVariable String agentId, @PathVariable String id,

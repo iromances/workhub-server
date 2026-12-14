@@ -435,7 +435,7 @@ public class AgentRunStore {
     }
 
     private JsonNode eventPayload(String kind, Object payload) {
-        return Set.of("CLI_RAW_RESULT", "CLI_RESULT", "REPORT_SUBMITTED", "DELIVERY_VERIFIED", "BUSINESS_MONITOR_RESULT").contains(kind)
+        return Set.of("CLI_RAW_RESULT", "CLI_RESULT", "REPORT_SUBMITTED", "DELIVERY_VERIFIED", "BUSINESS_MONITOR_RESULT", "CHAT_THINKING").contains(kind)
                 ? data.sanitizeReport(payload) : data.sanitize(payload);
     }
 

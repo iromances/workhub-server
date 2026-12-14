@@ -20,6 +20,8 @@ public final class AgentChatOnlySchema {
     static final String MIGRATION_FILE = "V20261210_233000__agent_chat_only.sql";
     /** 订正迁移：JSON null 经 JSON_UNQUOTE 成为字符串 'null' 的搬迁结果改回空值。服务测试的表结构取两份迁移之后的形态。 */
     static final String FIX_MIGRATION_FILE = "V20261211_093000__agent_chat_only_json_null.sql";
+    /** 会话级模型与推理档位覆盖迁移（REQ-a94537c5）。 */
+    static final String CONVERSATION_MODEL_MIGRATION_FILE = "V20261212_110000__agent_conversation_model.sql";
     private static final Pattern JSON_EXTRACT = Pattern.compile("JSON_UNQUOTE\\(JSON_EXTRACT\\((.+?),\\s*'\\$\\.(\\w+)'\\)\\)");
     /** 只改写赋值目标（a.col =），子查询里的 a.id 不受影响。 */
     private static final Pattern QUALIFIED_SET = Pattern.compile("\\ba\\.(\\w+)\\s*=");
@@ -63,6 +65,7 @@ public final class AgentChatOnlySchema {
         jdbc.execute("CREATE ALIAS IF NOT EXISTS SHA2 FOR 'cn.aslight.workhub.service.agent.AgentConversationSchema.sha2'");
         jdbc.execute("CREATE ALIAS IF NOT EXISTS JSON_VALUE_TEXT FOR 'cn.aslight.workhub.service.agent.AgentChatOnlySchema.jsonValueText'");
         apply(connection);
+        applyFile(connection, CONVERSATION_MODEL_MIGRATION_FILE);
     }
 
     private static void applyMigrationIfMissing(Connection connection, org.springframework.jdbc.core.JdbcTemplate jdbc,

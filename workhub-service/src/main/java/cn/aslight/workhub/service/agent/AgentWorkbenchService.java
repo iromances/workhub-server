@@ -266,16 +266,25 @@ public class AgentWorkbenchService {
         if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，不能开始对话轮次");
         var configuration = configuration(agent.configurationJson());
         var scopes = configuration.scopes() == null || configuration.scopes().isEmpty() ? access.allEnabledScopes() : configuration.scopes();
-        requireProviderEnabled(configuration);
-        if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("数字员工待执行的对话轮次达到上限");
         var provider = providers.getEnabledById(configuration.providerConfigId());
-        String model = configuration.model() == null || configuration.model().isBlank() ? provider.getDefaultModel() : configuration.model();
+        var conversation = conversationId == null ? null : mapper.findConversation(conversationId);
+        boolean cliChannel = "CLI".equalsIgnoreCase(provider.getChannelType());
+        String conversationModel = cliChannel && conversation != null ? normalizeOptional(conversation.model()) : null;
+        String model = conversationModel != null ? conversationModel
+                : (configuration.model() == null || configuration.model().isBlank() ? provider.getDefaultModel() : configuration.model());
+        if (model == null || model.isBlank()) {
+            throw new IllegalArgumentException("请选择模型或在 AI 接入中配置默认模型");
+        }
+        String reasoningLevel = !cliChannel ? null
+                : (conversation != null && normalizeOptional(conversation.reasoningLevel()) != null
+                    ? normalizeOptional(conversation.reasoningLevel()) : normalizeOptional(provider.getDefaultReasoningLevel()));
+        if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("数字员工待执行的对话轮次达到上限");
         var snapshot = new AgentConfiguration(configuration.name(), configuration.description(),
                 configuration.providerConfigId(), model,
                 configuration.scopes(), configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns(),
                 configuration.alertLevel(), configuration.alertChannels());
         var run = new AgentRunEntity(id(), agentId, triggerKey, actor.name(),
-                encode(snapshot), encode(new AgentRunSpec(objective, scopes)), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,
+                encode(snapshot), encode(new AgentRunSpec(objective, scopes, reasoningLevel)), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,
                 null, null, null, null, null, 0, now(), now(), conversationId, assistantMessageId, null);
         mapper.insertRun(run);
         event(run.id(), "created", "QUEUED", Map.of("trigger", triggerKey, "agentVersion", agent.version(),
@@ -340,6 +349,47 @@ public class AgentWorkbenchService {
     /** 供会话服务组装发送/重发响应。 */
     public AgentRunResponse runResponse(AgentRunEntity entity) {
         return response(entity);
+    }
+
+    /** 会话级模型与推理档位覆盖值（空表示沿用默认）。 */
+    record ConversationModelSelection(String model, String reasoningLevel) { }
+
+    /**
+     * 校验并归一化会话级模型与推理档位覆盖（REQ-a94537c5）：
+     * 仅 CLI 接入允许设置非空覆盖值；空串统一归一化为 null（恢复员工/AI 接入默认值）。
+     */
+    ConversationModelSelection validateConversationModel(AgentDefinitionEntity agent, String rawModel, String rawReasoningLevel) {
+        String model = normalizeOptional(rawModel);
+        String reasoning = normalizeOptional(rawReasoningLevel);
+        if (model == null && reasoning == null) return new ConversationModelSelection(null, null);
+        var configuration = configuration(agent.configurationJson());
+        var provider = providers.requireExisting(configuration.providerConfigId());
+        if (!"CLI".equalsIgnoreCase(provider.getChannelType())) {
+            throw new IllegalArgumentException("仅 CLI 接入的数字员工支持在会话中切换模型或推理强度");
+        }
+        if (model != null && (model.length() > 128
+                || model.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))
+                || model.contains("$") || model.startsWith("/") || model.endsWith("/"))) {
+            throw new IllegalArgumentException("模型标识格式无效");
+        }
+        if (reasoning != null && (reasoning.length() > 32
+                || reasoning.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c)))) {
+            throw new IllegalArgumentException("推理强度格式无效");
+        }
+        String cliType = cn.aslight.workhub.service.ai.AiCliType.resolve(provider.getCliType(), provider.getCliCommand());
+        if ("ZCODE".equals(cliType)) {
+            String effectiveModel = model != null ? model
+                    : (configuration.model() == null || configuration.model().isBlank() ? provider.getDefaultModel() : configuration.model());
+            String effectiveReasoning = reasoning != null ? reasoning : provider.getDefaultReasoningLevel();
+            cn.aslight.workhub.service.ai.AiCliType.requireSelection(effectiveModel, effectiveReasoning);
+        }
+        return new ConversationModelSelection(model, reasoning);
+    }
+
+    private static String normalizeOptional(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     /** 需求确认设计前的只读准入检查；实际入队时仍复核最新授权。 */

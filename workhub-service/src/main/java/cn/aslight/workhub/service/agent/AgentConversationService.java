@@ -75,11 +75,37 @@ public class AgentConversationService {
         if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，不能新建会话");
         String title = request == null || request.title() == null || request.title().isBlank() ? "新对话" : request.title().trim();
         if (title.length() > 200) throw new IllegalArgumentException("会话标题过长");
+        var selection = workbench.validateConversationModel(agent,
+                request == null ? null : request.model(),
+                request == null ? null : request.reasoningLevel());
         var conversation = new AgentConversationEntity(id(), agentId, title, null, null, 0,
-                actor.name(), 0, now(), now());
+                actor.name(), 0, now(), now(), AgentConversationEntity.USER, null,
+                selection.model(), selection.reasoningLevel());
         mapper.insertConversation(conversation);
         audit("CONVERSATION", conversation.id(), "CREATE", actor.name(), Map.of("title", title));
         return detail(agentId, conversation.id(), null, 20, user);
+    }
+
+    /** 设置当前会话的模型与推理档位覆盖（REQ-a94537c5）：仅 CLI 接入有效，对之后新发送的消息生效，随时可改或恢复默认。 */
+    @Transactional
+    public AgentConversationModelResponse updateModel(String agentId, String conversationId,
+                                                      AgentConversationModelRequest request, String user) {
+        var actor = access.actor(user);
+        actor.require("agent:task:operate");
+        var agent = mapper.lockAgent(agentId);
+        access.requireAgent(actor, agent);
+        var conversation = mapper.lockConversation(conversationId);
+        if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
+        requireTurnAccess(actor, agent, conversation);
+        var selection = workbench.validateConversationModel(agent,
+                request == null ? null : request.model(),
+                request == null ? null : request.reasoningLevel());
+        var now = now();
+        checkChanged(mapper.updateConversationModel(conversationId, selection.model(), selection.reasoningLevel(), now));
+        audit("CONVERSATION", conversationId, "UPDATE_MODEL", actor.name(), Map.of(
+                "model", selection.model() == null ? "" : selection.model(),
+                "reasoningLevel", selection.reasoningLevel() == null ? "" : selection.reasoningLevel()));
+        return new AgentConversationModelResponse(conversationId, selection.model(), selection.reasoningLevel(), now, conversation.version());
     }
 
     /** 会话详情与消息：消息按 ordinal 倒序分页（beforeOrdinal 向前翻页，hasMore 表示还有更早的消息），员工消息状态按轮次合成。 */
@@ -94,13 +120,16 @@ public class AgentConversationService {
         // 多取一条用于判断 hasMore，不额外 COUNT 全量
         var rows = mapper.listMessageRows(conversationId, beforeOrdinal, size + 1);
         boolean hasMore = rows.size() > size;
-        var deliverables = deliverablesByRun(rows.stream().map(AgentMapper.MessageRow::runId).toList());
+        var runIds = rows.stream().map(AgentMapper.MessageRow::runId).toList();
+        var deliverables = deliverablesByRun(runIds);
+        var thinkingMap = thinkingByRun(runIds);
         var messages = rows.subList(0, Math.min(rows.size(), size)).stream()
-                .map(row -> message(row, deliverables.getOrDefault(row.runId(), List.of()))).toList();
+                .map(row -> message(row, deliverables.getOrDefault(row.runId(), List.of()), thinkingMap.get(row.runId()))).toList();
         return new AgentConversationDetailResponse(conversation.id(), conversation.agentId(), conversation.title(),
                 conversation.nativeSessionId(), conversation.cliType(), conversation.createdBy(),
                 conversation.source(), conversation.createdAt(), conversation.updatedAt(),
-                new AgentConversationMessagesResponse(messages, hasMore), conversation.version());
+                new AgentConversationMessagesResponse(messages, hasMore), conversation.version(),
+                conversation.model(), conversation.reasoningLevel());
     }
 
     /** 删除会话及其消息、轮次、事件、交付物、报告与监测关联；工单属员工，不随会话删除；有进行中的轮次时拒绝。 */
@@ -134,7 +163,7 @@ public class AgentConversationService {
 
     /**
      * 发送消息：写入用户消息与一条空的员工消息并排队对话轮次；requestKey 幂等，重复提交返回同一结果。
-     * 同一会话有进行中的轮次时拒绝（保证会话内顺序）；同一员工其他会话的轮次由派发循环串行执行，这里只排队。
+     * 同一会话有进行中的轮次时同样进入队列（REQ-a94537c5），由派发循环按员工串行且按会话消息顺序依次执行。
      */
     @Transactional
     public AgentConversationTurnResponse send(String agentId, String conversationId, AgentMessageSendRequest request, String user) {
@@ -150,13 +179,13 @@ public class AgentConversationService {
             if (!existing.content().equals(request.content())) {
                 throw new IllegalArgumentException("此消息标识已用于另一条消息，请更换后重试");
             }
-            return turnResponse(conversationId, existing);
+            var pairedAssistant = mapper.findMessageByOrdinal(conversationId, existing.ordinal() + 1);
+            return turnResponse(existing, pairedAssistant);
         }
         String content = request.content() == null ? "" : request.content().strip();
         if (content.isEmpty()) throw new IllegalArgumentException("消息内容不能为空");
         if (content.length() > 12000) throw new IllegalArgumentException("消息内容超过 12000 字符上限");
         if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，不能发送消息");
-        requireNoActiveTurn(conversationId);
         var userMessage = appendUserMessage(conversation, content, request.requestKey(), actor.name());
         var assistant = appendAssistantMessage(conversation, actor.name());
         // trigger 由用户消息派生，(agent_id, trigger_key) 唯一键兜底幂等；重试经 retry: 前缀错开。
@@ -166,7 +195,7 @@ public class AgentConversationService {
         // 审计不落正文全文，只落长度与 requestKey。
         audit("CONVERSATION", conversationId, "SEND", actor.name(), Map.of("messageId", userMessage.id(),
                 "requestKey", request.requestKey(), "contentLength", content.length(), "runId", run.id()));
-        return turnResponse(conversationId, userMessage);
+        return turnResponse(userMessage, mapper.findMessage(conversationId, assistant.id()));
     }
 
     /** 重发：仅对最后一条已失败或已停止的员工回复生效，原消息换新轮次（不换消息）。 */
@@ -189,7 +218,7 @@ public class AgentConversationService {
         String triggerKey = "retry:" + messageId + ":" + request.requestKey();
         if (workbench.findRunByTrigger(agentId, triggerKey) != null) {
             var priorUser = mapper.findMessageByOrdinal(conversationId, message.ordinal() - 1);
-            return turnResponse(conversationId, priorUser == null || !"USER".equals(priorUser.role()) ? null : priorUser);
+            return turnResponse(priorUser == null || !"USER".equals(priorUser.role()) ? null : priorUser, message);
         }
         var run = message.runId() == null ? null : mapper.findRun(message.runId());
         if (run == null || !Set.of("FAILED", "CANCELLED").contains(run.status())) {
@@ -205,7 +234,7 @@ public class AgentConversationService {
         mapper.touchConversation(conversationId, now());
         audit("CONVERSATION", conversationId, "RETRY", actor.name(), Map.of("messageId", messageId,
                 "requestKey", request.requestKey(), "previousRunId", run.id(), "runId", next.id()));
-        return turnResponse(conversationId, previousUserMessage);
+        return turnResponse(previousUserMessage, mapper.findMessage(conversationId, messageId));
     }
 
     /** 系统发起的一轮对话：会话、平台写入的使用者消息与排队中的轮次。 */
@@ -286,14 +315,15 @@ public class AgentConversationService {
         return conversation;
     }
 
-    /** 发送/重发的统一响应：按已落的用户消息回读员工消息与其轮次。 */
-    private AgentConversationTurnResponse turnResponse(String conversationId, AgentMessageEntity userMessage) {
-        var assistant = mapper.lastMessage(conversationId);
+    /** 发送/重发的统一响应：按配对的员工消息回读轮次（同会话多条排队时不误取最后一条消息）。 */
+    private AgentConversationTurnResponse turnResponse(AgentMessageEntity userMessage, AgentMessageEntity assistant) {
         var run = assistant == null || assistant.runId() == null ? null : mapper.findRun(assistant.runId());
-        var deliverables = deliverablesByRun(List.of(assistant == null ? null : assistant.runId()));
-        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of()),
+        var runIds = assistant == null || assistant.runId() == null ? List.<String>of() : List.of(assistant.runId());
+        var deliverables = deliverablesByRun(runIds);
+        var thinkingMap = thinkingByRun(runIds);
+        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of(), null),
                 assistant == null ? null : message(row(assistant, run, run == null ? 0 : reportCount(run.id())),
-                        deliverables.getOrDefault(assistant.runId(), List.of())),
+                        deliverables.getOrDefault(assistant.runId(), List.of()), thinkingMap.get(assistant.runId())),
                 run == null ? null : workbench.runResponse(run));
     }
 
@@ -306,17 +336,42 @@ public class AgentConversationService {
                 row.activeRunId(), preview, row.createdBy(), row.source(), row.createdAt(), row.updatedAt(), row.version());
     }
 
+    private record ThinkingView(String text, Long durationMs) { }
+
     /** 员工消息状态按轮次合成：QUEUED/RUNNING/CANCELLING→回复中，COMPLETED→完成，FAILED→失败（可重发），CANCELLED→已停止（可重发），其余→已中断。 */
-    private AgentMessageResponse message(AgentMapper.MessageRow row, List<AgentDeliverableResponse> deliverables) {
+    private AgentMessageResponse message(AgentMapper.MessageRow row, List<AgentDeliverableResponse> deliverables, ThinkingView thinking) {
         String status = null;
         boolean retryAllowed = false;
+        String thinkingText = null;
+        Long thinkingDurationMs = null;
         if ("ASSISTANT".equals(row.role())) {
             status = messageStatus(row.runStatus());
             retryAllowed = Set.of("FAILED", "CANCELLED").contains(row.runStatus());
+            if (thinking != null && thinking.text() != null && !thinking.text().isBlank()) {
+                thinkingText = thinking.text();
+                thinkingDurationMs = thinking.durationMs();
+            }
         }
         return new AgentMessageResponse(row.id(), row.conversationId(), row.agentId(), row.ordinal(), row.role(),
                 row.content(), row.runId(), status, retryAllowed, row.runReportAvailable() > 0,
-                row.runErrorMessage(), deliverables, row.createdAt());
+                row.runErrorMessage(), deliverables, row.createdAt(), thinkingText, thinkingDurationMs);
+    }
+
+    /** 批量取多轮的思维链事件（REQ-a94537c5，免迁移）：同一轮多条取最后一条。 */
+    private Map<String, ThinkingView> thinkingByRun(List<String> runIds) {
+        var ids = runIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) return Map.of();
+        var result = new java.util.LinkedHashMap<String, ThinkingView>();
+        for (var event : mapper.listThinkingEventsByRuns(ids)) {
+            try {
+                var node = json.readTree(event.payloadJson());
+                String text = node.path("text").asText("");
+                if (text.isBlank()) continue;
+                long duration = node.path("durationMs").asLong(0L);
+                result.put(event.runId(), new ThinkingView(text, duration > 0 ? duration : null));
+            } catch (RuntimeException ignored) { }
+        }
+        return result;
     }
 
     static String messageStatus(String runStatus) {

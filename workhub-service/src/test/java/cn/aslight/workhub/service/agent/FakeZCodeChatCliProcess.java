@@ -38,12 +38,18 @@ public final class FakeZCodeChatCliProcess {
                             out.write(reply(id, Map.of("result", Map.of("sessionId", SESSION_ID, "messages", java.util.List.of()))));
                         }
                     }
-                    case "session/create" -> out.write(reply(id, Map.of("result", Map.of(
-                            "protocol", Map.of("name", "ZCode Protocol", "version", 1),
-                            "session", Map.of("sessionId", SESSION_ID),
-                            "settings", Map.of("model", Map.of("current", Map.of(
-                                    "providerId", "fixture", "modelId", "glm-test",
-                                    "options", Map.of("reasoningLevel", "disabled"))))))));
+                    case "session/create" -> {
+                        var requestedModel = request.path("params").path("model");
+                        String providerId = requestedModel.path("providerId").asText("fixture");
+                        String modelId = requestedModel.path("modelId").asText("glm-test");
+                        String reasoning = requestedModel.path("options").path("reasoningLevel").asText("disabled");
+                        out.write(reply(id, Map.of("result", Map.of(
+                                "protocol", Map.of("name", "ZCode Protocol", "version", 1),
+                                "session", Map.of("sessionId", SESSION_ID),
+                                "settings", Map.of("model", Map.of("current", Map.of(
+                                        "providerId", providerId, "modelId", modelId,
+                                        "options", Map.of("reasoningLevel", reasoning))))))));
+                    }
                     case "session/subscribe" -> out.write(reply(id, Map.of("result", Map.of(
                             "sessionId", SESSION_ID, "events", java.util.List.of(), "eventSeq", 0))));
                     case "mcp/list" -> out.write(reply(id, Map.of("result", Map.of(
@@ -56,6 +62,14 @@ public final class FakeZCodeChatCliProcess {
                         turnId = "turn-1";
                         if ("hang".equals(mode)) { continue; }
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "turn.started", Map.of("inputId", inputId)));
+                        out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
+                                Map.of("assistantMessageId", "m1", "delta", "", "done", false, "kind", "reasoning_start")));
+                        out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
+                                Map.of("assistantMessageId", "m1", "delta", "先核对规则范围，", "done", false, "kind", "reasoning_delta")));
+                        out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
+                                Map.of("assistantMessageId", "m1", "delta", "再汇总差异结论", "done", false, "kind", "reasoning_delta")));
+                        out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
+                                Map.of("assistantMessageId", "m1", "delta", "", "done", true, "kind", "reasoning_end")));
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
                                 Map.of("assistantMessageId", "m1", "delta", "已核", "done", false, "kind", "text_delta")));
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
