@@ -34,8 +34,8 @@ public class ZCodeCliClient {
             catch (IOException ignored) { }
         });
         try {
-            // CJS 冷启动在 Windows 杀软扫描下可超 5 秒（真机 E2E 实测），预检预算放宽；CLI 本体异常仍由后续会话回执校验。
-            if (!process.waitFor(15, TimeUnit.SECONDS)) throw new IllegalArgumentException("ZCode CLI 预检超时");
+            // CJS 冷启动在 Windows 杀软扫描或并发场景下可超 15 秒，预检预算放宽至 30 秒；CLI 本体异常仍由后续会话回执校验。
+            if (!process.waitFor(30, TimeUnit.SECONDS)) throw new IllegalArgumentException("ZCode CLI 预检超时");
             reader.join(1000);
             if (reader.isAlive() || bytes.size() > 65536 || process.exitValue() != 0) throw new IllegalArgumentException("ZCode CLI 无法启动；CJS 分发需要已安装且支持 node:sqlite 的 Node 运行时");
             String help = bytes.toString(StandardCharsets.UTF_8);
@@ -274,6 +274,78 @@ public class ZCodeCliClient {
         copyConfig(resolveBuiltin(provider), directory.resolve("builtin.json"), "ZCode 内置 Provider 定义");
         return copyConfig(personal(provider), directory.resolve("provider.json"), PERSONAL_CONFIG_LABEL);
     }
+    record CatalogConfigSource(JsonNode builtin, JsonNode personal, Set<String> entitledAccountProviders) { }
+
+    /** 直接读取本机 ZCode 内置与个人配置供模型目录解析；仅检查账号供应商凭据键是否就绪，不向外暴露任何密钥原文。 */
+    CatalogConfigSource loadCatalogConfig(AiProviderConfigEntity provider) throws IOException {
+        Path builtinPath = resolveBuiltin(provider);
+        Path personalPath = personal(provider);
+        var builtin = readConfigFile(readRegularFile(builtinPath, "ZCode 内置 Provider 定义"), "ZCode 内置 Provider 定义");
+        var personal = readConfigFile(readRegularFile(personalPath, PERSONAL_CONFIG_LABEL), PERSONAL_CONFIG_LABEL);
+        Path personalDir = personalPath.getParent();
+        Path credentialsPath = personalDir == null ? null : personalDir.resolve("credentials.json");
+        Set<String> entitled = resolveEntitledAccountProviders(builtin, credentialsPath);
+        return new CatalogConfigSource(builtin, personal, entitled);
+    }
+
+    private Set<String> resolveEntitledAccountProviders(JsonNode builtin, Path credentialsPath) throws IOException {
+        if (credentialsPath == null || !Files.exists(credentialsPath, LinkOption.NOFOLLOW_LINKS)) return Set.of();
+        var providerRules = builtin.path("config").path("providerConfigRules").path("providerRules");
+        if (!providerRules.isArray() || providerRules.isEmpty()) return Set.of();
+        boolean hasAccountProviders = false;
+        for (var rule : providerRules) {
+            if ("zhipu-account".equals(rule.path("config").path("access").path("type").asText())) {
+                hasAccountProviders = true;
+                break;
+            }
+        }
+        if (!hasAccountProviders) return Set.of();
+        if (!Files.isRegularFile(credentialsPath, LinkOption.NOFOLLOW_LINKS) || Files.size(credentialsPath) > 1_000_000) {
+            throw new IllegalArgumentException("ZCode 认证或设备状态文件不是有效普通文件");
+        }
+        var credentials = readConfig(Files.readAllBytes(credentialsPath), "ZCode 认证或设备状态");
+        if (!credentials.isObject()) throw new IllegalArgumentException("ZCode 认证或设备状态格式不兼容");
+        var entitled = new LinkedHashSet<String>();
+        for (var rule : providerRules) {
+            var access = rule.path("config").path("access");
+            if (!"zhipu-account".equals(access.path("type").asText())) continue;
+            String providerId = rule.path("providerId").asText("").trim();
+            String accountType = access.path("accountType").asText("").trim();
+            if (providerId.isEmpty()) continue;
+            String identity = credentialText(credentials, "account-provider:" + providerId + ":identity");
+            if (identity.isEmpty()) continue;
+            String authSource = credentialText(credentials, "account-provider:" + providerId + ":auth-source");
+            String credentialKey = "manual".equals(authSource)
+                    ? "account-provider:coding-plan:" + providerId + ":account:" + encodeUriComponent(identity) + ":api-key"
+                    : accountOAuthTokenKey(accountType);
+            if (!credentialKey.isEmpty() && !credentialText(credentials, credentialKey).isEmpty()) {
+                entitled.add(providerId);
+            }
+        }
+        return Set.copyOf(entitled);
+    }
+
+    private static String credentialText(JsonNode credentials, String key) {
+        var node = credentials.get(key);
+        return node != null && node.isTextual() ? node.asText().trim() : "";
+    }
+
+    private static String accountOAuthTokenKey(String accountType) {
+        if ("zai".equals(accountType)) return "oauth:zai:access_token";
+        if ("bigmodel".equals(accountType)) return "oauth:bigmodel:access_token";
+        return "";
+    }
+
+    private static String encodeUriComponent(String value) {
+        return java.net.URLEncoder.encode(value, StandardCharsets.UTF_8)
+                .replace("+", "%20")
+                .replace("%21", "!")
+                .replace("%27", "'")
+                .replace("%28", "(")
+                .replace("%29", ")")
+                .replace("%7E", "~");
+    }
+
     private JsonNode personalConfig(AiProviderConfigEntity provider) throws IOException {
         return readConfigFile(readRegularFile(personal(provider), PERSONAL_CONFIG_LABEL), PERSONAL_CONFIG_LABEL);
     }
