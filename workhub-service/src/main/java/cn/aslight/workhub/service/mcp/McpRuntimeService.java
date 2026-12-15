@@ -927,13 +927,17 @@ public class McpRuntimeService {
                 typedSchema().requiredText("businessLineCode").requiredText("repository").requiredText("file")
                         .optionalInteger("lineStart", 1, null).optionalInteger("lineEnd", 1, null).optionalText("ref").build(),
                 ToolAnnotations.readOnly(true),
-                args -> repositoryBlameService.blame(
-                        requireText(args, "businessLineCode"),
-                        requireText(args, "repository"),
-                        requireText(args, "file"),
-                        optionalPositiveInt(args, "lineStart"),
-                        optionalPositiveInt(args, "lineEnd"),
-                        optionalText(args, "ref")));
+                args -> {
+                    // 查询服务返回的是 Jackson 3 节点，本类按 Jackson 2 序列化：在边界上转成 JSON 文本，否则会被当成普通对象输出一堆属性
+                    return repositoryBlameService.blame(
+                                    requireText(args, "businessLineCode"),
+                                    requireText(args, "repository"),
+                                    requireText(args, "file"),
+                                    optionalPositiveInt(args, "lineStart"),
+                                    optionalPositiveInt(args, "lineEnd"),
+                                    optionalText(args, "ref"))
+                            .toPrettyString();
+                });
     }
 
     /** REQ-5e0a9e11 T-15：交付物通道工具——只收当前员工工位目录内的普通文件（拒绝越界、符号链接与目录）。 */

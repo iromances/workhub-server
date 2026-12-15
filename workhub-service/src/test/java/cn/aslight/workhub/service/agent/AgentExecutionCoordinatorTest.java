@@ -4,7 +4,11 @@ import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import org.junit.jupiter.api.Test;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
 
@@ -29,6 +33,39 @@ class AgentExecutionCoordinatorTest {
             coordinator.tick();
             verify(store, times(41)).claim();
             verify(store, timeout(5000).times(40)).requireActive(anyString(), anyString());
+        } finally { coordinator.close(); }
+    }
+
+    @Test
+    void afterTurnHooksRunOutsideHeartbeatMonitoring() throws Exception {
+        var store = mock(AgentRunStore.class);
+        var run = mock(AgentRunEntity.class);
+        when(run.id()).thenReturn("run-1");
+        when(run.ownerToken()).thenReturn("owner-1");
+        when(store.claim()).thenReturn(run, (AgentRunEntity) null);
+        var chat = mock(AgentChatExecutionService.class);
+        var hooks = mock(AgentTurnHooks.class);
+        var interrupted = new AtomicBoolean();
+        var inHook = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            inHook.countDown();
+            try {
+                Thread.sleep(1500);
+            } catch (InterruptedException ex) {
+                interrupted.set(true);
+                Thread.currentThread().interrupt();
+            }
+            return null;
+        }).when(hooks).afterTurn("run-1");
+        var coordinator = new AgentExecutionCoordinator(mock(AgentMapper.class), store, mock(AgentScheduleDispatcher.class),
+                chat, hooks);
+        try {
+            coordinator.tick();
+            assertTrue(inHook.await(5, TimeUnit.SECONDS), "钩子应已开始执行");
+            // 轮次完成后的一次心跳：旧实现会按「轮次已不处于执行状态」判定失约并中断工作线程，把钩子里的阻塞调用打断
+            coordinator.heartbeat();
+            verify(hooks, timeout(5000).times(1)).afterTurn("run-1");
+            assertFalse(interrupted.get(), "轮次结束后的钩子不应再被心跳中断");
         } finally { coordinator.close(); }
     }
 }

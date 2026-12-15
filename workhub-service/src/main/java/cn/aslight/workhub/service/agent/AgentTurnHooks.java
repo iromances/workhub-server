@@ -59,6 +59,7 @@ public class AgentTurnHooks {
                 return;
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
+                log.warn("Agent turn hook interrupted. runId={}, hook={}", runId, what);
                 return;
             } catch (RuntimeException ex) {
                 if (attempt == 3) {

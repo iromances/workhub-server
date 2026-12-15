@@ -1262,6 +1262,30 @@ class McpRuntimeServiceTest {
         assertAnnotation(annotations, "list_issues", true, false, true, false);
     }
 
+    @Test
+    void repositoryBlameTool_shouldRenderTheResultAsJsonRatherThanNodeProperties() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+        var blameService = mock(cn.aslight.workhub.service.intake.RepositoryBlameService.class);
+        runtime.setRepositoryBlameService(blameService);
+        // 与真实查询服务一致：返回 Jackson 3 节点，而本类用 Jackson 2 序列化
+        var blame = new tools.jackson.databind.ObjectMapper().createObjectNode();
+        blame.put("ref", "master");
+        blame.put("totalLines", 92);
+        blame.putArray("authors").addObject().put("authorName", "cairui");
+        when(blameService.blame("BL000001", "scf-saps", "A.java", 1, 92, null)).thenReturn(blame);
+
+        JsonNode call = runtime.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repository_blame","arguments":{"businessLineCode":"BL000001","repository":"scf-saps","file":"A.java","lineStart":1,"lineEnd":92}}}
+                """));
+
+        JsonNode result = objectMapper.readTree(call.at("/result/content/0/text").asText());
+        assertEquals(92, result.at("/totalLines").asInt(), call.at("/result/content/0/text").asText());
+        assertEquals("master", result.at("/ref").asText());
+        assertEquals("cairui", result.at("/authors/0/authorName").asText());
+        assertFalse(result.has("nodeType"), "不能把 Jackson 节点对象当成普通对象序列化");
+        assertFalse(call.at("/result/isError").asBoolean());
+    }
+
     private void assertAnnotation(Map<String, JsonNode> annotations, String name, boolean readOnly,
                                   boolean destructive, boolean idempotent, boolean openWorld) {
         JsonNode annotation = annotations.get(name);

@@ -73,7 +73,11 @@ public class AgentExecutionCoordinator {
         try {
             store.requireActive(claim.id(), claim.ownerToken());
             chatExecution.execute(claim.id(), claim.ownerToken());
-            // 轮次已到终态：预警、工单摄取与修复流转在完成事务之外尽力执行，失败不影响轮次结果。
+            // 轮次已到终态：先撤掉本轮的心跳监护再跑钩子。否则下一次心跳会因「轮次已不处于执行状态」按失约处理并中断本线程，
+            // 把下面尽力执行的预警与巡检自动建单打断（访问 GitLab 等阻塞调用会抛 InterruptedException）。
+            local.remove(claim.id(), execution);
+            if (Thread.interrupted()) log.info("Cleared a pending interrupt before turn hooks. runId={}", claim.id());
+            // 预警、工单摄取与修复流转在完成事务之外尽力执行，失败不影响轮次结果。
             hooks.afterTurn(claim.id());
         } catch (AgentRunStore.LeaseLost ex) {
             // 失租约执行器不能完成或复活轮次，交由持久化恢复流程处理。
@@ -95,7 +99,8 @@ public class AgentExecutionCoordinator {
         }
     }
 
-    private void heartbeat() {
+    /** 续租并按取消/超时中断执行线程；只看仍在执行中的轮次（包级可见便于单测）。 */
+    void heartbeat() {
         for (var execution : local.values()) {
             try {
                 var run = store.heartbeat(execution.claim.id(), execution.claim.ownerToken(), execution.elapsed());

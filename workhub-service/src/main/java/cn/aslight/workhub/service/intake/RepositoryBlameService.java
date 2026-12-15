@@ -77,7 +77,7 @@ public class RepositoryBlameService {
      * @param file         仓库内相对路径
      * @param lineStart    行区间起始行（可选，1 起始）
      * @param lineEnd      行区间结束行（可选；只给起始行时取该行）
-     * @param ref          分支、标签或提交，缺省为项目默认分支
+     * @param ref          分支、标签或提交，缺省为项目默认分支（GitLab 的 blame 接口要求 ref 必填，所以平台代为查出）
      */
     public ObjectNode blame(String businessLine, String repository, String file, Integer lineStart, Integer lineEnd, String ref) {
         String line = requireText(businessLine, "业务线不能为空");
@@ -93,22 +93,25 @@ public class RepositoryBlameService {
         }
 
         var project = resolveProject(line, repository);
+        // GitLab 的 blame 接口要求 ref 不能为空：未给分支时先查项目默认分支，查不到再用 HEAD
         String reference = trimToNull(ref);
-        StringBuilder query = new StringBuilder();
-        if (reference != null) query.append("ref=").append(encode(reference));
+        if (reference == null) reference = defaultBranch(project);
+        StringBuilder query = new StringBuilder("ref=").append(encode(reference));
         if (ranged) {
-            query.append(query.isEmpty() ? "" : "&").append("range[start]=").append(start).append("&range[end]=").append(end);
+            query.append("&range[start]=").append(start).append("&range[end]=").append(end);
         }
         JsonNode segments = get(credentials(), "/projects/" + project.id() + "/repository/files/" + encode(path) + "/blame"
-                + (query.isEmpty() ? "" : "?" + query));
+                + "?" + query);
         if (segments == null || !segments.isArray()) {
             throw new IllegalArgumentException("仓库 " + project.pathWithNamespace() + " 里找不到文件"
-                    + (reference == null ? "" : "（分支 " + reference + " 上）") + "：" + path);
+                    + "（分支 " + reference + " 上）：" + path);
         }
 
         Map<String, Author> authors = new LinkedHashMap<>();
         ArrayNode ranges = json.createArrayNode();
         long totalLines = 0;
+        // GitLab 返回的 lines 是该段各行的内容（不带行号）：行号从区间起始行起按段顺序累计
+        int nextLine = ranged ? start : 1;
         for (JsonNode segment : segments) {
             JsonNode commit = segment.path("commit");
             JsonNode lines = segment.path("lines");
@@ -124,14 +127,15 @@ public class RepositoryBlameService {
             }
             if (ranged && count > 0) {
                 ObjectNode range = ranges.addObject();
-                range.put("startLine", lines.get(0).asInt());
-                range.put("endLine", lines.get(count - 1).asInt());
+                range.put("startLine", nextLine);
+                range.put("endLine", nextLine + count - 1);
                 putText(range, "commit", text(commit, "id"));
                 putText(range, "committedAt", committedAt);
                 putText(range, "authorName", author.name);
                 putText(range, "authorEmail", author.email);
                 putText(range, "summary", truncate(text(commit, "title"), 200));
             }
+            nextLine += count;
         }
         if (!ranged && totalLines > MAX_WHOLE_FILE_LINES) {
             throw new IllegalArgumentException("文件共 " + totalLines + " 行，超过 " + MAX_WHOLE_FILE_LINES
@@ -143,7 +147,7 @@ public class RepositoryBlameService {
         ObjectNode result = json.createObjectNode();
         result.put("businessLine", line);
         result.put("projectPath", project.pathWithNamespace());
-        result.put("ref", reference == null ? "默认分支" : reference);
+        result.put("ref", reference);
         result.put("file", path);
         result.put("totalLines", totalLines);
         ArrayNode authorArray = result.putArray("authors");
@@ -186,6 +190,13 @@ public class RepositoryBlameService {
         if (value == null || !value.isObject() || !value.path("id").isString()) return Optional.empty();
         return Optional.of(new CommitAuthor(value.path("id").asText(), text(value, "author_name"),
                 text(value, "author_email"), text(value, "committed_date"), text(value, "title")));
+    }
+
+    /** 项目默认分支；项目接口取不到或没有默认分支时用 HEAD。 */
+    private String defaultBranch(GitlabRepositoryService.GitlabProject project) {
+        JsonNode value = get(credentials(), "/projects/" + project.id());
+        String branch = value != null && value.isObject() ? text(value, "default_branch") : null;
+        return branch == null ? "HEAD" : branch;
     }
 
     private static final class Author {
