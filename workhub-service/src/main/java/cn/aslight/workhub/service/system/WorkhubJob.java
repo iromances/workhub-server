@@ -24,6 +24,11 @@ public interface WorkhubJob {
         return true;
     }
 
+    /** 对派发时延敏感的任务可使用独立调度线程，启停及执行记录仍由动态调度器管理。 */
+    default boolean requiresDedicatedScheduler() {
+        return false;
+    }
+
     /** 手动触发入参说明；无参数任务返回 null。 */
     default String paramDescription() {
         return null;

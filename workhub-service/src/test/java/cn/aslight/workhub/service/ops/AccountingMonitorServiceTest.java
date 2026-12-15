@@ -5,6 +5,7 @@ import cn.aslight.workhub.dao.ops.AccountingRunMapper;
 import cn.aslight.workhub.model.ops.AccountingManualRunRequest;
 import cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity;
 import cn.aslight.workhub.model.ops.AccountingMonitorSaveRequest;
+import cn.aslight.workhub.model.ops.AccountingRunEntity;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.task.SyncTaskExecutor;
@@ -135,6 +136,56 @@ class AccountingMonitorServiceTest {
                 eq(null),
                 eq("PENDING"),
                 eq("tester"));
+    }
+
+    @Test
+    void agentSubmissionUsesTurnIdAndAgentSource() {
+        LocalDate date = LocalDate.now(ZONE).minusDays(1);
+        when(runMapper.findIdByRunNo(anyString())).thenReturn(99L);
+        service.submitAgent(new AccountingManualRunRequest(10L, date, "turn-1"), "tester");
+
+        verify(monitorMapper).lockConfig(10L);
+        verify(runMapper).insertRun(anyString(), eq("AGENT:10:" + date + ":turn-1"), eq(10L), eq("AGENT"),
+                eq(date.atStartOfDay()), eq(date.plusDays(1).atStartOfDay()), eq(null), eq("PENDING"), eq("tester"));
+    }
+
+    @Test
+    void manualRequestKeyCannotImpersonateAgent() {
+        LocalDate date = LocalDate.now(ZONE).minusDays(1);
+        when(runMapper.findIdByRunNo(anyString())).thenReturn(99L);
+        service.submitManual(new AccountingManualRunRequest(10L, date, "agent:turn-1:10"), "tester");
+
+        verify(runMapper).insertRun(anyString(), eq("MANUAL:10:" + date + ":agent:turn-1:10"), eq(10L), eq("MANUAL"),
+                eq(date.atStartOfDay()), eq(date.plusDays(1).atStartOfDay()), eq(null), eq("PENDING"), eq("tester"));
+    }
+
+    @Test
+    void agentSubmissionRequiresTurnAndRequesterAndValidWindow() {
+        LocalDate date = LocalDate.now(ZONE).minusDays(1);
+        assertThrows(IllegalArgumentException.class,
+                () -> service.submitAgent(new AccountingManualRunRequest(10L, date, " "), "tester"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.submitAgent(new AccountingManualRunRequest(10L, date, "turn-1"), null));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.submitAgent(new AccountingManualRunRequest(10L, null, "turn-1"), "tester"));
+        verify(runMapper, never()).insertRun(anyString(), anyString(), any(), anyString(),
+                any(), any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void agentReusesActiveBatchWithoutChangingItsSource() {
+        LocalDate date = LocalDate.now(ZONE).minusDays(1);
+        var active = mock(AccountingRunEntity.class);
+        when(active.triggerType()).thenReturn("SCHEDULED");
+        when(runMapper.findActive(10L, date.atStartOfDay())).thenReturn(99L);
+        when(runMapper.findById(99L)).thenReturn(active);
+
+        var result = service.submitAgent(new AccountingManualRunRequest(10L, date, "turn-1"), "tester");
+
+        assertEquals(active, result);
+        assertEquals("SCHEDULED", result.triggerType());
+        verify(runMapper, never()).insertRun(anyString(), anyString(), any(), anyString(),
+                any(), any(), any(), anyString(), anyString());
     }
 
     @Test

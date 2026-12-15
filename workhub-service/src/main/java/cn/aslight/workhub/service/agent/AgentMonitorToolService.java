@@ -109,7 +109,7 @@ public class AgentMonitorToolService {
             if (configs.lockConfig(configId) == null) throw new IllegalArgumentException("业务监测场景不存在");
             Long saved = links.find(run.id(), configId);
             if (saved != null) return saved;
-            var result = monitors.submitManual(new AccountingManualRunRequest(configId, checkDate, "agent:" + run.id() + ":" + configId), requestedBy);
+            var result = monitors.submitAgent(new AccountingManualRunRequest(configId, checkDate, run.id()), requestedBy);
             links.insert(run.id(), configId, result.id());
             return result.id();
         });

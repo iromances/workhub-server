@@ -34,6 +34,11 @@ public class AgentExecutionJob implements WorkhubJob {
     }
 
     @Override
+    public boolean requiresDedicatedScheduler() {
+        return true;
+    }
+
+    @Override
     public String paramDescription() {
         return "无参数；手动触发即执行一次派发轮询（幂等）";
     }

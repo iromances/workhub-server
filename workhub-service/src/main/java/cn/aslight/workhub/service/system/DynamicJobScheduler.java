@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.system;
 import cn.aslight.workhub.dao.system.SysJobMapper;
 import cn.aslight.workhub.model.system.SysJobConfigEntity;
 import cn.aslight.workhub.model.system.SysJobExecutionEntity;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -14,6 +15,7 @@ import org.springframework.stereotype.Service;
 import java.net.InetAddress;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,9 +42,11 @@ public class DynamicJobScheduler {
     private final SysJobMapper sysJobMapper;
     private final List<WorkhubJob> jobs;
     private final ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+    private final Map<String, ThreadPoolTaskScheduler> dedicatedSchedulers = new HashMap<>();
     private final Map<String, JobState> states = new ConcurrentHashMap<>();
     private final String hostname = resolveHostname();
-    private volatile boolean started;
+    private boolean started;
+    private boolean closed;
 
     private record JobState(ScheduledFuture<?> future, AtomicBoolean running) {
     }
@@ -54,13 +58,10 @@ public class DynamicJobScheduler {
 
     @EventListener(ApplicationReadyEvent.class)
     public synchronized void start() {
-        if (started) {
+        if (started || closed) {
             return;
         }
-        scheduler.setPoolSize(POOL_SIZE);
-        scheduler.setThreadNamePrefix("workhub-job-");
-        scheduler.setErrorHandler(ex -> log.warn("Job execution failed with uncaught error", ex));
-        scheduler.initialize();
+        initialize(scheduler, "workhub-job-", POOL_SIZE);
         for (WorkhubJob job : jobs) {
             SysJobConfigEntity config = ensureSeeded(job);
             schedule(job, config);
@@ -70,9 +71,36 @@ public class DynamicJobScheduler {
         log.info("DynamicJobScheduler started with {} jobs", jobs.size());
     }
 
+    private static void initialize(ThreadPoolTaskScheduler pool, String prefix, int size) {
+        pool.setPoolSize(size);
+        pool.setThreadNamePrefix(prefix);
+        pool.setErrorHandler(ex -> log.warn("Job execution failed with uncaught error", ex));
+        pool.initialize();
+    }
+
+    private ThreadPoolTaskScheduler schedulerFor(WorkhubJob job) {
+        if (!job.requiresDedicatedScheduler()) return scheduler;
+        // start 和 reschedule 持有同一把锁。改计划时复用线程，避免重复创建调度器。
+        return dedicatedSchedulers.computeIfAbsent(job.code(), code -> {
+            var pool = new ThreadPoolTaskScheduler();
+            initialize(pool, "workhub-job-" + code + "-", 1);
+            return pool;
+        });
+    }
+
+    @PreDestroy
+    public synchronized void shutdown() {
+        if (closed) return;
+        closed = true;
+        dedicatedSchedulers.values().forEach(ThreadPoolTaskScheduler::shutdown);
+        scheduler.shutdown();
+    }
+
     /** 配置修改/启停后调用：按最新配置重调度该任务；运行中标记跨重调度保留，避免改配置瞬间失去并发保护。 */
     public synchronized void reschedule(String jobCode) {
         WorkhubJob job = requireJob(jobCode);
+        // 就绪前由 start 统一读取最新配置，关闭后禁止重建调度线程。
+        if (!started || closed) return;
         cancelExisting(jobCode);
         SysJobConfigEntity config = sysJobMapper.findConfigByCode(jobCode);
         if (config == null) {
@@ -191,10 +219,11 @@ public class DynamicJobScheduler {
         try {
             String scheduleValue = validateScheduleValue(
                     WorkhubJob.ScheduleType.valueOf(config.getScheduleType()), config.getScheduleValue());
+            var pool = schedulerFor(job);
             if (WorkhubJob.ScheduleType.CRON.name().equals(config.getScheduleType())) {
-                future = scheduler.schedule(task, new org.springframework.scheduling.support.CronTrigger(scheduleValue));
+                future = pool.schedule(task, new org.springframework.scheduling.support.CronTrigger(scheduleValue));
             } else {
-                future = scheduler.scheduleWithFixedDelay(task, Long.parseLong(scheduleValue));
+                future = pool.scheduleWithFixedDelay(task, Long.parseLong(scheduleValue));
             }
         } catch (IllegalArgumentException ex) {
             log.error("Job {} has invalid schedule {} {}, skipped: {}", job.code(),

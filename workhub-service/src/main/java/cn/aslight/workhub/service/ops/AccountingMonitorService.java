@@ -16,6 +16,7 @@ import org.springframework.core.task.TaskExecutor;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -233,6 +234,17 @@ public class AccountingMonitorService {
 
     @Transactional
     public AccountingRunEntity submitManual(AccountingManualRunRequest request, String operator) {
+        return submitRequested(request, operator, "MANUAL");
+    }
+
+    /** 仅供数字员工工具在登记轮次关联的事务内调用，轮次标识和操作者均来自服务端上下文。 */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public AccountingRunEntity submitAgent(AccountingManualRunRequest request, String operator) {
+        requireValue(request.requestKey(), "数字员工轮次标识不能为空");
+        return submitRequested(request, requireValue(operator, "数字员工发起人不能为空"), "AGENT");
+    }
+
+    private AccountingRunEntity submitRequested(AccountingManualRunRequest request, String operator, String triggerType) {
         monitorMapper.lockConfig(request.configId());
         AccountingMonitorConfigEntity config = requireConfig(request.configId());
         if (!Boolean.TRUE.equals(config.enabled())) {
@@ -249,10 +261,10 @@ public class AccountingMonitorService {
         if (requestKey == null) {
             requestKey = UUID.randomUUID().toString();
         }
-        String idempotencyKey = "MANUAL:" + config.id() + ":" + checkDate + ":" + requestKey;
+        String idempotencyKey = triggerType + ":" + config.id() + ":" + checkDate + ":" + requestKey;
         Long active = runMapper.findActive(config.id(), window(checkDate));
         if (active != null) return runMapper.findById(active);
-        return submit(config, "MANUAL", window(checkDate), idempotencyKey,
+        return submit(config, triggerType, window(checkDate), idempotencyKey,
                 operator == null ? "unknown" : operator);
     }
 

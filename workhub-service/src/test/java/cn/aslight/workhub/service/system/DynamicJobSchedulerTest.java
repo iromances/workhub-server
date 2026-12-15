@@ -61,6 +61,7 @@ class DynamicJobSchedulerTest {
     void tearDown() {
         if (scheduler != null) {
             releaseJob.countDown();
+            scheduler.shutdown();
         }
     }
 
