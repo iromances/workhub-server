@@ -15,8 +15,10 @@ WorkHub 是负责研发协作、平台管理、受控运维、监测与集成配
 
 独立 JAR 可通过 MCP 的 `read_workhub_guide` 读取本文件及其指向的研发规范，路径沿用仓库相对路径。
 
-- WorkHub 自身和公司各业务线的研发、修复、正式方案编写须按本仓库 [SDD 流程](docs/研发规范/SDD/流程.md)执行，并在实施前确认规格；
-- WorkHub 的系统现状、迭代日志、测试用例、REQ 规格及证据和平台自动生成的自身需求文档以数据库为准，按[归档指引](docs/业务线/AGENTS.md)读取；公司业务线的需求产出归档在 `engineering/agents-playbook` 仓库，按其需求归属与建档规则（`docs/AGENTS.md` 的“需求归属与建档”章节）执行。
+研发、修复和正式方案编写按需求归属选择一套 SDD 流程，实施前统一确认规格。
+
+- **WorkHub 自身（含 `workhub-server`）** 使用[本仓库 SDD 流程](docs/研发规范/SDD/流程.md)和模板。系统现状、迭代日志、测试用例、REQ 规格、证据及平台生成的自身需求文档以数据库为准，按[归档指引](docs/业务线/AGENTS.md)读取。
+- **公司业务线** 按[正式目录](docs/业务线/AGENTS.md#正式目录)定位 `engineering/agents-playbook`，使用该仓库的 `docs/研发规范/SDD/流程.md` 和模板，按其 `docs/AGENTS.md` 的“需求归属与建档”章节归档。从 WorkHub 发起的公司业务线任务也遵循此规则。
 - 编码与审查遵循本仓库[代码风格](docs/研发规范/代码风格.md)。
 
 ## 运维
