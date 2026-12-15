@@ -19,7 +19,7 @@ import java.util.UUID;
 /**
  * MCP 工具 submit_report（REQ-c051a911）：模型把正式报告写成 JSON（结构见工位 .workhub/report-schema.json）后提交，
  * 平台读取工位目录内的文件、按 report-v2 校验后存档。每轮一份，重复提交内容相同则视为已提交，内容不同则拒绝。
- * 存档后：报告卡片显示在回复下方；轮次结束时按报告触发预警与工单摄取。
+ * 存档后：报告卡片显示在回复下方；轮次结束时按报告触发预警，已核实、未解决的 P0–P2 监测域问题自动建单（REQ-2c66af44 v2.2）。
  */
 @Service
 public class AgentReportToolService {
@@ -66,7 +66,7 @@ public class AgentReportToolService {
         outcome.put("alreadySubmitted", !created);
         outcome.put("runId", run.id());
         outcome.putAll(payload);
-        outcome.put("note", created ? "报告已存档：本轮回复下方会显示报告卡片；未解决且已核实的发现按员工预警级别推送并进入工单。"
+        outcome.put("note", created ? "报告已存档：本轮回复下方会显示报告卡片；未解决且已核实的发现按员工预警级别推送，其中带稳定签名的 P0–P2 监测域问题会在本轮结束后自动在「需求管理 → 工单中心」建单。"
                 : "本轮已提交过相同内容的报告，未重复存档。");
         return outcome;
     }

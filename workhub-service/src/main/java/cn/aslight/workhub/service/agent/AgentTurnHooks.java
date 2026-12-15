@@ -2,16 +2,19 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
+import cn.aslight.workhub.service.ticket.IterationTicketAutomationService;
+import cn.aslight.workhub.service.ticket.IterationTicketService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
- * 轮次结束钩子（REQ-c051a911 Design §3.5），按会话来源决定：
- * 任意来源——本轮提交过正式报告时，先预警（{@link AgentRunNotifier}：未解决、已核实、级别达标的发现），
- * 再摄取工单（{@link AgentIssueService}：巡检类报告里已核实的发现，按员工与签名聚合）；
- * ISSUE_FIX——按本轮交付核验结果推进工单（{@link AgentFixService#settleTurn}）；
- * INTAKE_DEV——不在此处处理，由提测的进度回写任务按会话最新轮次回写。
+ * 轮次结束钩子（REQ-c051a911，REQ-2c66af44 简化并接迭代工单）：
+ * 1. 任意来源——本轮提交过正式报告时触发预警（{@link AgentRunNotifier}），并把巡检报告里已核实、未解决的 P0–P2 监测域问题
+ *    自动建成迭代工单（v2.2，{@link IterationTicketService#ingestReport}）；
+ * 2. TICKET_DEV——迭代工单开启自动 AI 开发后，按本轮交付核验结果自动回写分支/Commit/MR 并推进至「开发完成」；
+ * 3. INTAKE_DEV——仍由需求提测的进度回写任务处理。
  * 钩子在轮次完成事务之外尽力执行，失败只记日志，重试三次；各钩子对同一轮次幂等。
  */
 @Service
@@ -20,29 +23,29 @@ public class AgentTurnHooks {
     private final AgentMapper mapper;
     private final AgentReportService reports;
     private final AgentRunNotifier notifier;
-    private final AgentIssueService issues;
-    private final AgentFixService fixes;
+    private final IterationTicketService tickets;
+    private final IterationTicketAutomationService ticketAutomation;
 
+    @Autowired
     public AgentTurnHooks(AgentMapper mapper, AgentReportService reports, AgentRunNotifier notifier,
-                          AgentIssueService issues, AgentFixService fixes) {
+                          IterationTicketService tickets, IterationTicketAutomationService ticketAutomation) {
         this.mapper = mapper;
         this.reports = reports;
         this.notifier = notifier;
-        this.issues = issues;
-        this.fixes = fixes;
+        this.tickets = tickets;
+        this.ticketAutomation = ticketAutomation;
     }
 
     public void afterTurn(String runId) {
         var run = mapper.findRun(runId);
         if (run == null) return;
-        // 巡检结束瞬间连接池可能被 CLI 密集查询占满，瞬时事务异常退避重试三次。
         if ("COMPLETED".equals(run.status()) && reports.count(runId) > 0) {
             bestEffort("report notification", runId, notifier::notifyCompletion);
-            bestEffort("issue ingest", runId, issues::ingest);
+            bestEffort("inspection ticket ingest", runId, tickets::ingestReport);
         }
         var conversation = mapper.findConversation(run.conversationId());
-        if (conversation != null && AgentConversationEntity.ISSUE_FIX.equals(conversation.source())) {
-            bestEffort("issue fix transition", runId, fixes::settleTurn);
+        if (conversation != null && AgentConversationEntity.TICKET_DEV.equals(conversation.source())) {
+            bestEffort("iteration ticket dev transition", runId, ticketAutomation::settleDevTurn);
         }
     }
 

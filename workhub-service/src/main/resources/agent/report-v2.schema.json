@@ -295,6 +295,88 @@
                   "ACCOUNTING",
                   null
                 ]
+              },
+              "introducer": {
+                "description": "问题引入人线索（只对已核实的问题填写）：这个问题是哪次代码提交、哪位开发引入的。提交作者与提交时间用 repository_blame 核实，关联需求用需求检索工具核实；确实查不到的字段填 null，不要猜测或编造；没有任何线索时整个字段填 null 或不填。",
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "repository": {
+                    "description": "引入问题的仓库（系统名或仓库路径）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 200
+                  },
+                  "file": {
+                    "description": "引入问题的文件路径（仓库内相对路径）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 500
+                  },
+                  "line": {
+                    "description": "文件里的行号（从 1 开始，与 file 配合）；未知填 null。",
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  },
+                  "commit": {
+                    "description": "引入问题的提交哈希（repository_blame 返回的完整哈希，或 git 提交哈希）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9a-fA-F]{7,40}$"
+                  },
+                  "committedAt": {
+                    "description": "该提交的提交时间（ISO 8601，如 2026-11-28T17:42:10+08:00）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 40
+                  },
+                  "authorName": {
+                    "description": "该提交的作者名（git 作者名）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 128
+                  },
+                  "authorEmail": {
+                    "description": "该提交的作者邮箱；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 128
+                  },
+                  "relatedRequirement": {
+                    "description": "关联需求（需求审批编号与名称，如 202612030003 某功能）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 200
+                  },
+                  "basis": {
+                    "description": "判定依据（如 repository_blame 结果摘要、需求或禅道记录）。",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "basis"
+                ]
               }
             },
             "required": [

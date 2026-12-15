@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.agent;
 
-import cn.aslight.workhub.dao.agent.AgentIssueMapper;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentMonitorRunMapper;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
@@ -82,7 +81,6 @@ class AgentWorkbenchServiceTest {
         configuration.addMapper(AgentMapper.class);
         configuration.addMapper(AgentReportMapper.class);
         configuration.addMapper(AgentMonitorRunMapper.class);
-        configuration.addMapper(AgentIssueMapper.class);
         configuration.addMapper(DictMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
@@ -134,7 +132,6 @@ class AgentWorkbenchServiceTest {
         reportProxy.addAdvice(interceptor);
         reports = (AgentReportService) reportProxy.getProxy();
         service.setReports(reports);
-        service.setIssues(sessions.getMapper(AgentIssueMapper.class));
         service.setMonitorRuns(monitorRuns);
         var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, service, reports, monitorRuns, json, clock));
         conversationProxy.addAdvice(interceptor);
@@ -247,17 +244,13 @@ class AgentWorkbenchServiceTest {
         transaction.executeWithoutResult(status -> reports.save(store.get(run.id()), result, "raw"));
         store.finishChat(claim.id(), claim.ownerToken(), "报告已提交", null, null, null);
         monitorRuns.insert(run.id(), 7L, 99L);
-        jdbc.update("INSERT INTO pm_agent_issue(id,agent_id,business_line_code,environment_code,domain,signature,title,severity,status,"
-                        + "analysis_json,evidence_json,first_seen_at,last_seen_at,created_at,updated_at) "
-                        + "VALUES (?,?,?,'TEST','SYSTEM_ALERT','sig-1','采集卡死','P0','OPEN','{}','[]',NOW(),NOW(),NOW(),NOW())",
-                UUID.randomUUID().toString(), agent.id(), testScope.businessLineCode());
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report", Integer.class));
         var disabled = service.setEnabled(agent.id(), agent.version(), false, "owner");
         service.deleteAgent(agent.id(), disabled.version(), "owner");
         assertNull(mapper.findAgent(agent.id()));
         for (String table : List.of("pm_agent_conversation", "pm_agent_message", "pm_agent_run", "pm_agent_event", "pm_agent_report",
                 "pm_agent_report_check", "pm_agent_report_finding", "pm_agent_report_evidence", "pm_agent_report_action",
-                "pm_agent_issue", "pm_agent_monitor_run", "pm_agent_deliverable"))
+                "pm_agent_monitor_run", "pm_agent_deliverable"))
             assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class), table);
         String payload = jdbc.queryForObject("SELECT payload_json FROM pm_agent_audit WHERE object_type='AGENT' AND action='DELETE' AND object_id=?",
                 String.class, agent.id());

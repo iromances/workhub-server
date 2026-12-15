@@ -42,7 +42,7 @@ public class AgentReportService {
         int ordinal = 0;
         for (var row : report.path("checks")) mapper.insertCheck(row(row, id, ordinal++, Check.class));
         ordinal = 0;
-        for (var row : report.path("findings")) mapper.insertFinding(row(row, id, ordinal++, Finding.class));
+        for (var row : report.path("findings")) mapper.insertFinding(findingRow(row, id, ordinal++));
         ordinal = 0;
         for (var row : report.path("evidence")) mapper.insertEvidence(row(row, id, ordinal++, Evidence.class));
         ordinal = 0;
@@ -54,6 +54,16 @@ public class AgentReportService {
         ObjectNode node = (ObjectNode) input.deepCopy();
         node.put("id", UUID.randomUUID().toString()).put("reportId", id).put("ordinal", ordinal);
         return json.treeToValue(node, type);
+    }
+
+    /** 问题行里的「问题引入人」结构（REQ-2c66af44）单独存成 JSON 文本；没填或填 null 时存空值。 */
+    private Finding findingRow(JsonNode input, String id, int ordinal) {
+        var introducer = input.path("introducer");
+        String introducerJson = introducer.isObject() ? json.writeValueAsString(introducer) : null;
+        ObjectNode node = (ObjectNode) input.deepCopy();
+        node.remove("introducer");
+        node.put("id", UUID.randomUUID().toString()).put("reportId", id).put("ordinal", ordinal).put("introducerJson", introducerJson);
+        return json.treeToValue(node, Finding.class);
     }
 
     /** 结构化报告（报告头的四类明细）；没有报告时返回 null。 */
@@ -97,6 +107,11 @@ public class AgentReportService {
         for (var row : rows) {
             ObjectNode node = json.valueToTree(row);
             for (String field : List.of("id", "reportId", "ordinal", "issueId")) node.remove(field);
+            if (node.has("introducerJson")) {
+                String introducer = node.path("introducerJson").asText(null);
+                node.remove("introducerJson");
+                if (introducer != null && !introducer.isBlank()) node.set("introducer", json.readTree(introducer));
+            }
             items.add(node);
         }
         return items;

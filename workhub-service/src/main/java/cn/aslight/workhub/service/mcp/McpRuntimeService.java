@@ -228,6 +228,14 @@ public class McpRuntimeService {
         this.agentDeliverableService = agentDeliverableService;
     }
 
+    private cn.aslight.workhub.service.intake.RepositoryBlameService repositoryBlameService;
+
+    /** REQ-2c66af44 v2.2：仓库提交归属工具 repository_blame 由查询服务装配；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRepositoryBlameService(cn.aslight.workhub.service.intake.RepositoryBlameService repositoryBlameService) {
+        this.repositoryBlameService = repositoryBlameService;
+    }
+
     private McpAuthorizationService mcpAuthorizationService;
     private McpRiskGovernanceService mcpRiskGovernanceService;
     private McpApprovalService mcpApprovalService;
@@ -796,6 +804,7 @@ public class McpRuntimeService {
         registerMemoryTools(registry);
         registerAgentChatBridgeTools(registry);
         registerDeliverableTools(registry);
+        registerRepositoryBlameTools(registry);
         return registry;
     }
 
@@ -825,21 +834,39 @@ public class McpRuntimeService {
                             optionalText(args, "enabled"),
                             optionalText(args, "instruction")));
             registry.register("create_issue",
-                    "Create one issue (ticket) for the current digital employee with title, severity (P0/P1/P2) and description. "
-                            + "Optional signature deduplicates against existing issues with the same signature (a duplicate returns the existing issue). "
-                            + "Repair, review and deployment of the issue remain human workflows in the issue center and are not provided as tools.",
+                    "Create one ticket under Demands -> Ticket Center (需求管理 -> 工单中心) ONLY when the user explicitly asks to create a ticket for a finding or problem. "
+                            + "Pass title, severity (P0/P1/P2), and structured context (problemSummary or description, evidenceSummary, rootCause, fixSuggestion, optional businessLineCode/environmentCode/systemName/repoName/branchName/signature). "
+                            + "The platform automatically attaches the current employee, conversation, turn and report, deduplicates active tickets by (businessLineCode, signature), and returns ticketNo plus pagePath.",
                     typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2")
-                            .optionalText("description").optionalText("signature").build(),
+                            .optionalText("problemSummary").optionalText("description")
+                            .optionalText("evidenceSummary").optionalText("rootCause").optionalText("fixSuggestion")
+                            .optionalText("businessLineCode").optionalText("environmentCode").optionalText("systemName")
+                            .optionalText("repoName").optionalText("branchName").optionalText("signature").build(),
                     ToolAnnotations.additive(true, false),
-                    args -> agentChatBridgeService.createIssueForChatTurn(
-                            requireText(args, "title"),
-                            requireText(args, "severity"),
-                            optionalText(args, "description"),
-                            optionalText(args, "signature")));
+                    args -> {
+                        String summary = optionalText(args, "problemSummary");
+                        if (summary == null || summary.isBlank()) summary = optionalText(args, "description");
+                        return agentChatBridgeService.createIssueForChatTurn(
+                                requireText(args, "title"),
+                                requireText(args, "severity"),
+                                summary,
+                                optionalText(args, "evidenceSummary"),
+                                optionalText(args, "rootCause"),
+                                optionalText(args, "fixSuggestion"),
+                                optionalText(args, "businessLineCode"),
+                                optionalText(args, "environmentCode"),
+                                optionalText(args, "systemName"),
+                                optionalText(args, "repoName"),
+                                optionalText(args, "branchName"),
+                                optionalText(args, "signature"));
+                    });
             registry.register("list_issues",
-                    "List the current digital employee's issues with their latest status (read-only, most severe and recently updated first, up to 50).",
-                    objectSchema(List.of()), ToolAnnotations.readOnly(false),
-                    args -> agentChatBridgeService.listIssuesForChatTurn());
+                    "List iteration tickets associated with the current digital employee, conversation or business line (read-only, up to 50). Optional scope: agent | conversation | business_line.",
+                    typedSchema().optionalText("scope").optionalText("status").build(),
+                    ToolAnnotations.readOnly(false),
+                    args -> agentChatBridgeService.listIssuesForChatTurn(
+                            optionalText(args, "scope"),
+                            optionalText(args, "status")));
         }
         if (agentReportToolService != null) {
             registry.register("submit_report",
@@ -848,7 +875,10 @@ public class McpRuntimeService {
                             + "either the full document with schemaVersion or just the report object), "
                             + "then pass its path. path must stay inside the employee workspace (normalized, no symbolic links or directories). "
                             + "One report per turn: resubmitting identical content is accepted, different content is rejected. "
-                            + "Unresolved verified findings at or above the employee's alert level trigger alerts and inspection findings become issues.",
+                            + "Unresolved verified findings at or above the employee's alert level trigger alerts; "
+                            + "verified unresolved P0-P2 monitoring findings (SYSTEM_ALERT / BUSINESS_MONITOR / ACCOUNTING) with a stable signature "
+                            + "are turned into tickets under Demands -> Ticket Center when the turn ends: fill their introducer "
+                            + "(author, commit time, related requirement, basis; null when unknown) so the ticket can be assigned to the developer who introduced the problem.",
                     objectSchema(List.of("path")), ToolAnnotations.additive(true, false),
                     args -> agentReportToolService.submitForChatTurn(requireText(args, "path")));
         }
@@ -881,6 +911,29 @@ public class McpRuntimeService {
                             requireText(args, "commit"),
                             optionalText(args, "mrUrl")));
         }
+    }
+
+    /** REQ-2c66af44 v2.2：仓库提交归属（只读，仅数字员工内部）——巡检时查文件各段代码的提交与作者，用来定位问题引入人。 */
+    private void registerRepositoryBlameTools(McpToolRegistry registry) {
+        if (repositoryBlameService == null) {
+            return;
+        }
+        registry.register("repository_blame",
+                "Read-only git blame of ONE file in a business-line GitLab repository: who last changed each block of lines, "
+                        + "with commit, commit time and author, to find out who introduced a problem. "
+                        + "repository is the repository name or path inside the business line group; ref defaults to the default branch. "
+                        + "Whole-file blame is limited to 5000 lines; pass lineStart/lineEnd (at most 500 lines) for large files or to get per-range commits. "
+                        + "Results are aggregated server-side and no file content is returned; matchedUsers lists WorkHub accounts resolved from the authors.",
+                typedSchema().requiredText("businessLineCode").requiredText("repository").requiredText("file")
+                        .optionalInteger("lineStart", 1, null).optionalInteger("lineEnd", 1, null).optionalText("ref").build(),
+                ToolAnnotations.readOnly(true),
+                args -> repositoryBlameService.blame(
+                        requireText(args, "businessLineCode"),
+                        requireText(args, "repository"),
+                        requireText(args, "file"),
+                        optionalPositiveInt(args, "lineStart"),
+                        optionalPositiveInt(args, "lineEnd"),
+                        optionalText(args, "ref")));
     }
 
     /** REQ-5e0a9e11 T-15：交付物通道工具——只收当前员工工位目录内的普通文件（拒绝越界、符号链接与目录）。 */

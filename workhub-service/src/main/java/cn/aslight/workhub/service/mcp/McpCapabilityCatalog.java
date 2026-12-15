@@ -79,12 +79,13 @@ public class McpCapabilityCatalog {
         // 写操作与外部动作（默认对外部关闭）
         register(map, "sync_gitlab_group_repositories", McpCapabilityGroup.WRITE_AND_EXTERNAL, "同步 GitLab 业务线代码仓库", true, false, "HIGH");
         register(map, "send_wecom_robot_markdown", McpCapabilityGroup.WRITE_AND_EXTERNAL, "发送企业微信群机器人消息", true, false, "HIGH");
-        register(map, "create_issue", McpCapabilityGroup.WRITE_AND_EXTERNAL, "创建数字员工问题单", true, false, "HIGH");
+        register(map, "create_issue", McpCapabilityGroup.WRITE_AND_EXTERNAL, "创建迭代工单", true, false, "HIGH");
         register(map, "submit_deliverable", McpCapabilityGroup.WRITE_AND_EXTERNAL, "提交交付物", true, false, "HIGH");
 
         // 数字员工内部专用（永不对外部 AI 暴露）
         register(map, "update_schedule", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "调整数字员工定时计划", true, true, "HIGH");
-        register(map, "list_issues", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出数字员工问题单", false, true, "LOW");
+        register(map, "list_issues", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出迭代工单", false, true, "LOW");
+        register(map, "repository_blame", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "查询仓库文件提交归属", false, true, "LOW");
         register(map, "submit_report", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工报告", true, true, "HIGH");
         register(map, "run_business_monitor", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "触发数字员工业务监测", true, true, "HIGH");
         register(map, "submit_delivery", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工交付验证", true, true, "HIGH");

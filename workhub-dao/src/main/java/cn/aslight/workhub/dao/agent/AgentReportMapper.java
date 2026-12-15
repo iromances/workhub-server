@@ -38,10 +38,10 @@ public interface AgentReportMapper {
     @Delete("DELETE FROM pm_agent_report_check WHERE report_id IN (SELECT id FROM pm_agent_report WHERE agent_id=#{id})")
     int deleteCheckByAgent(String id);
 
-    @Insert("INSERT INTO pm_agent_report_finding (`id`,`report_id`,`item_key`,`ordinal`,`title`,`severity`,`verification_status`,`disposition`,`category`,`trigger_text`,`analysis_text`,`impact_text`,`recommendation_text`,`signature`,`domain`,`issue_id`) VALUES (#{id},#{reportId},#{key},#{ordinal},#{title},#{severity},#{verificationStatus},#{disposition},#{category},#{trigger},#{analysis},#{impact},#{recommendation},#{signature},#{domain},#{issueId})")
+    @Insert("INSERT INTO pm_agent_report_finding (`id`,`report_id`,`item_key`,`ordinal`,`title`,`severity`,`verification_status`,`disposition`,`category`,`trigger_text`,`analysis_text`,`impact_text`,`recommendation_text`,`signature`,`domain`,`issue_id`,`introducer_json`) VALUES (#{id},#{reportId},#{key},#{ordinal},#{title},#{severity},#{verificationStatus},#{disposition},#{category},#{trigger},#{analysis},#{impact},#{recommendation},#{signature},#{domain},#{issueId},#{introducerJson})")
     int insertFinding(Finding row);
 
-    @Select("SELECT `id` AS `id`,`report_id` AS `reportId`,`item_key` AS `key`,`ordinal` AS `ordinal`,`title` AS `title`,`severity` AS `severity`,`verification_status` AS `verificationStatus`,`disposition` AS `disposition`,`category` AS `category`,`trigger_text` AS `trigger`,`analysis_text` AS `analysis`,`impact_text` AS `impact`,`recommendation_text` AS `recommendation`,`signature` AS `signature`,`domain` AS `domain`,`issue_id` AS `issueId` FROM pm_agent_report_finding WHERE report_id=#{reportId} ORDER BY ordinal")
+    @Select("SELECT `id` AS `id`,`report_id` AS `reportId`,`item_key` AS `key`,`ordinal` AS `ordinal`,`title` AS `title`,`severity` AS `severity`,`verification_status` AS `verificationStatus`,`disposition` AS `disposition`,`category` AS `category`,`trigger_text` AS `trigger`,`analysis_text` AS `analysis`,`impact_text` AS `impact`,`recommendation_text` AS `recommendation`,`signature` AS `signature`,`domain` AS `domain`,`issue_id` AS `issueId`,`introducer_json` AS `introducerJson` FROM pm_agent_report_finding WHERE report_id=#{reportId} ORDER BY ordinal")
     List<Finding> listFinding(String reportId);
 
     @Delete("DELETE FROM pm_agent_report_finding WHERE report_id IN (SELECT id FROM pm_agent_report WHERE run_id IN (SELECT id FROM pm_agent_run WHERE conversation_id=#{conversationId}))")

@@ -1,5 +1,6 @@
 package cn.aslight.workhub.dao.system;
 
+import cn.aslight.workhub.model.system.UserIdentity;
 import cn.aslight.workhub.model.system.UserOptionResponse;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -28,6 +29,20 @@ public interface UserMapper {
             ORDER BY user_name ASC
             """)
     List<UserOptionResponse> findActiveUsers();
+
+    /**
+     * 活跃登录账号的身份三元组（账号名、显示名、邮箱），用于把 git 提交作者对到 WorkHub 账号。
+     */
+    @Select("""
+            SELECT user_name AS userName,
+                   display_name AS displayName,
+                   email AS email
+            FROM sys_user
+            WHERE status = 'ACTIVE'
+              AND deleted = 0
+            ORDER BY user_name ASC
+            """)
+    List<UserIdentity> findActiveUserIdentities();
 
     @Select("""
             SELECT m.member_user_name AS userName,

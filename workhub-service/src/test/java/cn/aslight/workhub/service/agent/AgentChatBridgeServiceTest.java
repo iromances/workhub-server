@@ -1,16 +1,22 @@
 package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.config.PaymentProperties;
-import cn.aslight.workhub.dao.agent.AgentIssueMapper;
 import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
+import cn.aslight.workhub.dao.system.UserMapper;
+import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
+import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.notification.NotificationService;
 import cn.aslight.workhub.service.payment.PaymentCryptoService;
+import cn.aslight.workhub.service.ticket.IterationTicketAutomationService;
+import cn.aslight.workhub.service.ticket.IterationTicketService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
@@ -66,12 +72,97 @@ class AgentChatBridgeServiceTest {
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261114_200000__add_agent_issue.sql"));
         AgentConversationSchema.apply(keepAlive);
         AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
+        jdbc.execute("""
+                CREATE TABLE pm_iteration_ticket (
+                  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                  ticket_no VARCHAR(32) NOT NULL UNIQUE,
+                  title VARCHAR(300) NOT NULL,
+                  severity VARCHAR(16) NOT NULL,
+                  status VARCHAR(32) NOT NULL,
+                  business_line_code VARCHAR(32) NOT NULL,
+                  environment_code VARCHAR(64) NOT NULL,
+                  system_name VARCHAR(128),
+                  source_type VARCHAR(32) NOT NULL,
+                  source_agent_id VARCHAR(36),
+                  source_agent_name VARCHAR(128),
+                  source_conversation_id VARCHAR(36),
+                  source_run_id VARCHAR(36),
+                  source_report_id VARCHAR(36),
+                  signature VARCHAR(200),
+                  problem_summary CLOB,
+                  evidence_summary CLOB,
+                  root_cause CLOB,
+                  fix_suggestion CLOB,
+                  occurrence_count INT NOT NULL DEFAULT 1,
+                  last_seen_at TIMESTAMP,
+                  introducer_json CLOB,
+                  dev_owner VARCHAR(64),
+                  test_owner VARCHAR(64),
+                  acceptance_owner VARCHAR(64),
+                  release_owner VARCHAR(64),
+                  auto_dev_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                  repo_name VARCHAR(200),
+                  branch_name VARCHAR(200),
+                  commit_sha VARCHAR(64),
+                  mr_url VARCHAR(500),
+                  dev_summary CLOB,
+                  dev_agent_id VARCHAR(36),
+                  dev_conversation_id VARCHAR(36),
+                  dev_ai_status VARCHAR(32),
+                  dev_completed_at TIMESTAMP,
+                  test_env_code VARCHAR(64),
+                  auto_test_review_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                  ai_review_status VARCHAR(32),
+                  ai_review_summary CLOB,
+                  ai_review_findings_json CLOB,
+                  auto_zentao_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                  zentao_test_task_no VARCHAR(64),
+                  zentao_test_task_url VARCHAR(500),
+                  auto_jenkins_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                  jenkins_job_name VARCHAR(200),
+                  jenkins_build_url VARCHAR(500),
+                  jenkins_build_status VARCHAR(32),
+                  test_result VARCHAR(16),
+                  test_summary CLOB,
+                  tested_at TIMESTAMP,
+                  auto_acceptance_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                  acceptance_agent_id VARCHAR(36),
+                  acceptance_conversation_id VARCHAR(36),
+                  acceptance_result VARCHAR(16),
+                  acceptance_summary CLOB,
+                  accepted_at TIMESTAMP,
+                  auto_release_check_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                  release_version VARCHAR(128),
+                  release_summary CLOB,
+                  released_at TIMESTAMP,
+                  release_check_agent_id VARCHAR(36),
+                  release_check_conversation_id VARCHAR(36),
+                  closed_reason VARCHAR(500),
+                  created_by VARCHAR(64) NOT NULL,
+                  version BIGINT NOT NULL DEFAULT 0,
+                  created_at TIMESTAMP NOT NULL,
+                  updated_at TIMESTAMP NOT NULL
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE pm_iteration_ticket_log (
+                  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                  ticket_id BIGINT NOT NULL,
+                  action_type VARCHAR(32) NOT NULL,
+                  from_status VARCHAR(32),
+                  to_status VARCHAR(32),
+                  operator_user_name VARCHAR(64) NOT NULL,
+                  note CLOB,
+                  created_at TIMESTAMP NOT NULL
+                )
+                """);
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentMapper.class);
-        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+        configuration.addMapper(AgentReportMapper.class);
         configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
-        configuration.addMapper(AgentIssueMapper.class);
+        configuration.addMapper(IterationTicketMapper.class);
+        configuration.addMapper(IterationTicketLogMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
         factory.setConfiguration(configuration);
@@ -91,9 +182,11 @@ class AgentChatBridgeServiceTest {
         var lines = mock(BusinessLineMapper.class);
         var line = new BusinessLineEntity();
         line.setBusinessLineCode(scope);
+        line.setBusinessLineName("工作台");
         line.setEnabled(true);
         line.setSupportedEnvironments("TEST,PROD");
         when(lines.findByCode(scope)).thenReturn(line);
+        when(lines.findAll(null)).thenReturn(List.of(line));
         var access = new AgentAccessService(permissions, lines, mapper, json);
         var providers = mock(AiProviderConfigService.class);
         var provider = new AiProviderConfigEntity();
@@ -106,8 +199,23 @@ class AgentChatBridgeServiceTest {
         cryptoProperties.setMasterKey("test-master-key");
         var store = new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, new AgentCliProcessProbe(), clock);
         var workbench = new AgentWorkbenchService(mapper, access, providers, new PaymentCryptoService(cryptoProperties), json, clock);
-        service = new AgentChatBridgeService(mapper, workbench, store,
-                new AgentIssueService(sessions.getMapper(AgentIssueMapper.class), mapper, json));
+        var involvedSystems = mock(cn.aslight.workhub.dao.project.ProjectInvolvedSystemMapper.class);
+        var ticketService = new IterationTicketService(
+                sessions.getMapper(IterationTicketMapper.class),
+                sessions.getMapper(IterationTicketLogMapper.class),
+                lines,
+                involvedSystems,
+                mock(UserMapper.class),
+                mapper,
+                sessions.getMapper(AgentReportMapper.class),
+                mock(AgentReportService.class),
+                mock(cn.aslight.workhub.service.intake.RepositoryBlameService.class),
+                mock(cn.aslight.workhub.service.system.DeveloperAccountMatcher.class),
+                mock(AgentJenkinsPolicy.class),
+                mock(IterationTicketAutomationService.class),
+                mock(NotificationService.class),
+                json);
+        service = new AgentChatBridgeService(mapper, workbench, store, ticketService);
         insertAgent("agent-1", "owner");
         insertAgent("agent-2", "other");
         insertRun("run-1", "agent-1", "token-1");
@@ -200,11 +308,11 @@ class AgentChatBridgeServiceTest {
         assertEquals("agent-2", service.updateScheduleForChatTurn("0 0 8 * * *", null, "另一个员工的定时").get("agentId"));
         assertEquals("CRON", scheduleRow("agent-2").get("SCHEDULE_MODE"));
         assertEquals("MANUAL", scheduleRow("agent-1").get("SCHEDULE_MODE"), "并发的另一员工不受影响");
-        assertEquals(Boolean.TRUE, service.createIssueForChatTurn("员工二的问题", "P2", null, "same-sig").get("created"));
+        assertEquals(Boolean.TRUE, service.createIssueForChatTurn("员工二的问题", "P2", null, "sig-agent-2").get("created"));
         assertEquals(1, service.listIssuesForChatTurn().get("count"));
-        // 工单按员工去重：另一员工同签名互不干扰
+        // 另一员工按自身签名各自建单且归属独立
         turn("token-1");
-        assertEquals(Boolean.TRUE, service.createIssueForChatTurn("员工一的问题", "P1", null, "same-sig").get("created"));
+        assertEquals(Boolean.TRUE, service.createIssueForChatTurn("员工一的问题", "P1", null, "sig-agent-1").get("created"));
         assertEquals(1, service.listIssuesForChatTurn().get("count"));
         assertEquals("P1", ((Map<?, ?>) ((List<?>) service.listIssuesForChatTurn().get("items")).getFirst()).get("severity"));
     }
@@ -241,32 +349,34 @@ class AgentChatBridgeServiceTest {
         turn("token-1");
         var created = service.createIssueForChatTurn("账务差异未消除", "P1", "昨日巡检发现两笔差异", "sig-1");
         assertEquals(Boolean.TRUE, created.get("created"));
-        var issue = (Map<?, ?>) created.get("issue");
-        assertEquals("账务差异未消除", issue.get("title"));
-        assertEquals("P1", issue.get("severity"));
-        assertEquals("ANALYZED", issue.get("status"));
-        assertEquals("CHAT", issue.get("domain"));
-        var row = jdbc.queryForMap("SELECT business_line_code,environment_code,evidence_json,first_run_id FROM pm_agent_issue WHERE id=?", issue.get("id"));
+        var ticket = (Map<?, ?>) created.get("ticket");
+        assertEquals("账务差异未消除", ticket.get("title"));
+        assertEquals("P1", ticket.get("severity"));
+        assertEquals("PENDING_DEV", ticket.get("status"));
+        assertEquals("待开发", ticket.get("statusLabel"));
+        assertTrue(String.valueOf(created.get("pagePath")).startsWith("/demands/tickets?ticketId="));
+        var row = jdbc.queryForMap("SELECT business_line_code,environment_code,problem_summary,source_run_id,source_type FROM pm_iteration_ticket WHERE id=?", ticket.get("id"));
         assertEquals(scope, row.get("BUSINESS_LINE_CODE"));
         assertEquals("TEST", row.get("ENVIRONMENT_CODE"));
-        assertEquals("run-1", row.get("FIRST_RUN_ID"));
-        assertTrue(((String) row.get("EVIDENCE_JSON")).contains("昨日巡检发现两笔差异"));
-        // 签名去重：同签名返回既有工单并说明，不重复创建
+        assertEquals("run-1", row.get("SOURCE_RUN_ID"));
+        assertEquals("AGENT_CHAT", row.get("SOURCE_TYPE"));
+        assertTrue(((String) row.get("PROBLEM_SUMMARY")).contains("昨日巡检发现两笔差异"));
+        // 签名去重：同业务线未终态工单返回既有工单并说明，不重复创建
         var duplicate = service.createIssueForChatTurn("账务差异未消除（新标题）", "P0", "再次出现", "sig-1");
         assertEquals(Boolean.FALSE, duplicate.get("created"));
-        assertEquals(issue.get("id"), ((Map<?, ?>) duplicate.get("issue")).get("id"));
+        assertEquals(ticket.get("id"), ((Map<?, ?>) duplicate.get("ticket")).get("id"));
         assertNotNull(duplicate.get("note"));
-        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_issue", Integer.class));
-        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_audit WHERE object_type='ISSUE' AND action='CREATE'", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_iteration_ticket", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_iteration_ticket_log WHERE action_type='CREATE'", Integer.class));
         // 非法严重级别与空标题拒绝
         assertThrows(IllegalArgumentException.class, () -> service.createIssueForChatTurn("标题", "P3", null, null));
         assertThrows(IllegalArgumentException.class, () -> service.createIssueForChatTurn(" ", "P0", null, null));
-        // 签名缺省按标题派生：同标题自然去重（与摄取“同签名聚合”口径一致）
+        // 签名缺省按标题派生：同标题自然去重
         var derived = service.createIssueForChatTurn("接口超时", "P2", null, null);
         assertEquals(Boolean.TRUE, derived.get("created"));
         var derivedAgain = service.createIssueForChatTurn("接口超时", "P2", "描述不同", null);
         assertEquals(Boolean.FALSE, derivedAgain.get("created"));
-        assertEquals(((Map<?, ?>) derived.get("issue")).get("id"), ((Map<?, ?>) derivedAgain.get("issue")).get("id"));
+        assertEquals(((Map<?, ?>) derived.get("ticket")).get("id"), ((Map<?, ?>) derivedAgain.get("ticket")).get("id"));
     }
 
     // ---- 夹具 ----

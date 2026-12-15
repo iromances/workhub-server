@@ -22,6 +22,8 @@ public final class AgentChatOnlySchema {
     static final String FIX_MIGRATION_FILE = "V20261211_093000__agent_chat_only_json_null.sql";
     /** 会话级模型与推理档位覆盖迁移（REQ-a94537c5）。 */
     static final String CONVERSATION_MODEL_MIGRATION_FILE = "V20261212_110000__agent_conversation_model.sql";
+    /** 巡检自动建单：报告问题行新增「问题引入人」列（REQ-2c66af44 v2.2）。 */
+    static final String INSPECTION_AUTO_TICKET_MIGRATION_FILE = "V20261214_110000__inspection_auto_tickets.sql";
     private static final Pattern JSON_EXTRACT = Pattern.compile("JSON_UNQUOTE\\(JSON_EXTRACT\\((.+?),\\s*'\\$\\.(\\w+)'\\)\\)");
     /** 只改写赋值目标（a.col =），子查询里的 a.id 不受影响。 */
     private static final Pattern QUALIFIED_SET = Pattern.compile("\\ba\\.(\\w+)\\s*=");
@@ -66,6 +68,7 @@ public final class AgentChatOnlySchema {
         jdbc.execute("CREATE ALIAS IF NOT EXISTS JSON_VALUE_TEXT FOR 'cn.aslight.workhub.service.agent.AgentChatOnlySchema.jsonValueText'");
         apply(connection);
         applyFile(connection, CONVERSATION_MODEL_MIGRATION_FILE);
+        applyFile(connection, INSPECTION_AUTO_TICKET_MIGRATION_FILE);
     }
 
     private static void applyMigrationIfMissing(Connection connection, org.springframework.jdbc.core.JdbcTemplate jdbc,

@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.agent;
 
-import cn.aslight.workhub.dao.agent.AgentIssueMapper;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentMonitorRunMapper;
 import cn.aslight.workhub.model.agent.*;
@@ -32,9 +31,6 @@ public class AgentWorkbenchService {
     private AgentReportService reports;
     @Autowired
     public void setReports(AgentReportService reports) { this.reports = reports; }
-    private AgentIssueMapper issues;
-    @Autowired
-    public void setIssues(AgentIssueMapper issues) { this.issues = issues; }
     private AgentMonitorRunMapper monitorRuns;
     @Autowired
     public void setMonitorRuns(AgentMonitorRunMapper monitorRuns) { this.monitorRuns = monitorRuns; }
@@ -159,7 +155,6 @@ public class AgentWorkbenchService {
                 "deletedRuns", mapper.countRunsByAgent(id),
                 "deletedDeliverables", mapper.countDeliverablesByAgent(id)));
         if (reports != null) reports.deleteAgent(id);
-        if (issues != null) issues.deleteByAgent(id);
         if (monitorRuns != null) monitorRuns.deleteByAgent(id);
         mapper.deleteDeliverablesByAgent(id);
         mapper.deleteEventsByAgent(id);

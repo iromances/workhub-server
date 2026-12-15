@@ -1206,7 +1206,7 @@ class McpRuntimeServiceTest {
     @Test
     void everyTool_shouldDeclareAnnotationsAndSideEffectToolsShouldNotBeReadOnly() throws Exception {
         // 装上所有可选服务后的全部工具：基础 10、需求 4、GitLab 1、日志 1、企微 1、记忆 2、对话桥 3、交付物 1、
-        // 正式报告 1、业务监测 1、代码交付 1（REQ-c051a911）
+        // 正式报告 1、业务监测 1、代码交付 1（REQ-c051a911）、仓库提交归属 1（REQ-2c66af44 v2.2）
         McpRuntimeService runtime = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(),
                 new FakeGitlabRepositoryService(), null, mock(BusinessLogSearchService.class));
         runtime.setAgentMemoryService(mock(cn.aslight.workhub.service.agent.AgentMemoryService.class));
@@ -1216,6 +1216,7 @@ class McpRuntimeServiceTest {
         runtime.setAgentMonitorToolService(mock(cn.aslight.workhub.service.agent.AgentMonitorToolService.class));
         runtime.setAgentDeliveryService(mock(cn.aslight.workhub.service.agent.AgentDeliveryVerificationService.class));
         runtime.setWecomRobotMessageSender(mock(WecomRobotMessageSender.class));
+        runtime.setRepositoryBlameService(mock(cn.aslight.workhub.service.intake.RepositoryBlameService.class));
 
         JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
         Map<String, JsonNode> annotations = new java.util.HashMap<>();
@@ -1225,7 +1226,18 @@ class McpRuntimeServiceTest {
             }
             annotations.put(tool.path("name").asText(), tool.at("/annotations"));
         }
-        assertEquals(26, annotations.size());
+        assertEquals(27, annotations.size());
+
+        // repository_blame（REQ-2c66af44 v2.2）：只读、访问 GitLab；入参 businessLineCode/repository/file 必填，行区间与分支可选
+        var blameTool = toolNamed(tools, "repository_blame");
+        assertEquals("object", blameTool.at("/inputSchema/type").asText());
+        List<String> blameRequired = new java.util.ArrayList<>();
+        blameTool.at("/inputSchema/required").forEach(name -> blameRequired.add(name.asText()));
+        assertEquals(List.of("businessLineCode", "file", "repository"), blameRequired.stream().sorted().toList());
+        assertEquals("integer", blameTool.at("/inputSchema/properties/lineStart/type").asText());
+        assertEquals("integer", blameTool.at("/inputSchema/properties/lineEnd/type").asText());
+        assertEquals("string", blameTool.at("/inputSchema/properties/ref/type").asText());
+        assertAnnotation(annotations, "repository_blame", true, false, true, true);
 
         List<String> sideEffect = annotations.entrySet().stream()
                 .filter(entry -> !entry.getValue().at("/readOnlyHint").asBoolean())

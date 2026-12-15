@@ -36,6 +36,8 @@ class AgentReportServiceTest {
         // 对话化收口迁移去掉了报告的任务键；这里只建了报告表，直接改到迁移后的形态
         jdbc.execute("DROP INDEX IF EXISTS idx_report_task");
         jdbc.execute("ALTER TABLE pm_agent_report DROP COLUMN task_id");
+        // 巡检自动建单迁移（V20261214_110000）给问题行加的「问题引入人」列
+        jdbc.execute("ALTER TABLE pm_agent_report_finding ADD COLUMN introducer_json LONGTEXT NULL");
         jdbc.execute("CREATE TABLE pm_agent_run(id VARCHAR(64) PRIMARY KEY,agent_id VARCHAR(64),conversation_id VARCHAR(64))");
         var config=new Configuration(); config.setMapUnderscoreToCamelCase(true); config.addMapper(AgentReportMapper.class);
         var factory=new SqlSessionFactoryBean(); factory.setDataSource(ds);factory.setConfiguration(config);
@@ -64,6 +66,31 @@ class AgentReportServiceTest {
         var restored=new ObjectMapper().createObjectNode().put("schemaVersion",2).put("type","RESULT");restored.set("report",service.read("r"));
         AgentReportContract.validate(restored);
         assertNull(service.read("missing"));
+    }
+    @Test void introducerRoundTripsAndStaysAbsentWhenNotGiven() throws Exception {
+        // REQ-2c66af44 v2.2：问题项的「问题引入人」结构原样存为 JSON 文本，读出时还原；显式 null 与不填都不带该字段
+        var result=AgentReportContractTest.fixture();
+        var clue=new ObjectMapper().readTree("""
+                {"repository":"scf-order","file":"src/OrderLimit.java","line":88,"commit":"89abcdef0123456789abcdef0123456789abcdef",
+                 "committedAt":"2026-11-28T17:42:10+08:00","authorName":"CaiRui","basis":"repository_blame 第 88 行"}
+                """);
+        ((ObjectNode)result.path("report").path("findings").get(0)).set("introducer",clue);
+        tx.executeWithoutResult(s -> service.save(run("r"),result,"raw"));
+        assertEquals(clue,service.findings("r").path("findings").get(0).path("introducer"));
+        assertEquals(clue,service.read("r").path("findings").get(0).path("introducer"));
+        assertFalse(service.read("r").path("findings").get(0).has("introducerJson"));
+        var restored=new ObjectMapper().createObjectNode().put("schemaVersion",2).put("type","RESULT");restored.set("report",service.read("r"));
+        AgentReportContract.validate(restored);
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report_finding WHERE introducer_json IS NOT NULL",Integer.class));
+
+        var explicitNull=AgentReportContractTest.fixture();
+        ((ObjectNode)explicitNull.path("report").path("findings").get(0)).putNull("introducer");
+        tx.executeWithoutResult(s -> service.save(run("null"),explicitNull,"raw"));
+        var plain=AgentReportContractTest.fixture();
+        tx.executeWithoutResult(s -> service.save(run("none"),plain,"raw"));
+        assertFalse(service.findings("null").path("findings").get(0).has("introducer"));
+        assertFalse(service.findings("none").path("findings").get(0).has("introducer"));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report_finding WHERE introducer_json IS NOT NULL",Integer.class));
     }
     @Test void conflictingPayloadAndMissingTransactionAreRejected() throws Exception {
         var result=AgentReportContractTest.fixture();

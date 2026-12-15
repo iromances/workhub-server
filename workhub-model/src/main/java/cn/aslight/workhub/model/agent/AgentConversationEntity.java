@@ -18,6 +18,9 @@ public record AgentConversationEntity(String id, String agentId, String title,
     public static final String SCHEDULE = "SCHEDULE";
     public static final String INTAKE_DEV = "INTAKE_DEV";
     public static final String ISSUE_FIX = "ISSUE_FIX";
+    public static final String TICKET_DEV = "TICKET_DEV";
+    public static final String TICKET_ACCEPT = "TICKET_ACCEPT";
+    public static final String TICKET_VERIFY = "TICKET_VERIFY";
 
     public AgentConversationEntity(String id, String agentId, String title, String nativeSessionId, String cliType,
                                    long contextVersion, String createdBy, long version,
@@ -37,6 +40,8 @@ public record AgentConversationEntity(String id, String agentId, String title,
     }
 
     public static boolean isKnownSource(String source) {
-        return USER.equals(source) || SCHEDULE.equals(source) || INTAKE_DEV.equals(source) || ISSUE_FIX.equals(source);
+        return USER.equals(source) || SCHEDULE.equals(source) || INTAKE_DEV.equals(source)
+                || ISSUE_FIX.equals(source) || TICKET_DEV.equals(source)
+                || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source);
     }
 }

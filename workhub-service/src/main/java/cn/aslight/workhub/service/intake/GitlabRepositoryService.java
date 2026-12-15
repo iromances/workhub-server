@@ -426,6 +426,17 @@ public class GitlabRepositoryService {
         return systems;
     }
 
+    /** 业务线 GitLab 组下的全部仓库（带项目编号），供 repository_blame 按仓库定位文件与提交；未维护组名时抛业务异常。 */
+    List<GitlabProject> groupProjects(String businessLine) {
+        String group = requireText(businessLine, "业务线不能为空");
+        String gitlabGroupName = findGitlabGroupName(group);
+        if (gitlabGroupName == null) {
+            throw new IllegalArgumentException("业务线未维护 GitLab 组名，请在项目管理中维护业务线对应的 gitlabGroupName：" + group);
+        }
+        return listGroupProjects(sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl"),
+                sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken"), gitlabGroupName);
+    }
+
     private ConfiguredRepository resolveConfiguredRepository(String businessLine) {
         String configGroup = "gitlab." + requireText(businessLine, "业务线不能为空");
         String repoUrl = sysConfigService.findPlainValue(configGroup, "repoUrl");

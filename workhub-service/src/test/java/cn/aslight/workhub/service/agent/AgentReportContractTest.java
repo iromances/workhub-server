@@ -58,4 +58,60 @@ class AgentReportContractTest {
         assertFalse(reportProps.path("findings").path("items").path("properties").path("title").path("description").asText().isBlank());
         assertFalse(reportProps.path("evidence").path("items").path("properties").path("targetType").path("description").asText().isBlank());
     }
+    private static ObjectNode introducer(String commit) throws Exception {
+        var node=(ObjectNode) new ObjectMapper().readTree("""
+                {"repository":"scf-order","file":"src/OrderLimit.java","line":88,
+                 "committedAt":"2026-11-28T17:42:10+08:00","authorName":"CaiRui","authorEmail":"cairui@xxt.com",
+                 "relatedRequirement":"202610190007 订单限额","basis":"repository_blame 第 88 行"}
+                """);
+        if (commit!=null) node.put("commit",commit);
+        return node;
+    }
+    @Test void introducerIsAnOptionalClosedStructureOnFindings() throws Exception {
+        var full=fixture(); ((ObjectNode)full.path("report").path("findings").get(0)).set("introducer",introducer("89abcdef0123456789abcdef0123456789abcdef"));
+        AgentReportContract.validate(full);
+        // 模型可能只带回短哈希或显式 null：都合法
+        var shortSha=fixture(); ((ObjectNode)shortSha.path("report").path("findings").get(0)).set("introducer",introducer("89abcdef0"));
+        AgentReportContract.validate(shortSha);
+        var explicitNull=fixture(); ((ObjectNode)explicitNull.path("report").path("findings").get(0)).putNull("introducer");
+        AgentReportContract.validate(explicitNull);
+        var allUnknown=fixture(); ((ObjectNode)allUnknown.path("report").path("findings").get(0)).set("introducer",
+                new ObjectMapper().readTree("""
+                        {"repository":null,"file":null,"line":null,"commit":null,"committedAt":null,"authorName":null,
+                         "authorEmail":null,"relatedRequirement":null,"basis":"未能定位到提交"}
+                        """));
+        AgentReportContract.validate(allUnknown);
+        AgentReportContract.validate(fixture());
+
+        var unknown=fixture(); introducerOf(unknown).put("alias","lvliuhao");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(unknown));
+        var badCommit=fixture(); introducerOf(badCommit).put("commit","not-a-sha");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(badCommit));
+        var badLine=fixture(); introducerOf(badLine).put("line","88");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(badLine));
+        var noBasis=fixture(); introducerOf(noBasis).remove("basis");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(noBasis));
+        var blankBasis=fixture(); introducerOf(blankBasis).put("basis"," ");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(blankBasis));
+    }
+    private static ObjectNode introducerOf(ObjectNode report) throws Exception {
+        var finding=(ObjectNode) report.path("report").path("findings").get(0);
+        finding.set("introducer",introducer(null));
+        return (ObjectNode) finding.path("introducer");
+    }
+    @Test void ticketableRequiresVerifiedUnresolvedGradedMonitoringFindingWithSignature() throws Exception {
+        var result=fixture();
+        var finding=(ObjectNode) result.path("report").path("findings").get(0);
+        assertTrue(AgentReportContract.ticketable(finding));
+        for (var change : new String[][]{{"verificationStatus","INFERRED"},{"verificationStatus","UNVERIFIED"},{"disposition","RESOLVED"},
+                {"severity","UNASSESSED"},{"severity","P3"},{"domain","CODE_QUALITY"},{"signature",""},{"signature",null}}) {
+            var copy=fixture(); var f=(ObjectNode) copy.path("report").path("findings").get(0);
+            if (change[1]==null) f.putNull(change[0]); else f.put(change[0],change[1]);
+            assertFalse(AgentReportContract.ticketable(f), change[0]+"="+change[1]);
+        }
+        for (String severity : new String[]{"P0","P1","P2"}) {
+            var copy=fixture(); ((ObjectNode) copy.path("report").path("findings").get(0)).put("severity",severity);
+            assertTrue(AgentReportContract.ticketable(copy.path("report").path("findings").get(0)), severity);
+        }
+    }
 }

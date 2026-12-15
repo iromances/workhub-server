@@ -78,10 +78,7 @@ public final class AgentReportContract {
         if (!"INSPECTION".equals(result.path("report").path("reportType").asText())) return tools.jackson.databind.node.MissingNode.getInstance();
         var problems = JSON.createArrayNode();
         for (var f : result.path("report").path("findings")) {
-            if (!Set.of("SYSTEM_ALERT", "BUSINESS_MONITOR", "ACCOUNTING").contains(f.path("domain").asText())
-                    || f.path("signature").asText().isBlank() || "RESOLVED".equals(f.path("disposition").asText())
-                    || !"VERIFIED".equals(f.path("verificationStatus").asText())
-                    || !Set.of("P0", "P1", "P2").contains(f.path("severity").asText())) continue;
+            if (!ticketable(f)) continue;
             var p = JSON.createObjectNode();
             for (String name : List.of("domain", "signature", "title", "severity")) p.set(name, f.path(name));
             var evidence = new StringBuilder();
@@ -95,6 +92,13 @@ public final class AgentReportContract {
             problems.add(p);
         }
         return problems;
+    }
+    /** 巡检可建单问题的统一门槛（REQ-2c66af44 v2.2）：监测域、签名非空、已核实、未解决、级别 P0–P2；不看员工预警级别。 */
+    public static boolean ticketable(JsonNode finding) {
+        return Set.of("SYSTEM_ALERT", "BUSINESS_MONITOR", "ACCOUNTING").contains(finding.path("domain").asText())
+                && !finding.path("signature").asText().isBlank() && !"RESOLVED".equals(finding.path("disposition").asText())
+                && "VERIFIED".equals(finding.path("verificationStatus").asText())
+                && Set.of("P0", "P1", "P2").contains(finding.path("severity").asText());
     }
     private static Set<String> keys(JsonNode items, String field) {
         var keys = new HashSet<String>();
