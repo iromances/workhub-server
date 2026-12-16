@@ -1,60 +1,78 @@
 package cn.aslight.workhub.service.agent;
 
+import cn.aslight.workhub.model.agent.AgentScope;
+import cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity;
+import cn.aslight.workhub.service.ops.AccountingMonitorService;
+import cn.aslight.workhub.service.ops.AccountingRuleInitializer;
 import cn.aslight.workhub.service.system.SysConfigService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 
 /** 平台数据指南：库表坐标等数据路由信息由平台统一维护并注入每轮运行，职责与任务描述只写业务语义。 */
 @Service
 public class AgentPlatformGuide {
+    enum Channel { API, CLI, CLI_WITH_MCP }
     public static final String CONFIG_GROUP = "agent.runtime";
     public static final String CONFIG_KEY = "dataGuide";
     private static final String FALLBACK = "（未配置平台数据指南：可用 list_mcp_targets 与 get_business_line_context 发现数据库目标与上下文；"
             + "结论必须说明数据来源受限，不得虚构查询。）";
 
     private final SysConfigService configs;
-    private cn.aslight.workhub.service.ops.AccountingMonitorService monitors;
-    @org.springframework.beans.factory.annotation.Autowired
-    public void setMonitors(cn.aslight.workhub.service.ops.AccountingMonitorService service) { monitors = service; }
-    private cn.aslight.workhub.service.ops.AccountingRuleInitializer ruleInitializer;
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setRuleInitializer(cn.aslight.workhub.service.ops.AccountingRuleInitializer service) { ruleInitializer = service; }
+    private AccountingMonitorService monitors;
+    @Autowired
+    public void setMonitors(AccountingMonitorService service) { monitors = service; }
+    private AccountingRuleInitializer ruleInitializer;
+    @Autowired(required = false)
+    public void setRuleInitializer(AccountingRuleInitializer service) { ruleInitializer = service; }
+    private static final String MONITOR_LIMITS = """
+            一致性场景仅手动或明确任务执行，不按 check_time 自动调度。未运行不能推断调度中断，告警关闭不等于未核验。
+            区分观察已有结果与执行正式批次。引用批次应注明批次号、范围和时间，分别说明场景全量与系统预警增量窗口。
+            FAILED、未执行、SKIPPED 或无样本不得判正常，规则异常数量及差额可能重叠，不跨规则相加为资金损失。""";
     static final String MONITOR_GUIDE = """
-            【现行运维口径，覆盖旧指南中的名称和旧规则表描述】
-            系统预警：系统异常与慢 SQL；服务监测：XXL-JOB、MQ 等（ops_monitor_config）；
-            业务监测：场景配置 ops_account_monitor_config、批次 ops_account_reconcile_run、规则结果 ops_account_reconcile_result。
-            ACCOUNTING_INTEGRITY 的规则来自配置下的规则组与检查项 ops_account_monitor_family / ops_account_monitor_check
-            （内置目录为种子，可在业务监测配置详情启停、改级别或新增自定义规则组），SQL 为 func_call_sql 的 AI_* 模板；
-            不能用旧 ops_account_rule_config 为空判定无规则。
-            一致性场景仅手动或明确任务执行，不按 check_time 自动调度；未运行不能推断调度中断；告警关闭不等于未核验。
-            需要正式监测结果时调用 run_business_monitor 工具（configId 取自下方业务监测配置清单），平台提交正式批次并返回实际规则结果；
-            引用正式批次时必须写明批次、核验范围和时间；没有调用过就不能声称执行了监测，观察已有结果与正式批次分别说明。
-            场景全量与系统预警增量窗口不同，必须分别说明；FAILED、未执行、SKIPPED 不得判正常。规则异常数量及差额可能重叠，不跨规则相加为资金损失。
-            """;
-
+            现行口径优先于旧指南。系统预警涵盖系统异常与慢 SQL，服务监测涵盖 XXL-JOB、MQ 等（ops_monitor_config）。
+            业务监测场景、批次、结果依次见 ops_account_monitor_config、ops_account_reconcile_run、ops_account_reconcile_result。
+            ACCOUNTING_INTEGRITY 以可配置的 ops_account_monitor_family / ops_account_monitor_check 和 func_call_sql 的 AI_* 模板为准，不能用旧 ops_account_rule_config 为空判定无规则。
+            需要正式批次时，按下列业务线和环境选择 configId 调用 run_business_monitor，只依据实际回执报告执行结果。""";
 
     public AgentPlatformGuide(SysConfigService configs) {
         this.configs = configs;
     }
 
-    public String guide(AgentToolContext context) {
+    String guide(List<AgentScope> scopes, Channel channel) {
         String configured = configs.findPlainValue(CONFIG_GROUP, CONFIG_KEY);
-        String guide = (configured == null || configured.isBlank() ? FALLBACK : configured.strip()) + "\n" + MONITOR_GUIDE;
-        if (monitors != null) {
-            for (var scope : context.spec().scopes()) {
-                for (var config : monitors.listConfigs(scope.businessLineCode(), false)) {
-                    if (!scope.environmentCode().equals(config.environmentCode())) continue;
-                    boolean integrity = "ACCOUNTING_INTEGRITY".equals(config.scenarioType());
-                    guide += "\n业务监测配置 " + config.id() + " / " + config.displayName() + " / " + config.environmentCode()
-                            + " / 类型=" + config.scenarioType() + " / 启用=" + config.enabled()
-                            + (integrity ? " / 仅手动核验 / " + integrityRuleSummary(config) : " / 流程计数场景");
-                }
+        boolean mcp = channel == Channel.CLI_WITH_MCP;
+        String fallback = mcp ? FALLBACK : "未配置平台数据指南，必须说明数据来源限制，不得虚构查询。";
+        StringBuilder guide = new StringBuilder(configured == null || configured.isBlank() ? fallback : configured.strip())
+                .append('\n').append(MONITOR_LIMITS);
+        if (!mcp) return guide.toString();
+
+        guide.append('\n').append(MONITOR_GUIDE);
+        if (monitors == null || scopes.isEmpty()) return guide.toString();
+        // 配置按业务线查询一次，按该业务线授权的环境过滤后再查规则，不把不同业务线的环境混用。
+        var environments = new LinkedHashMap<String, Set<String>>();
+        for (var scope : scopes) {
+            environments.computeIfAbsent(scope.businessLineCode(), ignored -> new LinkedHashSet<>()).add(scope.environmentCode());
+        }
+        for (var line : environments.entrySet()) {
+            for (var config : monitors.listConfigs(line.getKey(), false)) {
+                if (!line.getKey().equals(config.businessLineCode()) || !line.getValue().contains(config.environmentCode())) continue;
+                boolean integrity = "ACCOUNTING_INTEGRITY".equals(config.scenarioType());
+                guide.append("\n业务监测配置 ").append(config.id()).append(" / ").append(config.displayName())
+                        .append(" / ").append(config.businessLineCode()).append('/').append(config.environmentCode())
+                        .append(" / 类型=").append(config.scenarioType()).append(" / 启用=").append(config.enabled())
+                        .append(integrity ? " / 仅手动核验 / " + integrityRuleSummary(config) : " / 流程计数场景");
             }
         }
-        return guide;
+        return guide.toString();
     }
 
     /** REQ-7f26a063 §3.7：按配置统计生效规则并区分内置与自定义；无库存取时回退内置目录口径。 */
-    private String integrityRuleSummary(cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity config) {
+    private String integrityRuleSummary(AccountingMonitorConfigEntity config) {
         if (ruleInitializer != null) {
             var stats = ruleInitializer.stats(config.id());
             return "生效规则=" + stats.effectiveChecks() + "（启用规则组 " + stats.enabledFamilies() + "/"

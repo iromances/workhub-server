@@ -298,6 +298,33 @@ class McpOpenPlatformIntegrationTest {
     }
 
     @Test
+    void externalGuideKeepsEverySectionWithoutExemptingSecretsFromMasking() throws Exception {
+        enableExternalMcp(false, false);
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY"), List.of(), List.of(), "MEMBER_ONLY", List.of(), false, true,
+                List.of("EXTERNAL_CLOUD_AI"), "研发"), "admin", "127.0.0.1");
+        setSecurityCaller(new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.EXTERNAL_CLOUD_AI,
+                2L, "dev_li", "李四", List.of(2L), List.of("DEV_ROLE"), "workhub-zcode", "ZCode", 10L));
+
+        String path = "docs/研发规范/mcp-server.md";
+        String packaged = cn.aslight.workhub.mcp.runtime.WorkhubGuides.read(path);
+        JsonNode response = callTool("read_workhub_guide", Map.of("path", path)).path("result");
+        assertFalse(response.path("isError").asBoolean());
+        String text = response.path("content").get(0).path("text").asText();
+        assertEquals(packaged.lines().count(), text.lines().count());
+        assertTrue(text.contains("resource_metadata"));
+        assertTrue(text.contains("`--bearer-token-env-var`"));
+        assertTrue(text.contains("`WORKHUB_MCP_TOKEN`"));
+        assertTrue(text.contains("WORKHUB_AUTH_HEADER"));
+        assertTrue(text.contains("## 工具清单"));
+        assertTrue(text.contains("## 安全边界"));
+        assertTrue(text.stripTrailing().endsWith(packaged.stripTrailing().lines().toList().getLast()));
+        String masked = outputMasker.maskExternalResult("<TOKEN>example-secret\ncontinued-value");
+        assertFalse(masked.contains("example-secret") || masked.contains("continued-value"));
+    }
+
+    @Test
     void roleAuthz_dataIsolation_writeBlock_andExternalForcedMasking() throws Exception {
         enableExternalMcp(false, false);
 

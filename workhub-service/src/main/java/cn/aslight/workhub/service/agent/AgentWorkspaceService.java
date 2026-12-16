@@ -2,7 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
-import cn.aslight.workhub.model.agent.AgentRunSpec;
+import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.service.ai.AiPromptTemplateRenderer;
 import cn.aslight.workhub.service.ai.AiUseCaseConfigService;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -72,8 +73,25 @@ public class AgentWorkspaceService {
      * 渲染只用 agent.chat.context 的白名单变量，缺变量或残留占位时由渲染器抛错（不落半成品文件）。
      */
     public Path writeAgentsMd(AgentDefinitionEntity agent) {
-        Path target = ensureWorkspace(agent.id()).resolve("AGENTS.md");
-        String rendered = renderAgentsMd(agent);
+        return writeAgentsMd(agent.id(), renderAgentsMd(agent));
+    }
+
+    /** 一轮只渲染一次，工位文件和首轮或回放提示词共用同一份文本，不跨轮缓存授权或配置。 */
+    String prepareAgentsMd(AgentDefinitionEntity agent, AgentToolContext context, AgentPlatformGuide.Channel channel) {
+        var current = json.readValue(agent.configurationJson(), AgentConfiguration.class);
+        var allowed = Set.copyOf(scopes(current));
+        var effective = context.spec().scopes().stream()
+                .filter(context.configuration()::allowsScope)
+                .filter(allowed::contains)
+                .distinct().toList();
+        boolean allEnabled = unrestricted(current) && unrestricted(context.configuration()) && effective.size() == allowed.size();
+        String rendered = renderAgentsMd(current, effective, allEnabled, channel);
+        writeAgentsMd(agent.id(), rendered);
+        return rendered;
+    }
+
+    private Path writeAgentsMd(String agentId, String rendered) {
+        Path target = ensureWorkspace(agentId).resolve("AGENTS.md");
         try {
             if (Files.isRegularFile(target) && rendered.equals(Files.readString(target, StandardCharsets.UTF_8))) {
                 return target;
@@ -88,14 +106,25 @@ public class AgentWorkspaceService {
     /** 渲染工位指引文本：变量白名单 agentName、agentInstructions（员工描述）、scopeSummary、platformGuide。 */
     public String renderAgentsMd(AgentDefinitionEntity agent) {
         var configuration = json.readValue(agent.configurationJson(), AgentConfiguration.class);
+        return renderAgentsMd(configuration, scopes(configuration), unrestricted(configuration), AgentPlatformGuide.Channel.CLI_WITH_MCP);
+    }
+
+    private String renderAgentsMd(AgentConfiguration configuration, List<AgentScope> scopes, boolean allEnabled,
+                                  AgentPlatformGuide.Channel channel) {
         var template = aiUseCaseConfigService.requireEnabledByCode(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
         Map<String, Object> variables = new LinkedHashMap<>();
         variables.put("agentName", configuration.name());
         variables.put("agentInstructions", configuration.description() == null ? "" : configuration.description());
-        variables.put("scopeSummary", scopeSummary(configuration));
-        variables.put("platformGuide", platformGuide.guide(platformGuideContext(agent, configuration)));
-        return promptRenderer.render(template.getPromptTemplate(), variables,
+        variables.put("scopeSummary", scopeSummary(scopes, allEnabled));
+        variables.put("platformGuide", platformGuide.guide(scopes, channel));
+        String rendered = promptRenderer.render(template.getPromptTemplate(), variables,
                 AiUseCaseDefinitions.require(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT));
+        // 管理员模板可列出全部工具。最后明确本轮的实际能力，不改动持久化模板。
+        return switch (channel) {
+            case CLI_WITH_MCP -> rendered;
+            case CLI -> rendered + "\n\n本轮未接入 WorkHub MCP，仅可在授权范围内使用现有 CLI 能力。跳过平台工具发现及调用，不得声称已执行监测或提交平台产出。";
+            case API -> rendered + "\n\n本轮 API 无工具，无法访问文件、Shell、Git 或 MCP。跳过工具发现和提交，仅依据已提供的材料回答，说明无法核实的内容。";
+        };
     }
 
     /**
@@ -141,15 +170,18 @@ public class AgentWorkspaceService {
     }
 
     /** 平台数据指南的上下文：范围取员工授权范围，未限定时为全部启用业务线及其环境。 */
-    private AgentToolContext platformGuideContext(AgentDefinitionEntity agent, AgentConfiguration configuration) {
-        var scopes = configuration.scopes() == null || configuration.scopes().isEmpty()
-                ? access.allEnabledScopes() : configuration.scopes();
-        return new AgentToolContext(null, agent.id(), agent.ownerName(), configuration, new AgentRunSpec("", scopes));
+    private List<AgentScope> scopes(AgentConfiguration configuration) {
+        return unrestricted(configuration) ? access.allEnabledScopes() : configuration.scopes();
     }
 
-    private String scopeSummary(AgentConfiguration configuration) {
-        if (configuration.scopes() == null || configuration.scopes().isEmpty()) return "未限定（全部启用业务线及其环境）";
-        return configuration.scopes().stream()
+    private static boolean unrestricted(AgentConfiguration configuration) {
+        return configuration.scopes() == null || configuration.scopes().isEmpty();
+    }
+
+    private String scopeSummary(List<AgentScope> scopes, boolean allEnabled) {
+        if (scopes.isEmpty()) return "本轮没有可用的业务线与环境";
+        if (allEnabled) return "未限定（全部启用业务线及其环境）";
+        return scopes.stream()
                 .map(scope -> scope.businessLineCode() + "/" + scope.environmentCode())
                 .collect(Collectors.joining("、"));
     }

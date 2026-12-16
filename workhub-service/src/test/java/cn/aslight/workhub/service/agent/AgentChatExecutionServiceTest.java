@@ -14,6 +14,7 @@ import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.ai.ChatConversation;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.system.SysConfigService;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -67,6 +68,7 @@ class AgentChatExecutionServiceTest {
     private AgentConversationService conversations;
     private AgentRunStore store;
     private AiProviderConfigService providers;
+    private SysConfigService configs;
     private AgentWorkspaceService workspaces;
     private AgentMemoryService memory;
     private AgentRunEventBroadcaster broadcaster;
@@ -148,7 +150,7 @@ class AgentChatExecutionServiceTest {
         var storeProxy = new ProxyFactory(new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, new AgentCliProcessProbe(), clock));
         storeProxy.addAdvice(interceptor);
         store = (AgentRunStore) storeProxy.getProxy();
-        var configs = mock(cn.aslight.workhub.service.system.SysConfigService.class);
+        configs = mock(SysConfigService.class);
         when(configs.findPlainValue(any(), any())).thenReturn(null);
         workspaces = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
@@ -166,7 +168,8 @@ class AgentChatExecutionServiceTest {
 
     private AgentChatExecutionService chatService(Supplier<String> mode, Function<String, Path> transcripts) {
         var protocol = new AgentCliProtocol() {
-            @Override public boolean supports(AiProviderConfigEntity provider) { return "ZCODE".equals(provider.getCliType()); }
+            // 两种通道共用本地夹具传输，只验证执行器的提示词选择，不依赖真实 CLI。
+            @Override public boolean supports(AiProviderConfigEntity provider) { return "CLI".equals(provider.getChannelType()); }
             @Override public void preflight(AiProviderConfigEntity provider) { }
             @Override public cn.aslight.workhub.service.ai.CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, String reasoningLevel, Path workspace,
                     Path turnDirectory, String resumeSessionId, String message, String mcpUrl, String token,
@@ -258,7 +261,8 @@ class AgentChatExecutionServiceTest {
         String transcript = Files.readString(workspaceRoot.resolve(agent.id()).resolve("transcript-create.txt"));
         assertTrue(transcript.contains("叉车运维员"), "组合提示词以工位 AGENTS.md 开头");
         assertTrue(transcript.contains("本次使用者消息\n看下今早的账务差异"));
-        assertTrue(Files.isRegularFile(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md")));
+        assertTrue(transcript.startsWith(Files.readString(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md"))));
+        verify(configs).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
     }
 
     /** 领取时签发本轮工具令牌（与租约凭据不同），CLI 拿到的 MCP 地址带 turn=令牌；轮次结束后令牌失效。 */
@@ -319,6 +323,39 @@ class AgentChatExecutionServiceTest {
         assertEquals("COMPLETED", store.get(second.run().id()).status());
         assertEquals("第二轮问题", Files.readString(workspaceRoot.resolve(agent.id()).resolve("transcript-resume.txt")));
         assertFalse(Files.exists(workspaceRoot.resolve(agent.id()).resolve("transcript-create.txt")), "续接成功不重放历史");
+    }
+
+    @Test
+    void codexReadsMemoryOnlyForNewSessionOrReplayAndReusesOneGuidePerTurn() throws Exception {
+        useCliChannel();
+        providers.getEnabledById(1L).setCliType("CODEX");
+        var agent = enabledAgent("owner", "CLI");
+        var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("记忆读取"), "owner");
+        memory = mock(AgentMemoryService.class);
+        when(memory.injectionSection(agent.id())).thenReturn("首轮记忆", "最新记忆");
+        var mode = new java.util.concurrent.atomic.AtomicReference<>("create");
+        var workspace = workspaceRoot.resolve(agent.id());
+        chatService = chatService(mode::get, phase -> workspace.resolve(phase + ".txt"));
+
+        for (String phase : List.of("create", "resume-ok", "resume-fail")) {
+            mode.set(phase);
+            conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("提问 " + phase, phase), "owner");
+            var claim = store.claim();
+            chatService.execute(claim.id(), claim.ownerToken());
+            assertEquals("COMPLETED", store.get(claim.id()).status());
+            if ("create".equals(phase)) {
+                assertTrue(Files.readString(workspace.resolve("create.txt")).contains("首轮记忆"));
+            } else if ("resume-ok".equals(phase)) {
+                assertEquals("提问 resume-ok", Files.readString(workspace.resolve("resume.txt")));
+                verify(memory, times(1)).injectionSection(agent.id());
+            } else {
+                String replay = Files.readString(workspace.resolve("create.txt"));
+                assertTrue(replay.contains("最新记忆") && replay.contains("此前对话回放"));
+                assertTrue(replay.contains("本次使用者消息\n提问 resume-fail"));
+            }
+        }
+        verify(memory, times(2)).injectionSection(agent.id());
+        verify(configs, times(3)).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
     }
 
     @Test
@@ -400,6 +437,10 @@ class AgentChatExecutionServiceTest {
         assertEquals("API 回复", mapper.findMessage(conversation.id(), second.assistantMessage().id()).content());
         assertEquals(1, prompts.size());
         String prompt = prompts.getFirst();
+        verify(configs).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
+        assertTrue(prompt.startsWith(Files.readString(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md"))));
+        assertTrue(prompt.contains("本轮 API 无工具"));
+        assertFalse(prompt.contains("ops_account_monitor_family"));
         assertTrue(prompt.contains("叉车运维员"), "以 AGENTS.md 上下文开头");
         assertTrue(prompt.contains("长期记忆"), prompt);
         assertTrue(prompt.contains("夜班需重点核对账务差异"), "记忆正文注入");

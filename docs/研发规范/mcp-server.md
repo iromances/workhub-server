@@ -17,18 +17,18 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
   1. **内部共享 Token**：`workhub.mcp.access-token`（环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先），供平台数字员工 CLI 与内部系统调用，身份为 `workhub-mcp`，拥有全部已注册工具，行为与此前一致；未配置时该通道关闭。
   2. **OAuth 2.1 Access Token**（`wh_at_` 前缀）：员工经浏览器登录授权后由客户端持有，识别到具体员工与角色，按角色授权裁剪工具与数据范围。默认关闭，需管理员在「开放治理」打开总开关。
   3. **个人访问令牌 PAT**（`wh_pat_` 前缀）：可选兜底，默认关闭，由员工本人在页面创建、随时吊销。
-  后两类统称「外部调用」。未带或带了无效凭据访问 `/api/mcp/runtime` 返回 `401` 并带 `WWW-Authenticate: Bearer resource_metadata=…`，客户端据此发现 OAuth 入口。资源维护等其余 `/api/mcp/**` 接口走常规登录认证与相应权限。
+  后两类统称「外部调用」。未带或带了无效凭据访问 `/api/mcp/runtime` 返回 `401`，客户端从响应头 `WWW-Authenticate` 的 `Bearer` 质询中读取 `resource_metadata`，据此发现 OAuth 入口。资源维护等其余 `/api/mcp/**` 接口走常规登录认证与相应权限。
 - 配置：`workhub.mcp.public-base-url` 为页面展示与 OAuth 对外地址的默认值；页面上配置的「对外访问地址」优先，其次本配置，留空时按请求的协议、主机与端口拼接（兼容内网 `http://IP:端口`，将来换公网 HTTPS 域名只改配置）。`workhub.mcp.oauth.authorize-page-url` 可选，配置后 `/oauth2/authorize` 转到该前端页面，否则由后端直出同源登录授权页。
 - 接入信息：MCP 页「AI 客户端接入」页签，数据来自 `GET /api/mcp/access`（需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`），返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。`token`（内部共享 Token）明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人为 `null`；每次返回明文写一条操作日志，记录操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。
 - 数字员工（2026-11-10 起）：CLI 渠道运行时也经此入口访问，注入本端点与同一内部共享 Token（地址默认 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖；未配置 Token 时 CLI 无 MCP 运行），AI 依据职责描述自行选择工具，ZCode 会话允许清单为 `McpRuntimeService.toolNames()` 全量；工具调用计入本文件所述审计与策略守卫。
 
-各客户端的接入写法（`<地址>` 为接入地址，`<TOKEN>` 为 Bearer Token；页面「AI 客户端接入」页签可以切到对应客户端直接复制现成配置）：
+下表的 `<地址>` 指 MCP 接入地址。「AI 客户端接入」页签提供各客户端的配置。Claude Code 示例中的 `WORKHUB_AUTH_HEADER` 环境变量保存完整的 `Authorization` 请求头，头部值由 `Bearer`、一个空格和访问令牌组成。
 
 | 客户端 | 写法 | 资料来源 | 核对状态 |
 | --- | --- | --- | --- |
 | ZCode | `~/.zcode/cli/config.json` 的 `mcp.servers.workhub`：`type: http`、`url`、`headers.Authorization` | ZCode 配置指引 | 已核对 |
-| Codex | `codex mcp add workhub --url <地址> --bearer-token-env-var WORKHUB_MCP_TOKEN`，再把 Token 设为同名环境变量 | 本机 `codex-cli 0.80.0` 的 `codex mcp add --help` | 只核对该版本 |
-| Claude Code | `claude mcp add --transport http workhub <地址> --header "Authorization: Bearer <TOKEN>"` | 官方文档 `code.claude.com/docs/en/mcp` | 已核对 |
+| Codex | 将访问令牌存入环境变量 `WORKHUB_MCP_TOKEN`。在 `codex mcp add workhub --url <地址>` 命令后追加选项 `--bearer-token-env-var` 及其参数 `WORKHUB_MCP_TOKEN` | 本机 `codex-cli 0.80.0` 的 `codex mcp add --help` | 只核对该版本 |
+| Claude Code | `claude mcp add --transport http workhub <地址> --header "$WORKHUB_AUTH_HEADER"` | 官方文档 `code.claude.com/docs/en/mcp` | 已核对 |
 | VS Code | `~/.copilot/mcp-config.json` 的 `mcpServers.workhub`：`type: http`、`url`、`headers` | VS Code 官方 MCP 配置参考 | 已核对 |
 | Cursor | `~/.cursor/mcp.json` 的 `mcpServers.workhub`：`url`、`headers` | 非官方资料，官方文档访问超时 | 未核对 |
 | 其他支持 Streamable HTTP 的客户端 | `mcpServers.workhub`：`type: http`、`url`、`headers` | 与 Claude Code、VS Code 同形 | 不适用 |
@@ -257,7 +257,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 
 | 配置 | 说明 |
 | --- | --- |
-| `workhub.mcp.access-token`（env `WORKHUB_MCP_ACCESS_TOKEN`） | 运行时 Bearer Token，全平台共用；未配置时运行端点实际不可用 |
+| `workhub.mcp.access-token`（env `WORKHUB_MCP_ACCESS_TOKEN`） | 运行时共享访问令牌；未配置时运行端点实际不可用 |
 | `workhub.mcp.public-base-url`（env `WORKHUB_MCP_PUBLIC_BASE_URL`） | 页面展示的接入基地址与 OAuth 发现地址的默认值，如 `https://workhub.example.com`；为空时页面用访问地址拼接。不影响端点本身 |
 | `workhub.mcp.oauth.authorize-page-url` | 可选。填写前端授权页完整地址后，`/oauth2/authorize` 转到该页；留空由后端直出同源登录授权页 |
 | `workhub.mcp.master-key` | 资源凭据加密主密钥 |

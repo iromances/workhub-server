@@ -3,10 +3,8 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
-import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentProviderBinding;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
-import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.service.ai.AiAgentApiRequest;
 import cn.aslight.workhub.service.ai.AiCliType;
@@ -111,32 +109,30 @@ public class AgentChatExecutionService {
         var run = store.get(runId);
         var agent = mapper.findAgent(run.agentId());
         if (agent == null) throw new IllegalArgumentException("数字员工不存在");
-        // 工位目录、AGENTS.md 与报告结构文件：每个对话轮次开始时比对内容，有变化才写入（Design §3 工位目录）。
-        workspaces.ensureWorkspace(run.agentId());
-        workspaces.writeAgentsMd(agent);
-        workspaces.writeReportSchema(run.agentId());
         var conversation = mapper.findConversation(run.conversationId());
         if (conversation == null) throw new IllegalArgumentException("会话不存在");
-        String userMessage = objective(run);
         var provider = store.requireProvider(run);
+        var context = store.context(run);
         if ("API".equals(provider.getChannelType())) {
-            apiTurn(runId, owner, run, agent, conversation, userMessage);
+            String guide = workspaces.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.API);
+            apiTurn(run, owner, context, guide);
             return;
         }
         if (!"CLI".equals(provider.getChannelType())) {
             store.finish(runId, owner, "WAITING_RESOURCE", null, "对话执行不支持所选 AI 通道: " + provider.getChannelType());
             return;
         }
-        cliTurn(runId, owner, run, agent, conversation, userMessage);
+        var channel = mcpToken() == null ? AgentPlatformGuide.Channel.CLI : AgentPlatformGuide.Channel.CLI_WITH_MCP;
+        String guide = workspaces.prepareAgentsMd(agent, context, channel);
+        workspaces.writeReportSchema(run.agentId());
+        cliTurn(run, owner, provider, conversation, guide, context);
     }
 
     /** API 通道：单次网关调用，无工具、无 SSE 增量（收尾一次性 done）；提示词=AGENTS.md+记忆+回放+用户消息。 */
-    private void apiTurn(String runId, String owner, AgentRunEntity run, AgentDefinitionEntity agent,
-                         AgentConversationEntity conversation, String userMessage) {
-        var context = store.context(run);
-        String agentsMd = workspaces.renderAgentsMd(agent);
-        String prompt = composePrompt(agentsMd, memory.injectionSection(agent.id()),
-                replayTranscript(conversation.id(), run.messageId()), userMessage);
+    private void apiTurn(AgentRunEntity run, String owner, AgentToolContext context, String agentsMd) {
+        String runId = run.id();
+        String prompt = composePrompt(agentsMd, memory.injectionSection(run.agentId()),
+                replayTranscript(run.conversationId(), run.messageId()), context.spec().objective());
         if (prompt.length() > 180_000) {
             store.finish(runId, owner, "FAILED", null, "对话上下文超过上限，请开启新会话或精简历史");
             return;
@@ -168,9 +164,9 @@ public class AgentChatExecutionService {
     }
 
     /** CLI 通道：续接或回放重建；取消/超时/失败异常上抛，由协调器按既有口径 finish。 */
-    private void cliTurn(String runId, String owner, AgentRunEntity run, AgentDefinitionEntity agent,
-                         AgentConversationEntity conversation, String userMessage) {
-        var provider = store.requireProvider(run);
+    private void cliTurn(AgentRunEntity run, String owner, AiProviderConfigEntity provider,
+                         AgentConversationEntity conversation, String agentsMd, AgentToolContext context) {
+        String runId = run.id();
         var matches = protocols.stream().filter(protocol -> protocol.supports(provider)).toList();
         if (matches.size() != 1) {
             store.finish(runId, owner, "WAITING_RESOURCE", null, "所选 CLI 尚无唯一匹配的原生协议适配器；未转给其他 AI 或套用其他 CLI 参数");
@@ -198,25 +194,25 @@ public class AgentChatExecutionService {
             store.finish(runId, owner, "WAITING_RESOURCE", null, ex.getMessage());
             return;
         }
+        String userMessage = context.spec().objective();
         String nativeSessionId = conversation.nativeSessionId();
-        boolean resumable = nativeSessionId != null && cliType.equals(conversation.cliType());
-        String agentsMd = workspaces.renderAgentsMd(agent);
-        // REQ-5e0a9e11 T-06：ZCode 通道原生加载平台记忆目录，不注入；Codex 通道无原生记忆，注入记忆段。
+        if (StringUtils.hasText(nativeSessionId) && cliType.equals(conversation.cliType())) {
+            if (launchCliTurn(context, owner, protocol, provider, nativeSessionId, userMessage) == Outcome.DONE) return;
+        }
+        // 仅新建或续接失败后回放时需要读取记忆与历史。ZCode 直接使用工位记忆目录。
         String memorySection = "ZCODE".equals(cliType) ? "" : memory.injectionSection(run.agentId());
-        for (int round = 0; round < 2; round++) {
-            // 第 0 轮：有匹配的原生会话则续接（只发用户消息）；第 1 轮（或无可续接）：新建会话 + 回放组合提示词。
-            boolean attemptResume = round == 0 && resumable;
-            String message = attemptResume ? userMessage
-                    : composePrompt(agentsMd, memorySection, replayTranscript(conversation.id(), run.messageId()), userMessage);
-            if (launchCliTurn(runId, owner, protocol, provider, attemptResume ? nativeSessionId : null, message) == Outcome.DONE) return;
+        String message = composePrompt(agentsMd, memorySection, replayTranscript(conversation.id(), run.messageId()), userMessage);
+        if (launchCliTurn(context, owner, protocol, provider, null, message) != Outcome.DONE) {
+            throw new IllegalStateException("CLI 未能创建对话会话");
         }
     }
 
     private enum Outcome { DONE, RESUME_FALLBACK }
 
     /** 单次 CLI 轮次生命周期：beginNative→启动→读写循环→endNative→finishChat；resume 失败返回兜底信号。 */
-    private Outcome launchCliTurn(String runId, String owner, AgentCliProtocol protocol, AiProviderConfigEntity provider,
+    private Outcome launchCliTurn(AgentToolContext context, String owner, AgentCliProtocol protocol, AiProviderConfigEntity provider,
                                   String resumeSessionId, String message) {
+        String runId = context.runId();
         String attempt = "chat:" + java.util.UUID.randomUUID();
         Path directory = null;
         Process process = null;
@@ -230,7 +226,6 @@ public class AgentChatExecutionService {
             var run = store.get(runId);
             var workspace = workspaces.workspaceRoot(run.agentId());
             events = new CliEvents(runId, owner, attempt, run.messageId());
-            var context = store.context(run);
             CliTaskLaunch launch = protocol.prepareChat(provider, context.configuration().model(),
                     context.spec().reasoningLevel(), workspace,
                     directory, resumeSessionId, message, mcpUrl(run.toolToken()), mcpToken(), events);
@@ -252,7 +247,7 @@ public class AgentChatExecutionService {
                     ZCodeCliClient.readProtocol(observed.getInputStream(), launch.conversation(), progress -> { });
                 } catch (Exception ex) { readerFailure.set(ex); }
             });
-            long remaining = Math.max(1, store.context(store.get(runId)).configuration().maxRunSeconds() * 1000L - store.get(runId).elapsedMillis());
+            long remaining = Math.max(1, context.configuration().maxRunSeconds() * 1000L - store.get(runId).elapsedMillis());
             if (provider.getCallTimeoutSeconds() != null) remaining = Math.min(remaining, provider.getCallTimeoutSeconds() * 1000L);
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remaining);
             while (process.isAlive()) {
@@ -378,12 +373,6 @@ public class AgentChatExecutionService {
         } catch (UnknownHostException ex) {
             return "unknown";
         }
-    }
-
-    /** 轮次规格快照的 objective 即本轮使用者消息（人工消息或平台为系统发起的轮次写入的消息）。 */
-    private String objective(AgentRunEntity run) {
-        var specification = json.readValue(run.specificationJson(), AgentRunSpec.class);
-        return specification.objective() == null ? "" : specification.objective();
     }
 
     private static String messageStatus(String runStatus) {

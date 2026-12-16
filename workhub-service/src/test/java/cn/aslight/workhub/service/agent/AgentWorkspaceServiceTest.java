@@ -2,8 +2,12 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.agent.AgentScope;
+import cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
+import cn.aslight.workhub.service.ops.AccountingMonitorService;
+import cn.aslight.workhub.service.ops.AccountingRuleInitializer;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,6 +23,9 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 /** 临时目录下验证工位目录的创建/重建、AGENTS.md 渲染与按需写入、删除清理（REQ-5e0a9e11 T-03）。 */
@@ -28,16 +35,19 @@ class AgentWorkspaceServiceTest {
     Path root;
     private AgentWorkspaceService service;
     private AgentDefinitionEntity agent;
+    private SysConfigService configs;
+    private AgentPlatformGuide guide;
 
     @BeforeEach
     void setUp() {
-        var configs = mock(SysConfigService.class);
+        configs = mock(SysConfigService.class);
         when(configs.findPlainValue(any(), any())).thenReturn(null);
         var access = mock(AgentAccessService.class);
         when(access.allEnabledScopes()).thenReturn(List.of(new AgentScope("BL000012", "TEST"), new AgentScope("BL000012", "PROD")));
+        guide = new AgentPlatformGuide(configs);
         service = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, json, root.toString());
+                guide, access, json, root.toString());
         agent = new AgentDefinitionEntity("agent-1", "叉车运维员", json.writeValueAsString(
                 new AgentConfiguration("叉车运维员", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model",
                         List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)),
@@ -75,6 +85,67 @@ class AgentWorkspaceServiceTest {
         String unrestrictedRendered = service.renderAgentsMd(unrestricted);
         assertTrue(unrestrictedRendered.contains("未限定（全部启用业务线及其环境）"), unrestrictedRendered);
         assertFalse(unrestrictedRendered.contains("${"), "渲染后不允许残留占位");
+    }
+
+    @Test
+    void unavailableToolsSkipScenarioReadsWithoutDroppingAdministratorGuidanceOrScope() {
+        var monitors = mock(AccountingMonitorService.class);
+        guide.setMonitors(monitors);
+        when(configs.findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY))
+                .thenReturn("管理员要求核实口径");
+        var configuration = json.readValue(agent.configurationJson(), AgentConfiguration.class);
+        var context = new AgentToolContext("run", agent.id(), "owner", configuration,
+                new AgentRunSpec("如何查看监测报告", configuration.scopes()));
+        String api = service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.API);
+        String cli = service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.CLI);
+        assertTrue(api.contains("本轮 API 无工具"));
+        assertTrue(cli.contains("本轮未接入 WorkHub MCP"));
+        for (var rendered : List.of(api, cli)) {
+            assertTrue(rendered.contains("管理员要求核实口径"));
+            assertTrue(rendered.contains("BL000012/TEST"));
+            assertTrue(rendered.contains("SKIPPED") && rendered.contains("不得判正常"));
+            assertFalse(rendered.contains("ops_account_monitor_family"));
+        }
+        verifyNoInteractions(monitors);
+    }
+
+    @Test
+    void mcpGuideQueriesOncePerBusinessLineAndFiltersCurrentAndQueuedScopesBeforeStatistics() {
+        var monitors = mock(AccountingMonitorService.class);
+        var rules = mock(AccountingRuleInitializer.class);
+        guide.setMonitors(monitors);
+        guide.setRuleInitializer(rules);
+        var testA = new AgentScope("A", "TEST");
+        var prodA = new AgentScope("A", "PROD");
+        var prodB = new AgentScope("B", "PROD");
+        var testB = new AgentScope("B", "TEST");
+        var current = new AgentConfiguration("员工", "按职责回答", 1L, "model",
+                List.of(testA, prodA, prodB, new AgentScope("C", "TEST")), 20, 60, 1);
+        var updated = new AgentDefinitionEntity(agent.id(), current.name(), json.writeValueAsString(current),
+                true, "owner", 1, agent.createdAt(), agent.updatedAt());
+        var queued = new AgentConfiguration("员工", "按职责回答", 1L, "model",
+                List.of(testA, prodA, prodB, testB), 20, 60, 1);
+        var context = new AgentToolContext("run", updated.id(), "owner", queued, new AgentRunSpec("查询", queued.scopes()));
+        when(monitors.listConfigs("A", false)).thenReturn(List.of(scenario(1L, testA), scenario(2L, prodA)));
+        when(monitors.listConfigs("B", false)).thenReturn(List.of(scenario(3L, prodB), scenario(4L, testB)));
+        when(rules.stats(any())).thenReturn(new AccountingRuleInitializer.RuleStats(8, 4, 5, 1));
+        String rendered = service.prepareAgentsMd(updated, context, AgentPlatformGuide.Channel.CLI_WITH_MCP);
+        assertTrue(rendered.contains("A/TEST") && rendered.contains("A/PROD") && rendered.contains("B/PROD"));
+        assertFalse(rendered.contains("B/TEST") || rendered.contains("C/TEST"));
+        assertTrue(rendered.contains("生效规则=8") && rendered.contains("run_business_monitor"));
+        assertTrue(rendered.contains("场景1") && rendered.contains("场景2") && rendered.contains("场景3"));
+        assertFalse(rendered.contains("场景4"));
+        verify(monitors).listConfigs("A", false);
+        verify(monitors).listConfigs("B", false);
+        verify(rules).stats(1L);
+        verify(rules).stats(2L);
+        verify(rules).stats(3L);
+        verifyNoMoreInteractions(monitors, rules);
+    }
+
+    private static AccountingMonitorConfigEntity scenario(Long id, AgentScope scope) {
+        return new AccountingMonitorConfigEntity(id, scope.businessLineCode(), null, scope.environmentCode(), null,
+                "场景" + id, "ACCOUNTING_INTEGRITY", null, null, null, null, null, null, null, false, true, null, null, null);
     }
 
     @Test

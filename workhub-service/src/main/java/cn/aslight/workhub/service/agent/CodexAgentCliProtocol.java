@@ -40,8 +40,7 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
 
     /**
      * REQ-5e0a9e11：Codex 对话通道。首轮 {@code codex exec}，从 --json 事件解析线程标识存为 native_session_id；
-     * 后续轮次 {@code codex exec resume {id} {消息}}（消息经 stdin 传入，规避 Windows 参数长度上限）。
-     * 注意：续接未经真实实测（本机 Codex 不可用，2026-11-28）；MCP 与沙箱参数沿用既有口径。
+     * 后续轮次使用 {@code codex exec [选项] resume <会话编号> -}。两种调用均通过 stdin 传入消息。
      */
     @Override
     public CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, String reasoningLevel, Path workspace,
@@ -49,7 +48,6 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
                                      String mcpUrl, String token, ChatConversation.Listener events) {
         Path work = workspace.resolve("work");
         var args = new ArrayList<>(List.of(executable(provider.getCliCommand()), "exec"));
-        if (resumeSessionId != null && !resumeSessionId.isBlank()) args.addAll(List.of("resume", resumeSessionId));
         args.addAll(List.of("--skip-git-repo-check", "--sandbox", "danger-full-access", "--json", "--color", "never",
                 "-C", work.toString(), "--model", model));
         config(args, "approval_policy", "never");
@@ -66,6 +64,8 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
         if (effectiveReasoning != null && !effectiveReasoning.isBlank()) {
             config(args, "model_reasoning_effort", effectiveReasoning);
         }
+        // --sandbox、--color 和 -C 属于 exec，放在 resume 之后会被子命令拒绝。
+        if (resumeSessionId != null && !resumeSessionId.isBlank()) args.addAll(List.of("resume", resumeSessionId));
         args.add("-");
         var builder = new ProcessBuilder(List.copyOf(args)).directory(work.toFile())
                 .redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -101,7 +101,7 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
 
         @Override public String accept(tools.jackson.databind.JsonNode event) {
             String type = event.path("type").asText();
-            // 续接未经真实实测（2026-11-28）：兼容 thread_id / threadId 两种字段形态。
+            // 兼容 thread_id / threadId 两种字段形态。
             String thread = event.path("thread_id").asText(event.path("threadId").asText(""));
             if (!thread.isBlank() && sessionId == null) sessionId = thread;
             if ("item.completed".equals(type)) {
