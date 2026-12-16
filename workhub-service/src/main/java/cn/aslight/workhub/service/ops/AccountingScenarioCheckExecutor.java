@@ -105,6 +105,7 @@ public class AccountingScenarioCheckExecutor {
             String status = finishRun(runId, results);
             alertIfNecessary(config, run, results, status);
         } catch (Exception ex) {
+            log.error("Accounting monitor run {} failed", runId, ex);
             failRun(runId, safeMessage(ex));
         }
     }

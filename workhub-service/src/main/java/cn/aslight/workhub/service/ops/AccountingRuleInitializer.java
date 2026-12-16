@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -20,6 +21,7 @@ import java.util.stream.Collectors;
 /**
  * REQ-7f26a063 §3.2：内置目录按配置只补缺物化（库内定义优先，页面维护的启停与级别不覆盖），
  * 并提供执行口径的“生效规则”读取（启用且未删除的规则组 × 启用的检查项）。
+ * REQ-05dcedce：创建人与更新人仍是 system 的内置检查项，其名称、级别、说明随种子刷新；启停不动。
  */
 @Service
 public class AccountingRuleInitializer {
@@ -41,6 +43,7 @@ public class AccountingRuleInitializer {
         }
         int familiesSeeded = 0;
         int checksSeeded = 0;
+        int checksRefreshed = 0;
         int order = 0;
         for (AccountingIntegrityCatalog.Family seed : AccountingIntegrityCatalog.families(config.businessLineCode())) {
             order++;
@@ -62,25 +65,42 @@ public class AccountingRuleInitializer {
             if (!"BUILTIN".equals(existing.sourceType())) {
                 continue;
             }
-            Set<String> present = rules.findChecksByFamily(existing.id()).stream()
-                    .map(AccountingMonitorCheckEntity::checkId)
-                    .collect(Collectors.toUnmodifiableSet());
+            Map<String, AccountingMonitorCheckEntity> present = rules.findChecksByFamily(existing.id()).stream()
+                    .collect(Collectors.toMap(AccountingMonitorCheckEntity::checkId, check -> check,
+                            (first, other) -> first));
             int checkOrder = 0;
             for (AccountingIntegrityCatalog.Check check : seed.checks()) {
                 checkOrder++;
-                if (present.contains(check.id())) {
-                    continue;
+                AccountingMonitorCheckEntity current = present.get(check.id());
+                if (current == null) {
+                    rules.insertCheck(new AccountingMonitorCheckEntity(null, existing.id(), check.id(), check.name(),
+                            check.severity(), check.note(), true, checkOrder, "system", "system", null, null));
+                    checksSeeded++;
+                } else if (isUntouchedSystemCheck(current) && !sameMeta(current, check)) {
+                    rules.updateCheckMeta(current.id(), check.name(), check.severity(), check.note(), "system");
+                    checksRefreshed++;
                 }
-                rules.insertCheck(new AccountingMonitorCheckEntity(null, existing.id(), check.id(), check.name(),
-                        check.severity(), check.note(), true, checkOrder, "system", "system", null, null));
-                checksSeeded++;
             }
         }
         if (familiesSeeded > 0 || checksSeeded > 0) {
             log.info("Materialized accounting rules for config {}: {} families, {} checks",
                     config.id(), familiesSeeded, checksSeeded);
         }
+        if (checksRefreshed > 0) {
+            log.info("Refreshed {} untouched built-in checks for config {}", checksRefreshed, config.id());
+        }
         materialized.add(config.id());
+    }
+
+    /** 仍是系统写入的检查项：创建人和更新人都是 system（页面保存会把更新人改成登录用户）。 */
+    private static boolean isUntouchedSystemCheck(AccountingMonitorCheckEntity current) {
+        return "system".equals(current.createdBy()) && "system".equals(current.updatedBy());
+    }
+
+    private static boolean sameMeta(AccountingMonitorCheckEntity current, AccountingIntegrityCatalog.Check seed) {
+        return Objects.equals(current.checkName(), seed.name())
+                && Objects.equals(current.severity(), seed.severity())
+                && Objects.equals(current.note(), seed.note());
     }
 
     /** 生效规则：启用且未删除的规则组（按 sort_order, id），各取启用的检查项；无启用检查项的规则组剔除。 */

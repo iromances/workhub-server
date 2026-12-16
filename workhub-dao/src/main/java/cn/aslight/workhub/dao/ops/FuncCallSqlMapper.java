@@ -95,6 +95,15 @@ public interface FuncCallSqlMapper {
     @Update("UPDATE func_call_sql SET sql_template = #{sqlTemplate}, updated_at = CURRENT_TIMESTAMP WHERE id = #{id}")
     int updateSqlTemplate(@Param("id") Long id, @Param("sqlTemplate") String sqlTemplate);
 
+    /** REQ-05dcedce：启动同步把未被页面维护的内置模板刷成新种子，并在备注里记下内容指纹。 */
+    @Update("""
+            UPDATE func_call_sql
+            SET sql_template = #{sqlTemplate}, remark = #{remark}, updated_at = CURRENT_TIMESTAMP
+            WHERE id = #{id}
+            """)
+    int refreshSeedTemplate(@Param("id") Long id, @Param("sqlTemplate") String sqlTemplate,
+                            @Param("remark") String remark);
+
     @Select("SELECT COUNT(1) FROM func_call_sql WHERE sql_code = #{sqlCode} AND id <> #{id}")
     long countOtherByCode(@Param("sqlCode") String sqlCode, @Param("id") Long id);
 }

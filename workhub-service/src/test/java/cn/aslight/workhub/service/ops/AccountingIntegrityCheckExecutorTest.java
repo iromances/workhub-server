@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.ops;
 import cn.aslight.workhub.dao.ops.AccountingRunMapper;
 import cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity;
 import cn.aslight.workhub.model.ops.AccountingRunEntity;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -84,6 +86,75 @@ class AccountingIntegrityCheckExecutorTest {
         assertThrows(IllegalArgumentException.class, () -> AccountingIntegrityCheckExecutor.integer(Map.of(), "n"));
         assertThrows(ArithmeticException.class, () -> AccountingIntegrityCheckExecutor.integer(Map.of("n", "1.2"), "n"));
         assertThrows(IllegalArgumentException.class, () -> AccountingIntegrityCheckExecutor.decimal(Map.of("n", -1), "n"));
+    }
+
+    @Test
+    void sampleValuesAreNormalisedBeforeSerialisation() {
+        setup();
+        Map<String, Object> sample = new java.util.LinkedHashMap<>();
+        sample.put("paid_at", java.time.LocalDateTime.of(2026, 12, 15, 9, 0, 6));
+        sample.put("created", java.sql.Timestamp.valueOf("2026-12-15 09:00:06"));
+        sample.put("bill_date", java.sql.Date.valueOf("2026-12-15"));
+        sample.put("raw", new byte[]{1, (byte) 0xAB});
+        sample.put("amount", new BigDecimal("1.50"));
+        when(calls.executeStatements(anyString(), anyString(), anyList())).thenAnswer(inv -> {
+            String code = ((List<FunctionCallService.Statement>) inv.getArgument(2)).getFirst().sqlCode();
+            if (code.endsWith("BOUNDS")) return List.of(List.of(Map.of("min_id", 1, "max_id", 2)));
+            if (code.endsWith("SAMPLE")) return List.of(List.of(sample));
+            return List.of(List.of(Map.of("checked_count", 2, "TOTAL_n", 1, "TOTAL_diff", "0.01")));
+        });
+        var result = executor.executeFamily(config, run, family).getFirst();
+        assertEquals("ERROR", result.status(), result.message());
+        assertTrue(result.sampleJson().contains("\"paid_at\":\"2026-12-15T09:00:06\""));
+        assertTrue(result.sampleJson().contains("\"created\":\"2026-12-15T09:00:06\""));
+        assertTrue(result.sampleJson().contains("\"bill_date\":\"2026-12-15\""));
+        assertTrue(result.sampleJson().contains("\"raw\":\"01ab\""));
+        assertTrue(result.sampleJson().contains("\"amount\":1.50"));
+    }
+
+    @Test
+    void sampleSerialisationFailureFailsOnlyThatCheck() throws Exception {
+        setup();
+        ObjectMapper broken = mock(ObjectMapper.class);
+        when(broken.writeValueAsString(any())).thenAnswer(inv -> {
+            if (((List<?>) inv.getArgument(0)).isEmpty()) return "[]";
+            throw new JsonProcessingException("写不出") { };
+        });
+        var twoChecks = new AccountingIntegrityCatalog.Family("test", "BL000005", "核验", "测试", 2, "bounds", "summary",
+                "sample", List.of(new AccountingIntegrityCatalog.Check("TOTAL", "金额", "ERROR", "金额差异"),
+                        new AccountingIntegrityCatalog.Check("OTHER", "其它", "WARN", "其它说明")));
+        when(calls.executeStatements(anyString(), anyString(), anyList())).thenAnswer(inv -> {
+            String code = ((List<FunctionCallService.Statement>) inv.getArgument(2)).getFirst().sqlCode();
+            if (code.endsWith("BOUNDS")) return List.of(List.of(Map.of("min_id", 1, "max_id", 2)));
+            if (code.endsWith("SAMPLE")) return List.of(List.of(Map.of("id", 1)));
+            return List.of(List.of(Map.of("checked_count", 2, "TOTAL_n", 1, "TOTAL_diff", "0.01",
+                    "OTHER_n", 0, "OTHER_diff", 0)));
+        });
+        var results = new AccountingIntegrityCheckExecutor(calls, mock(AccountingRunMapper.class), broken)
+                .executeFamily(config, run, twoChecks);
+        assertEquals("FAILED", results.get(0).status());
+        assertEquals("[]", results.get(0).sampleJson());
+        assertTrue(results.get(0).message().contains("样本序列化失败"));
+        assertEquals("PASS", results.get(1).status());
+    }
+
+    @Test
+    void familyFailureIsIsolatedAndLaterFamiliesStillRun() {
+        setup();
+        AccountingRunMapper runMapper = mock(AccountingRunMapper.class);
+        var spied = spy(new AccountingIntegrityCheckExecutor(calls, runMapper));
+        doThrow(new IllegalStateException("规则组意外失败")).when(spied).executeFamily(config, run, family);
+        when(calls.executeStatements(anyString(), anyString(), anyList()))
+                .thenReturn(List.of(List.of(Map.of("min_id", 0, "max_id", 0))));
+        var second = new AccountingIntegrityCatalog.Family("second", "BL000005", "第二组", "测试", 2, "bounds",
+                "summary", "sample", family.checks());
+        var results = spied.execute(config, run, List.of(family, second));
+        assertEquals(2, results.size());
+        assertEquals("FAILED", results.get(0).status());
+        assertEquals("[]", results.get(0).sampleJson());
+        assertTrue(results.get(0).message().contains("规则组意外失败"));
+        assertEquals("SKIPPED", results.get(1).status());
+        verify(runMapper, times(2)).insertResult(any());
     }
 
     @Test

@@ -13,6 +13,9 @@ import java.util.List;
  */
 public final class FuncCallSqlSeeds {
 
+    /** 内置种子行的备注；启动同步靠它识别「内容仍由系统写入」的模板行。 */
+    public static final String SEED_REMARK = "FuncCallSqlSeeds 初始种子";
+
     private FuncCallSqlSeeds() {
     }
 
@@ -30,7 +33,7 @@ public final class FuncCallSqlSeeds {
             entity.setParamDesc(paramDesc());
             entity.setSourceModule(sourceModule());
             entity.setEnabled(true);
-            entity.setRemark("FuncCallSqlSeeds 初始种子");
+            entity.setRemark(SEED_REMARK);
             return entity;
         }
     }

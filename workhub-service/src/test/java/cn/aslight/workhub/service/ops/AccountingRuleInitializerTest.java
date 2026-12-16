@@ -133,6 +133,28 @@ class AccountingRuleInitializerTest {
     }
 
     @Test
+    void refreshesMetaOfUntouchedSystemChecksOnly() {
+        initializer.ensureMaterialized(config);
+        var seedFamily = AccountingIntegrityCatalog.families("BL000005").getFirst();
+        var family = rules.findFamily(15L, seedFamily.code());
+        var untouched = rules.findChecksByFamily(family.id()).get(0);
+        var maintained = rules.findChecksByFamily(family.id()).get(1);
+        // 库里仍是 system 写入、但说明是旧版；另一条已被页面用户改过说明并停用
+        rules.updateCheckMeta(untouched.id(), untouched.checkName(), untouched.severity(), "旧说明", "system");
+        rules.updateCheckMeta(maintained.id(), maintained.checkName(), "ERROR", "页面维护的说明", "tester");
+        rules.updateCheckState(maintained.id(), false, "ERROR", "tester");
+
+        new AccountingRuleInitializer(rules).ensureMaterialized(config);
+
+        var refreshed = rules.findChecksByFamily(family.id());
+        assertEquals(seedFamily.checks().get(0).note(), refreshed.get(0).note());
+        assertTrue(refreshed.get(0).enabled(), "刷新说明不得改启停");
+        assertEquals("页面维护的说明", refreshed.get(1).note());
+        assertEquals("ERROR", refreshed.get(1).severity());
+        assertFalse(refreshed.get(1).enabled());
+    }
+
+    @Test
     void statsCountEffectiveRulesAndCustomFamilies() {
         initializer.ensureMaterialized(config);
         var stats = initializer.stats(15L);

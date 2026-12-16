@@ -7,17 +7,23 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 
 /**
  * REQ-9f3c2a84：func_call_sql 表结构与种子初始化。DDL 与 Flyway V20261114_110000 一致
  * （本地/历史环境未跑迁移时兜底建表）；种子按 sql_code 幂等回写，已存在（含页面维护过的）
  * 不覆盖，保证库内定义优先。
+ * REQ-05dcedce：启动时把内容仍由系统写入的内置模板刷成新种子；页面维护过的行不动，只告警。
  */
 @Service
 public class FuncCallSchemaInitializer {
@@ -25,6 +31,8 @@ public class FuncCallSchemaInitializer {
     private static final Logger log = LoggerFactory.getLogger(FuncCallSchemaInitializer.class);
     private static final String TABLE_NAME = "func_call_sql";
     private static final String AUDIT_TABLE_NAME = "func_call_sql_audit_log";
+    /** 同步后写进备注的内容指纹前缀，备注形如「种子备注 sha256:摘要」。 */
+    private static final String SYNCED_MARK = "sha256:";
 
     private final DataSource dataSource;
     private final FuncCallSqlMapper funcCallSqlMapper;
@@ -92,9 +100,10 @@ public class FuncCallSchemaInitializer {
                     log.warn("Created missing table {}", AUDIT_TABLE_NAME);
                 }
             }
+            List<FuncCallSqlSeeds.Seed> seeds = java.util.stream.Stream.concat(
+                    FuncCallSqlSeeds.SEEDS.stream(), AccountingIntegrityCatalog.seeds().stream()).toList();
             int seeded = 0;
-            for (FuncCallSqlSeeds.Seed seed : java.util.stream.Stream.concat(
-                    FuncCallSqlSeeds.SEEDS.stream(), AccountingIntegrityCatalog.seeds().stream()).toList()) {
+            for (FuncCallSqlSeeds.Seed seed : seeds) {
                 if (funcCallSqlMapper.findByCode(seed.sqlCode()) == null) {
                     funcCallSqlMapper.insert(seed.toEntity());
                     seeded++;
@@ -103,9 +112,50 @@ public class FuncCallSchemaInitializer {
             if (seeded > 0) {
                 log.info("Seeded {} func_call_sql templates", seeded);
             }
+            int refreshed = 0;
+            for (FuncCallSqlSeeds.Seed seed : seeds) {
+                FuncCallSqlEntity existing = funcCallSqlMapper.findByCode(seed.sqlCode());
+                if (existing == null || seed.sqlTemplate().equals(existing.getSqlTemplate())) {
+                    continue;
+                }
+                if (holdsSystemContent(existing)) {
+                    funcCallSqlMapper.refreshSeedTemplate(existing.getId(), seed.sqlTemplate(),
+                            syncedRemark(seed.sqlTemplate()));
+                    refreshed++;
+                } else {
+                    log.warn("Built-in SQL template {} differs from its seed and keeps the database copy",
+                            seed.sqlCode());
+                }
+            }
+            if (refreshed > 0) {
+                log.info("Refreshed {} untouched built-in SQL templates to their seeds", refreshed);
+            }
             initialized = true;
         } catch (SQLException ex) {
             throw new IllegalStateException("初始化 Function Call SQL 登记表失败：" + ex.getMessage(), ex);
+        }
+    }
+
+    /** 内容仍由系统写入：初始种子且插入后从未更新，或备注指纹与当前文本一致（页面保存只改文本、不改备注）。 */
+    static boolean holdsSystemContent(FuncCallSqlEntity existing) {
+        String remark = existing.getRemark();
+        if (FuncCallSqlSeeds.SEED_REMARK.equals(remark)) {
+            return existing.getCreatedAt() != null && existing.getCreatedAt().equals(existing.getUpdatedAt());
+        }
+        String prefix = FuncCallSqlSeeds.SEED_REMARK + " " + SYNCED_MARK;
+        return remark != null && remark.startsWith(prefix) && remark.endsWith(sha256(existing.getSqlTemplate()));
+    }
+
+    static String syncedRemark(String sqlTemplate) {
+        return FuncCallSqlSeeds.SEED_REMARK + " " + SYNCED_MARK + sha256(sqlTemplate);
+    }
+
+    private static String sha256(String text) {
+        try {
+            return HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 摘要不可用", ex);
         }
     }
 
