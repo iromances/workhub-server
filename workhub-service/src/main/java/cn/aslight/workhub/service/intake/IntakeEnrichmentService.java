@@ -131,10 +131,7 @@ public class IntakeEnrichmentService {
     }
 
     public void scheduleUploadedEnrichment(Long intakeId, String sourceChannel, String rawContent) {
-        log.info("Scheduling intake enrichment. intakeId={}, sourceChannel={}, rawContentPreview={}",
-                intakeId,
-                sourceChannel,
-                rawContent == null ? null : truncate(rawContent, 200));
+        log.info("Scheduling intake enrichment. intakeId={}, sourceChannel={}", intakeId, sourceChannel);
         IntakeRecordEntity existing = requireExisting(intakeId);
         intakeMapper.updateEnrichmentState(
                 intakeId,
@@ -214,12 +211,10 @@ public class IntakeEnrichmentService {
             );
 
             List<String> warnings = new ArrayList<>(extractionBatch.warnings());
-            CodexCliStructuredExtractor.CodexCliExtractionResult codexResult = codexCliStructuredExtractor.extract(
-                    sourceChannel,
-                    rawContent,
-                    attachments,
-                    extractionBatch.summaries()
-            );
+            boolean fromApproval = WecomApprovalMaterial.imported(entity);
+            var codexResult = fromApproval
+                    ? codexCliStructuredExtractor.extract(sourceChannel, rawContent, attachments, extractionBatch.summaries(), true)
+                    : codexCliStructuredExtractor.extract(sourceChannel, rawContent, attachments, extractionBatch.summaries());
             if (codexResult.structuredData() != null) {
                 merged = mergeStructuredData(merged, codexResult.structuredData());
             }
@@ -252,12 +247,26 @@ public class IntakeEnrichmentService {
                     ? IntakeEnrichmentStatus.FAILED
                     : approvalCodeIssue == null ? IntakeEnrichmentStatus.SUCCEEDED : IntakeEnrichmentStatus.UNVERIFIED;
             String warningSummary = summarizeWarnings(warnings);
+            if (fromApproval) {
+                // AI 耗时期间用户可能已经编辑。重新读取正式字段，只补空缺的派生信息。
+                entity = requireExisting(intakeId);
+                entity.setRequirementName(firstNonBlank(entity.getRequirementName(), merged.requirementName()));
+                entity.setRequirementSummary(firstNonBlank(entity.getRequirementSummary(), merged.requirementSummary()));
+                entity.setRequirementDigest(firstNonBlank(entity.getRequirementDigest(), merged.requirementDigest()));
+                var latest = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(intakeId));
+                merged = withAttachmentSummaries(latest, extractionBatch.summaries());
+            }
             merged = normalizeDevelopmentBranchName(merged);
             String nextDemandStatus = IntakeDemandStatusRules.resolveAfterEnrichment(entity.getDemandStatus(), nextStatus, merged);
 
-            intakeStructuredFieldNormalizer.applyStructuredData(entity, merged);
-            intakeMapper.updateFormalFields(entity);
-            replaceStructuredFields(intakeId, merged);
+            if (fromApproval) {
+                entity.setDevelopmentBranchName(merged.developmentBranchName());
+                intakeMapper.fillApprovalDerivedFields(entity);
+            } else {
+                intakeStructuredFieldNormalizer.applyStructuredData(entity, merged);
+                intakeMapper.updateFormalFields(entity);
+                replaceStructuredFields(intakeId, merged);
+            }
             intakeMapper.updateStructuredDataAndEnrichment(
                     intakeId,
                     writeStructuredDataJson(merged),

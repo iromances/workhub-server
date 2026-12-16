@@ -241,8 +241,16 @@ public class AttachmentService {
     }
 
     private Long storeSingleFile(Long bizId, MultipartFile file, String bizType) {
-        StoredFile storedFile = readFile(file);
+        return persistFile(bizId, readFile(file), bizType);
+    }
 
+    /** 保存由服务端取回的审批附件，复用上传文件的校验与摘要。 */
+    @Transactional
+    public void saveIntakeAttachment(Long intakeId, String filename, String contentType, byte[] content) {
+        persistFile(intakeId, prepareFile(filename, contentType, content), INTAKE_ATTACHMENT);
+    }
+
+    private Long persistFile(Long bizId, StoredFile storedFile, String bizType) {
         AttachmentEntity entity = new AttachmentEntity();
         entity.setBizType(bizType);
         entity.setBizId(bizId);
@@ -257,25 +265,22 @@ public class AttachmentService {
     }
 
     private StoredFile readFile(MultipartFile file) {
-        String originalFilename = sanitizeFileName(file.getOriginalFilename());
-        if (originalFilename == null || originalFilename.isBlank()) {
+        try {
+            return prepareFile(file.getOriginalFilename(), file.getContentType(), file.getBytes());
+        } catch (IOException ex) {
+            throw new IllegalStateException("附件读取失败: " + sanitizeFileName(file.getOriginalFilename()), ex);
+        }
+    }
+
+    private StoredFile prepareFile(String filename, String contentType, byte[] content) {
+        String safeName = sanitizeFileName(filename);
+        if (safeName == null || safeName.isBlank()) {
             throw new IllegalArgumentException("附件文件名不能为空");
         }
-        try {
-            byte[] content = file.getBytes();
-            if (content.length == 0) {
-                throw new IllegalArgumentException("附件文件不能为空");
-            }
-            return new StoredFile(
-                    originalFilename,
-                    trimToNull(file.getContentType()),
-                    content,
-                    (long) content.length,
-                    sha256(content)
-            );
-        } catch (IOException ex) {
-            throw new IllegalStateException("附件读取失败: " + originalFilename, ex);
+        if (content == null || content.length == 0) {
+            throw new IllegalArgumentException("附件文件不能为空");
         }
+        return new StoredFile(safeName, trimToNull(contentType), content, (long) content.length, sha256(content));
     }
 
     private byte[] resolveFileContent(AttachmentEntity entity) {
