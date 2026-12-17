@@ -13,6 +13,7 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -21,6 +22,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AttachmentTextExtractionServiceTest {
@@ -59,6 +61,72 @@ class AttachmentTextExtractionServiceTest {
         assertEquals("XLSX", xlsxSummary.fileType());
         assertTrue(xlsxSummary.summaryText().contains("Sheet：排期"));
         assertTrue(xlsxSummary.summaryText().contains("负责人：admin"));
+    }
+
+    @Test
+    void readsFullDocxButKeepsSummaryCharacterBudget() throws IOException {
+        String body = "需求正文".repeat(2000) + "请核对最后一条验收规则";
+        Path file = createDocx(tempDir.resolve("long.docx"), body);
+        var attachment = context("long.docx", Files.readAllBytes(file));
+
+        var full = service.extractTextInMemory(attachment);
+        assertEquals(body, full.text());
+        assertFalse(full.truncated());
+        assertNull(full.note());
+
+        var summary = service.extractSummaries(List.of(attachment)).summaries().getFirst();
+        assertEquals("需求正文".repeat(2000) + "\n\n[已截断，保留前 8000 个字符]", summary.summaryText());
+    }
+
+    @Test
+    void readsAllSheetsRowsAndColumnsButKeepsSummaryWorkbookBudget() throws IOException {
+        var output = new ByteArrayOutputStream();
+        try (Workbook workbook = new XSSFWorkbook()) {
+            var sheet = workbook.createSheet("第一张表");
+            for (int index = 0; index < 121; index++) {
+                sheet.createRow(index).createCell(0).setCellValue("第" + (index + 1) + "行");
+            }
+            sheet.getRow(0).createCell(23).setCellValue("第24列");
+            sheet.getRow(0).createCell(24).setCellValue("第25列");
+            workbook.createSheet("第二张表").createRow(120).createCell(24).setCellValue("跨表末尾");
+            workbook.write(output);
+        }
+        var attachment = context("large.xlsx", output.toByteArray());
+
+        var full = service.extractTextInMemory(attachment);
+        assertFalse(full.truncated());
+        assertTrue(full.text().contains("第24列 第25列"));
+        assertTrue(full.text().contains("第121行"));
+        assertTrue(full.text().contains("Sheet：第二张表"));
+        assertTrue(full.text().endsWith("跨表末尾"));
+
+        String summary = service.extractSummaries(List.of(attachment)).summaries().getFirst().summaryText();
+        assertTrue(summary.contains("第24列"));
+        assertTrue(summary.endsWith("第120行"));
+        assertFalse(summary.contains("第25列"));
+        assertFalse(summary.contains("第121行"));
+        assertFalse(summary.contains("第二张表"));
+    }
+
+    @Test
+    void returnsSafeNotesForUnsupportedEmptyMissingAndMalformedAttachments() {
+        var image = service.extractTextInMemory(context("photo.png", new byte[0]));
+        assertTrue(image.image());
+        assertNull(image.text());
+        assertTrue(service.extractTextInMemory(context("archive.unknown", new byte[0])).note().contains("暂不支持"));
+        assertTrue(service.extractTextInMemory(context("empty.txt", new byte[0])).note().contains("未提取到可读正文"));
+
+        var missing = new AttachmentService.AttachmentFileContext(
+                99L, "附件", "memo.txt", tempDir.resolve("private-location.txt").toString(), "text/plain");
+        var failure = service.extractTextInMemory(missing);
+        assertNull(failure.text());
+        assertTrue(failure.note().contains("提取失败"));
+        assertFalse(failure.note().contains("private-location"));
+        assertFalse(service.extractSummaries(List.of(missing)).warnings().getFirst().contains("private-location"));
+
+        var corrupt = service.extractTextInMemory(context("broken.docx", new byte[0]));
+        assertNull(corrupt.text());
+        assertTrue(corrupt.note().contains("提取失败"));
     }
 
     @Test
@@ -126,6 +194,11 @@ class AttachmentTextExtractionServiceTest {
         assertEquals(1, batch.summaries().size());
         assertTrue(batch.warnings().isEmpty());
         assertTrue(batch.summaries().getFirst().summaryText().contains("审批编号：REQ-001"));
+    }
+
+    private AttachmentService.AttachmentFileContext context(String name, byte[] content) {
+        return new AttachmentService.AttachmentFileContext(
+                1L, "附件", name, null, "application/octet-stream", content, (long) content.length, null);
     }
 
     private Path createPdf(Path path, String text) throws IOException {

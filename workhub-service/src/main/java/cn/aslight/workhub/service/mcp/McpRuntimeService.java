@@ -11,7 +11,6 @@ import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
 import cn.aslight.workhub.mcp.tool.ToolAnnotations;
-import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.mcp.McpApprovalRequestEntity;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
@@ -41,7 +40,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -99,8 +97,7 @@ public class McpRuntimeService {
     private final GitlabRepositoryService gitlabRepositoryService;
     private final BusinessLineAccessConfigMapper businessLineAccessConfigMapper;
     private final BusinessLogSearchService businessLogSearchService;
-    private final AttachmentService attachmentService;
-    private final AttachmentTextExtractionService attachmentTextExtractionService;
+    private final McpIntakeAttachmentReader attachmentReader;
     private final McpCryptoService mcpCryptoService;
     private final ObjectMapper objectMapper;
     private RepositoryFileService repositoryFileService;
@@ -151,12 +148,12 @@ public class McpRuntimeService {
         this.gitlabRepositoryService = gitlabRepositoryService;
         this.businessLineAccessConfigMapper = businessLineAccessConfigMapper;
         this.businessLogSearchService = businessLogSearchService;
-        this.attachmentService = attachmentService;
-        this.attachmentTextExtractionService = attachmentTextExtractionService;
         this.mcpCryptoService = mcpCryptoService;
         this.objectMapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        this.attachmentReader = attachmentService == null || attachmentTextExtractionService == null ? null
+                : new McpIntakeAttachmentReader(attachmentService, attachmentTextExtractionService, objectMapper);
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -539,12 +536,16 @@ public class McpRuntimeService {
         text.put("type", "text");
         McpCallerContext caller = currentCaller();
         String name = null;
+        String auditRiskLevel = "LOW";
         long startedAt = System.currentTimeMillis();
         McpAuthorizationService.AuthorizedScope authorizedScope = null;
         try {
             name = requireText(params, "name");
             JsonNode arguments = params.path("arguments");
             if (caller.isExternal()) {
+                if (McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name)) {
+                    auditRiskLevel = "HIGH";
+                }
                 if (mcpAuthorizationService == null) {
                     throw new org.springframework.security.access.AccessDeniedException("外部 MCP 权限服务尚未就绪");
                 }
@@ -584,17 +585,19 @@ public class McpRuntimeService {
                                 risk,
                                 resolveCurrentBaseUrl()
                         );
-                        recordExternalAudit(caller, name, authorizedScope, awaitResult.status(), risk.riskLevel(),
-                                awaitResult.approvalNo(),
-                                "EXECUTED".equals(awaitResult.status()) || "PENDING_APPROVAL".equals(awaitResult.status()) ? "SUCCEEDED" : "FAILED",
-                                System.currentTimeMillis() - startedAt,
-                                awaitResult.errorMessage());
-                        if ("EXECUTED".equals(awaitResult.status()) || "PENDING_APPROVAL".equals(awaitResult.status())) {
+                        boolean executed = "EXECUTED".equals(awaitResult.status());
+                        boolean accepted = executed || "PENDING_APPROVAL".equals(awaitResult.status());
+                        if (executed && McpCapabilityCatalog.isIntakeAttachmentTool(name)) {
+                            text.put("text", mcpApprovalService.readApprovedAttachment(caller, awaitResult.approvalNo()));
+                        } else if (accepted) {
                             text.put("text", awaitResult.payloadText() == null ? "" : awaitResult.payloadText());
                         } else {
                             text.put("text", awaitResult.errorMessage() == null ? "人工二次授权未通过" : awaitResult.errorMessage());
                             result.put("isError", true);
                         }
+                        recordExternalAudit(caller, name, authorizedScope, awaitResult.status(), risk.riskLevel(),
+                                awaitResult.approvalNo(), accepted ? "SUCCEEDED" : "FAILED",
+                                System.currentTimeMillis() - startedAt, awaitResult.errorMessage());
                         content.add(text);
                         result.set("content", content);
                         return result;
@@ -602,22 +605,19 @@ public class McpRuntimeService {
                 }
             }
             Object outcome = registry().call(name, arguments);
-            String rendered = renderText(outcome);
-            if (caller.isExternal() && mcpExternalOutputMasker != null) {
-                rendered = mcpExternalOutputMasker.maskExternalResult(rendered);
-            }
+            String rendered = renderToolResult(caller, name, outcome);
             long duration = System.currentTimeMillis() - startedAt;
             log.info("MCP tool call completed. caller={}, tool={}, argsSize={}, durationMs={}",
                     caller.userName(), name, arguments == null ? 0 : arguments.size(), duration);
             if (caller.isExternal()) {
-                recordExternalAudit(caller, name, authorizedScope, "ALLOWED", "LOW", null, "SUCCEEDED", duration, null);
+                recordExternalAudit(caller, name, authorizedScope, "ALLOWED", auditRiskLevel, null, "SUCCEEDED", duration, null);
             }
             text.put("text", rendered);
         } catch (Exception ex) {
             long duration = System.currentTimeMillis() - startedAt;
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
             if (caller.isExternal()) {
-                recordExternalAudit(caller, name, authorizedScope, "ERROR", "LOW", null, "FAILED", duration, msg);
+                recordExternalAudit(caller, name, authorizedScope, "ERROR", auditRiskLevel, null, "FAILED", duration, msg);
             }
             text.put("text", msg);
             result.put("isError", true);
@@ -625,6 +625,25 @@ public class McpRuntimeService {
         content.add(text);
         result.set("content", content);
         return result;
+    }
+
+    private String renderToolResult(McpCallerContext caller, String name, Object outcome) throws IOException {
+        // 附件在分页前对整体脱敏。对分块再次执行文本正则会导致字节损坏或分页不一致。
+        if (outcome instanceof McpIntakeAttachmentReader.Reply reply) {
+            return renderText(reply.fields());
+        }
+        String rendered = renderText(outcome);
+        if (!caller.isExternal() || mcpExternalOutputMasker == null) {
+            return rendered;
+        }
+        String masked = mcpExternalOutputMasker.maskExternalResult(rendered);
+        if (McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(name) && outcome instanceof Map<?, ?> poll
+                && mcpApprovalService.hasAttachmentReceipt(poll)) {
+            ObjectNode response = (ObjectNode) objectMapper.readTree(masked);
+            response.put("result", mcpApprovalService.readApprovedAttachment(caller, (String) poll.get("approvalNo")));
+            return renderText(response);
+        }
+        return masked;
     }
 
     private String executeFrozenApprovedTool(McpApprovalRequestEntity approval, JsonNode frozenArguments) {
@@ -649,7 +668,7 @@ public class McpRuntimeService {
         frozenCallerOverride.set(requester);
         try {
             Object outcome = registry().call(approval.getToolName(), frozenArguments);
-            return renderText(outcome);
+            return renderText(outcome instanceof McpIntakeAttachmentReader.Reply reply ? reply.fields() : outcome);
         } finally {
             frozenCallerOverride.remove();
         }
@@ -1066,12 +1085,22 @@ public class McpRuntimeService {
         registry.register("get_intake_detail", "Read one requirement-management intake detail by intakeId.",
                 typedSchema().requiredInteger("intakeId", 1, null).build(), ToolAnnotations.readOnly(false),
                 args -> intakeService.detail(requireLong(args, "intakeId"), null, false));
-        if (attachmentService != null && attachmentTextExtractionService != null) {
-            registry.register("get_intake_attachment",
-                    "Read one intake attachment's text content extracted in memory from the database (no local file cache); documents are server-side text-extracted with a size cap, images return metadata only.",
-                    typedSchema().requiredInteger("attachmentId", 1, null).optionalInteger("intakeId", 1, null).build(),
-                    ToolAnnotations.readOnly(false),
-                    this::intakeAttachmentText);
+        if (attachmentReader != null) {
+            registry.register(McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL,
+                    "读取需求附件完整可提取正文。ZIP 默认列目录，传 entryIndex 读取成员。可按 Unicode 码点或目录项用 offset、limit 分页，"
+                            + "续读时以 nextOffset 作为 offset，以 fileSha256 作为 expectedFileSha256。图片返回说明，原件使用 download_intake_attachment。",
+                    typedSchema().requiredInteger("attachmentId", 1, null).optionalInteger("intakeId", 1, null)
+                            .optionalInteger("entryIndex", 0, null).optionalInteger("offset", 0, null)
+                            .optionalInteger("limit", 1, null).optionalText("expectedFileSha256").build(),
+                    ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, false));
+            registry.register(McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL,
+                    "独立授权获取需求附件原件，包括截图、ZIP 整包或指定 entryIndex 的成员。按字节读取，每块最多 65536 字节。"
+                            + "逐块解码 Base64 content，以 nextOffset 作为 offset，以 fileSha256 作为 expectedFileSha256，读至 complete=true，拼接后校验 sha256。",
+                    typedSchema().requiredInteger("attachmentId", 1, null).requiredInteger("intakeId", 1, null)
+                            .optionalInteger("entryIndex", 0, null).optionalInteger("offset", 0, null)
+                            .optionalInteger("limit", 1, McpIntakeAttachmentReader.CHUNK_BYTES)
+                            .optionalText("expectedFileSha256").build(),
+                    ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, true));
         }
         registry.register("search_intakes", "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary.",
                 typedSchema().optionalText("approvalCode").optionalText("requirementName").optionalText("keyword")
@@ -1647,44 +1676,12 @@ public class McpRuntimeService {
         return value;
     }
 
-    /** 数据库附件的空中读取：内存取内容并提取文本，不写本地缓存。 */
-    private Map<String, Object> intakeAttachmentText(JsonNode args) {
-        long attachmentId = requireLong(args, "attachmentId");
-        Long intakeId = optionalLong(args, "intakeId");
-        AttachmentService.AttachmentResource resource = attachmentService.loadAsResource(attachmentId);
-        AttachmentEntity entity = resource.entity();
-        boolean intakeMaterial = entity.getBizType() != null && entity.getBizType().startsWith("INTAKE_");
-        if (intakeId != null && (!intakeMaterial || !intakeId.equals(entity.getBizId()))) {
-            throw new IllegalArgumentException("附件不属于当前需求");
+    private McpIntakeAttachmentReader.Reply readIntakeAttachment(JsonNode args, boolean download) {
+        boolean external = currentCaller().isExternal();
+        if (external && mcpExternalOutputMasker == null) {
+            throw new IllegalStateException("附件脱敏服务尚未就绪");
         }
-        byte[] content;
-        try (InputStream input = resource.resource().getInputStream()) {
-            content = input.readAllBytes();
-        } catch (IOException ex) {
-            throw new IllegalStateException("附件内容读取失败：" + entity.getFileName(), ex);
-        }
-        var context = new AttachmentService.AttachmentFileContext(entity.getId(), entity.getBizType(), entity.getFileName(),
-                entity.getStoragePath(), entity.getContentType(), content, entity.getFileSize(), entity.getFileSha256());
-        AttachmentTextExtractionService.InMemoryAttachmentText extracted =
-                attachmentTextExtractionService.extractTextInMemory(context);
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("attachmentId", entity.getId());
-        result.put("intakeId", entity.getBizId());
-        result.put("bizType", entity.getBizType());
-        result.put("fileName", entity.getFileName());
-        result.put("contentType", entity.getContentType());
-        result.put("fileSize", entity.getFileSize());
-        result.put("fileSha256", entity.getFileSha256());
-        result.put("fileType", extracted.fileType());
-        result.put("image", extracted.image());
-        if (extracted.text() != null) {
-            result.put("text", extracted.text());
-            result.put("truncated", extracted.truncated());
-        }
-        if (extracted.note() != null) {
-            result.put("note", extracted.note());
-        }
-        return result;
+        return attachmentReader.read(args, download, external ? mcpExternalOutputMasker : null);
     }
 
     private Long requireLong(JsonNode node, String field) {

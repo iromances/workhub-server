@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -186,7 +187,9 @@ public class McpApprovalService {
             }
             JsonNode frozenArgs = objectMapper.readTree(entity.getArgumentsJson());
             String rawResult = executor.executeFrozenTool(entity, frozenArgs);
-            resultJson = externalOutputMasker.maskExternalResult(rawResult);
+            // 不把附件全文或原件分块写入审批记录。再次脱敏还会破坏分段边界和哈希。
+            resultJson = McpCapabilityCatalog.isIntakeAttachmentTool(entity.getToolName())
+                    ? attachmentReceipt(rawResult) : externalOutputMasker.maskExternalResult(rawResult);
             status = "EXECUTED";
         } catch (Exception ex) {
             status = "EXECUTION_FAILED";
@@ -286,6 +289,43 @@ public class McpApprovalService {
             payload.put("decisionComment", entity.getDecisionComment());
         }
         return payload;
+    }
+
+    private String attachmentReceipt(String result) {
+        return "{\"responseSha256\":\"" + McpCryptoSupport.sha256Hex(result) + "\"}";
+    }
+
+    /** 历史正文审批存的是已脱敏结果，仍按通用审批结果处理。 */
+    boolean hasAttachmentReceipt(Map<?, ?> poll) {
+        return "EXECUTED".equals(poll.get("status"))
+                && poll.get("toolName") instanceof String name && McpCapabilityCatalog.isIntakeAttachmentTool(name)
+                && poll.get("result") instanceof String result && result.startsWith("{\"responseSha256\":");
+    }
+
+    /** 原发起客户端在有效期内按冻结参数重读附件并重验权限，版本或结果变化时重新申请。 */
+    String readApprovedAttachment(McpCallerContext caller, String approvalNo) {
+        McpApprovalRequestEntity entity = requireApproval(approvalNo);
+        if (!McpCapabilityCatalog.isIntakeAttachmentTool(entity.getToolName())
+                || !"EXECUTED".equals(entity.getStatus()) || !caller.isExternal()
+                || !Objects.equals(caller.userId(), entity.getRequesterUserId())
+                || !Objects.equals(caller.userName(), entity.getRequesterUserName())
+                || !Objects.equals(caller.clientId(), entity.getClientId())
+                || !caller.clientTier().name().equals(entity.getClientTier())
+                || entity.getExpiresAt() == null || !entity.getExpiresAt().isAfter(LocalDateTime.now())
+                || !McpCryptoSupport.constantTimeEquals(McpCryptoSupport.sha256Hex(entity.getArgumentsJson()),
+                        entity.getArgumentsSha256())) {
+            throw new AccessDeniedException("附件授权无效，请重新发起读取");
+        }
+        String result;
+        try {
+            result = frozenToolExecutor.executeFrozenTool(entity, objectMapper.readTree(entity.getArgumentsJson()));
+        } catch (Exception ex) {
+            throw new IllegalStateException("附件重读失败，请检查权限和附件版本", ex);
+        }
+        if (!McpCryptoSupport.constantTimeEquals(attachmentReceipt(result), entity.getResultJson())) {
+            throw new IllegalStateException("附件结果已变化，请重新发起读取");
+        }
+        return result;
     }
 
     public boolean canUserApprove(McpApprovalRequestEntity entity, String userName) {

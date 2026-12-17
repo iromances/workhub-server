@@ -80,6 +80,12 @@ public class McpExternalOutputMasker {
         return maskPlainText(rawText, forceMask, extraPatterns);
     }
 
+    /** 附件使用完整字段脱敏后再分页，避免跨页拆开敏感串。原件分块和校验值在此之后填入。 */
+    ObjectNode maskAttachmentFields(ObjectNode fields) {
+        List<String> patterns = governanceConfigService == null ? List.of() : governanceConfigService.extraMaskPatterns();
+        return (ObjectNode) sanitizeJsonNode(fields, true, patterns);
+    }
+
     private JsonNode sanitizeJsonNode(JsonNode node, boolean forceMask, List<String> extraPatterns) {
         if (node == null || node.isNull()) {
             return node;

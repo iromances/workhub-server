@@ -22,6 +22,12 @@ import java.util.Set;
 public class McpCapabilityCatalog {
 
     public static final String APPROVAL_RESULT_TOOL = "get_mcp_approval_result";
+    public static final String INTAKE_ATTACHMENT_TOOL = "get_intake_attachment";
+    public static final String INTAKE_ATTACHMENT_DOWNLOAD_TOOL = "download_intake_attachment";
+
+    static boolean isIntakeAttachmentTool(String name) {
+        return INTAKE_ATTACHMENT_TOOL.equals(name) || INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name);
+    }
 
     private final Map<String, McpToolMetadata> tools;
 
@@ -58,7 +64,8 @@ public class McpCapabilityCatalog {
 
         // 需求管理只读
         register(map, "get_intake_detail", McpCapabilityGroup.INTAKE_READ, "查询需求详情", false, false, "LOW");
-        register(map, "get_intake_attachment", McpCapabilityGroup.INTAKE_READ, "读取需求附件内容", false, false, "LOW");
+        register(map, INTAKE_ATTACHMENT_TOOL, McpCapabilityGroup.INTAKE_READ, "读取需求附件文本与 ZIP 目录", false, false, "LOW");
+        register(map, INTAKE_ATTACHMENT_DOWNLOAD_TOOL, McpCapabilityGroup.INTAKE_ATTACHMENT_DOWNLOAD, "下载需求附件或 ZIP 成员原件", false, false, "HIGH");
         register(map, "search_intakes", McpCapabilityGroup.INTAKE_READ, "检索需求清单", false, false, "LOW");
         register(map, "get_requirement_test_context", McpCapabilityGroup.INTAKE_READ, "获取需求测试上下文", false, false, "LOW");
         register(map, "get_business_line_test_context", McpCapabilityGroup.INTAKE_READ, "获取业务线测试上下文", false, false, "LOW");

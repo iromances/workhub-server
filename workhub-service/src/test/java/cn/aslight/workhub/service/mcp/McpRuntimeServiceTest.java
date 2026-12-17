@@ -98,6 +98,31 @@ class McpRuntimeServiceTest {
         assertTrue(result.at("/note").asText().contains("图片附件"));
     }
 
+    @Test
+    void attachmentToolsExposeBothProtocolsAndHonorPageUnits() throws Exception {
+        String body = "方案".repeat(4100) + "空调参数";
+        var runtime = runtimeWithAttachment(attachment("材料.txt", "text/plain",
+                body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        var legacy = runtime.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_intake_attachment","arguments":{"attachmentId":5}}}
+                """));
+        assertEquals(body, objectMapper.readTree(legacy.at("/result/content/0/text").asText()).path("text").asText());
+        var list = objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools");
+        var text = toolNamed(list, "get_intake_attachment");
+        assertEquals("integer", text.at("/inputSchema/properties/entryIndex/type").asText());
+        var download = toolNamed(list, "download_intake_attachment");
+        assertTrue(download.at("/inputSchema/required").toString().contains("intakeId"));
+        assertEquals(65536, download.at("/inputSchema/properties/limit/maximum").asInt());
+        var response = modern(runtime, "tools/call", """
+                "name":"download_intake_attachment","arguments":{"intakeId":9,"attachmentId":5,"offset":"3","limit":3}
+                """, "download_intake_attachment");
+        var result = objectMapper.readTree(objectMapper.readTree(response.body()).at("/result/content/0/text").asText());
+        assertEquals("bytes", result.path("unit").asText());
+        assertEquals(6, result.path("nextOffset").asInt());
+        assertEquals("案", new String(java.util.Base64.getDecoder().decode(result.path("content").asText()),
+                java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     private McpRuntimeService runtimeWithAttachment(AttachmentEntity entity) {
         AttachmentService attachmentService = mock(AttachmentService.class);
         when(attachmentService.loadAsResource(entity.getId())).thenReturn(new AttachmentService.AttachmentResource(

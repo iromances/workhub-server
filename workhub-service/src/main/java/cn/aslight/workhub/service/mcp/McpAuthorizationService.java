@@ -1,8 +1,13 @@
 package cn.aslight.workhub.service.mcp;
 
+import cn.aslight.workhub.dao.attachment.AttachmentMapper;
+import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
+import cn.aslight.workhub.model.attachment.AttachmentEntity;
+import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpToolMetadata;
+import cn.aslight.workhub.service.attachment.AttachmentService;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
@@ -12,6 +17,7 @@ import org.springframework.util.StringUtils;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * MCP 运行时鉴权服务：按调用者角色聚合权限裁剪工具清单、复核业务线与生产环境数据隔离。
@@ -19,17 +25,32 @@ import java.util.Map;
 @Service
 public class McpAuthorizationService {
 
+    private static final Set<String> INTAKE_ATTACHMENT_TYPES = Set.of(
+            AttachmentService.INTAKE_SCREENSHOT, AttachmentService.INTAKE_ATTACHMENT, AttachmentService.INTAKE_DELIVERY_FILE);
+
     private final McpGovernanceConfigService governanceConfigService;
     private final McpRolePolicyService rolePolicyService;
     private final McpCapabilityCatalog capabilityCatalog;
+    private final AttachmentMapper attachmentMapper;
+    private final IntakeMapper intakeMapper;
+
+    public McpAuthorizationService(McpGovernanceConfigService governanceConfigService,
+                                   McpRolePolicyService rolePolicyService,
+                                   McpCapabilityCatalog capabilityCatalog) {
+        this(governanceConfigService, rolePolicyService, capabilityCatalog, null, null);
+    }
 
     @Autowired
     public McpAuthorizationService(McpGovernanceConfigService governanceConfigService,
                                    McpRolePolicyService rolePolicyService,
-                                   McpCapabilityCatalog capabilityCatalog) {
+                                   McpCapabilityCatalog capabilityCatalog,
+                                   AttachmentMapper attachmentMapper,
+                                   IntakeMapper intakeMapper) {
         this.governanceConfigService = governanceConfigService;
         this.rolePolicyService = rolePolicyService;
         this.capabilityCatalog = capabilityCatalog;
+        this.attachmentMapper = attachmentMapper;
+        this.intakeMapper = intakeMapper;
     }
 
     public McpRolePolicyService.EffectiveRoleGrant grantFor(McpCallerContext caller) {
@@ -75,9 +96,56 @@ public class McpAuthorizationService {
             throw new AccessDeniedException("当前账号所属角色未获授 MCP 工具权限: " + toolName);
         }
 
+        if (McpCapabilityCatalog.isIntakeAttachmentTool(toolName)) {
+            return authorizeIntakeAttachment(grant, meta, arguments);
+        }
         AuthorizedScope scope = resolveScope(toolName, arguments, catalog, meta);
         enforceDataScope(grant, toolName, arguments, catalog, scope);
         return scope;
+    }
+
+    /** 附件的授权和风控范围只取自所属需求，忽略调用方附加的业务线、环境及目标资源。 */
+    private AuthorizedScope authorizeIntakeAttachment(McpRolePolicyService.EffectiveRoleGrant grant,
+                                                      McpToolMetadata meta,
+                                                      JsonNode arguments) {
+        if (attachmentMapper == null || intakeMapper == null) {
+            throw new AccessDeniedException("需求附件权限服务尚未就绪");
+        }
+        long attachmentId = positiveId(arguments, "attachmentId");
+        boolean download = McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(meta.toolName());
+        Long intakeId = download || arguments.hasNonNull("intakeId") ? positiveId(arguments, "intakeId") : null;
+        AttachmentEntity attachment = attachmentMapper.findById(attachmentId);
+        requireIntakeAttachment(attachment, intakeId);
+        IntakeRecordEntity intake = intakeMapper.findById(attachment.getBizId());
+        if (intake == null || !grant.allowsBusinessLine(intake.getBusinessLineCode())) {
+            throw new AccessDeniedException("无权读取该需求附件");
+        }
+        return new AuthorizedScope(meta.capabilityGroup().name(), intake.getBusinessLineCode(), null);
+    }
+
+    /** 与需求详情的三类附件保持一致。待办截图的业务 ID 指向待办，不能作为需求 ID 使用。 */
+    static void requireIntakeAttachment(AttachmentEntity entity, Long intakeId) {
+        if (entity == null || entity.getBizType() == null || !INTAKE_ATTACHMENT_TYPES.contains(entity.getBizType())
+                || entity.getBizId() == null || entity.getBizId() <= 0
+                || (intakeId != null && !intakeId.equals(entity.getBizId()))) {
+            throw new IllegalArgumentException("附件不属于当前需求");
+        }
+    }
+
+    private static long positiveId(JsonNode arguments, String name) {
+        String value = textArg(arguments, name);
+        if (value == null) {
+            throw new IllegalArgumentException("MCP 参数缺少字段：" + name);
+        }
+        try {
+            long id = Long.parseLong(value);
+            if (id > 0) {
+                return id;
+            }
+        } catch (NumberFormatException ignored) {
+            // 统一返回参数名，不回显输入内容。
+        }
+        throw new IllegalArgumentException("MCP 参数必须是正整数：" + name);
     }
 
     /**

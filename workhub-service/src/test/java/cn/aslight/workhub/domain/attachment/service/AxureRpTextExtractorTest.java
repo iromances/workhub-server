@@ -26,6 +26,32 @@ class AxureRpTextExtractorTest {
     }
 
     @Test
+    void inMemoryTextIncludesLongSectionTailWhileSummaryStaysBounded() throws Exception {
+        var attachment = context("prototype.rp", sample("原型说明".repeat(4100), "最后一个组件"));
+        var service = new AttachmentTextExtractionService();
+        var full = service.extractTextInMemory(attachment);
+        assertFalse(full.truncated());
+        assertTrue(full.text().endsWith("最后一个组件"));
+        assertFalse(full.text().contains("原型文字已截断"));
+        assertTrue(service.extractSummaries(List.of(attachment)).summaries().getFirst().summaryText()
+                .endsWith("[已截断，保留前 8000 个字符]"));
+    }
+
+    @Test
+    void refusesRepeatedReferencesThatWouldExpandBeyondSafeOutputSize() throws IOException {
+        ByteArrayOutputStream block = header();
+        number(block, 3);
+        string(block, "Axure:Page");
+        string(block, "Text");
+        string(block, "x".repeat(65536));
+        for (int index = 0; index < 1025; index++) {
+            number(block, 8); number(block, 2); number(block, 8); number(block, 3);
+        }
+        byte[] repeated = wrap(block.toByteArray());
+        assertTrue(assertThrows(IOException.class, () -> extractor.extract(repeated)).getMessage().contains("展开超过安全上限"));
+    }
+
+    @Test
     void refusesUnknownEmptyAndImageOnlyFiles() throws Exception {
         assertThrows(IOException.class, () -> extractor.extract(new byte[0]));
         assertThrows(IOException.class, () -> extractor.extract("fake.rp".getBytes(StandardCharsets.UTF_8)));

@@ -1,5 +1,7 @@
 package cn.aslight.workhub.service.mcp;
 
+import cn.aslight.workhub.dao.attachment.AttachmentMapper;
+import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.mcp.McpApprovalMapper;
 import cn.aslight.workhub.dao.mcp.McpGovernanceMapper;
 import cn.aslight.workhub.dao.mcp.McpOAuthMapper;
@@ -13,6 +15,8 @@ import cn.aslight.workhub.dao.system.SysUserRoleMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
+import cn.aslight.workhub.model.attachment.AttachmentEntity;
+import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.mcp.McpApprovalResponse;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
@@ -27,6 +31,8 @@ import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
 import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiGatewayResult;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
+import cn.aslight.workhub.service.attachment.AttachmentService;
+import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.system.IntegrationQueryService;
@@ -95,6 +101,8 @@ class McpOpenPlatformIntegrationTest {
     private McpPersonalTokenMapper patMapper;
     private McpRiskRuleMapper riskRuleMapper;
     private McpApprovalMapper approvalMapper;
+    private final AttachmentMapper attachments = mock(AttachmentMapper.class);
+    private final IntakeMapper intakes = mock(IntakeMapper.class);
 
     private McpCapabilityCatalog capabilityCatalog;
     private McpGovernanceConfigService governanceConfigService;
@@ -174,7 +182,8 @@ class McpOpenPlatformIntegrationTest {
         outputMasker = new McpExternalOutputMasker(governanceConfigService);
         rolePolicyService = new McpRolePolicyService(
                 rolePolicyMapper, sysRoleMapper, sysUserRoleMapper, userMapper, capabilityCatalog, governanceConfigService, null);
-        authorizationService = new McpAuthorizationService(governanceConfigService, rolePolicyService, capabilityCatalog);
+        authorizationService = new McpAuthorizationService(governanceConfigService, rolePolicyService, capabilityCatalog,
+                attachments, intakes);
         oauthService = new McpOAuthService(oauthMapper, sysUserMapper, sysRoleMapper, governanceConfigService, rolePolicyService, null);
         patService = new McpPersonalTokenService(patMapper, sysUserMapper, sysRoleMapper, governanceConfigService, rolePolicyService, null);
         aiRiskReviewer = new McpAiRiskReviewer(aiGatewayClient, governanceConfigService);
@@ -598,6 +607,112 @@ class McpOpenPlatformIntegrationTest {
         assertFalse(bundle.marketplaceFiles().get("plugins/workhub-mcp/.mcp.json").contains("Authorization"));
     }
 
+    private AttachmentEntity prepareAttachment(int waitSeconds) {
+        governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
+                true, false, false, null, null, "http://localhost:8080",
+                null, null, true, null, false, null, null, null, waitSeconds, 300, "SELF_CONFIRM", List.of("SUPER_ADMIN")
+        ), "admin", "127.0.0.1");
+        setSecurityCaller(attachmentCaller("desktop"));
+        var intake = new IntakeRecordEntity();
+        intake.setBusinessLineCode("BL000006");
+        when(intakes.findById(9L)).thenReturn(intake);
+        var attachment = new AttachmentEntity();
+        attachment.setBizId(9L);
+        attachment.setId(5L);
+        when(attachments.findById(5L)).thenReturn(attachment);
+        when(attachments.findByIdWithContent(5L)).thenReturn(attachment);
+        grantAttachmentGroups(List.of("INTAKE_READ"));
+        return attachment;
+    }
+
+    private McpCallerContext attachmentCaller(String clientId) {
+        return new McpCallerContext(McpCallerContext.CallerType.EXTERNAL_OAUTH,
+                McpCallerContext.ClientTier.INTERNAL_CLIENT, 2L, "dev_li", "李四", List.of(2L),
+                List.of("DEV_ROLE"), clientId, "Desktop", 12L);
+    }
+
+    @Test
+    void approvedTextKeepsMaskedPaginationAndHashForImmediateAndPolledResults() throws Exception {
+        var attachment = prepareAttachment(5);
+        attachment.setBizType(AttachmentService.INTAKE_ATTACHMENT);
+        attachment.setFileName("方案.txt");
+        attachment.setFileContent(("文".repeat(8100) + "13812345678完").getBytes(StandardCharsets.UTF_8));
+        String read = McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL;
+        Map<String, Object> args = Map.of("attachmentId", 5, "offset", 8100, "limit", 7);
+        JsonNode direct = objectMapper.readTree(callTool(read, args).at("/result/content/0/text").asText());
+        assertEquals("138****", direct.path("text").asText());
+        assertEquals(8107, direct.path("nextOffset").asInt());
+        assertEquals(AttachmentService.sha256(attachment.getFileContent()), direct.path("fileSha256").asText());
+        riskGovernanceService.createRule(new McpRiskRuleSaveRequest(
+                "READ_CONFIRM", "正文二次确认", true, 20, read, "*", "*", null,
+                "REQUIRE_APPROVAL", "SELF_CONFIRM", "正文需确认"), "admin", "127.0.0.1");
+        CompletableFuture<JsonNode> asyncCall = CompletableFuture.supplyAsync(() -> {
+            setSecurityCaller(attachmentCaller("desktop"));
+            try {
+                return callTool(read, args);
+            } finally {
+                SecurityContextHolder.clearContext();
+            }
+        });
+        String no = waitForLatestPendingApprovalNo();
+        var approved = approvalService.approve(no, "dev_li", "同意", "http://localhost:8080", "127.0.0.1");
+        assertTrue(approved.resultJson().contains("responseSha256"));
+        JsonNode synchronous = asyncCall.get(7, TimeUnit.SECONDS);
+        assertEquals(direct, objectMapper.readTree(synchronous.at("/result/content/0/text").asText()));
+        var poll = callTool(McpCapabilityCatalog.APPROVAL_RESULT_TOOL, Map.of("approvalNo", no));
+        JsonNode result = objectMapper.readTree(poll.at("/result/content/0/text").asText());
+        assertEquals(direct, objectMapper.readTree(result.get("result").asText()));
+    }
+
+    @Test
+    void attachmentDownloadRequiresExplicitGrantAndRevalidatesApprovedChunksWithoutPersistingBytes() throws Exception {
+        var attachment = prepareAttachment(0);
+        attachment.setBizType(AttachmentService.INTAKE_SCREENSHOT);
+        attachment.setFileName("截图13812345678.png");
+        // Base64 恰好含完整手机号形状，通用文本替换会损坏它。
+        String encoded = "13812345678A";
+        attachment.setFileContent(Base64.getDecoder().decode(encoded));
+        String download = McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL;
+        Map<String, Object> args = Map.of("intakeId", 9, "attachmentId", 5);
+        assertTrue(callTool(download, args).at("/result/isError").asBoolean());
+        assertFalse(callTool("get_intake_attachment", args).toString().contains("13812345678"));
+        grantAttachmentGroups(List.of("INTAKE_READ", "INTAKE_ATTACHMENT_DOWNLOAD"));
+        JsonNode direct = objectMapper.readTree(callTool(download, args).at("/result/content/0/text").asText());
+        assertEquals(encoded, direct.path("content").asText());
+        assertFalse(direct.path("fileName").asText().contains("13812345678"));
+
+        riskGovernanceService.createRule(new McpRiskRuleSaveRequest(
+                "ATTACHMENT_CONFIRM", "原件二次确认", true, 20, download, "*", "*", null,
+                "REQUIRE_APPROVAL", "SELF_CONFIRM", "原件需确认"), "admin", "127.0.0.1");
+        JsonNode pending = objectMapper.readTree(callTool(download, args).at("/result/content/0/text").asText());
+        assertEquals("PENDING_APPROVAL", pending.path("status").asText());
+        String no = pending.path("approvalNo").asText();
+        var approved = approvalService.approve(no, "dev_li", "同意", "http://localhost:8080", "127.0.0.1");
+        assertEquals("EXECUTED", approved.status());
+        assertTrue(approved.resultJson().contains("responseSha256"));
+        assertFalse(approvalMapper.findByApprovalNo(no).getResultJson().contains(encoded));
+        String poll = McpCapabilityCatalog.APPROVAL_RESULT_TOOL;
+        Map<String, Object> request = Map.of("approvalNo", no);
+        JsonNode result = objectMapper.readTree(callTool(poll, request).at("/result/content/0/text").asText());
+        assertEquals(direct, objectMapper.readTree(result.get("result").asText()));
+        assertFalse(Files.readString(tempAuditLog).contains(encoded));
+
+        setSecurityCaller(attachmentCaller("other"));
+        assertTrue(callTool(poll, request).at("/result/isError").asBoolean());
+        setSecurityCaller(attachmentCaller("desktop"));
+        attachment.setFileContent(new byte[]{1, 2});
+        assertTrue(callTool(poll, request).at("/result/isError").asBoolean());
+        attachment.setFileContent(Base64.getDecoder().decode(encoded));
+        grantAttachmentGroups(List.of("INTAKE_READ"));
+        assertTrue(callTool(poll, request).at("/result/isError").asBoolean());
+    }
+
+    private void grantAttachmentGroups(List<String> groups) {
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, groups, List.of(), List.of(), "MEMBER_ONLY", List.of(), false, false,
+                List.of("INTERNAL_CLIENT"), "附件读取"), "admin", "127.0.0.1");
+    }
+
     private void enableExternalMcp(boolean writeEnabled, boolean patEnabled) {
         governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
                 true, writeEnabled, patEnabled, null, null, null, null, null, true, null,
@@ -681,8 +796,8 @@ class McpOpenPlatformIntegrationTest {
                 mock(GitlabRepositoryService.class),
                 accessConfigMapper,
                 null,
-                null,
-                null,
+                new AttachmentService(attachments),
+                new AttachmentTextExtractionService(),
                 cryptoService
         );
         integrationQueryService = mock(IntegrationQueryService.class);

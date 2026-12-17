@@ -20,12 +20,17 @@ final class AxureRpTextExtractor {
     static final int MAX_INPUT_BYTES = 32 * 1024 * 1024;
     static final int MAX_BLOCK_BYTES = 16 * 1024 * 1024;
     static final int MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_EXPANDED_CHARS = 64 * 1024 * 1024;
     static final int MAX_BLOCKS = 1024;
-    private static final int MAX_SECTION_CHARS = 16000;
+    private static final int MAX_SUMMARY_SECTION_CHARS = 16000;
     private static final int MAX_STRINGS = 100_000;
     private static final Set<String> CONTENT_TYPES = Set.of("Axure:Page", "Axure:PanelState", "Axure:Master");
 
     String extract(byte[] content) throws IOException {
+        return extract(content, false);
+    }
+
+    String extract(byte[] content, boolean summary) throws IOException {
         if (content.length > MAX_INPUT_BYTES) {
             throw new IOException("RP 文件超过 32 MiB 解析上限");
         }
@@ -33,7 +38,7 @@ final class AxureRpTextExtractor {
                 || content[2] != 9 || content[3] != 0) {
             throw new IOException("未支持的 RP 文件结构，目前支持已验证的 Axure 二进制格式");
         }
-        List<String> sections = new ArrayList<>();
+        StringBuilder sections = new StringBuilder();
         int blocks = 0;
         int total = 0;
         int pages = 0;
@@ -59,16 +64,18 @@ final class AxureRpTextExtractor {
             }
             Table table = readTable(block);
             String kind = table.strings().getFirst();
+            // 同一字符串可能被反复引用。全文另按累计展开量保护内存，越界明确失败。
+            int limit = summary ? MAX_SUMMARY_SECTION_CHARS : MAX_EXPANDED_CHARS - sections.length();
             if (CONTENT_TYPES.contains(kind)) {
                 pages++;
-                List<String> texts = values(block, table, Set.of("Text", "plain-text"));
+                List<String> texts = values(block, table, Set.of("Text", "plain-text"), limit, summary);
                 textCount += texts.size();
-                sections.add("原型内容块 " + pages + "（" + kind.substring(6) + "）：\n"
-                        + (texts.isEmpty() ? "[未提取到可编辑正文，可能仅包含图片]" : String.join("\n", texts)));
+                sections.append("\n\n原型内容块 ").append(pages).append("（").append(kind.substring(6)).append("）：\n")
+                        .append(texts.isEmpty() ? "[未提取到可编辑正文，可能仅包含图片]" : String.join("\n", texts));
             } else if ("Axure:DesignDocument".equals(kind)) {
-                List<String> names = values(block, table, Set.of("package-name"));
+                List<String> names = values(block, table, Set.of("package-name"), limit, summary);
                 if (!names.isEmpty()) {
-                    sections.add("文档条目名称：\n" + String.join("\n", new LinkedHashSet<>(names)));
+                    sections.append("\n\n文档条目名称：\n").append(String.join("\n", new LinkedHashSet<>(names)));
                 }
             }
         }
@@ -78,8 +85,7 @@ final class AxureRpTextExtractor {
         if (textCount == 0) {
             throw new IOException("RP 未提取到可编辑正文，图片、交互和部分备注未识别");
         }
-        return "[RP 部分文本提取：图片、交互及部分备注未识别；内容块顺序不代表页面顺序，数字与字段对应关系需核对]\n\n"
-                + String.join("\n\n", sections);
+        return "[RP 部分文本提取：图片、交互及部分备注未识别；内容块顺序不代表页面顺序，数字与字段对应关系需核对]" + sections;
     }
 
     private Table readTable(byte[] block) throws IOException {
@@ -111,7 +117,7 @@ final class AxureRpTextExtractor {
         return new Table(strings, position);
     }
 
-    private List<String> values(byte[] block, Table table, Set<String> keys) {
+    private List<String> values(byte[] block, Table table, Set<String> keys, int limit, boolean summary) throws IOException {
         Set<Integer> keyIds = new LinkedHashSet<>();
         for (int index = 0; index < table.strings().size(); index++) {
             if (keys.contains(table.strings().get(index))) {
@@ -130,8 +136,11 @@ final class AxureRpTextExtractor {
             if (valueId > 0 && valueId <= table.strings().size()) {
                 String value = table.strings().get(valueId - 1).strip();
                 if (!value.isEmpty()) {
-                    int remaining = MAX_SECTION_CHARS - characters;
+                    int remaining = limit - characters;
                     if (value.length() > remaining) {
+                        if (!summary) {
+                            throw new IOException("RP 正文展开超过安全上限");
+                        }
                         result.add(value.substring(0, remaining) + "\n[原型文字已截断]");
                         break;
                     }

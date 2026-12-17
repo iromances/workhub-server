@@ -8,7 +8,6 @@ import org.apache.poi.hwpf.HWPFDocument;
 import org.apache.poi.hwpf.extractor.WordExtractor;
 import org.apache.poi.openxml4j.exceptions.InvalidFormatException;
 import org.apache.poi.ss.usermodel.Cell;
-import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
@@ -31,7 +30,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.StringJoiner;
 
 /**
  * 附件文本提取服务。
@@ -40,9 +38,11 @@ import java.util.StringJoiner;
 public class AttachmentTextExtractionService {
 
     private static final Logger log = LoggerFactory.getLogger(AttachmentTextExtractionService.class);
-    private static final int MAX_TEXT_LENGTH = 8000;
-    private static final int MAX_SHEET_ROWS = 120;
-    private static final int MAX_COLUMNS = 24;
+    private static final int SUMMARY_TEXT_LENGTH = 8000;
+    private static final int SUMMARY_ROWS = 120;
+    private static final int SUMMARY_COLUMNS = 24;
+
+    private enum ExtractionMode { SUMMARY, FULL }
 
     public AttachmentExtractionBatch extractSummaries(List<AttachmentService.AttachmentFileContext> attachments) {
         List<IntakeAttachmentSummary> summaries = new ArrayList<>();
@@ -61,11 +61,10 @@ public class AttachmentTextExtractionService {
                 continue;
             }
             try {
-                log.debug("Attachment text extraction started. fileName={}, contentType={}, storagePath={}",
+                log.debug("Attachment text extraction started. fileName={}, contentType={}",
                         attachment.fileName(),
-                        attachment.contentType(),
-                        attachment.storagePath());
-                String extractedText = extractText(attachment);
+                        attachment.contentType());
+                String extractedText = extractText(attachment, ExtractionMode.SUMMARY);
                 String normalized = normalizeText(extractedText);
                 if ("rp".equals(fileExtension(attachment.fileName()))) {
                     warnings.add(attachment.fileName() + " 仅提取可编辑文字和文档条目名称，图片、交互及部分备注未识别，请结合其他附件核对");
@@ -75,25 +74,26 @@ public class AttachmentTextExtractionService {
                     log.debug("Attachment text extraction produced empty text. fileName={}", attachment.fileName());
                     continue;
                 }
+                String summary = truncateSummary(normalized);
                 summaries.add(new IntakeAttachmentSummary(
                         attachment.fileName(),
                         detectFileType(attachment),
-                        truncate(normalized)
+                        summary
                 ));
                 log.debug("Attachment text extraction succeeded. fileName={}, extractedLength={}, truncatedLength={}",
                         attachment.fileName(),
                         normalized.length(),
-                        truncate(normalized).length());
+                        summary.length());
             } catch (Exception ex) {
-                log.warn("Failed to extract attachment text. file={}", attachment.fileName(), ex);
-                warnings.add(attachment.fileName() + " 提取失败: " + summarizeException(ex));
+                log.warn("Failed to extract attachment text. id={}, errorType={}", attachment.id(), ex.getClass().getSimpleName());
+                warnings.add(attachment.fileName() + " 提取失败: " + failureReason(ex));
             }
         }
         log.debug("Attachment text extraction finished. summaryCount={}, warnings={}", summaries.size(), warnings);
         return new AttachmentExtractionBatch(summaries, warnings);
     }
 
-    /** 单附件的按需文本提取（供 MCP 空中读取），全程内存、不写本地文件；图片不提取文本，类型不支持时返回说明。 */
+    /** MCP 在内存中提取可读全文，分段由调用方处理。图片、未知格式及解析失败通过 note 说明。 */
     public InMemoryAttachmentText extractTextInMemory(AttachmentService.AttachmentFileContext attachment) {
         if (attachment == null) {
             throw new IllegalArgumentException("附件不存在");
@@ -108,12 +108,11 @@ public class AttachmentTextExtractionService {
                 return new InMemoryAttachmentText(attachment.fileName(), detectFileType(attachment), false, null, false,
                         "未提取到可读正文。");
             }
-            boolean truncated = normalized.length() > MAX_TEXT_LENGTH;
             return new InMemoryAttachmentText(attachment.fileName(), detectFileType(attachment), false,
-                    truncate(normalized), truncated, null);
-        } catch (IllegalArgumentException | IOException | InvalidFormatException ex) {
+                    normalized, false, null);
+        } catch (IOException | InvalidFormatException | RuntimeException ex) {
             return new InMemoryAttachmentText(attachment.fileName(), detectFileType(attachment), false, null, false,
-                    "文本提取失败：" + ex.getMessage());
+                    "文本提取失败：" + failureReason(ex));
         }
     }
 
@@ -127,17 +126,22 @@ public class AttachmentTextExtractionService {
     }
 
     String extractText(AttachmentService.AttachmentFileContext attachment) throws IOException, InvalidFormatException {
+        return extractText(attachment, ExtractionMode.FULL);
+    }
+
+    private String extractText(AttachmentService.AttachmentFileContext attachment, ExtractionMode mode)
+            throws IOException, InvalidFormatException {
         String extension = fileExtension(attachment.fileName());
         byte[] content = resolveContent(attachment);
         return switch (extension) {
-            case "rp" -> new AxureRpTextExtractor().extract(content);
+            case "rp" -> new AxureRpTextExtractor().extract(content, mode == ExtractionMode.SUMMARY);
             case "pdf" -> extractPdf(content);
             case "docx" -> extractDocx(content);
             case "doc" -> extractDoc(content);
-            case "xlsx", "xls" -> extractWorkbook(content);
+            case "xlsx", "xls" -> extractWorkbook(content, mode);
             case "html", "htm" -> extractHtml(content);
             case "txt", "csv", "md", "json", "xml", "yaml", "yml", "log" -> new String(content, StandardCharsets.UTF_8);
-            default -> throw new IllegalArgumentException("暂不支持的附件类型");
+            default -> throw new UnsupportedAttachmentTypeException();
         };
     }
 
@@ -188,23 +192,23 @@ public class AttachmentTextExtractionService {
         }
     }
 
-    private String extractWorkbook(byte[] content) throws IOException, InvalidFormatException {
+    private String extractWorkbook(byte[] content, ExtractionMode mode) throws IOException, InvalidFormatException {
         try (InputStream inputStream = new ByteArrayInputStream(content);
              Workbook workbook = WorkbookFactory.create(inputStream)) {
             DataFormatter formatter = new DataFormatter(Locale.CHINA);
             StringBuilder builder = new StringBuilder();
             int totalRows = 0;
             for (int sheetIndex = 0; sheetIndex < workbook.getNumberOfSheets(); sheetIndex++) {
-                if (totalRows >= MAX_SHEET_ROWS) {
+                if (mode == ExtractionMode.SUMMARY && totalRows >= SUMMARY_ROWS) {
                     break;
                 }
                 Sheet sheet = workbook.getSheetAt(sheetIndex);
                 builder.append("Sheet：").append(sheet.getSheetName()).append('\n');
                 for (Row row : sheet) {
-                    if (totalRows >= MAX_SHEET_ROWS) {
+                    if (mode == ExtractionMode.SUMMARY && totalRows >= SUMMARY_ROWS) {
                         break;
                     }
-                    String rowText = formatRow(row, formatter);
+                    String rowText = formatRow(row, formatter, mode);
                     if (rowText == null) {
                         continue;
                     }
@@ -217,19 +221,24 @@ public class AttachmentTextExtractionService {
         }
     }
 
-    private String formatRow(Row row, DataFormatter formatter) {
+    private String formatRow(Row row, DataFormatter formatter, ExtractionMode mode) {
         List<String> values = new ArrayList<>();
-        int lastCell = Math.min(Math.max(row.getLastCellNum(), 0), MAX_COLUMNS);
-        for (int cellIndex = 0; cellIndex < lastCell; cellIndex++) {
-            Cell cell = row.getCell(cellIndex);
-            if (cell == null || cell.getCellType() == CellType.BLANK) {
-                values.add("");
+        int previousColumn = -1;
+        // 稀疏表只遍历已定义的单元格。连续空列在正文归一化后只占一个间隔。
+        for (Cell cell : row) {
+            int column = cell.getColumnIndex();
+            if (mode == ExtractionMode.SUMMARY && column >= SUMMARY_COLUMNS) {
+                break;
+            }
+            String value = formatter.formatCellValue(cell).trim();
+            if (value.isEmpty()) {
                 continue;
             }
-            values.add(formatter.formatCellValue(cell).trim());
-        }
-        while (!values.isEmpty() && values.get(values.size() - 1).isEmpty()) {
-            values.remove(values.size() - 1);
+            if (column > previousColumn + 1) {
+                values.add("");
+            }
+            values.add(value);
+            previousColumn = column;
         }
         if (values.isEmpty()) {
             return null;
@@ -237,9 +246,7 @@ public class AttachmentTextExtractionService {
         if (values.size() == 2 && !values.get(0).isEmpty() && !values.get(1).isEmpty()) {
             return values.get(0) + "：" + values.get(1);
         }
-        StringJoiner joiner = new StringJoiner("\t");
-        values.forEach(joiner::add);
-        return joiner.toString();
+        return String.join("\t", values);
     }
 
     private boolean isImage(AttachmentService.AttachmentFileContext attachment) {
@@ -287,19 +294,22 @@ public class AttachmentTextExtractionService {
         return normalized.isEmpty() ? null : normalized;
     }
 
-    private String truncate(String value) {
-        if (value.length() <= MAX_TEXT_LENGTH) {
+    private String truncateSummary(String value) {
+        if (value.length() <= SUMMARY_TEXT_LENGTH) {
             return value;
         }
-        return value.substring(0, MAX_TEXT_LENGTH) + "\n\n[已截断，保留前 " + MAX_TEXT_LENGTH + " 个字符]";
+        return value.substring(0, SUMMARY_TEXT_LENGTH) + "\n\n[已截断，保留前 " + SUMMARY_TEXT_LENGTH + " 个字符]";
     }
 
-    private String summarizeException(Exception ex) {
-        String message = ex.getMessage();
-        if (message == null || message.isBlank()) {
-            return ex.getClass().getSimpleName();
+    /** 文件系统和第三方解析器的异常可能包含存储路径或附件片段。 */
+    private String failureReason(Exception ex) {
+        return ex instanceof UnsupportedAttachmentTypeException ? ex.getMessage() : "无法读取或解析附件，请检查文件格式、完整性和大小。";
+    }
+
+    private static final class UnsupportedAttachmentTypeException extends IllegalArgumentException {
+        UnsupportedAttachmentTypeException() {
+            super("暂不支持的附件类型");
         }
-        return message.length() <= 120 ? message : message.substring(0, 120);
     }
 
     public record AttachmentExtractionBatch(List<IntakeAttachmentSummary> summaries,

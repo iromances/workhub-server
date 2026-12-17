@@ -520,7 +520,8 @@ class McpResourceServiceTest {
                 catalog.knowledge().get("projectPlaybookPath"));
         assertTrue(java.nio.file.Path.of(catalog.knowledge().get("repositoriesRoot").toString()).isAbsolute());
         assertTrue(!catalog.knowledge().containsKey("temporaryAnalysisPath"));
-        assertEquals("需求目录下 原始材料/历史版本/{版本ID}/source.md 与 manifest.json（需求目录即 requirementWikiPathPattern 中 研发评估.md 所在目录）；附件以数据库为准，经 get_intake_attachment 读取",
+        assertEquals("需求目录下 原始材料/历史版本/{版本ID}/source.md 与 manifest.json（需求目录即 requirementWikiPathPattern 中 研发评估.md 所在目录）。"
+                        + "附件以数据库为准，用 get_intake_attachment 读取正文或 ZIP 目录及成员。经独立授权可用 download_intake_attachment 分块获取原件。",
                 catalog.knowledge().get("requirementRawPathPattern"));
         String wikiPattern = catalog.knowledge().get("requirementWikiPathPattern").toString();
         assertTrue(wikiPattern.contains("{业务线编码}-{业务线名称}/需求/{需求编号}-{需求名称}/研发评估.md（仅 WorkHub 平台 BL000000-工作台）"));

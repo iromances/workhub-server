@@ -90,7 +90,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 - **OAuth 2.1 端点**（免登录）：`/.well-known/oauth-protected-resource`（RFC 9728）、`/.well-known/oauth-authorization-server`（RFC 8414）、`/oauth2/register`（动态客户端注册）、`/oauth2/authorize`（登录授权页）、`/oauth2/authorize/decision`、`/oauth2/token`、`/oauth2/revoke`。授权码与令牌在库中只存 SHA-256；授权码一次性、5 分钟有效，强制 PKCE `S256`；访问令牌 60 分钟，刷新令牌 30 天且每次刷新轮换。`/oauth2/token` 同时接受表单与 JSON。已登录前端可用 `GET /api/mcp/oauth/authorize/context` 与 `POST /api/mcp/oauth/authorize/decision` 免输密码同意。
 - **角色授权**：`mcp_role_policy` 按角色配置能力分组、业务线范围（`MEMBER_ONLY` 仅本人所属业务线 / `SPECIFIED` 指定 / `ALL` 全部）、是否允许生产环境、是否允许写工具、适用的客户端等级；多角色取并集，未配置的角色没有任何外部能力。客户端等级分 `INTERNAL_CLIENT`（内网/本地客户端）与 `EXTERNAL_CLOUD_AI`（云端 AI），由管理员在「开放治理」调整。
 - **放行清单与写开关**：`外部 MCP 总开关`、`外部写操作`、`个人令牌` 三个开关默认关闭。写操作关闭时，写类工具与数字员工内部工具（记忆、日程、报告、监测、交付）对外部不出现也不可调用。`外部放行清单`为空表示放行角色已授的全部只读工具；非空时取交集。`云端 AI 放行清单`只对 `EXTERNAL_CLOUD_AI` 生效。
-- **脱敏**：外部调用的工具结果统一经 `McpExternalOutputMasker`：业务线登录密码等凭据字段对任何外部调用都不返回明文（只给 `loginPasswordConfigured`）；`强制脱敏`开启时再对全部文本做手机号、身份证、邮箱、银行卡与密钥片段脱敏，并应用后台配置的额外正则。
+- **脱敏**。外部调用的凭据字段由 `McpExternalOutputMasker` 屏蔽，业务线登录密码只给 `loginPasswordConfigured`。开启强制脱敏后，对文本中的手机号、身份证、邮箱、银行卡、密钥片段和自定义正则匹配项脱敏。需求附件的正文和文件名始终对外脱敏。独立授权的[原件下载](#需求附件读取与原件下载)保留原始字节，文件内可能含敏感信息。
 - **风控**：外部调用先过 `mcp_risk_rule` 硬性规则（按工具或能力分组、环境、客户端等级、参数正则匹配，处置为放行、需二次授权或拒绝），再过可配置的 AI 风险审查（AI 场景 `mcp.risk.review`，需在「AI 配置」绑定模型后启用；超时或失败按降级策略处理，默认转为需二次授权）。
 - **人工二次授权**：命中后生成 `mcp_approval_request`，冻结完整参数并记录 SHA-256。调用线程最多等待「短等待秒数」（默认 30 秒）；期间在「二次授权」页或独立确认页 `/mcp/approvals/{approvalNo}` 点同意，服务端用冻结参数执行并把结果返回；超时则返回 `PENDING_APPROVAL` 与审批单号，人确认后 AI 用工具 `get_mcp_approval_result` 回查。拒绝或超时未处理不执行。`SELF_CONFIRM` 模式由发起人本人确认，`ROLE_APPROVER` 模式由指定角色确认，`SUPER_ADMIN` 始终可确认。
 - **管理接口**（登录态，按权限码控制）：`/api/mcp/governance/**`（配置、能力目录、角色策略、风控规则、OAuth 客户端与会话）、`/api/mcp/approvals/**`、`/api/mcp/personal-tokens/**`。新增权限码 `ops:mcp-governance:manage`、`ops:mcp-approval:view`、`ops:mcp-approval:approve`，迁移时授予 `SUPER_ADMIN` 与 `SYSTEM_ADMIN`。
@@ -98,7 +98,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 ## 工具清单
 
-实际 `targetKey`、`profileKey` 以 `list_mcp_targets` 返回为准。参数按真实类型声明：数值参数为带上下限的 `integer`，布尔为 `boolean`，枚举为 `enum`，其余为 `string`。数字和整数字符串两种传法都接受（`3` 与 `"3"` 等价），非法、零或负数拒绝，超出上限收敛。
+实际 `targetKey`、`profileKey` 以 `list_mcp_targets` 返回为准。数值参数为 `integer`，布尔为 `boolean`，枚举为 `enum`，其余为 `string`。数字和整数字符串两种传法都接受（`3` 与 `"3"` 等价）。取值范围以各工具声明为准。
 
 下表不是全量：需求管理、仓库读取、业务日志和数字员工相关的工具没有逐条列出，工具名称、参数和注解一律以 `tools/list` 为准。
 
@@ -108,6 +108,8 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | `get_business_line_context` | businessLine | 无 | 业务线的 GitLab 组、代码工作区根、知识库路径、访问地址（含已配置的登录凭据）与可见数据库/服务器目标 |
 | `get_knowledge_context` | businessLine | 无 | 返回服务端实际路径：代码仓库根、规范根、WorkHub 文档缓存根、协作仓库根、材料根及当前业务线文档位置 |
 | `read_workhub_guide` | path | 无 | 读取随包发布的 AGENTS.md、业务线指引或 docs/研发规范/ 下的 Markdown |
+| `get_intake_attachment` | attachmentId | intakeId、entryIndex、offset、limit、expectedFileSha256 | 读取完整可提取正文、ZIP 目录或指定成员正文 |
+| `download_intake_attachment` | intakeId、attachmentId | entryIndex、offset、limit、expectedFileSha256 | 独立授权，分块获取原件或 ZIP 成员，返回 Base64 与 SHA-256 |
 | `list_workhub_documents` | 无 | prefix、offset、limit | 分页列出数据库登记的工作台资料，相对路径相对于 BL000000-工作台/ |
 | `read_workhub_document` | path | offset、maxBytes | 读取指定归档，自动校验和恢复缓存；返回 SHA-256，完整 UTF-8 文件返回文本，二进制和分片返回 Base64 |
 | `run_readonly_query` | targetKey、profileKey、sql | 无 | 守卫的只读 SQL，边界见下文 |
@@ -132,6 +134,38 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 禅道/Jenkins 工具（REQ-0051c0a8）的地址与凭据取自系统集成配置（`zentao.base` 组与 `agent.jenkins/policy` 实例凭据组，加密存储），AI 不能提供地址、凭据或触发参数；全部工具只读，不创建禅道对象、不触发 Jenkins 构建——禅道建测试单仍走提测链路，Jenkins 构建仍走数字员工审批链路。查询结果经字段长度截断（单字段 4000 字符）与深度收敛；每次调用写入 MCP 审计（工具、参数摘要、结果状态、耗时），不记录返回数据与凭据。配置入口：系统集成页凭据表单（`GET/PUT /api/system/integrations/{id}/config`，凭据以"已配置"布尔表达，不回显明文；password/apiToken 留空表示不修改）。
 
 企微机器人工具（REQ-47f4429c）是数字员工唯一的外部消息出口：webhook 地址存于加密系统配置 `wecom.agent.webhook`（SECRET 类型，管理员经系统配置维护，接口只回显掩码），AI 不能提供或修改 webhook；未配置或停用时工具返回明确错误不发送。单次调用发送一条 markdown 消息，content 以 UTF-8 计 1–4096 字节，空或超限拒绝；企微返回的 errcode/errmsg 原样透传，HTTP 失败与中断返回 `sent=false` 不抛异常；工具不重试，超出企微机器人频控（约 20 条/分钟）按企微 errmsg 返回。每次调用写入 MCP 审计（内容字节数、errcode、结果、耗时），不记录内容全文与 webhook。
+
+## 需求附件读取与原件下载
+
+先通过 `get_intake_detail` 获取需求 ID 和附件 ID。仅支持该需求的截图、附件及阶段交付文件。外部调用按附件所属需求的真实业务线校验权限。升级后刷新 `tools/list`，正文和目录沿用 `INTAKE_READ`。原件下载需单独授予 `INTAKE_ATTACHMENT_DOWNLOAD`，并满足外部工具放行清单及风控规则。原有读取权限不会自动获得原件权限。
+
+以下为 `tools/call` 的 `params` 示例。假设需求 ID 为 9，附件 5 为产品方案，附件 6 为 ZIP。
+
+```json
+{"name":"get_intake_attachment","arguments":{"attachmentId":5}}
+```
+
+省略分页参数时，`text` 返回完整可提取正文。MCP 不再截取前 8,000 字，也不再限制 Excel 的行列数。自动摘要仍限长，历史摘要保持原样。图片不做 OCR，图片及无法提取的文件通过 `note` 解释原因。客户端有消息长度限制时可主动传 `limit` 分段。
+
+```json
+{"name":"get_intake_attachment","arguments":{"intakeId":9,"attachmentId":6}}
+```
+
+ZIP 默认返回 `entries`，每项含从 0 开始的 `entryIndex`、`name`、`directory`、`size`。用清单中的序号定位同名文件，跳过目录。例如成员 2 是说明文档，可先读前 4,000 个 Unicode 码点。
+
+```json
+{"name":"get_intake_attachment","arguments":{"intakeId":9,"attachmentId":6,"entryIndex":2,"limit":4000}}
+```
+
+ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需在内存中读取并校验大小及 CRC，不递归解析 ZIP，不执行脚本。拒绝危险路径、符号链接、加密和损坏的 ZIP。即使解析失败，具备权限的调用者仍可下载原包。
+
+```json
+{"name":"download_intake_attachment","arguments":{"intakeId":9,"attachmentId":6,"entryIndex":2,"offset":0,"limit":65536}}
+```
+
+- 下载 ZIP 整包或普通附件时省略 `entryIndex`。下载的 `limit` 默认及最大均为 65,536 字节，越界会报错。对每块的 `content` 分别做 Base64 解码，按偏移拼接字节，最终核对长度 `total` 和 `sha256`。选择成员时 `sha256` 对应完整成员，`fileSha256` 始终对应原附件。
+- 正文、目录和原件的 `unit` 分别为 `codePoints`、`entries` 和 `bytes`。首段 `offset` 默认为 0。若 `complete=false`，将 `nextOffset` 作为下一次的 `offset`，并用首段的 `fileSha256` 填入 `expectedFileSha256`，直到 `complete=true`。版本不符时从头读取。外部正文先整体脱敏再分段。
+- 这两个工具若触发二次授权，审批记录只保存响应指纹。原发起人须使用同一客户端在有效期内取回结果，服务端重新校验权限及结果。审计日志不记录原件内容。
 
 ## 工具注解
 
