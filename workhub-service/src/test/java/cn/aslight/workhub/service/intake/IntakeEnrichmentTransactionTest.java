@@ -5,6 +5,12 @@ import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeUploadRequest;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
+import cn.aslight.workhub.model.intake.WecomApproval;
+import cn.aslight.workhub.dao.project.BusinessLineMapper;
+import cn.aslight.workhub.dao.system.UserMapper;
+import cn.aslight.workhub.model.project.BusinessLineEntity;
+import cn.aslight.workhub.model.system.UserOptionResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import org.apache.ibatis.session.Configuration;
@@ -131,6 +137,67 @@ class IntakeEnrichmentTransactionTest {
     @AfterEach
     void tearDown() throws Exception {
         keepAlive.close();
+    }
+
+    @Test
+    void approvalSecondFileFailureRollsBackFirstFileAndRecordBeforeQueueing() {
+        var lines = mock(BusinessLineMapper.class);
+        var users = mock(UserMapper.class);
+        var line = new BusinessLineEntity();
+        line.setEnabled(true);
+        line.setBusinessLineCode("BL_TEST");
+        line.setBusinessLineName("示例业务线");
+        when(lines.findByCode("BL_TEST")).thenReturn(line);
+        when(users.findActiveUsers()).thenReturn(List.of(new UserOptionResponse("owner", "示例", null)));
+        var intake = new IntakeService(mapper, mock(IntakeHistoryMapper.class), null,
+                mock(cn.aslight.workhub.dao.intake.IntakeTodoMapper.class), mock(IntakeStructuredFieldMapper.class),
+                lines, attachments, new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(),
+                service(queued::add), null, null, new ObjectMapper(), null, users, null);
+        var summary = new WecomApproval.Summary("001", "DEVELOPMENT", "研发", 1710000023, 2, "示例提出人", false);
+        var preview = new WecomApproval.Preview(summary, "示例部门", List.of(new IntakeStructuredField("需求名称", "原始需求")),
+                List.of(), List.of(), List.of("a.txt", "b.txt"), "test");
+        var source = new WecomApprovalService.Source("WECOM:demo:001", preview, List.of());
+        var request = new WecomApproval.Import("001", "test", "BL_TEST", "owner", "SDD", null);
+        var files = List.of(new WecomApprovalClient.Download("a.txt", "text/plain", IMAGE),
+                new WecomApprovalClient.Download("b.txt", "text/plain", IMAGE));
+        doAnswer(call -> {
+            String name = call.getArgument(1);
+            if ("b.txt".equals(name)) {
+                assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM intake_test_attachment", Integer.class));
+                throw new IllegalStateException("第二个附件保存失败");
+            }
+            jdbc.update("INSERT INTO intake_test_attachment VALUES (19, ?, ?)", name, IMAGE);
+            return null;
+        }).when(attachments).saveIntakeAttachment(eq(19L), anyString(), anyString(), any());
+        var failure = assertThrows(IllegalStateException.class, () -> saveTransaction.execute(
+                status -> intake.saveApproval(request, "operator", source, files)));
+        assertEquals("第二个附件保存失败", failure.getMessage());
+        assertEquals(0, committedCount("pm_intake_record"));
+        assertEquals(0, committedCount("intake_test_attachment"));
+        assertTrue(queued.isEmpty());
+    }
+
+    @Test
+    void approvalSqlDetectsHistoricalNumbersAndDeletedKeysAndOnlyFillsGaps() {
+        jdbc.execute("""
+                ALTER TABLE pm_intake_record ADD (external_message_id VARCHAR(128) UNIQUE, approval_code VARCHAR(64),
+                    deleted INT DEFAULT 0, requirement_summary VARCHAR(300), requirement_digest VARCHAR(255),
+                    development_branch_name VARCHAR(128))
+                """);
+        jdbc.update("INSERT INTO pm_intake_record (id, approval_code, requirement_name) VALUES (1,'001','手工修正')");
+        assertTrue(stateSqlMapper.existsApproval("WECOM:demo:001", "001"));
+        assertFalse(stateSqlMapper.existsApproval("WECOM:demo:01", "01"));
+        var entity = new IntakeRecordEntity();
+        entity.setId(1L);
+        entity.setRequirementName("模型名称");
+        entity.setRequirementSummary("补充摘要");
+        stateSqlMapper.fillApprovalDerivedFields(entity);
+        assertEquals("手工修正", jdbc.queryForObject("SELECT requirement_name FROM pm_intake_record", String.class));
+        assertEquals("补充摘要", jdbc.queryForObject("SELECT requirement_summary FROM pm_intake_record", String.class));
+        jdbc.update("UPDATE pm_intake_record SET deleted=1");
+        assertFalse(stateSqlMapper.existsApproval("WECOM:demo:001", "001"));
+        jdbc.update("UPDATE pm_intake_record SET external_message_id='WECOM:demo:001'");
+        assertTrue(stateSqlMapper.existsApproval("WECOM:demo:001", "001"));
     }
 
     @Test

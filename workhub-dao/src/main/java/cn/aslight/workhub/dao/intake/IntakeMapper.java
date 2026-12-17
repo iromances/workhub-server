@@ -347,6 +347,25 @@ public interface IntakeMapper {
             """)
     IntakeRecordEntity findByExternalMessageId(String externalMessageId);
 
+    /** 已删除的来源键仍受唯一约束保护。历史手工录入只比对有效单据。 */
+    @Select("""
+            SELECT EXISTS (SELECT 1 FROM pm_intake_record
+                           WHERE external_message_id = #{externalId}
+                              OR (approval_code = #{approvalCode} AND deleted = 0))
+            """)
+    boolean existsApproval(@Param("externalId") String externalId, @Param("approvalCode") String approvalCode);
+
+    /** 企微单据只回写派生信息，不能覆盖用户和原单提供的事实。 */
+    @Update("""
+            UPDATE pm_intake_record
+               SET requirement_name = COALESCE(NULLIF(requirement_name, ''), #{requirementName}),
+                   requirement_summary = COALESCE(NULLIF(requirement_summary, ''), #{requirementSummary}),
+                   requirement_digest = COALESCE(NULLIF(requirement_digest, ''), #{requirementDigest}),
+                   development_branch_name = COALESCE(NULLIF(development_branch_name, ''), #{developmentBranchName})
+             WHERE id = #{id} AND deleted = 0
+            """)
+    int fillApprovalDerivedFields(IntakeRecordEntity entity);
+
     @Insert("""
             INSERT INTO pm_intake_record (
                 source_type,

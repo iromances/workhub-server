@@ -34,6 +34,7 @@ import cn.aslight.workhub.model.intake.IntakeSqlDraft;
 import cn.aslight.workhub.model.intake.IntakeSummaryResponse;
 import cn.aslight.workhub.model.intake.IntakeUploadRequest;
 import cn.aslight.workhub.model.intake.WecomCallbackRequest;
+import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.IntakeZentaoLinkRequest;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.dao.intake.IntakeHistoryMapper;
@@ -1205,6 +1206,43 @@ public class IntakeService {
         return detail(detail.id(), null, false);
     }
 
+    BusinessLineEntity validateApprovalAssignment(WecomApproval.Import request) {
+        requireActiveOwner(requireValue(request.developmentOwnerUserName(), "请选择研发负责人"));
+        normalizeDevelopmentStandard(request.developmentStandard());
+        return resolveEnabledBusinessLine(request.businessLineCode(), null, true);
+    }
+
+    /** 企微网络请求已结束。主记录、动态字段、附件及增强调度共用同一事务。 */
+    @Transactional
+    public IntakeDetailResponse saveApproval(WecomApproval.Import request, String operator,
+                                              WecomApprovalService.Source source,
+                                              List<WecomApprovalClient.Download> files) {
+        BusinessLineEntity line = validateApprovalAssignment(request);
+        if (intakeMapper.existsApproval(source.externalId(), request.approvalCode())) {
+            throw new IllegalArgumentException("该审批单已录入，请勿重复导入");
+        }
+        IntakeRecordEntity entity = new IntakeRecordEntity();
+        entity.setSourceType(WecomApprovalMaterial.SOURCE);
+        entity.setSourceChannel("企业微信审批");
+        entity.setExternalMessageId(source.externalId());
+        entity.setSenderName(operator);
+        entity.setReceivedAt(LocalDateTime.now());
+        entity.setDevelopmentOwnerUserName(request.developmentOwnerUserName().trim());
+        entity.setDevelopmentStandard(normalizeDevelopmentStandard(request.developmentStandard()));
+        entity.setAiAgentId(trimToNull(request.aiAgentId()));
+        List<IntakeStructuredField> fields = WecomApprovalMaterial.apply(entity, source.preview(), line);
+        insertPending(entity);
+        var values = intakeStructuredFieldNormalizer.toFieldEntitiesFromList(entity.getId(), fields);
+        if (!values.isEmpty()) {
+            intakeStructuredFieldMapper.upsertBatch(values);
+        }
+        for (var file : files) {
+            attachmentService.saveIntakeAttachment(entity.getId(), file.filename(), file.contentType(), file.bytes());
+        }
+        intakeEnrichmentService.scheduleUploadedEnrichment(entity.getId(), entity.getSourceChannel(), entity.getRawContent());
+        return detail(entity.getId(), null, false);
+    }
+
     private void scheduleMaterialExport(Long intakeId) {
         // 旧构造器仅用于现有独立测试，Spring 使用注入目录服务的完整构造器。
         if (requirementFolderService != null) {
@@ -1214,9 +1252,14 @@ public class IntakeService {
 
     @Transactional
     public IntakeDetailResponse receiveWecomCallback(WecomCallbackRequest request) {
-        IntakeRecordEntity existing = intakeMapper.findByExternalMessageId(request.getExternalMessageId().trim());
+        String messageId = request.getExternalMessageId().trim();
+        // 原生审批的来源键只能由鉴权后的导入流程产生，不能通过旧回调占用或查询。
+        if (messageId.matches("(?i)WECOM:[^:]+:[0-9]{1,64}")) {
+            throw new IllegalArgumentException("回调消息标识无效");
+        }
+        IntakeRecordEntity existing = findCallbackRecord(messageId);
         if (existing != null) {
-                return toDetailResponse(existing);
+            return toDetailResponse(existing);
         }
         IntakeCreateRequest intakeCreateRequest = new IntakeCreateRequest();
         intakeCreateRequest.setSenderName(request.getSenderName());
@@ -1226,15 +1269,23 @@ public class IntakeService {
         try {
             return createIntakeRecord("企业微信回调",
                     intakeCreateRequest.getSourceChannel(),
-                    request.getExternalMessageId().trim(),
+                    messageId,
                     intakeCreateRequest);
         } catch (DuplicateKeyException ex) {
-            IntakeRecordEntity duplicated = intakeMapper.findByExternalMessageId(request.getExternalMessageId().trim());
+            IntakeRecordEntity duplicated = findCallbackRecord(messageId);
             if (duplicated != null) {
                 return toDetailResponse(duplicated);
             }
             throw ex;
         }
+    }
+
+    private IntakeRecordEntity findCallbackRecord(String messageId) {
+        IntakeRecordEntity record = intakeMapper.findByExternalMessageId(messageId);
+        if (record != null && !"企业微信回调".equals(record.getSourceType())) {
+            throw new IllegalArgumentException("回调消息标识无效");
+        }
+        return record;
     }
 
     @Transactional
@@ -1614,6 +1665,12 @@ public class IntakeService {
         entity.setAiAgentId(trimToNull(request.getAiAgentId()));
         IntakeStructuredData structuredData = normalizeStructuredData(intakeStructuredDataExtractor.extract(entity.getRawContent()));
         intakeStructuredFieldNormalizer.applyStructuredData(entity, structuredData);
+        insertPending(entity);
+        replaceStructuredFields(entity.getId(), structuredData);
+        return detail(entity.getId());
+    }
+
+    private void insertPending(IntakeRecordEntity entity) {
         if (trimToNull(entity.getPriority()) == null) {
             entity.setPriority(DEFAULT_DEMAND_PRIORITY);
         }
@@ -1629,8 +1686,6 @@ public class IntakeService {
         entity.setDeletedAt(null);
         entity.setDeletedBy(null);
         intakeMapper.insert(entity);
-        replaceStructuredFields(entity.getId(), structuredData);
-        return detail(entity.getId());
     }
 
     private IntakeRecordEntity requireExisting(Long id) {

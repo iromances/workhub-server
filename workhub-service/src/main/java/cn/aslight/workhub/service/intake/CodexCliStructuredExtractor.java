@@ -105,6 +105,12 @@ public class CodexCliStructuredExtractor {
                                             String rawContent,
                                             List<AttachmentService.AttachmentFileContext> attachments,
                                             List<IntakeAttachmentSummary> attachmentSummaries) {
+        return extract(sourceChannel, rawContent, attachments, attachmentSummaries, false);
+    }
+
+    CodexCliExtractionResult extract(String sourceChannel, String rawContent,
+                                     List<AttachmentService.AttachmentFileContext> attachments,
+                                     List<IntakeAttachmentSummary> attachmentSummaries, boolean hasVerifiedApproval) {
         if (!aiGatewayClient.isConfigured(USE_CASE_CODE)) {
             return CodexCliExtractionResult.failed("AI 场景未配置或已停用: " + USE_CASE_CODE);
         }
@@ -135,6 +141,10 @@ public class CodexCliStructuredExtractor {
                 return CodexCliExtractionResult.failed(result.failureSummary());
             }
             IntakeStructuredData extracted = objectMapper.readValue(result.output(), IntakeStructuredData.class);
+            if (hasVerifiedApproval) {
+                // 企微原件可能包含其他审批截图，附件中的单号不能替代原生接口的编号。
+                return CodexCliExtractionResult.succeeded(extracted);
+            }
             // 模型读连续的 0 时会多读或少读一位；编号不符合审批单规则时不采用，交人工核对。
             String approvalCodeIssue = ApprovalCodeRule.check(extracted.approvalCode(), extracted.submittedTime());
             if (approvalCodeIssue != null) {

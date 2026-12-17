@@ -168,12 +168,16 @@ public class IntakeStructuredFieldNormalizer {
     }
 
     public List<IntakeStructuredFieldEntity> toFieldEntities(Long intakeId, IntakeStructuredData structuredData) {
-        if (structuredData == null || structuredData.fields() == null || structuredData.fields().isEmpty()) {
+        return toFieldEntitiesFromList(intakeId, structuredData == null ? null : structuredData.fields());
+    }
+
+    List<IntakeStructuredFieldEntity> toFieldEntitiesFromList(Long intakeId, List<IntakeStructuredField> fields) {
+        if (fields == null || fields.isEmpty()) {
             return List.of();
         }
         List<IntakeStructuredFieldEntity> entities = new ArrayList<>();
         int sortOrder = 0;
-        for (IntakeStructuredField field : structuredData.fields()) {
+        for (IntakeStructuredField field : fields) {
             if (field == null || blankToNull(field.label()) == null) {
                 continue;
             }
