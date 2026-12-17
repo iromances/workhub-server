@@ -22,6 +22,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 /** 查询和下载均在写事务之外进行，保存时只信任本次从企微重新取得的数据。 */
@@ -69,7 +70,10 @@ public class WecomApprovalService {
                 if (time < cursor.start() || time > cursor.end() || !eligible(info, code, template)) {
                     continue;
                 }
-                items.add(summary(scope, info, entry.getKey(), WecomApprovalParser.parse(info)));
+                var item = summary(scope, info, entry.getKey(), WecomApprovalParser.parse(info));
+                if (cursor.alreadyImported() == null || cursor.alreadyImported() == item.alreadyImported()) {
+                    items.add(item);
+                }
             }
             String token = batch.nextCursor();
             if (token != null && !token.isBlank() && !token.equals(entry.getValue())) {
@@ -78,10 +82,10 @@ public class WecomApprovalService {
         }
         items.sort(Comparator.comparingLong(WecomApproval.Summary::applyTime).reversed());
         return new WecomApproval.Page(items, next.isEmpty() ? null : savePage(new Cursor(operator, scope.corpId(),
-                scope.templates(), type, cursor.start(), cursor.end(), Map.copyOf(next), now + 900)));
+                scope.templates(), type, cursor.alreadyImported(), cursor.start(), cursor.end(), Map.copyOf(next), now + 900)));
     }
 
-    /** 游标只保存分页信息，绑定用户、企业、模板与时间段，不允许浏览器指定企微游标。 */
+    /** 游标绑定用户、企业、模板、收录状态和时间段，不允许浏览器指定企微游标。 */
     private synchronized Cursor pageStart(WecomApproval.Search request, String operator, Scope scope,
                                           String type, long now) {
         pages.values().removeIf(page -> page.expires() <= now);
@@ -89,6 +93,7 @@ public class WecomApprovalService {
             Cursor page = pages.get(request.cursor());
             if (page == null || !operator.equals(page.operator()) || !scope.corpId().equals(page.corpId())
                     || !scope.templates().equals(page.templates()) || !type.equals(page.type())
+                    || !Objects.equals(request.alreadyImported(), page.alreadyImported())
                     || (request.startTime() != null && request.startTime() != page.start())
                     || (request.endTime() != null && request.endTime() != page.end())) {
                 throw new IllegalArgumentException("列表已过期，请重新查询");
@@ -106,7 +111,8 @@ public class WecomApprovalService {
                 tokens.put(selected, "");
             }
         }
-        return new Cursor(operator, scope.corpId(), scope.templates(), type, start, end, tokens, now + 900);
+        return new Cursor(operator, scope.corpId(), scope.templates(), type, request.alreadyImported(),
+                start, end, tokens, now + 900);
     }
 
     private synchronized String savePage(Cursor page) {
@@ -246,7 +252,7 @@ public class WecomApprovalService {
     record Source(String externalId, WecomApproval.Preview preview, List<Media> media) {
     }
 
-    private record Cursor(String operator, String corpId, Map<String, String> templates, String type,
+    private record Cursor(String operator, String corpId, Map<String, String> templates, String type, Boolean alreadyImported,
                           long start, long end, Map<String, String> tokens, long expires) {
     }
 }

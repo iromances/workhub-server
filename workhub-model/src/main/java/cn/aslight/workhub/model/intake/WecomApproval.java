@@ -11,7 +11,12 @@ public final class WecomApproval {
     private WecomApproval() {
     }
 
-    public record Search(String templateType, Long startTime, Long endTime, @Size(max = 4096) String cursor) {
+    /** alreadyImported 为空时保留原有的全部可见单据。 */
+    public record Search(String templateType, Long startTime, Long endTime, @Size(max = 4096) String cursor,
+                         Boolean alreadyImported) {
+        public Search(String templateType, Long startTime, Long endTime, String cursor) {
+            this(templateType, startTime, endTime, cursor, null);
+        }
     }
 
     public record Lookup(@NotBlank @Pattern(regexp = "[0-9]{1,64}", message = "请输入有效的审批编号") String approvalCode) {

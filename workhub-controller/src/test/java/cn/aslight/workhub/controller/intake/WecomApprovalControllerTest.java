@@ -40,7 +40,7 @@ class WecomApprovalControllerTest {
         mvc.perform(post(API + "search").principal(operator).contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isArray());
-        verify(service).search(any(), eq("operator"));
+        verify(service).search(new WecomApproval.Search(null, null, null, null), "operator");
         mvc.perform(post(API + "preview").principal(operator).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"approvalCode\":\"000001\"}"))
                 .andExpect(status().isOk());
@@ -50,6 +50,21 @@ class WecomApprovalControllerTest {
                         .content(new tools.jackson.databind.ObjectMapper().writeValueAsBytes(selection)))
                 .andExpect(status().isOk());
         verify(service).importApproval(selection, "operator");
+    }
+
+    @Test
+    void distinguishesExplicitImportFiltersFromLegacyRequests() throws Exception {
+        when(service.search(any(), eq("operator"))).thenReturn(new WecomApproval.Page(List.of(), "more"));
+        for (boolean imported : List.of(false, true)) {
+            mvc.perform(post(API + "search").principal(operator).contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"templateType":"DEVELOPMENT","startTime":100,"endTime":200,
+                                     "cursor":"page","alreadyImported":%s}
+                                    """.formatted(imported)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.nextCursor").value("more"));
+            verify(service).search(new WecomApproval.Search("DEVELOPMENT", 100L, 200L, "page", imported), "operator");
+        }
     }
 
     @Test

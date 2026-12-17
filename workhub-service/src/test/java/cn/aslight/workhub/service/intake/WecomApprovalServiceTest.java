@@ -212,6 +212,56 @@ class WecomApprovalServiceTest {
     }
 
     @Test
+    void filtersByExistingApprovalLookupAndKeepsLegacySearchUnfiltered() {
+        long start = 1710000000L;
+        long end = start + 100;
+        String pending = "00000002";
+        when(client.list("demo", "mock-only", "dev", start, end, "", 10))
+                .thenReturn(new WecomApprovalClient.ListPage(List.of(CODE, pending), null));
+        when(client.detail("demo", "mock-only", pending))
+                .thenReturn(info.deepCopy().put("sp_no", pending).put("sp_status", 1).put("apply_time", start + 50));
+        // 既有查询同时比对企微来源键和历史手工录入的审批编号。
+        when(records.existsApproval(EXTERNAL, CODE)).thenReturn(true);
+
+        var all = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null), OPERATOR);
+        assertEquals(List.of(pending, CODE), all.items().stream().map(WecomApproval.Summary::approvalCode).toList());
+        assertFalse(all.items().getFirst().alreadyImported());
+        assertTrue(all.items().getLast().alreadyImported());
+        var imported = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null, true), OPERATOR);
+        var remaining = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null, false), OPERATOR);
+        assertEquals(List.of(all.items().getLast()), imported.items());
+        assertEquals(List.of(all.items().getFirst()), remaining.items());
+        assertTrue(service.preview(CODE, OPERATOR).summary().alreadyImported());
+        verify(records, never()).insert(any());
+    }
+
+    @Test
+    void keepsCursorOnEmptyFilteredPageAndRejectsChangedOrOmittedFilter() {
+        long start = 1710000000L;
+        long end = start + 100;
+        String pending = "00000002";
+        when(client.list("demo", "mock-only", "dev", start, end, "", 10))
+                .thenReturn(new WecomApprovalClient.ListPage(List.of(CODE), "next"));
+        when(client.list("demo", "mock-only", "dev", start, end, "next", 10))
+                .thenReturn(new WecomApprovalClient.ListPage(List.of(pending), null));
+        when(records.existsApproval(EXTERNAL, CODE)).thenReturn(true);
+        when(client.detail("demo", "mock-only", pending)).thenReturn(info.deepCopy().put("sp_no", pending));
+
+        var first = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null, false), OPERATOR);
+        assertTrue(first.items().isEmpty());
+        String cursor = first.nextCursor();
+        assertNotNull(cursor);
+        assertThrows(IllegalArgumentException.class, () -> service.search(
+                new WecomApproval.Search("DEVELOPMENT", start, end, cursor, true), OPERATOR));
+        assertThrows(IllegalArgumentException.class, () -> service.search(
+                new WecomApproval.Search("DEVELOPMENT", start, end, cursor), OPERATOR));
+        var next = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, cursor, false), OPERATOR);
+        assertEquals(List.of(pending), next.items().stream().map(WecomApproval.Summary::approvalCode).toList());
+        assertNull(next.nextCursor());
+        verify(client).list("demo", "mock-only", "dev", start, end, "next", 10);
+    }
+
+    @Test
     void mergesTemplatePagesAndBindsCursorToCallerAndDates() {
         long start = 1710000000;
         long end = start + 100;
