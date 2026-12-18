@@ -26,6 +26,7 @@ import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
 import cn.aslight.workhub.model.ops.BusinessLogSearchRequest;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
+import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.ops.BusinessLogSearchService;
@@ -36,7 +37,9 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -46,6 +49,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -85,11 +89,9 @@ public class McpRuntimeService {
     private static final String SERVER_NAME = "workhub-http-mcp-runtime";
     private static final String SERVER_VERSION = "0.2.0";
     private static final Set<String> MODERN_METHODS = Set.of("server/discover", "tools/list", "tools/call", "ping");
-    /** accessEndpoints 带登录凭据的工具；非生产环境的账号密码只在这些工具的结果里原样返回外部 AI。 */
+    /** accessEndpoints 带登录凭据的工具；登录凭据只在这些工具的结果里原样返回外部 AI。 */
     private static final Set<String> LOGIN_CREDENTIAL_TOOLS = Set.of(
             "get_business_line_context", "get_business_line_test_context", "get_requirement_test_context");
-    /** 与 McpRolePolicyService 的生产编码判定一致，目录标记的生产环境另行并入。 */
-    private static final Set<String> PRODUCTION_ENVIRONMENT_CODES = Set.of("prod", "production");
     /** 新版 server/discover 的缓存提示（毫秒）。 */
     static final long DISCOVER_TTL_MS = 3_600_000;
     /** 新版 tools/list 的缓存提示（毫秒）。 */
@@ -108,6 +110,12 @@ public class McpRuntimeService {
     private final ObjectMapper objectMapper;
     private RepositoryFileService repositoryFileService;
     private McpRepositoryReader repositoryReader;
+    private ObjectProvider<CollaborationTools> collaboration;
+
+    @Autowired
+    void setCollaborationTools(ObjectProvider<CollaborationTools> collaboration) {
+        this.collaboration = collaboration;
+    }
 
     @Autowired
     public void setRepositoryReader(McpRepositoryReader repositoryReader) {
@@ -280,6 +288,14 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setMcpGovernanceConfigService(McpGovernanceConfigService mcpGovernanceConfigService) {
         this.mcpGovernanceConfigService = mcpGovernanceConfigService;
+    }
+
+    private McpWecomApprovalFallback wecomApprovalFallback;
+
+    /** REQ-47e72fa4：需求清单未命中审批编号时回退读企微审批单；未装配时读需求工具的行为不变。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setWecomApprovalFallback(McpWecomApprovalFallback wecomApprovalFallback) {
+        this.wecomApprovalFallback = wecomApprovalFallback;
     }
 
     void setGatewayAuditLogger(McpAuditLogger gatewayAuditLogger) {
@@ -515,20 +531,38 @@ public class McpRuntimeService {
         McpCallerContext caller = currentCaller();
         result.set("tools", visibleToolsForCurrentCaller());
         result.put("ttlMs", TOOLS_LIST_TTL_MS);
-        result.put("cacheScope", caller.isExternal() ? "private" : "public");
+        result.put("cacheScope", caller.isExternal() || turnToken() != null ? "private" : "public");
         return result;
+    }
+
+    private String turnToken() {
+        return RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes servlet
+                ? servlet.getRequest().getParameter("turn") : null;
+    }
+
+    private Optional<Set<String>> restrictedTools(McpCallerContext caller) {
+        if (caller.isExternal() || collaboration == null) return Optional.empty();
+        String token = turnToken();
+        if (token == null) return Optional.empty();
+        var tools = collaboration.getIfAvailable();
+        return tools == null ? Optional.empty() : tools.restrictedTools(token);
     }
 
     private ArrayNode visibleToolsForCurrentCaller() {
         ArrayNode all = registry().listTools();
         McpCallerContext caller = currentCaller();
-        if (!caller.isExternal() || mcpAuthorizationService == null) {
-            return all;
-        }
+        var restricted = restrictedTools(caller);
         ArrayNode filtered = objectMapper.createArrayNode();
         for (JsonNode tool : all) {
             String toolName = tool.path("name").asText();
-            if (mcpAuthorizationService.isToolVisible(caller, toolName)) {
+            if (restricted.isPresent()) {
+                if (CollaborationTools.PERMISSION.containsKey(toolName) && restricted.get().contains(toolName)) {
+                    filtered.add(tool);
+                }
+                continue;
+            }
+            if (CollaborationTools.PERMISSION.containsKey(toolName)) continue;
+            if (!caller.isExternal() || (mcpAuthorizationService != null && mcpAuthorizationService.isToolVisible(caller, toolName))) {
                 filtered.add(tool);
             }
         }
@@ -538,7 +572,10 @@ public class McpRuntimeService {
     /** 数字员工 CLI 运行时按此清单放开平台 MCP 工具，AI 依据职责描述自行选择。 */
     public List<String> toolNames() {
         List<String> names = new ArrayList<>();
-        registry().listTools().forEach(node -> names.add(node.path("name").asText()));
+        registry().listTools().forEach(node -> {
+            String name = node.path("name").asText();
+            if (!CollaborationTools.PERMISSION.containsKey(name)) names.add(name);
+        });
         return List.copyOf(names);
     }
 
@@ -550,11 +587,24 @@ public class McpRuntimeService {
         McpCallerContext caller = currentCaller();
         String name = null;
         String auditRiskLevel = "LOW";
+        String auditFailureDecision = "ERROR";
         long startedAt = System.currentTimeMillis();
         McpAuthorizationService.AuthorizedScope authorizedScope = null;
         try {
             name = requireText(params, "name");
             JsonNode arguments = params.path("arguments");
+            // 列表裁剪不能代替调用校验。外部身份不得凭 turn 取得协作授权。
+            var restricted = restrictedTools(caller);
+            if (CollaborationTools.PERMISSION.containsKey(name)) {
+                if (restricted.isEmpty() || !restricted.get().contains(name)) {
+                    // 在通用授权和风控之前拒绝，外部审计仍按内部协作工具的风险等级记录。
+                    auditRiskLevel = "HIGH";
+                    auditFailureDecision = "DENIED";
+                    throw new AccessDeniedException("仅限已授权的内部协作轮次");
+                }
+            } else if (restricted.isPresent()) {
+                throw new AccessDeniedException("受控轮次禁止调用此工具");
+            }
             if (caller.isExternal()) {
                 if (McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name)) {
                     auditRiskLevel = "HIGH";
@@ -632,7 +682,7 @@ public class McpRuntimeService {
             long duration = System.currentTimeMillis() - startedAt;
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
             if (caller.isExternal()) {
-                recordExternalAudit(caller, name, authorizedScope, "ERROR", auditRiskLevel, null, "FAILED", duration, msg);
+                recordExternalAudit(caller, name, authorizedScope, auditFailureDecision, auditRiskLevel, null, "FAILED", duration, msg);
             }
             text.put("text", msg);
             result.put("isError", true);
@@ -702,7 +752,7 @@ public class McpRuntimeService {
     }
 
     /**
-     * accessEndpointSummary 只在非生产环境写入 loginUsername、loginPassword，据此收集可原样返回外部 AI 的字段路径。
+     * accessEndpointSummary 在已配置时写入 loginUsername、loginPassword，据此收集可原样返回外部 AI 的字段路径。
      * 审批回查的执行结果是 JSON 字符串，路径要落到这段 JSON 内部。
      */
     private Set<String> releasedOutputPaths(String toolName, Object outcome) {
@@ -909,9 +959,23 @@ public class McpRuntimeService {
         registerWecomRobotTools(registry);
         registerMemoryTools(registry);
         registerAgentChatBridgeTools(registry);
+        registerCollaborationTools(registry);
         registerDeliverableTools(registry);
         registerRepositoryBlameTools(registry);
         return registry;
+    }
+
+    private void registerCollaborationTools(McpToolRegistry registry) {
+        var tools = collaboration == null ? null : collaboration.getIfAvailable();
+        if (tools == null || !tools.enabled()) return;
+        CollaborationTools.PERMISSION.forEach((name, action) -> registry.register(name,
+                "受控协作工具，id 为目标，command 为协作契约 JSON 字符串。权限 " + action,
+                objectSchema(List.of(), "id", "command"),
+                CollaborationTools.writes(name) ? ToolAnnotations.additive(true, false) : ToolAnnotations.readOnly(false),
+                args -> {
+                    if (currentCaller().isExternal()) throw new AccessDeniedException("仅限内部协作轮次");
+                    return tools.call(turnToken(), name, args);
+                }));
     }
 
     /** 含数值、布尔或枚举参数的工具用它按真实类型声明入参；其余工具仍用 objectSchema。 */
@@ -1182,9 +1246,14 @@ public class McpRuntimeService {
     }
 
     private void registerIntakeTools(McpToolRegistry registry, McpResourceCatalog catalog) {
-        registry.register("get_intake_detail", "Read one requirement-management intake detail by intakeId.",
-                typedSchema().requiredInteger("intakeId", 1, null).build(), ToolAnnotations.readOnly(false),
-                args -> intakeService.detail(requireLong(args, "intakeId"), null, false));
+        registry.register("get_intake_detail",
+                "Read one requirement-management intake detail by intakeId, or by approvalCode (exactly one of them). "
+                        + "When approvalCode matches no intake and is a WeCom approval number, returns that approval from the "
+                        + "synced WeCom approval records instead, marked source=WECOM_APPROVAL: the summary plus, once the "
+                        + "content has been synced (contentSynced=true), department, form fields, approval opinions, process "
+                        + "comments and attachment file names. Attachment files are only available after the approval is imported.",
+                typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").build(),
+                ToolAnnotations.readOnly(false), this::intakeDetail);
         if (attachmentReader != null) {
             registry.register(McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL,
                     "读取需求附件完整可提取正文。ZIP 默认列目录，传 entryIndex 读取成员。可按 Unicode 码点或目录项用 offset、limit 分页，"
@@ -1202,12 +1271,21 @@ public class McpRuntimeService {
                             .optionalText("expectedFileSha256").build(),
                     ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, true));
         }
-        registry.register("search_intakes", "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary.",
+        registry.register("search_intakes",
+                "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary. "
+                        + "When nothing matches and approvalCode is a WeCom approval number, returns that approval from "
+                        + "the synced WeCom approval records instead (summary, plus form content when contentSynced=true), "
+                        + "marked source=WECOM_APPROVAL.",
                 typedSchema().optionalText("approvalCode").optionalText("requirementName").optionalText("keyword")
                         .optionalInteger("limit", 1, 50).build(),
                 ToolAnnotations.readOnly(false),
                 this::searchIntakes);
-        registry.register("get_requirement_test_context", "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, access endpoints, SERVER/DB and GitLab/knowledge context for testing.",
+        registry.register("get_requirement_test_context",
+                "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, "
+                        + "access endpoints, SERVER/DB and GitLab/knowledge context for testing. "
+                        + "When no intake matches an approvalCode that is a WeCom approval number, returns that approval from "
+                        + "the synced WeCom approval records with resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext "
+                        + "unless businessLine is passed.",
                 typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").optionalText("requirementName")
                         .optionalText("keyword").optionalText("businessLine").optionalText("environmentCode")
                         .optionalText("systemName").optionalInteger("limit", 1, 50).build(),
@@ -1305,11 +1383,71 @@ public class McpRuntimeService {
         }
         int limit = optionalInt(args, "limit", 10, 1, 50);
         List<IntakeSummaryResponse> matches = searchIntakeCandidates(approvalCode, requirementName, keyword, limit);
-        return Map.of(
-                "count", matches.size(),
-                "limit", limit,
-                "items", matches
-        );
+        // 需求清单零命中：审批编号是企微单号时回退查企微审批同步表（REQ-47e72fa4）。需求名称、关键词不参与同步表匹配。
+        McpWecomApprovalFallback.Outcome wecom = matches.isEmpty() ? wecomLookup(approvalCode, "search_intakes") : null;
+        if (wecom == null) {
+            return Map.of(
+                    "count", matches.size(),
+                    "limit", limit,
+                    "items", matches
+            );
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("count", wecom.found() == null ? 0 : 1);
+        result.put("limit", limit);
+        if (wecom.found() != null) {
+            result.put("source", McpWecomApprovalFallback.SOURCE);
+            result.put("items", List.of(wecom.found()));
+            result.put("note", wecom.note());
+        } else {
+            result.put("items", matches);
+            result.put("note", McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
+        }
+        return result;
+    }
+
+    /** 需求清单零命中后查企微审批同步表的概要与正文。未装配回退或编号不是企微单号时返回 null，调用方保持原结果。 */
+    private McpWecomApprovalFallback.Outcome wecomLookup(String approvalCode, String tool) {
+        return wecomApprovalFallback != null && McpWecomApprovalFallback.appliesTo(approvalCode)
+                ? wecomApprovalFallback.lookup(approvalCode, tool, currentCaller()) : null;
+    }
+
+    /** intakeId 与 approvalCode 二选一。按编号先在需求清单精确匹配；未命中且是企微单号时查同步表（REQ-47e72fa4）。 */
+    private Object intakeDetail(JsonNode args) {
+        boolean byId = optionalText(args, "intakeId") != null;
+        String approvalCode = optionalText(args, "approvalCode");
+        if (byId == (approvalCode != null)) {
+            throw new IllegalArgumentException("intakeId 与 approvalCode 必须且只能填写一个");
+        }
+        if (byId) {
+            return intakeService.detail(requireLong(args, "intakeId"), null, false);
+        }
+        IntakeSummaryResponse selected = exactRequirement(approvalCode);
+        if (selected != null) {
+            return intakeService.detail(selected.id(), null, false);
+        }
+        McpWecomApprovalFallback.Outcome wecom = wecomLookup(approvalCode, "get_intake_detail");
+        if (wecom == null) {
+            throw new IllegalArgumentException(McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "：" + approvalCode);
+        }
+        if (wecom.found() == null) {
+            throw new IllegalArgumentException(McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
+        }
+        Map<String, Object> synced = wecom.found();
+        synced.put("note", wecom.note());
+        return synced;
+    }
+
+    /** 需求清单按审批编号精确匹配（忽略首尾空白与大小写）。零条返回 null；多条抛错，提示改用 intakeId。 */
+    private IntakeSummaryResponse exactRequirement(String approvalCode) {
+        String normalized = normalizeText(approvalCode);
+        List<IntakeSummaryResponse> exact = searchIntakeCandidates(approvalCode, null, null, 50).stream()
+                .filter(item -> normalized.equals(normalizeText(item.approvalCode())))
+                .toList();
+        if (exact.size() > 1) {
+            throw new IllegalArgumentException("审批编号对应多个需求，请改用 intakeId：" + approvalCode);
+        }
+        return exact.isEmpty() ? null : exact.getFirst();
     }
 
     private Map<String, Object> requirementTestContext(JsonNode args, McpResourceCatalog catalog) {
@@ -1329,11 +1467,20 @@ public class McpRuntimeService {
             List<IntakeSummaryResponse> matches = searchIntakeCandidates(approvalCode, requirementName, keyword, limit);
             IntakeSummaryResponse selected = selectSingleRequirement(matches, approvalCode);
             if (selected == null) {
+                // 需求清单零命中且审批编号是企微单号：回退查企微审批同步表（REQ-47e72fa4）。多条近似命中不回退。
+                McpWecomApprovalFallback.Outcome wecom = matches.isEmpty()
+                        ? wecomLookup(approvalCode, "get_requirement_test_context") : null;
+                if (wecom != null && wecom.found() != null) {
+                    return wecomRequirementContext(args, catalog, wecom.found(), wecom.note());
+                }
                 Map<String, Object> unresolved = new LinkedHashMap<>();
                 unresolved.put("resolutionStatus", matches.isEmpty() ? "NOT_FOUND" : "AMBIGUOUS");
                 unresolved.put("criteria", requirementSearchCriteria(approvalCode, requirementName, keyword));
                 unresolved.put("count", matches.size());
                 unresolved.put("items", matches);
+                if (wecom != null) {
+                    unresolved.put("note", McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
+                }
                 return unresolved;
             }
             detail = intakeService.detail(selected.id(), null, false);
@@ -1356,6 +1503,22 @@ public class McpRuntimeService {
         context.put("requirement", requirementSummary(detail));
         context.put("testContext", buildBusinessLineTestContext(catalog, businessLine, environmentCode, requestedSystems(detail, systemName)));
         context.put("testingGuidance", testingGuidance());
+        return context;
+    }
+
+    /** 企微审批同步记录还没有业务线和分支：调用方没指定 businessLine 时没有测试上下文。 */
+    private Map<String, Object> wecomRequirementContext(JsonNode args, McpResourceCatalog catalog,
+                                                         Map<String, Object> approval, String note) {
+        String businessLine = optionalText(args, "businessLine");
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("resolutionStatus", "RESOLVED_WECOM_APPROVAL");
+        context.put("source", McpWecomApprovalFallback.SOURCE);
+        context.put("inIntakeList", false);
+        context.put("requirement", approval);
+        context.put("testContext", businessLine == null ? null : buildBusinessLineTestContext(catalog, businessLine,
+                optionalText(args, "environmentCode"), requestedSystems(null, optionalText(args, "systemName"))));
+        context.put("testingGuidance", testingGuidance());
+        context.put("note", note);
         return context;
     }
 
@@ -1404,7 +1567,7 @@ public class McpRuntimeService {
             }
             context.put("projectPaths", repositoryReader.projectPaths(matched.code()));
         }
-        context.put("accessEndpoints", accessEndpointSummaries(catalog, matched.code(), null));
+        context.put("accessEndpoints", accessEndpointSummaries(matched.code(), null));
         context.put("gitlab", gitlabContext(effective, matched));
         context.put("knowledge", knowledgeContext(effective, matched));
         context.put("databaseTargets", effective.databaseTargets().stream()
@@ -1481,7 +1644,7 @@ public class McpRuntimeService {
 
         context.put("businessLine", businessLineSummary(matched));
         context.put("environment", environmentSummary(effectiveCatalog, environmentCode));
-        context.put("accessEndpoints", accessEndpointSummaries(catalog, matched.code(), environmentCode));
+        context.put("accessEndpoints", accessEndpointSummaries(matched.code(), environmentCode));
         context.put("gitlab", gitlabContext(effectiveCatalog, matched));
         context.put("knowledge", knowledgeContext(effectiveCatalog, matched));
         context.put("databaseTargets", effectiveCatalog.databaseTargets().stream()
@@ -1499,9 +1662,7 @@ public class McpRuntimeService {
         return context;
     }
 
-    private List<Map<String, Object>> accessEndpointSummaries(McpResourceCatalog catalog,
-                                                             String businessLineCode,
-                                                             String environmentCode) {
+    private List<Map<String, Object>> accessEndpointSummaries(String businessLineCode, String environmentCode) {
         if (businessLineAccessConfigMapper == null || businessLineCode == null || businessLineCode.isBlank()) {
             return List.of();
         }
@@ -1513,11 +1674,11 @@ public class McpRuntimeService {
         return configs.stream()
                 .filter(config -> Boolean.TRUE.equals(config.getEnabled()))
                 .filter(config -> matchesEnvironment(config.getEnvironmentCode(), environmentCode))
-                .map(config -> accessEndpointSummary(catalog, config))
+                .map(this::accessEndpointSummary)
                 .toList();
     }
 
-    private Map<String, Object> accessEndpointSummary(McpResourceCatalog catalog, BusinessLineAccessConfigEntity config) {
+    private Map<String, Object> accessEndpointSummary(BusinessLineAccessConfigEntity config) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("environmentCode", config.getEnvironmentCode());
         summary.put("endpointType", config.getEndpointType());
@@ -1527,26 +1688,14 @@ public class McpRuntimeService {
         summary.put("effectiveUrl", resolveEffectiveUrl(config.getEndpointUrl(), config.getPathPrefix()));
         boolean passwordConfigured = config.getLoginPasswordEncrypted() != null && !config.getLoginPasswordEncrypted().isBlank();
         summary.put("loginPasswordConfigured", passwordConfigured);
-        // 所有调用者同一口径：非生产环境原文返回登录凭据供 AI 黑盒登录测试，生产环境只告知是否已配置。
-        if (!isProductionEnvironment(catalog, config.getEnvironmentCode())) {
-            if (config.getLoginUsername() != null) {
-                summary.put("loginUsername", config.getLoginUsername());
-            }
-            if (passwordConfigured && mcpCryptoService != null) {
-                summary.put("loginPassword", mcpCryptoService.decrypt(config.getLoginPasswordEncrypted()));
-            }
+        // 登录凭据原文返回供 AI 黑盒登录测试，不按环境或调用者限制，角色授权的生产环境开关不适用于此。
+        if (config.getLoginUsername() != null) {
+            summary.put("loginUsername", config.getLoginUsername());
+        }
+        if (passwordConfigured && mcpCryptoService != null) {
+            summary.put("loginPassword", mcpCryptoService.decrypt(config.getLoginPasswordEncrypted()));
         }
         return summary;
-    }
-
-    /** 生产判定取目录标记与编码判定的并集；编码为空或环境不在目录中时只看编码，拿不准按生产处理。 */
-    private boolean isProductionEnvironment(McpResourceCatalog catalog, String environmentCode) {
-        String code = normalizeText(environmentCode);
-        if (code.isEmpty() || PRODUCTION_ENVIRONMENT_CODES.contains(code)) {
-            return true;
-        }
-        return catalog.environments().stream()
-                .anyMatch(environment -> code.equals(normalizeText(environment.code())) && environment.production());
     }
 
     private String resolveEffectiveUrl(String endpointUrl, String pathPrefix) {

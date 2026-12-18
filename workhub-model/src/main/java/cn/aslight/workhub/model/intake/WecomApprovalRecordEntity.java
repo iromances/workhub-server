@@ -1,7 +1,8 @@
 package cn.aslight.workhub.model.intake;
 
 /**
- * 企微审批单同步表实体（REQ-1a5980f6）。一张企微审批单一行，只存概要，不存表单正文和附件。
+ * 企微审批单同步表实体（REQ-1a5980f6）。一张企微审批单一行：概要（编号、模板、提单时间、状态、申请人）
+ * 加解析后的正文 contentJson（REQ-47e72fa4 v1.2），不存附件文件内容。
  * apply_time 与 detail_synced_at 为 Unix 秒。
  */
 public class WecomApprovalRecordEntity {
@@ -16,6 +17,8 @@ public class WecomApprovalRecordEntity {
     private String applicantName;
     private String detailHash;
     private Long detailSyncedAt;
+    /** 同步时解析出的正文（{@link WecomApproval.Content} 的 JSON）。存量行与解析失败的行为 null，由同步任务补读。 */
+    private String contentJson;
 
     public Long getId() {
         return id;
@@ -103,5 +106,13 @@ public class WecomApprovalRecordEntity {
 
     public void setDetailSyncedAt(Long detailSyncedAt) {
         this.detailSyncedAt = detailSyncedAt;
+    }
+
+    public String getContentJson() {
+        return contentJson;
+    }
+
+    public void setContentJson(String contentJson) {
+        this.contentJson = contentJson;
     }
 }

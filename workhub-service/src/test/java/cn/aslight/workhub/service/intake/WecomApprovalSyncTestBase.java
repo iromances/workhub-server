@@ -25,13 +25,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * REQ-1a5980f6：用 H2（MySQL 模式）跑生产 Mapper SQL 的测试基座。
- * 三张同步表直接执行迁移脚本（去掉 MySQL 专用的引擎与字符集子句），既有表只建用到的列。
+ * 三张同步表和 REQ-47e72fa4 v1.2 追加的正文列直接执行迁移脚本原文（去掉 MySQL 专用的反引号、引擎与字符集子句），
+ * 既有表只建用到的列。
  */
 public abstract class WecomApprovalSyncTestBase {
     protected static final String CORP = "demo";
     protected static final long NOW = 1_800_000_000L;
-    private static final Path MIGRATION = Path.of("..", "workhub-bootstrap", "src", "main", "resources",
-            "db", "schema", "mysql", "V20261217_235900__wecom_approval_sync.sql");
+    private static final Path MIGRATIONS = Path.of("..", "workhub-bootstrap", "src", "main", "resources",
+            "db", "schema", "mysql");
+    private static final String SCHEMA_MIGRATION = "V20261217_235900__wecom_approval_sync.sql";
+    private static final String CONTENT_MIGRATION = "V20261218_180000__wecom_approval_content.sql";
 
     private Connection keepAlive;
     protected JdbcTemplate jdbc;
@@ -47,9 +50,14 @@ public abstract class WecomApprovalSyncTestBase {
         // H2 没有 HEX()。生产 SQL 用它避开两表排序规则不一致（见 WecomApprovalSyncMapper.IMPORTED），
         // 这里注册等价实现，保证测试跑的是 SQL 原文。
         jdbc.execute("CREATE ALIAS HEX DETERMINISTIC FOR \"" + WecomApprovalSyncTestBase.class.getName() + ".hex\"");
-        String sql = Files.readString(MIGRATION, StandardCharsets.UTF_8).replace("`", "");
-        for (String statement : splitStatements(sql)) {
+        String sql = Files.readString(MIGRATIONS.resolve(SCHEMA_MIGRATION), StandardCharsets.UTF_8).replace("`", "");
+        for (String statement : splitStatements(sql, 3, "迁移脚本应只含三条建表语句")) {
             jdbc.execute(statement.replaceAll("\\)\\s*ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\\s*$", ")").trim());
+        }
+        // REQ-47e72fa4 v1.2：正文列由增量迁移追加，同样执行脚本原文（H2 的 MySQL 模式认 MEDIUMTEXT）。
+        String content = Files.readString(MIGRATIONS.resolve(CONTENT_MIGRATION), StandardCharsets.UTF_8).replace("`", "");
+        for (String statement : splitStatements(content, 1, "正文迁移应只含一条加列语句")) {
+            jdbc.execute(statement.trim());
         }
         jdbc.execute("""
                 CREATE TABLE pm_intake_record (
@@ -81,8 +89,8 @@ public abstract class WecomApprovalSyncTestBase {
         keepAlive.close();
     }
 
-    /** 脚本只有 CREATE TABLE 和行注释，按分号切分即可。 */
-    private static List<String> splitStatements(String sql) {
+    /** 脚本只有 DDL 和行注释，按分号切分即可。 */
+    private static List<String> splitStatements(String sql, int expected, String message) {
         List<String> statements = new ArrayList<>();
         for (String statement : sql.split(";")) {
             String body = statement.lines().filter(line -> !line.isBlank() && !line.stripLeading().startsWith("--"))
@@ -91,11 +99,16 @@ public abstract class WecomApprovalSyncTestBase {
                 statements.add(body);
             }
         }
-        assertTrue(statements.size() == 3, "迁移脚本应只含三条建表语句");
+        assertTrue(statements.size() == expected, message);
         return statements;
     }
 
+    /** 加正文列之前同步的存量行：没有正文，由同步任务补读。 */
     protected long seedApproval(String code, String type, long applyTime, int status, long syncedAt) {
+        return seedApproval(code, type, applyTime, status, syncedAt, null);
+    }
+
+    protected long seedApproval(String code, String type, long applyTime, int status, long syncedAt, String contentJson) {
         var row = new WecomApprovalRecordEntity();
         row.setCorpId(CORP);
         row.setApprovalCode(code);
@@ -107,6 +120,7 @@ public abstract class WecomApprovalSyncTestBase {
         row.setApplicantName("申请人" + code);
         row.setDetailHash("hash-" + code);
         row.setDetailSyncedAt(syncedAt);
+        row.setContentJson(contentJson);
         mapper.insertApproval(row);
         return row.getId();
     }

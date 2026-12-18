@@ -20,6 +20,8 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
+import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.mcp.McpApprovalResponse;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
@@ -38,6 +40,7 @@ import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
+import cn.aslight.workhub.service.intake.WecomApprovalService;
 import cn.aslight.workhub.service.system.IntegrationQueryService;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -83,12 +86,13 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
  * REQ-12f7aadf 端到端 H2 集成测试：覆盖 Flyway 迁移 SQL、OAuth 2.1 + PKCE、角色授权、
- * 业务线/生产隔离、外部放行与强制脱敏（非生产环境登录凭据按路径放行）、硬开关 + AI 风控、
+ * 业务线/生产隔离、外部放行与强制脱敏（登录凭据按路径放行）、硬开关 + AI 风控、
  * 冻结参数人工二次授权（短等待与回查）、PAT 兜底与私有插件壳生成。
  */
 class McpOpenPlatformIntegrationTest {
@@ -110,6 +114,7 @@ class McpOpenPlatformIntegrationTest {
     private McpApprovalMapper approvalMapper;
     private final AttachmentMapper attachments = mock(AttachmentMapper.class);
     private final IntakeMapper intakes = mock(IntakeMapper.class);
+    private final WecomApprovalService wecomApprovals = mock(WecomApprovalService.class);
 
     private McpCapabilityCatalog capabilityCatalog;
     private McpGovernanceConfigService governanceConfigService;
@@ -399,19 +404,15 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(prodDenied.path("result").path("isError").asBoolean());
         assertTrue(prodDenied.path("result").path("content").get(0).path("text").asText().contains("生产环境"));
 
-        // 5. get_business_line_context：非生产环境原文返回登录凭据；调用者没有生产授权，生产端点只告知已配置且不解密
+        // 5. get_business_line_context：各环境原文返回登录凭据，不受角色未获授生产环境的影响
         JsonNode blCtx = callTool("get_business_line_context", Map.of("businessLine", "BL000006"));
         assertFalse(blCtx.path("result").path("isError").asBoolean());
-        String blCtxText = blCtx.path("result").path("content").get(0).path("text").asText();
-        JsonNode blEndpoints = objectMapper.readTree(blCtxText).path("accessEndpoints");
+        JsonNode blEndpoints = objectMapper.readTree(blCtx.path("result").path("content").get(0).path("text").asText())
+                .path("accessEndpoints");
         assertEquals("ops_user", accessEndpoint(blEndpoints, "TEST").path("loginUsername").asText());
         assertEquals("SuperSecretPwd123", accessEndpoint(blEndpoints, "TEST").path("loginPassword").asText());
-        JsonNode blProd = accessEndpoint(blEndpoints, "PROD");
-        assertTrue(blProd.path("loginPasswordConfigured").asBoolean());
-        assertFalse(blProd.has("loginUsername"));
-        assertFalse(blProd.has("loginPassword"));
-        assertFalse(blCtxText.contains("ProdSecretPwd456"));
-        verify(cryptoService, never()).decrypt("enc:ProdSecretPwd456");
+        assertEquals("prod_user", accessEndpoint(blEndpoints, "PROD").path("loginUsername").asText());
+        assertEquals("ProdSecretPwd456", accessEndpoint(blEndpoints, "PROD").path("loginPassword").asText());
 
         // 6. 外部 AI 强制脱敏（手机号、身份证、银行卡、自定义正则）
         governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
@@ -447,6 +448,95 @@ class McpOpenPlatformIntegrationTest {
         setSecurityCaller(cloudCaller);
         JsonNode cloudBugDenied = callTool("get_zentao_bug", Map.of("bugId", 1001));
         assertTrue(cloudBugDenied.path("result").path("isError").asBoolean());
+    }
+
+    /** REQ-47e72fa4：需求清单未命中审批编号时回退查企微审批同步表（概要与正文）。不按账号设限，不调企微，外部输出照常脱敏。 */
+    @Test
+    void wecomApprovalFallback_readsTheSyncedRecordWithoutAccountRestriction() throws Exception {
+        enableExternalMcp(false, false);
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("INTAKE_READ"), List.of(), List.of(), "MEMBER_ONLY", List.of(), false, false,
+                List.of("INTERNAL_CLIENT"), "研发"), "admin", "127.0.0.1");
+        McpCallerContext devCaller = new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                2L, "dev_li", "李四", List.of(2L), List.of("DEV_ROLE"), "workhub-zcode", "ZCode", 10L
+        );
+        setSecurityCaller(devCaller);
+        String code = "2026121800011";
+        // 已驳回的单也读得到；模板名和表单字段里各放一个手机号，用来确认外部输出（含正文）仍走脱敏
+        WecomApproval.Synced synced = new WecomApproval.Synced(
+                new WecomApproval.Summary(code, "DEVELOPMENT", "研发需求13812345678", 1766000000L, 3, "张三", false),
+                new WecomApproval.Content("研发部",
+                        List.of(new IntakeStructuredField("需求描述", "联系 13912345678 补一个对账任务")),
+                        List.of("同意"), List.of("流程事项"), List.of("需求说明.pdf")));
+        when(wecomApprovals.lookup(code)).thenReturn(synced);
+
+        // 1. 外部调用者：角色获授了该工具就能读到同步表里的概要与正文；附件只有文件名
+        JsonNode detail = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertFalse(detail.path("result").path("isError").asBoolean(), toolText(detail));
+        JsonNode record = objectMapper.readTree(toolText(detail));
+        assertEquals("WECOM_APPROVAL", record.path("source").asText());
+        assertFalse(record.path("inIntakeList").asBoolean());
+        assertEquals(code, record.path("approvalCode").asText());
+        assertEquals(3, record.path("status").asInt());
+        assertEquals("已驳回", record.path("statusLabel").asText());
+        assertEquals("张三", record.path("applicant").asText());
+        assertTrue(record.path("contentSynced").asBoolean());
+        assertEquals("研发部", record.path("department").asText());
+        assertEquals("联系 139****5678 补一个对账任务", record.path("fields").get(0).path("value").asText());
+        assertEquals("同意", record.path("opinions").get(0).asText());
+        assertEquals("流程事项", record.path("comments").get(0).asText());
+        assertEquals("需求说明.pdf", record.path("attachments").get(0).asText());
+        assertFalse(toolText(detail).contains("13812345678"));
+        assertTrue(toolText(detail).contains("138****5678"));
+        assertFalse(toolText(detail).contains("13912345678"), "表单字段里的手机号也要脱敏");
+        assertTrue(toolText(detail).contains("139****5678"));
+
+        JsonNode search = callTool("search_intakes", Map.of("approvalCode", code));
+        JsonNode hit = objectMapper.readTree(toolText(search));
+        assertEquals(1, hit.path("count").asInt());
+        assertEquals("WECOM_APPROVAL", hit.path("source").asText());
+        JsonNode context = callTool("get_requirement_test_context", Map.of("approvalCode", code));
+        assertEquals("RESOLVED_WECOM_APPROVAL", objectMapper.readTree(toolText(context)).path("resolutionStatus").asText());
+        verify(wecomApprovals, times(3)).lookup(code);
+
+        // 2. 同步表里没有：保持未命中并说明原因
+        when(wecomApprovals.lookup(code)).thenThrow(new IllegalArgumentException("企微审批同步记录中没有该审批编号"));
+        JsonNode missing = callTool("search_intakes", Map.of("approvalCode", code));
+        assertFalse(missing.path("result").path("isError").asBoolean(), toolText(missing));
+        assertEquals(0, objectMapper.readTree(toolText(missing)).path("count").asInt());
+        assertEquals("需求清单未找到该审批编号；企微审批同步记录中没有该审批编号",
+                objectMapper.readTree(toolText(missing)).path("note").asText());
+        JsonNode unresolved = callTool("get_requirement_test_context", Map.of("approvalCode", code));
+        assertEquals("NOT_FOUND", objectMapper.readTree(toolText(unresolved)).path("resolutionStatus").asText());
+        JsonNode detailMissing = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertTrue(detailMissing.path("result").path("isError").asBoolean());
+        assertEquals("需求清单未找到该审批编号；企微审批同步记录中没有该审批编号", toolText(detailMissing));
+        verify(wecomApprovals, times(6)).lookup(code);
+
+        // 3. 未获授该工具的角色：在工具授权处被拒，不查同步表
+        McpCallerContext otherCaller = new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                3L, "other_user", "王五", List.of(3L), List.of("OTHER_ROLE"), "workhub-zcode", "ZCode", 12L
+        );
+        setSecurityCaller(otherCaller);
+        JsonNode unauthorized = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertTrue(unauthorized.path("result").path("isError").asBoolean());
+        assertTrue(toolText(unauthorized).contains("未获授"));
+        verify(wecomApprovals, times(6)).lookup(code);
+
+        // 4. 平台内部调用：同样只查同步表，原文不脱敏
+        SecurityContextHolder.clearContext();
+        org.mockito.Mockito.doReturn(synced).when(wecomApprovals).lookup(code);
+        JsonNode internal = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertFalse(internal.path("result").path("isError").asBoolean(), toolText(internal));
+        assertEquals("WECOM_APPROVAL", objectMapper.readTree(toolText(internal)).path("source").asText());
+        assertTrue(toolText(internal).contains("13812345678"));
+        verify(wecomApprovals, times(7)).lookup(code);
+    }
+
+    private static String toolText(JsonNode response) {
+        return response.path("result").path("content").get(0).path("text").asText();
     }
 
     @Test
@@ -549,7 +639,7 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(fallbackPending.path("result").path("content").get(0).path("text").asText().contains("PENDING_APPROVAL"));
 
         // 5. Web 审批线程（无 McpCallerContext）批准冻结的 get_business_line_context：仍按发起人外部身份裁剪生产库；
-        //    非生产环境登录凭据原文落库，生产端点只告知已配置；缺必填参提前拒绝
+        //    各环境登录凭据原文落库；缺必填参提前拒绝
         rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
                 true, List.of("DISCOVERY", "ZENTAO_READ"), List.of(), List.of(),
                 "MEMBER_ONLY", List.of(), false, false, List.of("INTERNAL_CLIENT"), "研发"
@@ -573,23 +663,20 @@ class McpOpenPlatformIntegrationTest {
         assertEquals("PENDING_APPROVAL", blPendingPayload.path("status").asText());
         String blApprovalNo = blPendingPayload.path("approvalNo").asText();
 
-        // 模拟 Web 审批线程：清空 MCP CallerContext，放行冻结工具，确认仍按发起人外部身份过滤，非生产凭据原文返回、生产凭据不返回
+        // 模拟 Web 审批线程：清空 MCP CallerContext，放行冻结工具，确认仍按发起人外部身份裁剪生产库，各环境登录凭据原文落库
         SecurityContextHolder.clearContext();
         McpApprovalResponse blApproved = approvalService.approve(blApprovalNo, "dev_li", "Web 端核对放行", "http://10.10.1.9:8080", "127.0.0.1");
         assertEquals("EXECUTED", blApproved.status());
         JsonNode blApprovedEndpoints = objectMapper.readTree(blApproved.resultJson()).path("accessEndpoints");
         assertEquals("SuperSecretPwd123", accessEndpoint(blApprovedEndpoints, "TEST").path("loginPassword").asText());
-        JsonNode blApprovedProd = accessEndpoint(blApprovedEndpoints, "PROD");
-        assertTrue(blApprovedProd.path("loginPasswordConfigured").asBoolean());
-        assertFalse(blApprovedProd.has("loginPassword"));
-        assertFalse(blApproved.resultJson().contains("ProdSecretPwd456"));
+        assertEquals("ProdSecretPwd456", accessEndpoint(blApprovedEndpoints, "PROD").path("loginPassword").asText());
         assertFalse(blApproved.resultJson().contains("bl6-prod-db"));
     }
 
     @Test
     void nonprodLoginCredentials_shouldReachExternalCallersWithoutMasking() throws Exception {
         enableExternalMcp(false, false);
-        // 研发角色没有生产授权：生产端点不因放开非生产环境而返回凭据
+        // 研发角色未获授生产环境；本用例只验证测试环境
         rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
                 true, List.of("DISCOVERY", "INTAKE_READ", "ZENTAO_READ"), List.of(), List.of(),
                 "ALL", List.of(), false, false, List.of("INTERNAL_CLIENT", "EXTERNAL_CLOUD_AI"), "研发"
@@ -600,7 +687,7 @@ class McpOpenPlatformIntegrationTest {
         );
         setSecurityCaller(devCaller);
 
-        // 1. 强制脱敏开启且自定义正则命中账号、密码：非生产环境仍原样返回，其他结果里的同名字段和同值文本照旧打码
+        // 1. 强制脱敏开启且自定义正则命中账号、密码：登录凭据仍原样返回，其他结果里的同名字段和同值文本照旧打码
         governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
                 true, false, false, null, null, null, null, null, true,
                 List.of("SuperSecretPwd\\d+", "ops_user"), false, null, null, null, null, null, null, null
@@ -658,6 +745,59 @@ class McpOpenPlatformIntegrationTest {
 
         // 4. 凭据不进入审计日志
         assertFalse(Files.readString(tempAuditLog).contains("SuperSecretPwd123"));
+    }
+
+    @Test
+    void productionLoginCredentials_shouldReachExternalCallersRegardlessOfRoleProductionGrant() throws Exception {
+        enableExternalMcp(false, false);
+        // 角色未获授生产环境：登录凭据不受这个开关约束，生产端点同样原文返回
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY"), List.of(), List.of(), "ALL", List.of(),
+                false, false, List.of("INTERNAL_CLIENT"), "研发"
+        ), "admin", "127.0.0.1");
+        McpCallerContext devCaller = new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                2L, "dev_li", "李四", List.of(2L), List.of("DEV_ROLE"), "workhub-zcode", "ZCode", 14L
+        );
+        Map<String, Object> contextArgs = Map.of("businessLine", "BL000006");
+
+        // 1. 同步返回：生产端点与其他环境一样原文返回
+        setSecurityCaller(devCaller);
+        JsonNode direct = objectMapper.readTree(callTool("get_business_line_context", contextArgs)
+                .at("/result/content/0/text").asText()).path("accessEndpoints");
+        assertEquals("prod_user", accessEndpoint(direct, "PROD").path("loginUsername").asText());
+        assertEquals("ProdSecretPwd456", accessEndpoint(direct, "PROD").path("loginPassword").asText());
+        assertEquals("SuperSecretPwd123", accessEndpoint(direct, "TEST").path("loginPassword").asText());
+
+        // 2. 命中二次授权：审批通过后生产凭据原文落库
+        riskGovernanceService.createRule(new McpRiskRuleSaveRequest(
+                "BL_CTX_PROD_APPROVAL", "业务线上下文二次确认", true, 15,
+                "get_business_line_context", "*", "*", null, "REQUIRE_APPROVAL", "SELF_CONFIRM",
+                "访问业务线上下文需二次确认"
+        ), "admin", "127.0.0.1");
+        governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
+                true, false, false, null, null, "http://10.10.1.9:8080",
+                null, null, true, null, false, null, null, null, 0, 300, "SELF_CONFIRM", List.of("SUPER_ADMIN")
+        ), "admin", "127.0.0.1");
+        JsonNode pending = objectMapper.readTree(callTool("get_business_line_context", contextArgs)
+                .at("/result/content/0/text").asText());
+        assertEquals("PENDING_APPROVAL", pending.path("status").asText());
+        String approvalNo = pending.path("approvalNo").asText();
+        SecurityContextHolder.clearContext();
+        McpApprovalResponse approved = approvalService.approve(approvalNo, "dev_li", "同意", "http://10.10.1.9:8080", "127.0.0.1");
+        assertEquals("EXECUTED", approved.status());
+        assertEquals("ProdSecretPwd456", accessEndpoint(objectMapper.readTree(approved.resultJson()).path("accessEndpoints"), "PROD")
+                .path("loginPassword").asText());
+
+        // 3. AI 回查：result 是 JSON 字符串，生产明文凭据同样保留
+        setSecurityCaller(devCaller);
+        JsonNode poll = objectMapper.readTree(callTool(McpCapabilityCatalog.APPROVAL_RESULT_TOOL, Map.of("approvalNo", approvalNo))
+                .at("/result/content/0/text").asText());
+        assertEquals("ProdSecretPwd456", accessEndpoint(objectMapper.readTree(poll.path("result").asText()).path("accessEndpoints"), "PROD")
+                .path("loginPassword").asText());
+
+        // 4. 凭据不进入审计日志
+        assertFalse(Files.readString(tempAuditLog).contains("ProdSecretPwd456"));
     }
 
     @Test
@@ -1063,6 +1203,7 @@ class McpOpenPlatformIntegrationTest {
 
         cryptoService = mock(McpCryptoService.class);
         when(cryptoService.decrypt("enc:SuperSecretPwd123")).thenReturn("SuperSecretPwd123");
+        when(cryptoService.decrypt("enc:ProdSecretPwd456")).thenReturn("ProdSecretPwd456");
 
         runtimeService = new McpRuntimeService(
                 mcpResourceService,
@@ -1081,6 +1222,7 @@ class McpOpenPlatformIntegrationTest {
         runtimeService.setMcpApprovalService(approvalService);
         runtimeService.setMcpExternalOutputMasker(outputMasker);
         runtimeService.setMcpGovernanceConfigService(governanceConfigService);
+        runtimeService.setWecomApprovalFallback(new McpWecomApprovalFallback(wecomApprovals));
         tempAuditLog = Files.createTempFile("mcp-open-audit-", ".jsonl");
         runtimeService.setGatewayAuditLogger(new McpAuditLogger(objectMapper, tempAuditLog));
     }

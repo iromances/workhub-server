@@ -6,7 +6,6 @@ import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.security.access.AccessDeniedException;
 
 import java.util.List;
 
@@ -26,7 +25,6 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
     void setUp() {
         service = new WecomApprovalService(client, new WecomApprovalAccess(config), mock(IntakeMapper.class), mapper, null);
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
-        when(config.findPlainValue(GROUP, "allowedUsers")).thenReturn("tester, intake-user, idle");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");
         when(config.requirePlainValue(GROUP, "corpId")).thenReturn(CORP);
@@ -130,7 +128,8 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
         assertEquals(new WecomApproval.Approver("u9", "闲人"), idle.me());
 
         assertEquals(List.of("A", "B", "C"), codes(service.search(range, "tester")));
-        assertThrows(AccessDeniedException.class, () -> service.search(range, "stranger"));
+        // REQ-47e72fa4 v1.1：不再按账号设限，任何登录账号都能查
+        assertEquals(List.of("A", "B", "C"), codes(service.search(range, "stranger")));
         verifyNoInteractions(client);
     }
 

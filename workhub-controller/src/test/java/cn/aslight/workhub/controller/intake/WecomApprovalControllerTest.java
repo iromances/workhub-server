@@ -46,7 +46,7 @@ class WecomApprovalControllerTest {
         mvc.perform(post(API + "preview").principal(operator).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"approvalCode\":\"000001\"}"))
                 .andExpect(status().isOk());
-        verify(service).preview("000001", "operator");
+        verify(service).preview("000001");
         var selection = new WecomApproval.Import("000001", "a".repeat(64), "BL_TEST", "owner", "SDD", null);
         mvc.perform(post(API + "import").principal(operator).contentType(MediaType.APPLICATION_JSON)
                         .content(new tools.jackson.databind.ObjectMapper().writeValueAsBytes(selection)))
@@ -81,7 +81,7 @@ class WecomApprovalControllerTest {
             SecurityContextHolder.getContext().setAuthentication(auth);
             assertThrows(AccessDeniedException.class, () -> controller.search(null, auth));
             assertThrows(AccessDeniedException.class, () -> controller.sync(auth));
-            assertThrows(AccessDeniedException.class, () -> controller.preview(null, auth));
+            assertThrows(AccessDeniedException.class, () -> controller.preview(null));
             assertThrows(AccessDeniedException.class, () -> controller.importApproval(null, auth));
             verifyNoInteractions(service, syncService);
         } finally {

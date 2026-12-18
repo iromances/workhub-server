@@ -1,15 +1,18 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
+import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.security.access.AccessDeniedException;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -18,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +35,7 @@ import static org.mockito.Mockito.*;
 class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     private static final String GROUP = "wecom.approval";
     private static final long DAY = WecomApprovalSyncService.DAY;
+    private static final long HOUR = 3600;
 
     private final SysConfigService config = mock(SysConfigService.class);
     private final WecomApprovalClient client = mock(WecomApprovalClient.class);
@@ -48,7 +53,6 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     @BeforeEach
     void setUp() {
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
-        when(config.findPlainValue(GROUP, "allowedUsers")).thenReturn("tester");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");
         when(config.findPlainValue(GROUP, "user.applicant-101")).thenReturn("配置里的提出人");
@@ -207,7 +211,7 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     }
 
     @Test
-    void skipsWhenAnotherInstanceHoldsTheLeaseAndRejectsStrangers() {
+    void skipsForAnyoneWhenAnotherInstanceHoldsTheLease() {
         remote("dev", approval("dev", "701", NOW - DAY, 2, "u1"));
         mapper.insertState(state(NOW - 365 * DAY, NOW));
         assertEquals(1, mapper.acquireLease(CORP, "other-instance", NOW + 90, NOW));
@@ -218,7 +222,10 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         var manual = service.runManual("tester");
         assertTrue(manual.skipped());
         assertFalse(manual.historyComplete());
-        assertThrows(AccessDeniedException.class, () -> service.runManual("stranger"));
+        // REQ-47e72fa4 v1.1：手动同步不再按账号设限
+        var stranger = service.runManual("stranger");
+        assertTrue(stranger.skipped());
+        assertEquals("同步正在进行中，请稍后刷新列表", stranger.message());
         assertTrue(detailCalls.isEmpty());
         verify(client, never()).list(any(), any(), any(), anyLong(), anyLong(), any(), anyInt());
         verify(client, never()).detail(any(), any(), any());
@@ -341,6 +348,121 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         clock.advance(5);
         service.runScheduled();
         assertEquals(WecomApprovalSyncService.UNBOUNDED_SINCE, historySince(), "回溯起点只往前挪，配置调小不缩回");
+    }
+
+    /** REQ-47e72fa4 v1.2：每读到一张单的详情，正文（部门、表单字段、审批意见、流程备注、附件文件名）与概要一起入库。 */
+    @Test
+    void storesTheFormContentTogetherWithTheSummaryAndKeepsMediaIdsOut() {
+        when(config.findPlainValue(GROUP, "department.8")).thenReturn("配置里的部门");
+        remote("dev", detailed("dev", "910", NOW - DAY, 2));
+        ObjectNode unmapped = detailed("dev", "911", NOW - DAY, 2);
+        ((ObjectNode) unmapped.path("applyer")).put("partyid", 9);
+        remote("dev", unmapped);
+
+        var result = service.runScheduled();
+
+        assertEquals(2, result.created());
+        assertEquals(0, result.failed());
+        assertEquals(new WecomApproval.Content("配置里的部门",
+                List.of(new IntakeStructuredField("需求描述", "做一件事"), new IntakeStructuredField("附件", "需求说明.pdf")),
+                List.of("同意，按方案做"), List.of("流程事项"), List.of("需求说明.pdf")),
+                WecomApprovalContent.fromJson(row("910").getContentJson()), "部门显示名：配置的映射优先");
+        assertEquals("企微里的部门", WecomApprovalContent.fromJson(row("911").getContentJson()).department(),
+                "没配映射时用企微给的部门名");
+        assertFalse(row("910").getContentJson().contains("MEDIA-ID-1"), "素材标识不落库");
+    }
+
+    /** 加正文列之前同步的存量行：摘要没变也要补上正文，计入更新，审批人不重写。 */
+    @Test
+    void backfillsTheContentOfRowsSyncedBeforeTheColumnExisted() {
+        ObjectNode info = detailed("dev", "920", NOW - 5 * DAY, 2);
+        remote("dev", info);
+        long legacy = seedApproval("920", "DEVELOPMENT", NOW - 5 * DAY, 2, NOW - 25 * HOUR);
+        jdbc.update("UPDATE pm_intake_wecom_approval SET detail_hash = ? WHERE id = ?", hashOf(info), legacy);
+        seedApprover(legacy, "old-approver");
+
+        var result = service.runScheduled();
+
+        assertEquals(0, result.created());
+        assertEquals(1, result.updated());
+        assertEquals(0, result.failed());
+        assertEquals(List.of("需求说明.pdf"), WecomApprovalContent.fromJson(row("920").getContentJson()).attachments());
+        assertEquals(NOW, row("920").getDetailSyncedAt());
+        assertEquals(List.of("old-approver"), approversOf("920"), "摘要没变只补正文，审批人不重写");
+        assertEquals(1, Collections.frequency(detailCalls, "920"));
+
+        // 正文已有、摘要没变：24 小时内不再重读
+        clock.advance(HOUR);
+        service.runScheduled();
+        assertEquals(1, Collections.frequency(detailCalls, "920"));
+
+        // 单据后来有变化（多了流程备注）：正文随概要一起更新，审批人重写
+        info.putArray("comments").addObject().put("commentcontent", "补充说明");
+        clock.advance(25 * HOUR);
+        var changed = service.runScheduled();
+        assertEquals(1, changed.updated());
+        assertEquals(List.of("补充说明"), WecomApprovalContent.fromJson(row("920").getContentJson()).comments());
+        assertEquals(List.of("u1"), approversOf("920"));
+    }
+
+    /** 正文解析失败不丢概要、不猜内容：正文留空并记一次失败，满 24 小时按「正文未入库」重读。 */
+    @Test
+    void keepsTheSummaryWhenTheContentIsNotParsableAndRetriesOnceADay() {
+        ObjectNode info = detailed("dev", "930", NOW - DAY, 2);
+        ObjectNode files = (ObjectNode) info.path("apply_data").path("contents").get(1).path("value");
+        files.put("files", "not-an-array");
+        remote("dev", info);
+
+        var first = service.runScheduled();
+
+        assertEquals(1, first.created());
+        assertEquals(1, first.failed());
+        assertTrue(first.message().startsWith("新增 1，更新 0，失败 1"), first.message());
+        assertEquals("SUCCESS", mapper.findState(CORP).getLastStatus(), "概要照常入库，不算整轮失败");
+        assertEquals(2, row("930").getStatus());
+        assertNull(row("930").getContentJson());
+
+        clock.advance(HOUR);
+        assertEquals(0, service.runScheduled().failed(), "刚读过，本轮不重读");
+        assertEquals(1, Collections.frequency(detailCalls, "930"));
+
+        clock.advance(25 * HOUR);
+        assertEquals(1, service.runScheduled().failed(), "满 24 小时重读一次，仍失败");
+        assertNull(row("930").getContentJson());
+        assertEquals(2, Collections.frequency(detailCalls, "930"));
+
+        // 企微侧数据恢复正常后补上
+        files.putArray("files").addObject().put("file_id", "MEDIA-ID-1").put("file_name", "需求说明.pdf");
+        clock.advance(25 * HOUR);
+        var recovered = service.runScheduled();
+        assertEquals(0, recovered.failed());
+        assertEquals(List.of("需求说明.pdf"), WecomApprovalContent.fromJson(row("930").getContentJson()).attachments());
+    }
+
+    /** 带表单字段、附件、审批意见和流程备注的企微详情，部门取企微给的 party_name。 */
+    private ObjectNode detailed(String template, String code, long applyTime, int status) {
+        ObjectNode info = approval(template, code, applyTime, status, "u1");
+        ((ObjectNode) info.path("applyer")).put("partyid", 8).put("party_name", "企微里的部门");
+        ArrayNode contents = info.putObject("apply_data").putArray("contents");
+        ObjectNode textarea = contents.addObject();
+        textarea.put("control", "Textarea");
+        textarea.putArray("title").addObject().put("text", "需求描述");
+        textarea.putObject("value").put("text", "做一件事");
+        ObjectNode file = contents.addObject();
+        file.put("control", "File");
+        file.putArray("title").addObject().put("text", "附件");
+        file.putObject("value").putArray("files").addObject().put("file_id", "MEDIA-ID-1").put("file_name", "需求说明.pdf");
+        ((ObjectNode) info.path("sp_record").get(0).path("details").get(0)).put("speech", "同意，按方案做");
+        info.putArray("comments").addObject().put("commentcontent", "流程事项");
+        return info;
+    }
+
+    private String hashOf(ObjectNode info) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(info)));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 
     @Test

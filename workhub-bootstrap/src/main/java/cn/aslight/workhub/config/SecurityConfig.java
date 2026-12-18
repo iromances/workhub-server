@@ -43,6 +43,9 @@ public class SecurityConfig {
                         .requestMatchers(
                                 "/api/system/ping",
                                 "/api/auth/login",
+                                "/api/auth/wecom/status",
+                                "/api/auth/wecom/authorize",
+                                "/api/auth/wecom/login",
                                 "/api/auth/avatars/**",
                                 "/api/wecom/callback/**",
                                 "/.well-known/oauth-protected-resource",

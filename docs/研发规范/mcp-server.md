@@ -107,7 +107,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 - **OAuth 2.1 端点**（免登录）：`/.well-known/oauth-protected-resource`（RFC 9728）、`/.well-known/oauth-authorization-server`（RFC 8414）、`/oauth2/register`（动态客户端注册）、`/oauth2/authorize`（登录授权页）、`/oauth2/authorize/decision`、`/oauth2/token`、`/oauth2/revoke`。授权码与令牌在库中只存 SHA-256；授权码一次性、5 分钟有效，强制 PKCE `S256`；访问令牌 60 分钟，刷新令牌 30 天且每次刷新轮换。`/oauth2/token` 同时接受表单与 JSON。已登录前端可用 `GET /api/mcp/oauth/authorize/context` 与 `POST /api/mcp/oauth/authorize/decision` 免输密码同意。
 - **角色授权**：`mcp_role_policy` 按角色配置能力分组、业务线范围（`MEMBER_ONLY` 仅本人所属业务线 / `SPECIFIED` 指定 / `ALL` 全部）、是否允许生产环境、是否允许写工具、适用的客户端等级；多角色取并集，未配置的角色没有任何外部能力。客户端等级分 `INTERNAL_CLIENT`（内网/本地客户端）与 `EXTERNAL_CLOUD_AI`（云端 AI），由管理员在「开放治理」调整。
 - **放行清单与写开关**：`外部 MCP 总开关`、`外部写操作`、`个人令牌` 三个开关默认关闭。写操作关闭时，写类工具与数字员工内部工具（记忆、日程、报告、监测、交付）对外部不出现也不可调用。`外部放行清单`为空表示放行角色已授的全部只读工具；非空时取交集。`云端 AI 放行清单`只对 `EXTERNAL_CLOUD_AI` 生效。
-- **脱敏**。外部调用的凭据字段由 `McpExternalOutputMasker` 屏蔽；唯一的例外是业务线访问地址在非生产环境的登录凭据，按字段路径原样放行，生产环境只给 `loginPasswordConfigured`，口径见[安全边界](#安全边界)。开启强制脱敏后，对文本中的手机号、身份证、邮箱、银行卡、密钥片段和自定义正则匹配项脱敏，已放行的登录账号、密码除外。需求附件的正文和文件名始终对外脱敏。独立授权的[原件下载](#需求附件读取与原件下载)保留原始字节，文件内可能含敏感信息。
+- **脱敏**。外部调用的凭据字段由 `McpExternalOutputMasker` 屏蔽；唯一的例外是业务线访问地址的登录凭据，按字段路径原样放行，口径见[安全边界](#安全边界)。开启强制脱敏后，对文本中的手机号、身份证、邮箱、银行卡、密钥片段和自定义正则匹配项脱敏，已放行的登录账号、密码除外。需求附件的正文和文件名始终对外脱敏。独立授权的[原件下载](#需求附件读取与原件下载)保留原始字节，文件内可能含敏感信息。
 - **风控**：外部调用先过 `mcp_risk_rule` 硬性规则（按工具或能力分组、环境、客户端等级、参数正则匹配，处置为放行、需二次授权或拒绝），再过可配置的 AI 风险审查（AI 场景 `mcp.risk.review`，需在「AI 配置」绑定模型后启用；超时或失败按降级策略处理，默认转为需二次授权）。
 - **人工二次授权**：命中后生成 `mcp_approval_request`，冻结完整参数并记录 SHA-256。调用线程最多等待「短等待秒数」（默认 30 秒）；期间在「二次授权」页或独立确认页 `/mcp/approvals/{approvalNo}` 点同意，服务端用冻结参数执行并把结果返回；超时则返回 `PENDING_APPROVAL` 与审批单号，人确认后 AI 用工具 `get_mcp_approval_result` 回查。拒绝或超时未处理不执行。`SELF_CONFIRM` 模式由发起人本人确认，`ROLE_APPROVER` 模式由指定角色确认，`SUPER_ADMIN` 始终可确认。
 - **管理接口**（登录态，按权限码控制）：`/api/mcp/governance/**`（配置、能力目录、角色策略、风控规则、OAuth 客户端与会话）、`/api/mcp/approvals/**`、`/api/mcp/personal-tokens/**`。新增权限码 `ops:mcp-governance:manage`、`ops:mcp-approval:view`、`ops:mcp-approval:approve`，迁移时授予 `SUPER_ADMIN` 与 `SYSTEM_ADMIN`。
@@ -175,6 +175,27 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 - 旧客户端仅传服务器代码绝对路径会收到 `CONTEXT_REQUIRED`，应刷新工具清单并补齐上下文。内部绑定目录、已授权的规范和业务线文档沿用原有路径。禁止路径穿越、符号链接及 Git 元数据访问。
 - `BRANCH_UNRESOLVED` 表示分支依据不足或策略有变，`BRANCH_NOT_FOUND` 表示远端缺少该分支。遇到 `REMOTE_UNAVAILABLE` 或 `SYNC_FAILED` 应核查连接、权限或磁盘后重试。任何失败都不返回旧代码。审批回查会复核权限和版本，审批记录仅保存读取结果摘要，不保存源码。
 
+## 需求读取与企微审批回退
+
+REQ-47e72fa4（v1.2）。`get_intake_detail`、`search_intakes`、`get_requirement_test_context` 先查需求清单；审批编号在需求清单里没有对应需求、且是企微审批编号（纯数字）时，回退查企微审批同步表 `pm_intake_wecom_approval`（由 `WecomApprovalSyncService` 从企微定时同步，概要与正文一起保存），调用方不用换工具。只读本地这两张表，不调企微接口，同步表里没有就是没有。需求清单有结果、未传审批编号或编号不是纯数字时，返回与没有本功能时一致。
+
+| 工具 | 回退时机 | 回退结果 |
+| --- | --- | --- |
+| `search_intakes` | 需求清单零命中且传了 `approvalCode` | `count=1`、`source=WECOM_APPROVAL`，`items` 为同步表里的记录 |
+| `get_intake_detail` | 可选参数 `approvalCode`，与 `intakeId` 必须且只能填一个；按编号在需求清单精确匹配（忽略首尾空白与大小写）未命中 | 同一份记录，带 `source=WECOM_APPROVAL`、`inIntakeList=false` 和 `note` |
+| `get_requirement_test_context` | 解析后需求清单零命中且传了 `approvalCode`；多条近似命中（`AMBIGUOUS`）不回退 | `resolutionStatus=RESOLVED_WECOM_APPROVAL`，`requirement` 为同一份记录；未传 `businessLine` 时 `testContext` 为 null，传了则按该业务线生成 |
+
+- 概要字段：`approvalCode`、`templateType`、`templateName`、`applyTime`（Unix 秒）、`appliedAt`（北京时间）、`status`、`statusLabel`、`applicant`。`statusLabel` 只覆盖企微已定义的状态（1 审批中、2 已通过、3 已驳回、4 已撤销、6 通过后撤销、7 已删除、10 已支付），其余取值为 null，以 `status` 的数字为准。
+- 正文字段（`contentSynced=true` 时才有）：`department`（提单部门）、`fields`（表单字段，`label`、`value` 的数组）、`opinions`（审批意见）、`comments`（流程备注）、`attachments`（附件文件名）。正文是同步任务读企微详情后的解析结果，与需求清单页预览的口径一致；不含素材标识和附件文件内容，附件原件要在需求清单页收录后经 `get_intake_attachment` 读取。
+- `contentSynced=false` 表示同步表里这条记录只有概要：加正文列之前同步的存量记录在等同步任务补读，或这张单上一轮正文解析失败。这时不返回正文字段，`note` 如实说明，可稍后重试或先收录。
+- 可读范围是已启用的审批模板（系统配置 `wecom.approval` 的 `developmentTemplateId`、`operationsTemplateId`），不看审批状态。需求名称、关键词不参与同步表匹配。
+- 不按账号设限，系统配置 `wecom.approval.allowedUsers` 已取消：页面的查询、预览、收录和手动同步只要求 `intake:record:create`；MCP 外部调用（OAuth/PAT）先通过该工具的角色授权与风控，平台内部共享 Token 不另设限。`wecom.approval.enabled` 关闭，或模板、企业标识、应用密钥未配置时不回退。
+- 同步表里没有该编号、模板已停用或企微审批未启用时：`search_intakes` 保持 `count=0`，`get_requirement_test_context` 保持 `NOT_FOUND`，另加 `note` 说明原因；`get_intake_detail` 报参数错误。回退只读，不收录、不落库，外部调用照常脱敏。每次回退查询记一条信息日志（工具、审批编号、正文是否已同步、调用者）。
+
+```json
+{"name":"get_intake_detail","arguments":{"approvalCode":"2026121800011"}}
+```
+
 ## 需求附件读取与原件下载
 
 先通过 `get_intake_detail` 获取需求 ID 和附件 ID。仅支持该需求的截图、附件及阶段交付文件。外部调用按附件所属需求的真实业务线校验权限。升级后刷新 `tools/list`，正文和目录沿用 `INTAKE_READ`。原件下载需单独授予 `INTAKE_ATTACHMENT_DOWNLOAD`，并满足外部工具放行清单及风控规则。原有读取权限不会自动获得原件权限。
@@ -235,7 +256,7 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 - SQL：`SqlPolicyGuard` 只允许 `SELECT`/`WITH`/`SHOW`/`DESC`/`DESCRIBE`/`EXPLAIN` 开头；拒绝注释、多语句和高风险关键字（insert、update、delete、drop、alter、set、use 等）；`SELECT`/`WITH` 未带 `LIMIT` 时自动追加。应用层守卫只是防御纵深，数据库账号权限必须在 MySQL 侧收敛为只读。
 - 命令：`CommandPolicyGuard` 仅放行白名单固定程序（状态查询、journalctl、tail、grep 等），SSH 不接受任意 shell；远端不安装脚本、不执行被读取的业务脚本。
 - 文件：见下文[文件与目录读取白名单](#文件与目录读取白名单)——白名单目录、逐级 O_NOFOLLOW 打开、拒绝软链接与二进制、敏感内容脱敏。
-- 凭据：数据库与服务器凭据以 `workhub.mcp.master-key` 加密存储，由 `SecretResolver` 解密；内容中的常见密码、token 与认证信息输出前脱敏。业务线访问地址可配置登录账号与密码（`pm_business_line_access_config.login_password_encrypted`，同一主密钥加密），管理端接口只返回 `loginPasswordConfigured` 布尔不回显明文；`get_business_line_context`、`get_business_line_test_context`、`get_requirement_test_context` 的 `accessEndpoints` 按端点所在环境返回，所有调用者一致（REQ-12f7aadf v3.0）。非生产环境（现网 TEST、DEV、SIT）在已配置时输出解密后的 `loginUsername`/`loginPassword`，仅用于 AI 在浏览器黑盒测试中登录该地址。生产环境只给 `loginPasswordConfigured`，编码为 `PROD`、`PRODUCTION`、编码为空或目录标记为生产均按生产处理。外部调用的同步返回、二次授权和 `get_mcp_approval_result` 回查三条路径一致，命中二次授权时审批单结果会保存非生产环境的明文登录凭据。已放行的账号、密码不做文本脱敏，不参与查询、日志、附件等其他结果的脱敏豁免。
+- 凭据：数据库与服务器凭据以 `workhub.mcp.master-key` 加密存储，由 `SecretResolver` 解密；内容中的常见密码、token 与认证信息输出前脱敏。业务线访问地址可配置登录账号与密码（`pm_business_line_access_config.login_password_encrypted`，同一主密钥加密），管理端接口只返回 `loginPasswordConfigured` 布尔不回显明文；`get_business_line_context`、`get_business_line_test_context`、`get_requirement_test_context` 的 `accessEndpoints` 在已配置时输出解密后的 `loginUsername`/`loginPassword`，不按环境限制，所有调用者一致，也不受角色授权“是否允许生产环境”的影响，仅用于 AI 在浏览器黑盒测试中登录该地址（REQ-12f7aadf v3.1）。外部调用的同步返回、二次授权和 `get_mcp_approval_result` 回查三条路径一致，命中二次授权时审批单结果会保存明文登录凭据。已放行的账号、密码不做文本脱敏，不参与查询、日志、附件等其他结果的脱敏豁免。
 - 审计：`McpAuditLogger` 以 JSONL 追加记录每次工具调用的操作、目标、路径、限制与退出结果，不记录文件内容与查询数据；默认 `logs/mcp-audit.jsonl`，可用环境变量 `WORKHUB_MCP_AUDIT_LOG` 调整。页面 `GET /api/mcp/audits` 读取同一文件分页展示。
 
 ## 文件与目录读取白名单
@@ -344,7 +365,8 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-0051c0a8 · 禅道Jenkins连接配置与MCP按需查询](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-0051c0a8-bfb5-4f4f-86b5-51e8ca12947e-禅道Jenkins连接配置与MCP按需查询/proposal.md>)
 - [REQ-47f4429c · 数字员工企微机器人巡检推送](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47f4429c-edfd-4572-86e9-cb98647c86d2-数字员工企微机器人巡检推送/proposal.md>)
 - [REQ-44953d44 · MCP客户端兼容与便捷接入](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-44953d44-aba5-4995-8b0f-a9c0af8e2089-MCP客户端兼容与便捷接入/proposal.md>)（两代协议、工具注解与参数类型、缓存、接入信息接口和接入页签；规格为本机草案，尚未入库）
-- [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权）。[v2 个人访问令牌自助管理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v2草案/tasks.md>) 已完成本地验证，待入库、发布。[v3.0 非生产环境放开登录凭据](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3草案/tasks.md>) 已合入 main，未发布。
+- [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权）。[v2 个人访问令牌自助管理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v2草案/tasks.md>) 已完成本地验证，待入库、发布。[v3.0 非生产环境放开登录凭据](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3草案/tasks.md>) 已合入 main，未发布。[v3.1 取消登录凭据的环境限制](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3.1草案/tasks.md>) 已合入 main，未发布。
+- [REQ-47e72fa4 · MCP读取需求增加企微审批回退](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47e72fa4-6e43-41c6-a7e6-a64bdfbcba1d-MCP读取需求增加企微审批回退/proposal.md>)（读需求三工具在需求清单未命中审批编号时回退查企微审批同步表的概要与表单正文，不调企微；v1.2 起同步任务把正文也落库，迁移 `V20261218_180000`；规格为本机草案，尚未入库）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

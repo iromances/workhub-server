@@ -14,6 +14,7 @@ public record AgentConversationEntity(String id, String agentId, String title,
                                       LocalDateTime createdAt, LocalDateTime updatedAt,
                                       String source, String sourceRef,
                                       String model, String reasoningLevel) {
+    public static final String COLLAB = "COLLAB";
     public static final String USER = "USER";
     public static final String SCHEDULE = "SCHEDULE";
     public static final String INTAKE_DEV = "INTAKE_DEV";
@@ -40,7 +41,7 @@ public record AgentConversationEntity(String id, String agentId, String title,
     }
 
     public static boolean isKnownSource(String source) {
-        return USER.equals(source) || SCHEDULE.equals(source) || INTAKE_DEV.equals(source)
+        return COLLAB.equals(source) || USER.equals(source) || SCHEDULE.equals(source) || INTAKE_DEV.equals(source)
                 || ISSUE_FIX.equals(source) || TICKET_DEV.equals(source)
                 || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source);
     }

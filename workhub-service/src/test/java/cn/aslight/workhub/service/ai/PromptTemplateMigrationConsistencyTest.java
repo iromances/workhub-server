@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.ai;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -10,6 +11,7 @@ import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -18,6 +20,31 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PromptTemplateMigrationConsistencyTest {
 
     private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([A-Za-z0-9_.-]+)}");
+
+    @Test
+    void inlineMcpTemplateAndLatestStructuredReviewCoexist() {
+        String risk = TestPromptTemplates.template(AiUseCaseDefinitions.MCP_RISK_REVIEW);
+        assertTrue(risk.contains("REQUIRE_APPROVAL"));
+        assertTrue(risk.contains("\n\n"));
+        assertFalse(risk.contains("\\n"));
+        String review = TestPromptTemplates.template(AiUseCaseDefinitions.SUBMIT_TEST_REVIEW);
+        assertTrue(review.contains("JSON Schema"));
+        assertTrue(review.contains("PASS_WITH_NOTES"));
+        assertTrue(review.contains("没有读取文件、执行命令或查看代码仓库的工具"));
+    }
+
+    @Test
+    void mcpInsertMatchesColumnNamesAndPreservesQuotedContent() {
+        var templates = new LinkedHashMap<String, String>();
+        String sql = """
+                INSERT INTO ai_use_case_config (prompt_template, provider_config_id, use_case_code)
+                SELECT '一,二\\n''三''', p.id, 'mcp.risk.review' FROM (SELECT 1) p
+                """;
+        TestPromptTemplates.readMcpTemplates(sql, templates);
+        assertEquals("一,二\n'三'", templates.get(AiUseCaseDefinitions.MCP_RISK_REVIEW));
+        assertThrows(IllegalStateException.class,
+                () -> TestPromptTemplates.readMcpTemplates(sql.replace("p.id,", ""), templates));
+    }
 
     @Test
     void migrationTemplates_shouldCoverExactlyTheWhitelistedVariables() {

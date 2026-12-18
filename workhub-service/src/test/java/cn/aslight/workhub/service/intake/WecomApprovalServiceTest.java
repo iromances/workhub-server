@@ -10,7 +10,9 @@ import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
+import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomCallbackRequest;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.system.UserOptionResponse;
@@ -21,7 +23,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DuplicateKeyException;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -68,7 +69,6 @@ class WecomApprovalServiceTest {
     @BeforeEach
     void setup() {
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
-        when(config.findPlainValue(GROUP, "allowedUsers")).thenReturn("tester, intake-user");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");
         when(config.findPlainValue(GROUP, "user.u1")).thenReturn("示例提出人");
@@ -95,13 +95,13 @@ class WecomApprovalServiceTest {
     }
 
     private WecomApproval.Import selection() {
-        var preview = service.preview(CODE, OPERATOR);
+        var preview = service.preview(CODE);
         return new WecomApproval.Import(CODE, preview.fingerprint(), "BL_TEST", "owner", "SDD", "agent");
     }
 
     @Test
     void keepsOriginalIdentityAndFilesSeparateFromAssignment() {
-        var preview = service.preview(CODE, OPERATOR);
+        var preview = service.preview(CODE);
         assertEquals(List.of("附件1", "附件2"), preview.attachments());
         assertFalse(json.writeValueAsString(preview).contains("file_id"));
         verify(client, never()).download(any(), any(), any(), anyInt());
@@ -134,11 +134,67 @@ class WecomApprovalServiceTest {
     }
 
     @Test
-    void blocksUnauthorizedUsersBeforeAnyExternalCall() {
-        assertThrows(AccessDeniedException.class, () -> service.preview(CODE, "intake"));
+    void blocksDisabledApprovalBeforeAnyExternalCall() {
         when(config.findPlainValue(GROUP, "enabled")).thenReturn(null);
-        assertThrows(IllegalArgumentException.class, () -> service.preview(CODE, OPERATOR));
+        assertThrows(IllegalArgumentException.class, () -> service.preview(CODE));
         verifyNoInteractions(client);
+    }
+
+    @Test
+    void mcpLookupReadsOnlyTheSyncTableForAnyStatusWithinEnabledTemplates() {
+        var row = new WecomApprovalRecordEntity();
+        row.setApprovalCode(CODE);
+        row.setTemplateType("OPERATIONS");
+        row.setTemplateName("运维申请");
+        row.setApplyTime(1710000099L);
+        row.setApplicantName("同步提出人");
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(row);
+
+        // 审批状态不影响可读：审批中、已通过、已驳回、已撤销的单都给出概要
+        for (int status : new int[]{1, 2, 3, 4}) {
+            row.setStatus(status);
+            assertEquals(new WecomApproval.Synced(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请",
+                    1710000099L, status, "同步提出人", false), null), service.lookup(CODE),
+                    "存量行还没补读正文：content 为 null，不猜内容");
+        }
+        // REQ-47e72fa4 v1.2：正文来自同步任务落库的 content_json，这里只解析 JSON
+        var content = new WecomApproval.Content("运维部", List.of(new IntakeStructuredField("需求描述", "重启服务")),
+                List.of("同意"), List.of(), List.of("日志.txt"));
+        row.setContentJson(WecomApprovalContent.toJson(content));
+        assertEquals(new WecomApproval.Synced(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请",
+                1710000099L, 4, "同步提出人", false), content), service.lookup(CODE));
+        // 只读同步表：不调企微、不下载附件
+        verifyNoInteractions(client);
+
+        // 同步表里的正文读不出来（被改过）：报错，不猜内容
+        row.setContentJson("{not json");
+        assertThrows(IllegalStateException.class, () -> service.lookup(CODE));
+        row.setContentJson(null);
+
+        // 模板已停用：不提供
+        when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn(null);
+        assertEquals("该审批单的审批模板未启用",
+                assertThrows(IllegalArgumentException.class, () -> service.lookup(CODE)).getMessage());
+
+        // 同步表没有这张单：就是没有，不实时读企微
+        when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(null);
+        assertEquals("企微审批同步记录中没有该审批编号",
+                assertThrows(IllegalArgumentException.class, () -> service.lookup(CODE)).getMessage());
+        verifyNoInteractions(client);
+    }
+
+    @Test
+    void mcpLookupRejectsDisabledApprovalAndNonWecomCodesBeforeAnyLookup() {
+        assertFalse(WecomApprovalService.isApprovalCode("SP-1"));
+        assertFalse(WecomApprovalService.isApprovalCode(null));
+        assertTrue(WecomApprovalService.isApprovalCode(CODE));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.lookup("SP-1"))
+                .getMessage().contains("有效的审批编号"));
+        when(config.findPlainValue(GROUP, "enabled")).thenReturn(null);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.lookup(CODE))
+                .getMessage().contains("尚未启用"));
+        verifyNoInteractions(client, syncMapper);
     }
 
     @Test
@@ -149,9 +205,9 @@ class WecomApprovalServiceTest {
         info.put("sp_status", 2).put("sp_name", "变更后的标题");
         assertThrows(IllegalArgumentException.class, () -> service.importApproval(selection, OPERATOR));
         info.put("sp_status", 3);
-        assertThrows(IllegalArgumentException.class, () -> service.preview(CODE, OPERATOR));
+        assertThrows(IllegalArgumentException.class, () -> service.preview(CODE));
         info.put("sp_status", 2).put("template_id", "outside");
-        assertThrows(IllegalArgumentException.class, () -> service.preview(CODE, OPERATOR));
+        assertThrows(IllegalArgumentException.class, () -> service.preview(CODE));
         verify(client, never()).download(any(), any(), any(), anyInt());
         verify(records, never()).insert(any());
     }

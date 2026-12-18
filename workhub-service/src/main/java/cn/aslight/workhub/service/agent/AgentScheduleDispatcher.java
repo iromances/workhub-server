@@ -23,6 +23,8 @@ import java.util.UUID;
  */
 @Service
 public class AgentScheduleDispatcher {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolPlans patrolPlans;
     private static final Logger log = LoggerFactory.getLogger(AgentScheduleDispatcher.class);
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     private final AgentMapper mapper;
@@ -101,6 +103,7 @@ public class AgentScheduleDispatcher {
         if (mapper.advanceSchedule(agentId, agent.scheduleVersion(), AgentSchedule.next(schedule, now.toInstant(ZoneOffset.UTC)), now, now) != 1) {
             throw new IllegalStateException("定时状态已变化，请重试");
         }
+        if (patrolPlans != null && patrolPlans.claim(agent, skipped || noInstruction, now)) return null;
         return skipped || noInstruction ? null : agent;
     }
 

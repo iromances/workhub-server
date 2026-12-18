@@ -80,8 +80,16 @@ public class AuthService {
             handleLoginFailure(user, ip, userAgent);
             throw new IllegalArgumentException("用户名或密码错误");
         }
+        return completeLogin(user, ip, userAgent, null);
+    }
+
+    /**
+     * 身份已经核实之后的登录收尾：清登录失败计数、记登录日志、签发令牌。密码登录和企业微信扫码登录共用，
+     * successNote 是写进登录日志的说明，密码登录没有。
+     */
+    public LoginResponse completeLogin(SysUserEntity user, String ip, String userAgent, String successNote) {
         userMapper.markLoginSuccess(user.getId(), ip);
-        auditService.login(userName, "SUCCESS", null, ip, userAgent);
+        auditService.login(user.getUserName(), "SUCCESS", successNote, ip, userAgent);
         List<String> roles = permissionContextService.roleCodes(user.getId());
         List<String> permissions = permissionContextService.permissionCodes(user.getId());
         String token = jwtTokenService.generateToken(user.getUserName());
@@ -116,12 +124,16 @@ public class AuthService {
                 null, "修改本人密码", "SUCCESS", null, ip);
     }
 
+    /** 昵称没有变化时不写库、不写审计；审计快照记录昵称前后值，供账号历史展示。 */
     public UserProfileResponse updateProfile(String username, UpdateProfileRequest request, String ip) {
         SysUserEntity user = permissionContextService.requireActiveUser(username);
         String displayName = trimRequired(request.getDisplayName(), "昵称不能为空");
-        userMapper.updateProfile(user.getId(), displayName);
-        auditService.operation(username, null, "UPDATE_PROFILE", "SYS_USER", String.valueOf(user.getId()),
-                null, "修改本人昵称", "SUCCESS", null, ip);
+        if (!displayName.equals(user.getDisplayName())) {
+            userMapper.updateProfile(user.getId(), displayName);
+            auditService.operation(username, null, "UPDATE_PROFILE", "SYS_USER", String.valueOf(user.getId()),
+                    "昵称=" + (user.getDisplayName() == null ? "空" : user.getDisplayName()),
+                    "昵称=" + displayName, "SUCCESS", null, ip);
+        }
         return currentUser(username);
     }
 

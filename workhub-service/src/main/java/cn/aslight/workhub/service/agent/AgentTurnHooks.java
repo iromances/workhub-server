@@ -19,6 +19,8 @@ import org.springframework.stereotype.Service;
  */
 @Service
 public class AgentTurnHooks {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     private static final Logger log = LoggerFactory.getLogger(AgentTurnHooks.class);
     private final AgentMapper mapper;
     private final AgentReportService reports;
@@ -39,6 +41,7 @@ public class AgentTurnHooks {
     public void afterTurn(String runId) {
         var run = mapper.findRun(runId);
         if (run == null) return;
+        if (patrolEvidence != null) patrolEvidence.finish(run);
         if ("COMPLETED".equals(run.status()) && reports.count(runId) > 0) {
             bestEffort("report notification", runId, notifier::notifyCompletion);
             bestEffort("inspection ticket ingest", runId, tickets::ingestReport);

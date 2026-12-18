@@ -24,6 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 @Service
 public class AgentExecutionCoordinator {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolExecution patrol;
     private static final Logger log = LoggerFactory.getLogger(AgentExecutionCoordinator.class);
     private final AgentMapper mapper;
     private final AgentRunStore store;
@@ -48,6 +50,10 @@ public class AgentExecutionCoordinator {
     public void tick() {
         if (closed.get()) return;
         schedules.dispatchDue();
+        if (patrol != null) {
+            try { patrol.tick(); }
+            catch (RuntimeException ex) { log.warn("协作对账失败 {}", ex.getClass().getSimpleName()); }
+        }
         var now = LocalDateTime.now(ZoneOffset.UTC);
         for (String run : mapper.findExpiredRunIds(now)) {
             try { store.recoverExpired(run); }

@@ -32,6 +32,8 @@ import java.util.UUID;
  */
 @Service
 public class AgentRunNotifier {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     private static final Logger log = LoggerFactory.getLogger(AgentRunNotifier.class);
     private static final String MARKER = "report:notified";
     private final AgentMapper mapper;
@@ -87,7 +89,7 @@ public class AgentRunNotifier {
         var config = json.readValue(agent.configurationJson(), AgentConfiguration.class);
         var hits = new ArrayList<JsonNode>();
         for (var finding : report.path("findings")) {
-            if (alerting(finding, config.alertLevel())) hits.add(finding);
+            if (alerting(finding, config.alertLevel()) && (patrolEvidence == null || patrolEvidence.permits(runId, finding.path("key").asText(), "ALERT"))) hits.add(finding);
         }
         if (hits.isEmpty()) {
             mark(runId);
@@ -97,10 +99,14 @@ public class AgentRunNotifier {
         String content = content(hits);
         var scopes = json.readValue(run.specificationJson(), AgentRunSpec.class).scopes();
         if (config.alertChannels().contains("INBOX")) {
-            sendInbox(runId, scopes, title, content);
+            int count=sendInbox(runId, scopes, title, content);
+            if (patrolEvidence!=null) for (var hit:hits)
+                patrolEvidence.receipt(runId,hit.path("key").asText(),"INBOX",count>0?"SENT":"NO_RECIPIENT",null);
         }
         if (config.alertChannels().contains("WECOM")) {
-            sendWecom(runId, agent, title, content);
+            String outcome=sendWecom(runId, agent, title, content);
+            if (patrolEvidence!=null) for (var hit:hits)
+                patrolEvidence.receipt(runId,hit.path("key").asText(),"WECOM",outcome,null);
         }
         mark(runId);
         return true;
@@ -140,7 +146,7 @@ public class AgentRunNotifier {
                 "REPORT_NOTIFIED", "{}", "agent-runtime", LocalDateTime.now(ZoneOffset.UTC)));
     }
 
-    private void sendInbox(String runId, List<cn.aslight.workhub.model.agent.AgentScope> scopes, String title, String content) {
+    private int sendInbox(String runId, List<cn.aslight.workhub.model.agent.AgentScope> scopes, String title, String content) {
         int sent = 0;
         for (var scope : scopes) {
             for (String recipient : recipients(scope.businessLineCode())) {
@@ -153,14 +159,15 @@ public class AgentRunNotifier {
             mapper.insertAudit(UUID.randomUUID().toString(), "RUN", runId, "NOTIFIED", "agent-runtime",
                     json.writeValueAsString(Map.of("recipients", sent, "title", title)), LocalDateTime.now(ZoneOffset.UTC));
         }
+        return sent;
     }
 
     /** 企微机器人：员工级地址密文存储，发送前解密；无地址跳过、失败记审计，均不重试、不影响其他渠道。 */
-    private void sendWecom(String runId, AgentDefinitionEntity agent, String title, String content) {
+    private String sendWecom(String runId, AgentDefinitionEntity agent, String title, String content) {
         String stored = agent.alertWebhook();
         if (stored == null) {
             auditQuietly(runId, "WEBHOOK_SKIPPED", Map.of("reason", "员工未配置预警企微机器人地址"));
-            return;
+            return "SKIPPED";
         }
         String webhookUrl = stored.startsWith(AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX)
                 ? crypto.decrypt(stored.substring(AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX.length())) : stored;
@@ -172,9 +179,11 @@ public class AgentRunNotifier {
             } else {
                 auditQuietly(runId, "WEBHOOK_FAILED", Map.of("errcode", outcome.errcode(), "reason", abbreviate(outcome.errmsg(), 500)));
             }
+            return outcome.sent()?"SENT":"FAILED";
         } catch (RuntimeException ex) {
             String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
             auditQuietly(runId, "WEBHOOK_FAILED", Map.of("reason", abbreviate(reason, 500)));
+            return "UNKNOWN";
         }
     }
 
