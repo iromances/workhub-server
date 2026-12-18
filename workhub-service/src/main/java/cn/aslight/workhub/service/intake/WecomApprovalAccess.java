@@ -19,15 +19,28 @@ class WecomApprovalAccess {
     }
 
     Scope require(String operator) {
-        if (!"true".equalsIgnoreCase(settings.findPlainValue(GROUP, "enabled"))) {
-            throw new IllegalArgumentException("企微审批导入尚未启用，请联系管理员或切换到手工录入");
-        }
+        requireEnabledFlag();
         String allowed = settings.findPlainValue(GROUP, "allowedUsers");
         if (allowed == null || operator == null || operator.isBlank()
                 || Arrays.stream(allowed.split("[,，\\s]+")).noneMatch(operator::equals)) {
             throw new AccessDeniedException("当前账号没有企微审批导入权限");
         }
+        return scope();
+    }
 
+    /** 后台同步没有操作人：只校验开关、模板和凭据。 */
+    Scope requireEnabled() {
+        requireEnabledFlag();
+        return scope();
+    }
+
+    private void requireEnabledFlag() {
+        if (!"true".equalsIgnoreCase(settings.findPlainValue(GROUP, "enabled"))) {
+            throw new IllegalArgumentException("企微审批导入尚未启用，请联系管理员或切换到手工录入");
+        }
+    }
+
+    private Scope scope() {
         Map<String, String> templates = new LinkedHashMap<>();
         add(templates, "DEVELOPMENT", "developmentTemplateId");
         add(templates, "OPERATIONS", "operationsTemplateId");

@@ -92,10 +92,22 @@ class WecomApprovalClientTest {
     @Test
     void invalidRangeOrMissingConfigurationDoesNotContactWecom() {
         assertThrows(IllegalArgumentException.class, () -> client.list("c", "s", "dev", 0, 31 * 86400 + 1, null));
-        assertThrows(IllegalArgumentException.class, () -> client.list("c", "s", "dev", 1, 2, null, 11));
+        assertThrows(IllegalArgumentException.class, () -> client.list("c", "s", "dev", 1, 2, null, 101));
         assertThrows(IllegalArgumentException.class, () -> client.detail("c", "", "001"));
         assertThrows(IllegalArgumentException.class, () -> client.download("c", "s", "m", 0));
         assertTrue(requests.isEmpty());
+    }
+
+    @Test
+    void syncMayRequestUpToOneHundredCodesPerPage() throws Exception {
+        json(TOKEN);
+        json("{\"errcode\":0,\"sp_no_list\":[\"001\"],\"new_next_cursor\":\"\"}");
+
+        var page = client.list("corp", "s", "dev", 1, 2, null, 100);
+
+        assertEquals(List.of("001"), page.codes());
+        assertNull(page.nextCursor());
+        assertEquals(100, requestBody(1).path("size").asInt());
     }
 
     @Test

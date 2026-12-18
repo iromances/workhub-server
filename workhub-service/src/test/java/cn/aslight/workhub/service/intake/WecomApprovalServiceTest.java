@@ -5,6 +5,7 @@ import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper;
 import cn.aslight.workhub.dao.intake.IntakeTodoMapper;
 import cn.aslight.workhub.dao.intake.IntakeWorkItemRelationMapper;
+import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
@@ -46,6 +47,7 @@ class WecomApprovalServiceTest {
     private final AttachmentService attachments = mock(AttachmentService.class);
     private final IntakeEnrichmentService enrichment = mock(IntakeEnrichmentService.class);
     private final WecomApprovalClient client = mock(WecomApprovalClient.class);
+    private final WecomApprovalSyncMapper syncMapper = mock(WecomApprovalSyncMapper.class);
     private final ObjectMapper json = new ObjectMapper();
     private final AtomicReference<IntakeRecordEntity> saved = new AtomicReference<>();
     private final IntakeService intake = new IntakeService(records, mock(IntakeHistoryMapper.class),
@@ -53,7 +55,7 @@ class WecomApprovalServiceTest {
             new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(), enrichment,
             null, null, json, null, users, null);
     private final WecomApprovalService service = new WecomApprovalService(client,
-            new WecomApprovalAccess(config), records, intake);
+            new WecomApprovalAccess(config), records, syncMapper, intake);
     private final ObjectNode info = (ObjectNode) json.readTree("""
             {"sp_no":"0001234567890123","sp_status":2,"sp_name":"示例审批","template_id":"dev",
              "apply_time":1710000023,"applyer":{"userid":"u1","partyid":8},
@@ -209,78 +211,6 @@ class WecomApprovalServiceTest {
         var failure = assertThrows(IllegalArgumentException.class, () -> service.importApproval(selection, OPERATOR));
         assertTrue(failure.getMessage().contains("重复"));
         verifyNoInteractions(attachments, enrichment);
-    }
-
-    @Test
-    void filtersByExistingApprovalLookupAndKeepsLegacySearchUnfiltered() {
-        long start = 1710000000L;
-        long end = start + 100;
-        String pending = "00000002";
-        when(client.list("demo", "mock-only", "dev", start, end, "", 10))
-                .thenReturn(new WecomApprovalClient.ListPage(List.of(CODE, pending), null));
-        when(client.detail("demo", "mock-only", pending))
-                .thenReturn(info.deepCopy().put("sp_no", pending).put("sp_status", 1).put("apply_time", start + 50));
-        // 既有查询同时比对企微来源键和历史手工录入的审批编号。
-        when(records.existsApproval(EXTERNAL, CODE)).thenReturn(true);
-
-        var all = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null), OPERATOR);
-        assertEquals(List.of(pending, CODE), all.items().stream().map(WecomApproval.Summary::approvalCode).toList());
-        assertFalse(all.items().getFirst().alreadyImported());
-        assertTrue(all.items().getLast().alreadyImported());
-        var imported = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null, true), OPERATOR);
-        var remaining = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null, false), OPERATOR);
-        assertEquals(List.of(all.items().getLast()), imported.items());
-        assertEquals(List.of(all.items().getFirst()), remaining.items());
-        assertTrue(service.preview(CODE, OPERATOR).summary().alreadyImported());
-        verify(records, never()).insert(any());
-    }
-
-    @Test
-    void keepsCursorOnEmptyFilteredPageAndRejectsChangedOrOmittedFilter() {
-        long start = 1710000000L;
-        long end = start + 100;
-        String pending = "00000002";
-        when(client.list("demo", "mock-only", "dev", start, end, "", 10))
-                .thenReturn(new WecomApprovalClient.ListPage(List.of(CODE), "next"));
-        when(client.list("demo", "mock-only", "dev", start, end, "next", 10))
-                .thenReturn(new WecomApprovalClient.ListPage(List.of(pending), null));
-        when(records.existsApproval(EXTERNAL, CODE)).thenReturn(true);
-        when(client.detail("demo", "mock-only", pending)).thenReturn(info.deepCopy().put("sp_no", pending));
-
-        var first = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, null, false), OPERATOR);
-        assertTrue(first.items().isEmpty());
-        String cursor = first.nextCursor();
-        assertNotNull(cursor);
-        assertThrows(IllegalArgumentException.class, () -> service.search(
-                new WecomApproval.Search("DEVELOPMENT", start, end, cursor, true), OPERATOR));
-        assertThrows(IllegalArgumentException.class, () -> service.search(
-                new WecomApproval.Search("DEVELOPMENT", start, end, cursor), OPERATOR));
-        var next = service.search(new WecomApproval.Search("DEVELOPMENT", start, end, cursor, false), OPERATOR);
-        assertEquals(List.of(pending), next.items().stream().map(WecomApproval.Summary::approvalCode).toList());
-        assertNull(next.nextCursor());
-        verify(client).list("demo", "mock-only", "dev", start, end, "next", 10);
-    }
-
-    @Test
-    void mergesTemplatePagesAndBindsCursorToCallerAndDates() {
-        long start = 1710000000;
-        long end = start + 100;
-        when(client.list("demo", "mock-only", "dev", start, end, "", 5))
-                .thenReturn(new WecomApprovalClient.ListPage(List.of(CODE, CODE), "more"));
-        when(client.list("demo", "mock-only", "ops", start, end, "", 5))
-                .thenReturn(new WecomApprovalClient.ListPage(List.of(), null));
-        when(client.list("demo", "mock-only", "dev", start, end, "more", 10))
-                .thenReturn(new WecomApprovalClient.ListPage(List.of(), "more"));
-        var page = service.search(new WecomApproval.Search(null, start, end, null), OPERATOR);
-        assertEquals(1, page.items().size());
-        assertNotNull(page.nextCursor());
-        var next = new WecomApproval.Search(null, start, end, page.nextCursor());
-        assertThrows(IllegalArgumentException.class, () -> service.search(next, "tester"));
-        assertThrows(IllegalArgumentException.class, () -> service.search(
-                new WecomApproval.Search(null, start + 1, end, page.nextCursor()), OPERATOR));
-        assertNull(service.search(next, OPERATOR).nextCursor());
-        assertThrows(IllegalArgumentException.class, () -> service.search(
-                new WecomApproval.Search(null, start, start + 32L * 86400, null), OPERATOR));
     }
 
     @Test

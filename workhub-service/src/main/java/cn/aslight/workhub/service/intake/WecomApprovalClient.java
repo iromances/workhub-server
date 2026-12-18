@@ -60,10 +60,11 @@ public class WecomApprovalClient {
         return list(corpId, secret, templateId, startTime, endTime, cursor, 10);
     }
 
+    /** pageSize 上限是企微接口的上限；页面列表不再直接调企微，一次 100 张只供后台同步使用。 */
     public ListPage list(String corpId, String secret, String templateId, long startTime, long endTime,
                          String cursor, int pageSize) {
         if (templateId == null || templateId.isBlank() || startTime < 0 || endTime <= startTime
-                || endTime - startTime > Duration.ofDays(31).toSeconds() || pageSize < 1 || pageSize > 10) {
+                || endTime - startTime > Duration.ofDays(31).toSeconds() || pageSize < 1 || pageSize > 100) {
             throw new IllegalArgumentException("企微审批查询范围无效");
         }
         Map<String, Object> body = Map.of(

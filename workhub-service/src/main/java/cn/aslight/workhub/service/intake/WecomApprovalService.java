@@ -1,9 +1,11 @@
 package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.dao.intake.IntakeMapper;
+import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
+import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
 import cn.aslight.workhub.service.intake.WecomApprovalAccess.Scope;
 import cn.aslight.workhub.service.intake.WecomApprovalClient.Download;
 import cn.aslight.workhub.service.intake.WecomApprovalParser.Media;
@@ -16,83 +18,130 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
-/** 查询和下载均在写事务之外进行，保存时只信任本次从企微重新取得的数据。 */
+/**
+ * 查询和下载均在写事务之外进行，保存时只信任本次从企微重新取得的数据。
+ * 列表查同步表（REQ-1a5980f6），不调企微；预览与收录仍实时读企微。
+ */
 @Service
 public class WecomApprovalService {
     private static final int MB = 1024 * 1024;
     private static final long DAY = 86400;
+    private static final int PAGE_SIZE = 10;
+    private static final int APPROVER_OPTIONS = 50;
+    private static final Pattern USERID = Pattern.compile("[A-Za-z0-9_.@-]{1,64}");
     private static final String UNAVAILABLE = "审批单不存在、无权访问或状态不支持导入";
     private final WecomApprovalClient client;
     private final WecomApprovalAccess access;
     private final IntakeMapper mapper;
+    private final WecomApprovalSyncMapper syncMapper;
     private final IntakeService intake;
     private final Map<String, Cursor> pages = new LinkedHashMap<>();
 
     public WecomApprovalService(WecomApprovalClient client, WecomApprovalAccess access, IntakeMapper mapper,
-                                IntakeService intake) {
+                                WecomApprovalSyncMapper syncMapper, IntakeService intake) {
         this.client = client;
         this.access = access;
         this.mapper = mapper;
+        this.syncMapper = syncMapper;
         this.intake = intake;
     }
 
+    /** 全程只查本地同步表。mineOnly 按当前登录人绑定的企微账号筛选；没绑定时按不限审批人返回，me 为 null。 */
     public WecomApproval.Page search(WecomApproval.Search request, String operator) {
         Scope scope = access.require(operator);
         String type = request.templateType() == null ? "" : request.templateType().trim();
         if (!type.isEmpty() && !scope.templates().containsKey(type)) {
             throw new IllegalArgumentException("当前审批模板未启用");
         }
-        long now = Instant.now().getEpochSecond();
-        Cursor cursor = pageStart(request, operator, scope, type, now);
-        List<WecomApproval.Summary> items = new ArrayList<>();
-        Map<String, String> next = new LinkedHashMap<>();
-        var seen = new HashSet<String>();
-        int limit = 10 / cursor.tokens().size();
-        for (var entry : cursor.tokens().entrySet()) {
-            String template = scope.templates().get(entry.getKey());
-            var batch = client.list(scope.corpId(), scope.secret(), template, cursor.start(), cursor.end(),
-                    entry.getValue(), limit);
-            for (String code : batch.codes().stream().limit(limit).toList()) {
-                if (!seen.add(code) || !validCode(code)) {
-                    continue;
-                }
-                JsonNode info = client.detail(scope.corpId(), scope.secret(), code);
-                long time = info.path("apply_time").asLong(0);
-                if (time < cursor.start() || time > cursor.end() || !eligible(info, code, template)) {
-                    continue;
-                }
-                var item = summary(scope, info, entry.getKey(), WecomApprovalParser.parse(info));
-                if (cursor.alreadyImported() == null || cursor.alreadyImported() == item.alreadyImported()) {
-                    items.add(item);
-                }
-            }
-            String token = batch.nextCursor();
-            if (token != null && !token.isBlank() && !token.equals(entry.getValue())) {
-                next.put(entry.getKey(), token);
-            }
+        String me = blankToNull(syncMapper.findWecomUserid(operator));
+        String approver = Boolean.TRUE.equals(request.mineOnly()) ? me : blankToNull(request.approverUserid());
+        if (approver != null && !USERID.matcher(approver).matches()) {
+            throw new IllegalArgumentException("审批人账号无效");
         }
-        items.sort(Comparator.comparingLong(WecomApproval.Summary::applyTime).reversed());
-        return new WecomApproval.Page(items, next.isEmpty() ? null : savePage(new Cursor(operator, scope.corpId(),
-                scope.templates(), type, cursor.alreadyImported(), cursor.start(), cursor.end(), Map.copyOf(next), now + 900)));
+        long now = Instant.now().getEpochSecond();
+        Cursor cursor = pageStart(request, operator, scope, type, approver, now);
+        List<String> types = type.isEmpty() ? List.copyOf(scope.templates().keySet()) : List.of(type);
+        List<WecomApproval.Stored> rows = syncMapper.search(scope.corpId(), types, cursor.start(), cursor.end(), approver,
+                cursor.alreadyImported(), cursor.applyTime(), cursor.id(), PAGE_SIZE + 1);
+        String next = null;
+        if (rows.size() > PAGE_SIZE) {
+            var last = rows.get(PAGE_SIZE - 1);
+            rows = rows.subList(0, PAGE_SIZE);
+            next = savePage(new Cursor(operator, scope.corpId(), scope.templates(), type, approver,
+                    cursor.alreadyImported(), cursor.start(), cursor.end(), last.applyTime(), last.id(), now + 900));
+        }
+        List<WecomApproval.Summary> items = new ArrayList<>(rows.size());
+        for (var row : rows) {
+            items.add(new WecomApproval.Summary(row.approvalCode(), row.templateType(), row.templateName(),
+                    row.applyTime(), row.status(), row.applicantName(), row.alreadyImported()));
+        }
+        return new WecomApproval.Page(List.copyOf(items), next,
+                approvers(scope, types, cursor.start(), cursor.end()),
+                me == null ? null : new WecomApproval.Approver(me, approverName(me)),
+                syncState(syncMapper.findState(scope.corpId()), now));
     }
 
-    /** 游标绑定用户、企业、模板、收录状态和时间段，不允许浏览器指定企微游标。 */
+    /** 当前范围内出现过的审批人及显示名。显示名取 WorkHub 用户，再取管理员维护的映射，都没有用 userid 本身。 */
+    private List<WecomApproval.Approver> approvers(Scope scope, List<String> types, long start, long end) {
+        var counts = syncMapper.countApprovers(scope.corpId(), types, start, end, APPROVER_OPTIONS);
+        if (counts.isEmpty()) {
+            return List.of();
+        }
+        Map<String, String> names = new HashMap<>();
+        for (var user : syncMapper.findWecomUsers(counts.stream().map(WecomApproval.ApproverCount::userid).toList())) {
+            String name = displayName(user);
+            if (name != null) {
+                names.putIfAbsent(user.userid(), name);
+            }
+        }
+        List<WecomApproval.Approver> result = new ArrayList<>(counts.size());
+        for (var count : counts) {
+            result.add(new WecomApproval.Approver(count.userid(),
+                    names.getOrDefault(count.userid(), access.displayName("user", count.userid(), count.userid()))));
+        }
+        return List.copyOf(result);
+    }
+
+    private String approverName(String userid) {
+        var users = syncMapper.findWecomUsers(List.of(userid));
+        if (!users.isEmpty() && displayName(users.get(0)) != null) {
+            return displayName(users.get(0));
+        }
+        String configured = access.displayName("user", userid, "");
+        return configured.isBlank() ? userid : configured;
+    }
+
+    private static String displayName(WecomApproval.WecomUser user) {
+        return user.displayName() == null || user.displayName().isBlank() ? null : user.displayName();
+    }
+
+    private WecomApproval.SyncState syncState(WecomApprovalSyncStateEntity state, long now) {
+        if (state == null) {
+            return new WecomApproval.SyncState(null, null, null, true, null, false);
+        }
+        return new WecomApproval.SyncState(state.getLastFinishedAt(), state.getLastStatus(), state.getLastMessage(),
+                state.getHistoryCoveredUntil() <= state.getHistorySince(), state.getHistoryCoveredUntil(),
+                state.getLeaseUntil() != null && state.getLeaseUntil() > now);
+    }
+
+    /** 游标绑定用户、企业、模板、审批人、收录状态和时间段；游标只记上一页最后一行的位置。 */
     private synchronized Cursor pageStart(WecomApproval.Search request, String operator, Scope scope,
-                                          String type, long now) {
+                                          String type, String approver, long now) {
         pages.values().removeIf(page -> page.expires() <= now);
         if (request.cursor() != null && !request.cursor().isBlank()) {
             Cursor page = pages.get(request.cursor());
             if (page == null || !operator.equals(page.operator()) || !scope.corpId().equals(page.corpId())
                     || !scope.templates().equals(page.templates()) || !type.equals(page.type())
+                    || !Objects.equals(approver, page.approver())
                     || !Objects.equals(request.alreadyImported(), page.alreadyImported())
                     || (request.startTime() != null && request.startTime() != page.start())
                     || (request.endTime() != null && request.endTime() != page.end())) {
@@ -105,14 +154,8 @@ public class WecomApprovalService {
         if (start <= 0 || end <= start || end - start > 31 * DAY) {
             throw new IllegalArgumentException("请选择不超过 31 天的有效时间范围");
         }
-        Map<String, String> tokens = new LinkedHashMap<>();
-        for (String selected : scope.templates().keySet()) {
-            if (type.isEmpty() || type.equals(selected)) {
-                tokens.put(selected, "");
-            }
-        }
-        return new Cursor(operator, scope.corpId(), scope.templates(), type, request.alreadyImported(),
-                start, end, tokens, now + 900);
+        return new Cursor(operator, scope.corpId(), scope.templates(), type, approver, request.alreadyImported(),
+                start, end, null, null, now + 900);
     }
 
     private synchronized String savePage(Cursor page) {
@@ -122,6 +165,10 @@ public class WecomApprovalService {
         String id = UUID.randomUUID().toString();
         pages.put(id, page);
         return id;
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
     }
 
     public WecomApproval.Preview preview(String code, String operator) {
@@ -252,7 +299,7 @@ public class WecomApprovalService {
     record Source(String externalId, WecomApproval.Preview preview, List<Media> media) {
     }
 
-    private record Cursor(String operator, String corpId, Map<String, String> templates, String type, Boolean alreadyImported,
-                          long start, long end, Map<String, String> tokens, long expires) {
+    private record Cursor(String operator, String corpId, Map<String, String> templates, String type, String approver,
+                          Boolean alreadyImported, long start, long end, Long applyTime, Long id, long expires) {
     }
 }

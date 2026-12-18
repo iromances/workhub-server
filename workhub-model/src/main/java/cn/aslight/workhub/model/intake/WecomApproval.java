@@ -11,11 +11,20 @@ public final class WecomApproval {
     private WecomApproval() {
     }
 
-    /** alreadyImported 为空时保留原有的全部可见单据。 */
+    /**
+     * approverUserid 为空表示不限审批人；mineOnly 为 true 时按当前登录人绑定的企微账号筛选，优先于 approverUserid。
+     * alreadyImported 为空时保留全部单据。
+     */
     public record Search(String templateType, Long startTime, Long endTime, @Size(max = 4096) String cursor,
-                         Boolean alreadyImported) {
+                         Boolean alreadyImported,
+                         @Size(max = 64) @Pattern(regexp = "|[A-Za-z0-9_.@-]{1,64}", message = "审批人账号无效") String approverUserid,
+                         Boolean mineOnly) {
         public Search(String templateType, Long startTime, Long endTime, String cursor) {
-            this(templateType, startTime, endTime, cursor, null);
+            this(templateType, startTime, endTime, cursor, null, null, null);
+        }
+
+        public Search(String templateType, Long startTime, Long endTime, String cursor, Boolean alreadyImported) {
+            this(templateType, startTime, endTime, cursor, alreadyImported, null, null);
         }
     }
 
@@ -33,7 +42,36 @@ public final class WecomApproval {
                           int status, String applicant, boolean alreadyImported) {
     }
 
-    public record Page(List<Summary> items, String nextCursor) {
+    /** 同步表里查出来的一行，id 用于翻页定位。组件顺序须与 Mapper 的列顺序一致。 */
+    public record Stored(String approvalCode, String templateType, String templateName, long applyTime, int status,
+                         String applicantName, boolean alreadyImported, long id) {
+    }
+
+    /** 审批人及出现的单数。组件顺序须与 Mapper 的列顺序一致。 */
+    public record ApproverCount(String userid, long count) {
+    }
+
+    /** 绑定了某企微账号的 WorkHub 用户。组件顺序须与 Mapper 的列顺序一致。 */
+    public record WecomUser(String userid, String userName, String displayName) {
+    }
+
+    public record Approver(String userid, String name) {
+    }
+
+    /** 同步状态。时间为 Unix 秒；从没同步过时 lastFinishedAt 为 null。 */
+    public record SyncState(Long lastFinishedAt, String lastStatus, String lastMessage, boolean historyComplete,
+                            Long historyCoveredUntil, boolean running) {
+    }
+
+    public record Page(List<Summary> items, String nextCursor, List<Approver> approvers, Approver me, SyncState sync) {
+        public Page(List<Summary> items, String nextCursor) {
+            this(items, nextCursor, List.of(), null, null);
+        }
+    }
+
+    /** 立即同步的结果。skipped 为 true 表示本轮没有执行，各计数为 0。 */
+    public record SyncResult(boolean skipped, String message, Long finishedAt, int created, int updated, int failed,
+                             boolean historyComplete, Long historyCoveredUntil) {
     }
 
     public record Preview(Summary summary, String department, List<IntakeStructuredField> fields,
