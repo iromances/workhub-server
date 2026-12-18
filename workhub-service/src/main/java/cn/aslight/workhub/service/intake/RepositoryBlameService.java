@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.model.system.UserIdentity;
 import cn.aslight.workhub.service.system.DeveloperAccountMatcher;
+import cn.aslight.workhub.service.system.GitlabSettingsService;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,7 +36,6 @@ import java.util.Set;
 @Service
 public class RepositoryBlameService {
     private static final Logger log = LoggerFactory.getLogger(RepositoryBlameService.class);
-    private static final String GLOBAL_CONFIG_GROUP = "gitlab.global";
     private static final Duration API_TIMEOUT = Duration.ofSeconds(30);
     /** 行区间上限；整份文件超过 {@link #MAX_WHOLE_FILE_LINES} 行时必须给出区间，避免把大文件的逐段结果回给模型。 */
     static final int MAX_RANGE_LINES = 500;
@@ -44,22 +44,32 @@ public class RepositoryBlameService {
             .thenComparing(a -> a.name == null ? "" : a.name);
 
     private final GitlabRepositoryService repositories;
-    private final SysConfigService sysConfigService;
+    private final GitlabSettingsService settings;
     private final DeveloperAccountMatcher accountMatcher;
     private final ObjectMapper json;
     private final HttpClient http;
 
-    @Autowired
     public RepositoryBlameService(GitlabRepositoryService repositories, SysConfigService sysConfigService,
                                   DeveloperAccountMatcher accountMatcher, ObjectMapper json) {
-        this(repositories, sysConfigService, accountMatcher, json,
-                HttpClient.newBuilder().connectTimeout(API_TIMEOUT).followRedirects(HttpClient.Redirect.NORMAL).build());
+        this(repositories, accountMatcher, json, new GitlabSettingsService(sysConfigService));
     }
 
     RepositoryBlameService(GitlabRepositoryService repositories, SysConfigService sysConfigService,
                            DeveloperAccountMatcher accountMatcher, ObjectMapper json, HttpClient http) {
+        this(repositories, accountMatcher, json, new GitlabSettingsService(sysConfigService), http);
+    }
+
+    @Autowired
+    RepositoryBlameService(GitlabRepositoryService repositories, DeveloperAccountMatcher accountMatcher,
+                           ObjectMapper json, GitlabSettingsService settings) {
+        this(repositories, accountMatcher, json, settings,
+                HttpClient.newBuilder().connectTimeout(API_TIMEOUT).followRedirects(HttpClient.Redirect.NEVER).build());
+    }
+
+    private RepositoryBlameService(GitlabRepositoryService repositories, DeveloperAccountMatcher accountMatcher,
+                                   ObjectMapper json, GitlabSettingsService settings, HttpClient http) {
         this.repositories = repositories;
-        this.sysConfigService = sysConfigService;
+        this.settings = settings;
         this.accountMatcher = accountMatcher;
         this.json = json;
         this.http = http;
@@ -93,14 +103,15 @@ public class RepositoryBlameService {
         }
 
         var project = resolveProject(line, repository);
+        var connection = settings.connection();
         // GitLab 的 blame 接口要求 ref 不能为空：未给分支时先查项目默认分支，查不到再用 HEAD
         String reference = trimToNull(ref);
-        if (reference == null) reference = defaultBranch(project);
+        if (reference == null) reference = defaultBranch(project, connection);
         StringBuilder query = new StringBuilder("ref=").append(encode(reference));
         if (ranged) {
             query.append("&range[start]=").append(start).append("&range[end]=").append(end);
         }
-        JsonNode segments = get(credentials(), "/projects/" + project.id() + "/repository/files/" + encode(path) + "/blame"
+        JsonNode segments = get(connection, "/projects/" + project.id() + "/repository/files/" + encode(path) + "/blame"
                 + "?" + query);
         if (segments == null || !segments.isArray()) {
             throw new IllegalArgumentException("仓库 " + project.pathWithNamespace() + " 里找不到文件"
@@ -186,15 +197,15 @@ public class RepositoryBlameService {
         if (repo == null || commit == null || !commit.matches("[0-9a-fA-F]{7,40}")) return Optional.empty();
         var project = resolveProjectOrNull(line, repo);
         if (project == null) return Optional.empty();
-        JsonNode value = get(credentials(), "/projects/" + project.id() + "/repository/commits/" + commit);
+        JsonNode value = get(settings.connection(), "/projects/" + project.id() + "/repository/commits/" + commit);
         if (value == null || !value.isObject() || !value.path("id").isString()) return Optional.empty();
         return Optional.of(new CommitAuthor(value.path("id").asText(), text(value, "author_name"),
                 text(value, "author_email"), text(value, "committed_date"), text(value, "title")));
     }
 
     /** 项目默认分支；项目接口取不到或没有默认分支时用 HEAD。 */
-    private String defaultBranch(GitlabRepositoryService.GitlabProject project) {
-        JsonNode value = get(credentials(), "/projects/" + project.id());
+    private String defaultBranch(GitlabRepositoryService.GitlabProject project, GitlabSettingsService.Connection connection) {
+        JsonNode value = get(connection, "/projects/" + project.id());
         String branch = value != null && value.isObject() ? text(value, "default_branch") : null;
         return branch == null ? "HEAD" : branch;
     }
@@ -267,21 +278,11 @@ public class RepositoryBlameService {
         return String.join("、", names);
     }
 
-    private Credentials credentials() {
-        String base = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl");
-        String token = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken");
-        if (base == null || base.isBlank()) throw new IllegalArgumentException("未配置 GitLab 地址（gitlab.global.webApiUrl）");
-        if (token == null || token.isBlank()) throw new IllegalArgumentException("未配置 GitLab 访问令牌（gitlab.global.accessToken）");
-        String normalized = base.trim();
-        while (normalized.endsWith("/")) normalized = normalized.substring(0, normalized.length() - 1);
-        return new Credentials(normalized, token.trim());
-    }
-
     /** GET {GitLab 地址}/api/v4{path}：404 返回 null，其余非 2xx 抛异常。 */
-    private JsonNode get(Credentials credentials, String path) {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(credentials.baseUrl() + "/api/v4" + path))
+    private JsonNode get(GitlabSettingsService.Connection connection, String path) {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(connection.webApiUrl() + "/api/v4" + path))
                 .timeout(API_TIMEOUT)
-                .header("PRIVATE-TOKEN", credentials.token())
+                .header("PRIVATE-TOKEN", connection.accessToken())
                 .GET()
                 .build();
         HttpResponse<String> response;
@@ -362,6 +363,4 @@ public class RepositoryBlameService {
         return normalized.length() <= maxLength ? normalized : normalized.substring(0, maxLength);
     }
 
-    private record Credentials(String baseUrl, String token) {
-    }
 }

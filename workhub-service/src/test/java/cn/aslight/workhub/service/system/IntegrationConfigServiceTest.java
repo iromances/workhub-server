@@ -200,9 +200,10 @@ class IntegrationConfigServiceTest {
         var catalogService = mock(IntegrationCatalogService.class);
         when(catalogService.requireExisting(zentaoId())).thenReturn(system(zentaoId(), "ZENTAO"));
         when(catalogService.requireExisting(jenkinsId())).thenReturn(system(jenkinsId(), "JENKINS"));
-        when(catalogService.requireExisting(7L)).thenReturn(system(7L, "GITLAB"));
+        when(catalogService.requireExisting(7L)).thenReturn(system(7L, "SONARQUBE"));
         return new IntegrationConfigService(catalogService, sysConfigService, sysConfigMapper,
-                jenkinsPolicy, mock(SystemAuditService.class), new tools.jackson.databind.ObjectMapper());
+                jenkinsPolicy, mock(SystemAuditService.class), new tools.jackson.databind.ObjectMapper(),
+                new GitlabSettingsService(sysConfigService));
     }
 
     private static Long zentaoId() {

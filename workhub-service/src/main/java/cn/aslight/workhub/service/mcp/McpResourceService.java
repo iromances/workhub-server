@@ -16,6 +16,7 @@ import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.project.ProjectInvolvedSystemEntity;
 import cn.aslight.workhub.service.intake.ProjectKnowledgeBaseService;
 import cn.aslight.workhub.service.system.SysConfigService;
+import cn.aslight.workhub.service.system.GitlabSettingsService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cn.aslight.workhub.service.runtime.HostTools;
@@ -55,14 +56,20 @@ public class McpResourceService {
     private final BusinessLineMapper businessLineMapper;
     private final ProjectInvolvedSystemMapper involvedSystemMapper;
     private final SysConfigService sysConfigService;
+    private final GitlabSettingsService gitlabSettings;
     private final ObjectMapper objectMapper;
     private final Clock clock;
 
     /** 目录缓存的兜底有效期（毫秒）。 */
     static final long CATALOG_TTL_MILLIS = 60_000;
 
-    // 有两个构造方法时须指明 Spring 用哪一个，否则容器找不到默认构造方法、应用启动失败
     @org.springframework.beans.factory.annotation.Autowired
+    public McpResourceService(McpResourceMapper mapper, McpCryptoService crypto, McpBastionService bastion,
+                              BusinessLineMapper lines, ProjectInvolvedSystemMapper systems,
+                              SysConfigService configs, GitlabSettingsService gitlabSettings) {
+        this(mapper, crypto, bastion, lines, systems, configs, Clock.systemUTC(), gitlabSettings);
+    }
+
     public McpResourceService(McpResourceMapper mcpResourceMapper,
                               McpCryptoService mcpCryptoService,
                               McpBastionService mcpBastionService,
@@ -80,6 +87,15 @@ public class McpResourceService {
                        ProjectInvolvedSystemMapper involvedSystemMapper,
                        SysConfigService sysConfigService,
                        Clock clock) {
+        this(mcpResourceMapper, mcpCryptoService, mcpBastionService, businessLineMapper, involvedSystemMapper,
+                sysConfigService, clock, new GitlabSettingsService(sysConfigService));
+    }
+
+    private McpResourceService(McpResourceMapper mcpResourceMapper, McpCryptoService mcpCryptoService,
+                       McpBastionService mcpBastionService, BusinessLineMapper businessLineMapper,
+                       ProjectInvolvedSystemMapper involvedSystemMapper, SysConfigService sysConfigService,
+                       Clock clock, GitlabSettingsService gitlabSettings) {
+        this.gitlabSettings = gitlabSettings;
         this.mcpResourceMapper = mcpResourceMapper;
         this.mcpCryptoService = mcpCryptoService;
         this.mcpBastionService = mcpBastionService;
@@ -217,7 +233,7 @@ public class McpResourceService {
                 databaseTargets,
                 serverTargets,
                 knowledgeCatalog(),
-                gitlabCatalog()
+                gitlabSettings.catalogSummary()
         );
     }
 
@@ -368,14 +384,6 @@ public class McpResourceService {
         knowledge.put("historyDirectory", "历史版本/{版本ID}/");
         knowledge.put("wikiPublishRule", "用户确认后 WorkHub 平台需求（BL000000-工作台）保存到数据库，按需导出到文档缓存 BL000000-工作台/需求，其余业务线发布到 agents-playbook 仓库 docs/业务线/{业务线编码}-{业务线名称}/需求/{审批编号}-{需求名称}，按同样结构归档；原始材料与输入版本随需求目录归档，附件以数据库为准，分析结果保存在数据库，知识库只读");
         return knowledge;
-    }
-
-    private Map<String, Object> gitlabCatalog() {
-        Map<String, Object> gitlab = new LinkedHashMap<>();
-        gitlab.put("webApiUrl", sysConfigService.findPlainValue("gitlab.global", "webApiUrl"));
-        gitlab.put("sshHost", sysConfigService.findPlainValue("gitlab.global", "sshHost"));
-        gitlab.put("accessTokenConfigured", trimToNull(sysConfigService.findPlainValue("gitlab.global", "accessToken")) != null);
-        return gitlab;
     }
 
     private Map<String, Object> serverCatalogTarget(McpResourceResponse resource) {

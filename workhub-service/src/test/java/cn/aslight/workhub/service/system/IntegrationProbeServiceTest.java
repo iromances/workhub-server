@@ -79,7 +79,6 @@ class IntegrationProbeServiceTest {
     @Test
     void gitlabProbeReportsMissingConfiguration() {
         var configs = mock(SysConfigService.class);
-        when(configs.findPlainValue("gitlab.global", "webApiUrl")).thenReturn(null);
         var response = newService(configs).probe(system("GITLAB"));
         assertFalse(response.isOk());
         assertTrue(response.getMessage().contains("gitlab.global.webApiUrl"));
@@ -105,9 +104,8 @@ class IntegrationProbeServiceTest {
         server.start();
         try {
             var configs = mock(SysConfigService.class);
-            when(configs.findPlainValue("gitlab.global", "webApiUrl"))
-                    .thenReturn("http://127.0.0.1:" + server.getAddress().getPort());
-            when(configs.findPlainValue("gitlab.global", "accessToken")).thenReturn("token-value");
+            when(configs.findPlainValues("gitlab.global")).thenReturn(java.util.Map.of(
+                    "webApiUrl", "http://127.0.0.1:" + server.getAddress().getPort() + "/", "accessToken", "token-value"));
             var response = newService(configs).probe(system("GITLAB"));
             assertTrue(response.isOk(), response.getMessage());
             assertTrue(response.getMessage().contains("ci-bot"));
@@ -130,7 +128,7 @@ class IntegrationProbeServiceTest {
                                                       AgentJenkinsPolicy policy,
                                                       AgentJenkinsClient client,
                                                       SysConfigService configs) {
-        return new IntegrationProbeService(zentao, policy, client, configs, new ObjectMapper());
+        return new IntegrationProbeService(zentao, policy, client, configs, new ObjectMapper(), new GitlabSettingsService(configs));
     }
 
     private static IntegrationSystemEntity system(String code) {

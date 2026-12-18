@@ -122,7 +122,10 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | 工具 | 必填参数 | 可选参数 | 说明 |
 | --- | --- | --- | --- |
 | `list_mcp_targets` | 无 | 无 | 业务线、环境、数据库/服务器目标、知识库与 GitLab 摘要 |
-| `get_business_line_context` | businessLine | 无 | 业务线的 GitLab 组、代码工作区根、知识库路径、访问地址（含已配置的登录凭据）与可见数据库/服务器目标 |
+| `get_business_line_context` | businessLine | includeRepositories | 业务线的 GitLab 组、代码工作区根、知识库路径、访问地址（含已配置的登录凭据）与可见数据库/服务器目标。传 true 时按权限查询 GitLab 并返回 `projectPaths` |
+| `list_repository_files` | path、员工代码上下文 | maxDepth、maxEntries | 逐次核验远端分支，列出该版本的目录 |
+| `search_repository_text` | path、keyword、员工代码上下文 | maxMatches | 检索该版本文本，返回相对路径和行号 |
+| `read_repository_text_file` | path、员工代码上下文 | maxBytes | 读取该版本的 UTF-8 文件 |
 | `get_knowledge_context` | businessLine | 无 | 返回服务端实际路径：代码仓库根、规范根、WorkHub 文档缓存根、协作仓库根、材料根及当前业务线文档位置 |
 | `read_workhub_guide` | path | 无 | 读取随包发布的 AGENTS.md、业务线指引或 docs/研发规范/ 下的 Markdown |
 | `get_intake_attachment` | attachmentId | intakeId、entryIndex、offset、limit、expectedFileSha256 | 读取完整可提取正文、ZIP 目录或指定成员正文 |
@@ -151,6 +154,24 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 禅道/Jenkins 工具（REQ-0051c0a8）的地址与凭据取自系统集成配置（`zentao.base` 组与 `agent.jenkins/policy` 实例凭据组，加密存储），AI 不能提供地址、凭据或触发参数；全部工具只读，不创建禅道对象、不触发 Jenkins 构建——禅道建测试单仍走提测链路，Jenkins 构建仍走数字员工审批链路。查询结果经字段长度截断（单字段 4000 字符）与深度收敛；每次调用写入 MCP 审计（工具、参数摘要、结果状态、耗时），不记录返回数据与凭据。配置入口：系统集成页凭据表单（`GET/PUT /api/system/integrations/{id}/config`，凭据以"已配置"布尔表达，不回显明文；password/apiToken 留空表示不修改）。
 
 企微机器人工具（REQ-47f4429c）是数字员工唯一的外部消息出口：webhook 地址存于加密系统配置 `wecom.agent.webhook`（SECRET 类型，管理员经系统配置维护，接口只回显掩码），AI 不能提供或修改 webhook；未配置或停用时工具返回明确错误不发送。单次调用发送一条 markdown 消息，content 以 UTF-8 计 1–4096 字节，空或超限拒绝；企微返回的 errcode/errmsg 原样透传，HTTP 失败与中断返回 `sent=false` 不抛异常；工具不重试，超出企微机器人频控（约 20 条/分钟）按企微 errmsg 返回。每次调用写入 MCP 审计（内容字节数、errcode、结果、耗时），不记录内容全文与 webhook。
+
+## 员工按远端分支读取代码
+
+使用 OAuth 或 PAT 时，先确定业务线、环境和目标仓库。可调用 `get_business_line_context`，传 `businessLine` 和 `includeRepositories=true`，从 `projectPaths` 选取含子组的完整项目路径。普通上下文查询无需读取 GitLab。三个读取工具都要求仓库权限和 `workhub.mcp.repository-read-roots` 白名单。白名单为空时关闭。无需给员工开放整组同步权限。
+
+员工代码上下文必填 `businessLineCode`、`environmentCode`、`projectPath`。另传仓库内相对 `path`，根目录用 `.`。以下是 `search_repository_text` 的示例参数，标识均为示例值。
+
+```json
+{"businessLineCode":"BL000001","environmentCode":"TEST","projectPath":"group/subgroup/service","intakeId":123,"path":"src","keyword":"OrderService"}
+```
+
+- 生产按「系统集成 → GitLab」的生产默认分支读取，初始值为 `master`。该页面集中维护服务地址、SSH 主机、访问令牌和生产默认分支，展示同步和隔离规则。通用配置页只提供入口引导。
+- 测试指定需求时传 `intakeId`，按该需求的研发分支读取。未指定需求时须核实当前目标的最新成功发布、提交及 Jenkins 最近构建。多个目标可用 `bindingId` 区分。合测按业务代码的合测分支读取。证据不足时补充需求或部署信息。
+- 每次列目录、搜索、读取都核对远端完整提交 SHA。相同实例、项目、提交可共享已核验快照。需要更新时单独准备并验证新版本，读者可继续使用已取得的版本。员工工具不切换开发目录分支，不接受自选远端地址或写操作。
+- 结果的 `revision` 包含 `projectPath`、`branch`、`branchSource`、`commitSha`、`checkedAt`、`syncedAt` 和 `syncAction`。动作依次区分首次准备 `CLONED`、拉取 `FETCHED`、本地对象构建 `BUILT` 和复用 `REUSED`。如有已核验发布记录，检查 `deploymentSha` 和 `matchesDeployment`，说明排查版本与部署版本是否一致。
+- 连续分析同一仓库时将上次的 `revision.commitSha` 作为 `expectedSha` 回传。遇到 `REVISION_CHANGED` 时按照新提交重读相关文件。首次独立读取省略该参数。不能用它请求历史版本。
+- 旧客户端仅传服务器代码绝对路径会收到 `CONTEXT_REQUIRED`，应刷新工具清单并补齐上下文。内部绑定目录、已授权的规范和业务线文档沿用原有路径。禁止路径穿越、符号链接及 Git 元数据访问。
+- `BRANCH_UNRESOLVED` 表示分支依据不足或策略有变，`BRANCH_NOT_FOUND` 表示远端缺少该分支。遇到 `REMOTE_UNAVAILABLE` 或 `SYNC_FAILED` 应核查连接、权限或磁盘后重试。任何失败都不返回旧代码。审批回查会复核权限和版本，审批记录仅保存读取结果摘要，不保存源码。
 
 ## 需求附件读取与原件下载
 
@@ -190,7 +211,7 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 
 | 类别 | 工具 | readOnlyHint | destructiveHint | idempotentHint | openWorldHint |
 | --- | --- | --- | --- | --- | --- |
-| 只读 | 其余全部工具（含启用时的 `list_workhub_documents`、`read_workhub_document`） | true | false | true | 访问数据库、服务器、ELK、禅道、Jenkins 的为 true，其余为 false |
+| 只读 | 其余全部工具（含启用时的 `list_workhub_documents`、`read_workhub_document`） | true | false | true | 访问数据库、服务器、ELK、禅道、Jenkins、GitLab 的为 true，其余为 false |
 | 新增型 | `sync_gitlab_group_repositories` | false | false | true | true |
 | 新增型 | `create_issue` | false | false | true | false |
 | 新增型 | `submit_deliverable` | false | false | false | false |
@@ -302,7 +323,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - 目录与审计：`GET /api/mcp/catalog`、`GET /api/mcp/audits`
 - 接入信息：`GET /api/mcp/access`，语义见上文「接入方式」
 
-资源目录在进程内缓存：本服务的资源新增、修改、删除在事务提交后立即清除缓存；在别处修改业务线、系统配置、堡垒机时最迟 60 秒收敛。运行时的工具注册表随目录实例复用，目录不变时 `tools/list` 和工具调用不再查库。
+资源目录在进程内缓存。本服务的资源新增、修改、删除在事务提交后立即清除缓存。在别处修改业务线、系统配置、堡垒机时最迟 60 秒收敛。工具注册表随目录实例复用。员工仓库读取仍逐次核对分支和远端提交，不受该时间窗口影响。
 
 ## 配置项
 

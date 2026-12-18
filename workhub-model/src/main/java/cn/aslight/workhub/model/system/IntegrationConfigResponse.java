@@ -10,6 +10,21 @@ public class IntegrationConfigResponse {
     private String systemCode;
     private ZentaoConfig zentao;
     private JenkinsConfig jenkins;
+    private GitlabConfig gitlab;
+
+    public GitlabConfig getGitlab() {
+        return gitlab;
+    }
+
+    public void setGitlab(GitlabConfig gitlab) {
+        this.gitlab = gitlab;
+    }
+
+    /** 只返回连接摘要、配置来源与服务端执行的访问规则。 */
+    public record GitlabConfig(String webApiUrl, String sshHost, boolean accessTokenConfigured,
+                               String productionBranch, String repositoriesRoot, String projectGroupSource,
+                               List<String> businessLineOverrides, String deliverySource, String testBranchRule,
+                               String revisionRule, String sharingRule, String isolationRule, String failureRule) {}
 
     public String getSystemCode() {
         return systemCode;

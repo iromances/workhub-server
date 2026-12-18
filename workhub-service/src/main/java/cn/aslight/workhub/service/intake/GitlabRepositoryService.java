@@ -6,6 +6,7 @@ import cn.aslight.workhub.mcp.runtime.WorkhubPaths;
 
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
+import cn.aslight.workhub.service.system.GitlabSettingsService;
 import cn.aslight.workhub.service.system.SysConfigService;
 import cn.aslight.workhub.model.project.ProjectDetailResponse;
 import org.slf4j.Logger;
@@ -22,6 +23,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -43,7 +45,6 @@ public class GitlabRepositoryService {
     private static final Duration GITLAB_API_TIMEOUT = Duration.ofSeconds(20);
     private static final int STAGING_MOVE_ATTEMPTS = 20;
     private static final Duration STAGING_MOVE_BACKOFF = Duration.ofSeconds(1);
-    private static final String GLOBAL_CONFIG_GROUP = "gitlab.global";
     private static final String GIT_HEADER_OPTION = "http.extraHeader=";
     private static final String GIT_HEADER_ENVIRONMENT = "WORKHUB_GIT_HTTP_HEADER";
     private static final String GIT_AUTHENTICATION_FAILED =
@@ -52,6 +53,7 @@ public class GitlabRepositoryService {
     private static final String REMOTE_MASTER = "refs/remotes/origin/master";
 
     private final SysConfigService sysConfigService;
+    private final GitlabSettingsService settings;
     private final BusinessLineMapper businessLineMapper;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
@@ -59,8 +61,8 @@ public class GitlabRepositoryService {
 
     @Autowired
     public GitlabRepositoryService(SysConfigService config, BusinessLineMapper mapper, ObjectMapper json,
-                                   InstanceDirectories directories) {
-        this(config, mapper, json, directories.repositories);
+                                   InstanceDirectories directories, GitlabSettingsService settings) {
+        this(config, mapper, json, directories.repositories, settings);
     }
 
     public GitlabRepositoryService(SysConfigService sysConfigService,
@@ -73,7 +75,13 @@ public class GitlabRepositoryService {
                             BusinessLineMapper businessLineMapper,
                             ObjectMapper objectMapper,
                             Path codeWorkspaceRoot) {
+        this(sysConfigService, businessLineMapper, objectMapper, codeWorkspaceRoot, new GitlabSettingsService(sysConfigService));
+    }
+
+    private GitlabRepositoryService(SysConfigService sysConfigService, BusinessLineMapper businessLineMapper,
+                                    ObjectMapper objectMapper, Path codeWorkspaceRoot, GitlabSettingsService settings) {
         this.sysConfigService = sysConfigService;
+        this.settings = settings;
         this.businessLineMapper = businessLineMapper;
         this.objectMapper = objectMapper;
         this.codeWorkspaceRoot = Objects.requireNonNull(codeWorkspaceRoot, "代码工作区根目录不能为空")
@@ -99,9 +107,9 @@ public class GitlabRepositoryService {
     public synchronized Path ensureCheckout(String namespace) {
         Path path = WorkhubPaths.namespace(codeWorkspaceRoot, namespace);
         if (Files.exists(path.resolve(".git"), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return path;
-        String base = trimTrailingSlash(sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl"));
-        String token = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken");
-        fetchRepository(base + "/" + namespace + ".git", token, path);
+        var connection = settings.connection();
+        String base = trimTrailingSlash(connection.webApiUrl());
+        fetchRepository(base + "/" + namespace + ".git", connection.accessToken(), path);
         return path;
     }
 
@@ -116,8 +124,9 @@ public class GitlabRepositoryService {
                 || !relative.normalize().equals(relative) || directory.startsWith("..")) {
             throw new IllegalArgumentException("GitLab 规范目录必须是仓库内的相对目录");
         }
-        String token = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken");
-        String base = trimTrailingSlash(sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl"))
+        var connection = settings.connection();
+        String token = connection.accessToken();
+        String base = trimTrailingSlash(connection.webApiUrl())
                 + "/api/v4/projects/" + encode(project) + "/repository/";
         try {
             var commit = standardsResponse(base + "commits/" + encode(ref), token);
@@ -307,12 +316,24 @@ public class GitlabRepositoryService {
      * 正式目录已存在（别的实例同时建出了同一份）时沿用已存在的。
      */
     void moveStaging(Path staging, Path version) throws Exception {
+        moveStaging(staging, version, false);
+    }
+
+    /** 员工只读缓存要求同一文件系统原子发布，不能以普通复制降级或接受未核验的同名目录。 */
+    static void publishSnapshot(Path staging, Path version) throws Exception {
+        moveStaging(staging, version, true);
+    }
+
+    private static void moveStaging(Path staging, Path version, boolean atomic) throws Exception {
         for (int attempt = 1; ; attempt++) {
             try {
-                Files.move(staging, version);
+                if (atomic) Files.move(staging, version, StandardCopyOption.ATOMIC_MOVE);
+                else Files.move(staging, version);
                 return;
             } catch (java.nio.file.FileSystemException ex) {
-                if (Files.isDirectory(version)) return;
+                if (!atomic && Files.isDirectory(version)) return;
+                if (atomic && (!HostTools.windows() || ex instanceof java.nio.file.AtomicMoveNotSupportedException
+                        || Files.exists(version, java.nio.file.LinkOption.NOFOLLOW_LINKS))) throw ex;
                 // 异常自带的说明是两段很长的路径，会挤掉真正的原因；拒绝访问一类没有 reason，用异常名代替
                 String reason = ex.getReason() == null ? ex.getClass().getSimpleName() : ex.getReason();
                 if (attempt >= STAGING_MOVE_ATTEMPTS) {
@@ -366,9 +387,9 @@ public class GitlabRepositoryService {
         if (gitlabGroupName == null) {
             throw new IllegalArgumentException("业务线未维护 GitLab 组名，请在项目管理中维护业务线对应的 gitlabGroupName：" + normalizedBusinessLine);
         }
-        String webApiUrl = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl");
-        String accessToken = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken");
-        List<GitlabProject> projects = listGroupProjects(webApiUrl, accessToken, gitlabGroupName).stream()
+        var connection = settings.connection();
+        String accessToken = connection.accessToken();
+        List<GitlabProject> projects = listGroupProjects(connection.webApiUrl(), accessToken, gitlabGroupName).stream()
                 .filter(item -> item != null && firstNonBlank(item.httpUrlToRepo(), item.webUrl()) != null)
                 .toList();
         if (projects.isEmpty()) {
@@ -408,9 +429,8 @@ public class GitlabRepositoryService {
         if (gitlabGroupName == null) {
             throw new IllegalArgumentException("业务线未维护 GitLab 组名，请在项目管理中维护业务线对应的 gitlabGroupName：" + group);
         }
-        String webApiUrl = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl");
-        String accessToken = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken");
-        List<GitlabProjectSystem> systems = listGroupProjects(webApiUrl, accessToken, gitlabGroupName).stream()
+        var connection = settings.connection();
+        List<GitlabProjectSystem> systems = listGroupProjects(connection.webApiUrl(), connection.accessToken(), gitlabGroupName).stream()
                 .filter(Objects::nonNull)
                 .map(item -> new GitlabProjectSystem(
                         firstNonBlank(item.name(), item.path()),
@@ -433,8 +453,8 @@ public class GitlabRepositoryService {
         if (gitlabGroupName == null) {
             throw new IllegalArgumentException("业务线未维护 GitLab 组名，请在项目管理中维护业务线对应的 gitlabGroupName：" + group);
         }
-        return listGroupProjects(sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl"),
-                sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken"), gitlabGroupName);
+        var connection = settings.connection();
+        return listGroupProjects(connection.webApiUrl(), connection.accessToken(), gitlabGroupName);
     }
 
     private ConfiguredRepository resolveConfiguredRepository(String businessLine) {
@@ -443,19 +463,45 @@ public class GitlabRepositoryService {
         if (repoUrl == null) {
             return null;
         }
-        String accessToken = firstNonBlank(
-                sysConfigService.findPlainValue(configGroup, "accessToken"),
-                sysConfigService.findPlainValue(GLOBAL_CONFIG_GROUP, "accessToken")
-        );
+        String accessToken = trimToNull(sysConfigService.findPlainValue(configGroup, "accessToken"));
         if (accessToken == null) {
-            throw new IllegalArgumentException("系统配置不存在或未启用：" + configGroup + ".accessToken 或 " + GLOBAL_CONFIG_GROUP + ".accessToken");
+            var connection = settings.connection();
+            if (!insideInstance(connection.webApiUrl(), repoUrl)) {
+                throw new IllegalArgumentException("业务线仓库不在当前 GitLab 实例下，请核对仓库地址或配置独立的业务线令牌");
+            }
+            accessToken = connection.accessToken();
         }
         return new ConfiguredRepository(repoUrl, accessToken);
     }
 
+    /** 实例换址后，保留旧地址的业务线不能继承新实例的凭据。只接受未转义的 GitLab 项目路径。 */
+    private boolean insideInstance(String address, String repositoryUrl) {
+        try {
+            URI base = URI.create(trimTrailingSlash(address) + "/");
+            URI repository = URI.create(repositoryUrl);
+            if (!base.getScheme().equalsIgnoreCase(repository.getScheme())
+                    || !base.getHost().equalsIgnoreCase(repository.getHost())
+                    || httpPort(base) != httpPort(repository)
+                    || repository.getRawUserInfo() != null || repository.getRawQuery() != null
+                    || repository.getRawFragment() != null) return false;
+            String path = repository.getRawPath();
+            if (!path.startsWith(base.getRawPath())) return false;
+            String project = path.substring(base.getRawPath().length());
+            return project.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+");
+        } catch (IllegalArgumentException invalidUri) {
+            return false;
+        }
+    }
+
+    private int httpPort(URI uri) {
+        if (uri.getPort() >= 0) return uri.getPort();
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
     private ConfiguredRepository discoverRepository(ProjectDetailResponse project) {
-        String webApiUrl = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "webApiUrl");
-        String accessToken = sysConfigService.requirePlainValue(GLOBAL_CONFIG_GROUP, "accessToken");
+        var connection = settings.connection();
+        String webApiUrl = connection.webApiUrl();
+        String accessToken = connection.accessToken();
         List<GitlabProject> candidates = new ArrayList<>();
         for (String keyword : searchKeywords(project)) {
             candidates.addAll(searchGitlabProjects(webApiUrl, accessToken, keyword));
@@ -760,7 +806,48 @@ public class GitlabRepositoryService {
 
     private String runGit(List<String> command, Path workingDirectory) throws Exception {
         log.info("GitLab repository sync started. command={}, workingDirectory={}", sanitizeCommand(command), workingDirectory);
+        var result = executeGit(command, workingDirectory, false, null);
+        String output = result.output();
+        if (result.exitCode() != 0) {
+            log.warn("GitLab repository sync failed. command={}, exitCode={}", sanitizeCommand(command), result.exitCode());
+            throw new IllegalStateException(output.contains("could not read Username") || output.contains("Authentication failed")
+                    ? GIT_AUTHENTICATION_FAILED
+                    : "git 命令失败: " + truncate(output, 1000));
+        }
+        return output;
+    }
+
+    /** MCP 专用裸仓库和独立索引。复用凭据注入、超时和进程回收，不输出远端消息及文件名。 */
+    static GitResult snapshotGit(Path directory, Path index, String token, String... arguments) throws Exception {
+        var command = new ArrayList<>(List.of("git", "-c", "core.longpaths=true", "-c", "core.hooksPath=/dev/null",
+                "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false", "-c", "fetch.fsckObjects=true",
+                "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"));
+        // 裸仓库损坏时必须就地失败，禁止 Git 向上找到应用或开发目录的 .git。
+        if (index == null && !"init".equals(arguments[0])) command.add("--git-dir=" + directory);
+        if (token != null) command.addAll(List.of("-c", GIT_HEADER_OPTION + gitHttpHeader(token)));
+        command.addAll(List.of(arguments));
+        return executeGit(command, directory, true, index);
+    }
+
+    record GitResult(int exitCode, String output) {
+        String requireSuccess() throws java.io.IOException {
+            if (exitCode != 0) throw new java.io.IOException("Git 操作失败");
+            return output;
+        }
+    }
+
+    private static GitResult executeGit(List<String> command, Path workingDirectory, boolean isolated, Path index) throws Exception {
         ProcessBuilder processBuilder = new ProcessBuilder(gitArguments(command));
+        if (isolated) {
+            var env = processBuilder.environment();
+            env.keySet().removeIf(key -> key.regionMatches(true, 0, "GIT_", 0, 4));
+            env.put("GIT_CONFIG_NOSYSTEM", "1");
+            env.put("GIT_CONFIG_GLOBAL", HostTools.windows() ? "NUL" : "/dev/null");
+            env.put("GIT_OPTIONAL_LOCKS", "0");
+            env.put("GIT_NO_REPLACE_OBJECTS", "1");
+            env.put("GIT_ALLOW_PROTOCOL", "http:https");
+            if (index != null) env.put("GIT_INDEX_FILE", index.toString());
+        }
         for (String argument : command) {
             if (argument.startsWith(GIT_HEADER_OPTION)) {
                 processBuilder.environment().put(GIT_HEADER_ENVIRONMENT, argument.substring(GIT_HEADER_OPTION.length()));
@@ -790,15 +877,7 @@ public class GitlabRepositoryService {
             if (process.isAlive()) process.destroyForcibly();
             process.getInputStream().close();
         }
-        String output = buffer.toString(StandardCharsets.UTF_8);
-        if (process.exitValue() != 0) {
-            log.warn("GitLab repository sync failed. command={}, output={}", sanitizeCommand(command), truncate(output, 1000));
-            throw new IllegalStateException(output.contains("could not read Username") || output.contains("Authentication failed")
-                    ? GIT_AUTHENTICATION_FAILED
-                    : "git 命令失败: " + truncate(output, 1000));
-        }
-        log.info("GitLab repository sync completed. outputPreview={}", truncate(output, 300));
-        return output;
+        return new GitResult(process.exitValue(), buffer.toString(StandardCharsets.UTF_8));
     }
 
     private List<String> sanitizeCommand(List<String> command) {

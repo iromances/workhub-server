@@ -43,6 +43,21 @@ public interface SysConfigMapper {
             """)
     SysConfigItemEntity findById(Long id);
 
+    /** 先锁定旧地址及凭据再判断能否留空，防止并发换址时沿用另一个实例的令牌。 */
+    @Select("""
+            SELECT id, config_group, config_key, config_name, value_type, plain_value, encrypted_value, enabled, remark
+            FROM sys_config_item WHERE config_group = 'gitlab.global' ORDER BY config_key FOR UPDATE
+            """)
+    List<SysConfigItemEntity> lockGitlabSettings();
+
+    @Select("""
+            SELECT DISTINCT config_group FROM sys_config_item
+            WHERE config_group LIKE 'gitlab.%' AND config_group <> 'gitlab.global'
+              AND config_key IN ('repoUrl', 'accessToken') AND enabled = 1
+            ORDER BY config_group
+            """)
+    List<String> gitlabOverrideGroups();
+
     @Select("""
             SELECT id, config_group, config_key, config_name, value_type, plain_value, encrypted_value, masked_value, enabled, remark, created_at, updated_at
             FROM sys_config_item

@@ -5,7 +5,9 @@ import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.intake.*;
 import cn.aslight.workhub.model.intake.IntakeTestDeployment.*;
 import cn.aslight.workhub.service.agent.*;
+import cn.aslight.workhub.service.system.GitlabSettingsService;
 import cn.aslight.workhub.service.system.SysConfigService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,6 +23,7 @@ public class IntakeTestDeploymentService {
     private final DevelopmentAnalysisMapper analyses;
     private final BusinessLineMapper lines;
     private final SysConfigService configs;
+    private final GitlabSettingsService settings;
     private final AgentJenkinsPolicy policies;
     private final AgentJenkinsClient jenkins;
     private final AgentGitLabClient gitlab;
@@ -29,6 +32,15 @@ public class IntakeTestDeploymentService {
     public IntakeTestDeploymentService(IntakeTestDeploymentMapper deployments, IntakeMapper intakes,
             DevelopmentAnalysisMapper analyses, BusinessLineMapper lines, SysConfigService configs,
             AgentJenkinsPolicy policies, AgentJenkinsClient jenkins, AgentGitLabClient gitlab, ObjectMapper json) {
+        this(deployments, intakes, analyses, lines, configs, policies, jenkins, gitlab, json, new GitlabSettingsService(configs));
+    }
+
+    @Autowired
+    IntakeTestDeploymentService(IntakeTestDeploymentMapper deployments, IntakeMapper intakes,
+            DevelopmentAnalysisMapper analyses, BusinessLineMapper lines, SysConfigService configs,
+            AgentJenkinsPolicy policies, AgentJenkinsClient jenkins, AgentGitLabClient gitlab, ObjectMapper json,
+            GitlabSettingsService settings) {
+        this.settings = settings;
         this.deployments=deployments; this.intakes=intakes; this.analyses=analyses; this.lines=lines;
         this.configs=configs; this.policies=policies; this.jenkins=jenkins; this.gitlab=gitlab; this.json=json;
     }
@@ -257,8 +269,8 @@ public class IntakeTestDeploymentService {
         if (line == null || !Boolean.TRUE.equals(line.getEnabled()) ||
                 !Objects.equals(line.getGitlabGroupName()+"/"+binding.systemName(), binding.projectPath()))
             throw new IllegalArgumentException("测试绑定仓库与业务线不符");
-        return gitlab.resolve(URI.create(configs.requirePlainValue("gitlab.global", "webApiUrl")),
-                binding.projectPath(), configs.requirePlainValue("gitlab.global", "accessToken"));
+        var connection = settings.connection();
+        return gitlab.resolve(URI.create(connection.webApiUrl()), binding.projectPath(), connection.accessToken());
     }
     private IntakeRecordEntity requireIntake(Long id) {
         var intake = id == null ? null : intakes.findById(id);

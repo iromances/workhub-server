@@ -99,6 +99,19 @@ public class McpAuthorizationService {
         if (McpCapabilityCatalog.isIntakeAttachmentTool(toolName)) {
             return authorizeIntakeAttachment(grant, meta, arguments);
         }
+        if (McpCapabilityCatalog.isRepositoryRead(toolName)) {
+            // 不允许用无关的 targetKey、businessLine 或 environment 替换实际仓库的授权范围。
+            String archive = McpRepositoryReader.documentLine(catalog, arguments);
+            String line = archive == null ? codeArg(arguments, "businessLineCode") : archive;
+            String env = codeArg(arguments, "environmentCode");
+            if (line != null && !grant.allowsBusinessLine(line)
+                    || env != null && (!grant.allowsEnvironment(env)
+                    || !grant.allowProdEnv() && catalog != null && catalog.environments().stream()
+                        .anyMatch(item -> env.equalsIgnoreCase(item.code()) && item.production()))) {
+                throw new AccessDeniedException("无权读取该业务线或环境的代码");
+            }
+            return new AuthorizedScope(meta.capabilityGroup().name(), line, env);
+        }
         AuthorizedScope scope = resolveScope(toolName, arguments, catalog, meta);
         enforceDataScope(grant, toolName, arguments, catalog, scope);
         return scope;
@@ -300,6 +313,11 @@ public class McpAuthorizationService {
             }
         }
         return normalized.toUpperCase(Locale.ROOT);
+    }
+
+    private static String codeArg(JsonNode arguments, String field) {
+        String value = textArg(arguments, field);
+        return value == null ? null : value.toUpperCase(Locale.ROOT);
     }
 
     private static String textArg(JsonNode arguments, String field) {

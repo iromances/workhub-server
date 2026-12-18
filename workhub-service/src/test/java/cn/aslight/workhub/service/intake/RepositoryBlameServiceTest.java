@@ -13,6 +13,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -41,8 +42,7 @@ class RepositoryBlameServiceTest {
     @BeforeEach
     void setUp() throws Exception {
         service = new RepositoryBlameService(repositories, configs, matcher, new ObjectMapper(), http);
-        when(configs.requirePlainValue("gitlab.global", "webApiUrl")).thenReturn(BASE + "/");
-        when(configs.requirePlainValue("gitlab.global", "accessToken")).thenReturn("glpat-test");
+        when(configs.findPlainValues("gitlab.global")).thenReturn(Map.of("webApiUrl", BASE + "/", "accessToken", "glpat-test"));
         when(repositories.groupProjects("BL000001")).thenReturn(List.of(
                 project("11", "scf-order", "scf/scf-order"),
                 project("12", "scf-saps", "scf/scf-saps"),
@@ -207,7 +207,7 @@ class RepositoryBlameServiceTest {
                 () -> service.blame("BL000001", "scf-order", "A.java", null, null, null));
         assertTrue(unreachable.getMessage().startsWith("GitLab 访问失败：Connection refused"), unreachable.getMessage());
 
-        when(configs.requirePlainValue("gitlab.global", "accessToken")).thenReturn(null);
+        when(configs.findPlainValues("gitlab.global")).thenReturn(Map.of("webApiUrl", BASE));
         var unconfigured = assertThrows(IllegalArgumentException.class,
                 () -> service.blame("BL000001", "scf-order", "A.java", null, null, null));
         assertEquals("未配置 GitLab 访问令牌（gitlab.global.accessToken）", unconfigured.getMessage());

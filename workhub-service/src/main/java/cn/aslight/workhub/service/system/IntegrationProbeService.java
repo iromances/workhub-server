@@ -24,6 +24,7 @@ public class IntegrationProbeService {
     private final AgentJenkinsPolicy jenkinsPolicy;
     private final AgentJenkinsClient jenkinsClient;
     private final SysConfigService sysConfigService;
+    private final GitlabSettingsService gitlabSettings;
     private final HttpClient http;
     private final tools.jackson.databind.ObjectMapper objectMapper;
 
@@ -31,11 +32,13 @@ public class IntegrationProbeService {
                                    AgentJenkinsPolicy jenkinsPolicy,
                                    AgentJenkinsClient jenkinsClient,
                                    SysConfigService sysConfigService,
-                                   tools.jackson.databind.ObjectMapper objectMapper) {
+                                   tools.jackson.databind.ObjectMapper objectMapper,
+                                   GitlabSettingsService gitlabSettings) {
         this.zentaoClient = zentaoClient;
         this.jenkinsPolicy = jenkinsPolicy;
         this.jenkinsClient = jenkinsClient;
         this.sysConfigService = sysConfigService;
+        this.gitlabSettings = gitlabSettings;
         this.objectMapper = objectMapper;
         this.http = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(15))
@@ -77,25 +80,21 @@ public class IntegrationProbeService {
     }
 
     private String probeGitlab() {
-        String webApiUrl = sysConfigService.findPlainValue("gitlab.global", "webApiUrl");
-        String accessToken = sysConfigService.findPlainValue("gitlab.global", "accessToken");
-        if (webApiUrl == null) {
-            throw new IllegalArgumentException("GitLab 地址未配置（gitlab.global.webApiUrl）");
-        }
-        if (accessToken == null) {
-            throw new IllegalArgumentException("GitLab 访问令牌未配置（gitlab.global.accessToken）");
-        }
+        var connection = gitlabSettings.connection();
         HttpResponse<String> response;
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(trimSlash(webApiUrl) + "/api/v4/user"))
-                    .header("PRIVATE-TOKEN", accessToken)
+                    .uri(URI.create(connection.webApiUrl() + "/api/v4/user"))
+                    .header("PRIVATE-TOKEN", connection.accessToken())
                     .timeout(Duration.ofSeconds(20))
                     .GET()
                     .build();
             response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("GitLab 连接已中断");
         } catch (Exception ex) {
-            throw new IllegalStateException("GitLab 连接失败：" + ex.getMessage(), ex);
+            throw new IllegalStateException("GitLab 连接失败，请检查服务地址及网络");
         }
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new IllegalStateException("GitLab 认证失败（HTTP " + response.statusCode()
@@ -103,14 +102,13 @@ public class IntegrationProbeService {
         }
         try {
             String username = objectMapper.readTree(response.body()).path("username").asText(null);
-            return "GitLab 连接成功（用户 " + (username == null ? "未知" : username) + "）";
+            if (username == null || username.contains(connection.accessToken()) || !username.matches("[A-Za-z0-9_.-]{1,255}")) {
+                throw new IllegalStateException("GitLab 用户信息无效");
+            }
+            return "GitLab 连接成功（用户 " + username + "）";
         } catch (Exception ex) {
             throw new IllegalStateException("GitLab 响应解析失败", ex);
         }
     }
 
-    private String trimSlash(String value) {
-        String trimmed = value.trim();
-        return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
-    }
 }

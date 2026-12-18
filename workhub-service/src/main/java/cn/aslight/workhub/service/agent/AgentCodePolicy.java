@@ -7,10 +7,10 @@ import java.util.Arrays;
 import java.util.HexFormat;
 
 /** 数字员工经手的代码标识校验（分支名、提交 SHA）；GitLab、Jenkins 与交付核验共用同一口径。 */
-final class AgentCodePolicy {
+public final class AgentCodePolicy {
     private AgentCodePolicy() { }
 
-    static void branch(String value) {
+    public static void branch(String value) {
         if (value == null || !value.matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,199}") || value.contains("..")
                 || value.contains("//") || value.endsWith("/") || value.endsWith(".") || value.endsWith(".lock")
                 || Arrays.stream(value.split("/")).anyMatch(part -> part.startsWith("."))) throw new IllegalArgumentException("基线分支名称非法");

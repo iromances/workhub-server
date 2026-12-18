@@ -19,6 +19,22 @@ public interface IntakeTestDeploymentMapper {
         ORDER BY created_at DESC, id DESC LIMIT 20
         """)
     List<Row> history(Long intakeId);
+    /**
+     * 按实际目标先查活动任务，再查最近完成的记录，保留失败、并发交错和同秒冲突的证据。
+     * 同一目标即使改过绑定 ID 或 Job，也不能跳过新记录沿用旧的成功版本。
+     */
+    @Select("""
+        SELECT * FROM pm_intake_test_deployment
+        WHERE JSON_UNQUOTE(JSON_EXTRACT(plan_json, '$.binding.businessLineCode')) = #{businessLineCode}
+          AND JSON_UNQUOTE(JSON_EXTRACT(plan_json, '$.binding.environmentCode')) = #{environmentCode}
+          AND JSON_UNQUOTE(JSON_EXTRACT(plan_json, '$.binding.projectPath')) = #{projectPath}
+          AND JSON_UNQUOTE(JSON_EXTRACT(plan_json, '$.binding.deployTarget')) = #{deployTarget}
+        ORDER BY CASE WHEN active_key IS NOT NULL THEN 0 ELSE 1 END, updated_at DESC, created_at DESC, id DESC LIMIT 2
+        """)
+    List<Row> latestForTarget(@Param("businessLineCode") String businessLineCode,
+                              @Param("environmentCode") String environmentCode,
+                              @Param("projectPath") String projectPath,
+                              @Param("deployTarget") String deployTarget);
     @Select("""
         SELECT * FROM pm_intake_test_deployment WHERE status IN ('PENDING','QUEUED','RUNNING')
         ORDER BY created_at LIMIT 30

@@ -95,7 +95,7 @@ public class McpRuntimeService {
     /** 新版 tools/list 的缓存提示（毫秒）。 */
     static final long TOOLS_LIST_TTL_MS = 300_000;
     private static final String SERVER_INSTRUCTIONS = """
-            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}；涉及业务线排查或测试时，必须先确认业务线、环境和分支；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，服务器日志作为补充，尤其在生产服务器需要堡垒机时；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
+            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，服务器日志作为补充，尤其在生产服务器需要堡垒机时；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
             """.strip();
 
     private final McpResourceService mcpResourceService;
@@ -107,6 +107,13 @@ public class McpRuntimeService {
     private final McpCryptoService mcpCryptoService;
     private final ObjectMapper objectMapper;
     private RepositoryFileService repositoryFileService;
+    private McpRepositoryReader repositoryReader;
+
+    @Autowired
+    public void setRepositoryReader(McpRepositoryReader repositoryReader) {
+        this.repositoryReader = repositoryReader;
+    }
+
     private cn.aslight.workhub.service.intake.WorkhubDocumentStore platformDocuments;
 
     @Autowired
@@ -595,6 +602,8 @@ public class McpRuntimeService {
                         boolean accepted = executed || "PENDING_APPROVAL".equals(awaitResult.status());
                         if (executed && McpCapabilityCatalog.isIntakeAttachmentTool(name)) {
                             text.put("text", mcpApprovalService.readApprovedAttachment(caller, awaitResult.approvalNo()));
+                        } else if (executed && McpCapabilityCatalog.isRepositoryRead(name)) {
+                            text.put("text", mcpApprovalService.readApprovedRepository(caller, awaitResult.approvalNo()));
                         } else if (accepted) {
                             text.put("text", awaitResult.payloadText() == null ? "" : awaitResult.payloadText());
                         } else {
@@ -616,7 +625,7 @@ public class McpRuntimeService {
             log.info("MCP tool call completed. caller={}, tool={}, argsSize={}, durationMs={}",
                     caller.userName(), name, arguments == null ? 0 : arguments.size(), duration);
             if (caller.isExternal()) {
-                recordExternalAudit(caller, name, authorizedScope, "ALLOWED", auditRiskLevel, null, "SUCCEEDED", duration, null);
+                recordExternalAudit(caller, name, authorizedScope, "ALLOWED", auditRiskLevel, null, "SUCCEEDED", duration, null, revisionOf(outcome));
             }
             text.put("text", rendered);
         } catch (Exception ex) {
@@ -642,11 +651,15 @@ public class McpRuntimeService {
         if (!caller.isExternal() || mcpExternalOutputMasker == null) {
             return rendered;
         }
-        String masked = mcpExternalOutputMasker.maskExternalResult(rendered, releasedLoginCredentialPaths(name, outcome));
+        String masked = mcpExternalOutputMasker.maskExternalResult(rendered, releasedOutputPaths(name, outcome));
         if (McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(name) && outcome instanceof Map<?, ?> poll
-                && mcpApprovalService.hasAttachmentReceipt(poll)) {
+                && "EXECUTED".equals(poll.get("status")) && poll.get("toolName") instanceof String approvedName
+                && (McpCapabilityCatalog.isRepositoryRead(approvedName) || mcpApprovalService.hasAttachmentReceipt(poll))) {
             ObjectNode response = (ObjectNode) objectMapper.readTree(masked);
-            response.put("result", mcpApprovalService.readApprovedAttachment(caller, (String) poll.get("approvalNo")));
+            String approvalNo = (String) poll.get("approvalNo");
+            response.put("result", McpCapabilityCatalog.isRepositoryRead(approvedName)
+                    ? mcpApprovalService.readApprovedRepository(caller, approvalNo)
+                    : mcpApprovalService.readApprovedAttachment(caller, approvalNo));
             return renderText(response);
         }
         return masked;
@@ -668,15 +681,21 @@ public class McpRuntimeService {
                 approval.getClientName(),
                 null
         );
-        if (mcpAuthorizationService != null) {
-            mcpAuthorizationService.authorizeToolCall(requester, approval.getToolName(), frozenArguments, currentCatalog());
+        if (mcpAuthorizationService == null) {
+            throw new org.springframework.security.access.AccessDeniedException("外部 MCP 权限服务尚未就绪");
         }
+        var scope = mcpAuthorizationService.authorizeToolCall(requester, approval.getToolName(), frozenArguments, currentCatalog());
+        long started = System.currentTimeMillis();
         frozenCallerOverride.set(requester);
         try {
             Object outcome = registry().call(approval.getToolName(), frozenArguments);
+            if (revisionOf(outcome) != null) {
+                recordExternalAudit(requester, approval.getToolName(), scope, "EXECUTED", approval.getRiskLevel(),
+                        approval.getApprovalNo(), "SUCCEEDED", System.currentTimeMillis() - started, null, revisionOf(outcome));
+            }
             Object payload = outcome instanceof McpIntakeAttachmentReader.Reply reply ? reply.fields() : outcome;
             return new McpApprovalService.FrozenToolResult(renderText(payload),
-                    releasedLoginCredentialPaths(approval.getToolName(), payload));
+                    releasedOutputPaths(approval.getToolName(), payload));
         } finally {
             frozenCallerOverride.remove();
         }
@@ -686,7 +705,11 @@ public class McpRuntimeService {
      * accessEndpointSummary 只在非生产环境写入 loginUsername、loginPassword，据此收集可原样返回外部 AI 的字段路径。
      * 审批回查的执行结果是 JSON 字符串，路径要落到这段 JSON 内部。
      */
-    private Set<String> releasedLoginCredentialPaths(String toolName, Object outcome) {
+    private Set<String> releasedOutputPaths(String toolName, Object outcome) {
+        if (McpCapabilityCatalog.isRepositoryRead(toolName) && revisionOf(outcome) != null) {
+            // 只保留服务端核验的 SHA，防止数字片段被当成账号脱敏，文件正文仍按原规则处理。
+            return Set.of("/revision/commitSha", "/revision/deploymentSha");
+        }
         boolean approvalResult = McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(toolName);
         if (!approvalResult && !LOGIN_CREDENTIAL_TOOLS.contains(toolName)) {
             return Set.of();
@@ -783,6 +806,17 @@ public class McpRuntimeService {
                                      String status,
                                      long durationMillis,
                                      String error) {
+        recordExternalAudit(caller, toolName, scope, decision, riskLevel, approvalNo, status, durationMillis, error, null);
+    }
+
+    private static McpRepositoryReader.Revision revisionOf(Object outcome) {
+        return outcome instanceof Map<?, ?> map && map.get("revision") instanceof McpRepositoryReader.Revision revision
+                ? revision : null;
+    }
+
+    private void recordExternalAudit(McpCallerContext caller, String toolName, McpAuthorizationService.AuthorizedScope scope,
+                                     String decision, String riskLevel, String approvalNo, String status,
+                                     long durationMillis, String error, McpRepositoryReader.Revision revision) {
         try {
             McpAuditLogger logger = this.gatewayAuditLogger;
             if (logger == null) {
@@ -806,6 +840,7 @@ public class McpRuntimeService {
             }
             fields.put("status", status);
             fields.put("durationMillis", durationMillis);
+            if (revision != null) fields.put("revision", revision);
             if (error != null) {
                 fields.put("error", error);
             }
@@ -844,8 +879,8 @@ public class McpRuntimeService {
         registry.register("list_mcp_targets", "List business lines, environments, database targets and server targets.",
                 objectSchema(List.of()), ToolAnnotations.readOnly(false),
                 args -> listTargetsForCurrentCaller(catalog));
-        registry.register("get_business_line_context", "Get GitLab, access endpoints, system, knowledge, database and server context for a business line.",
-                objectSchema(List.of("businessLine")), ToolAnnotations.readOnly(false),
+        registry.register("get_business_line_context", "Get business line context. Set includeRepositories=true to discover authorized GitLab projectPaths for repository reads.",
+                typedSchema().requiredText("businessLine").optionalBoolean("includeRepositories").build(), ToolAnnotations.readOnly(true),
                 args -> businessLineContext(args, catalog));
         if (mcpApprovalService != null) {
             registry.register(McpCapabilityCatalog.APPROVAL_RESULT_TOOL,
@@ -1053,39 +1088,52 @@ public class McpRuntimeService {
                 args -> agentMemoryService.deleteForChatRun(requireText(args, "name")));
     }
 
-    private Object repositoryCall(RepositoryFileService.IOCall call) {
+    private Object repositoryCall(JsonNode args, McpRepositoryReader.Read operation) {
         try {
-            return call.run();
-        } catch (java.io.IOException ex) {
-            throw new IllegalArgumentException("仓库文件访问失败：" + ex.getMessage(), ex);
+            if (!currentCaller().isExternal()) return operation.apply(repositoryFileService);
+            if (repositoryReader == null || mcpExternalOutputMasker == null) {
+                throw new IllegalStateException("仓库核验或脱敏服务尚未就绪");
+            }
+            return repositoryReader.read(currentCatalog(), args, operation);
+        } catch (IOException | java.nio.file.InvalidPathException ex) {
+            throw new IllegalArgumentException("仓库文件访问失败，请核对仓库相对路径与文件类型。", ex);
+        } catch (org.springframework.dao.DataAccessException ex) {
+            throw new IllegalStateException("REMOTE_UNAVAILABLE 无法核实仓库上下文，请稍后重试。", ex);
         }
     }
 
-    /** 仓库只读文件工具：白名单关闭时不注册，tools/list 可见缺失。 */
+    private McpInputSchema repositorySchema() {
+        // 内部任务仍使用其绑定的分析目录。外部业务仓库参数在执行前强制校验。
+        return typedSchema().requiredText("path").optionalText("businessLineCode")
+                .optionalText("environmentCode").optionalText("projectPath").optionalInteger("intakeId", 1, null)
+                .optionalText("bindingId").optionalText("expectedSha");
+    }
+
+    private Integer repositoryLimit(JsonNode args, String name, int max) {
+        return args.hasNonNull(name) ? optionalInt(args, name, 0, 0, max) : null;
+    }
+
     private void registerRepositoryFileTools(McpToolRegistry registry) {
-        if (repositoryFileService == null || !repositoryFileService.enabled()) {
-            return;
-        }
-        registry.register("list_repository_files", "List files and directories below a configured repository-read-roots root. Bounded depth and entries; never follows symbolic links. Other directories require explicit user authorization; never expand the allowlist automatically.",
-                typedSchema().requiredText("path").optionalInteger("maxDepth", 0, 12).optionalInteger("maxEntries", 0, 2000).build(),
-                ToolAnnotations.readOnly(false),
-                args -> repositoryCall(() -> repositoryFileService.list(
-                        requireText(args, "path"),
-                        args.hasNonNull("maxDepth") ? args.get("maxDepth").asInt() : null,
-                        args.hasNonNull("maxEntries") ? args.get("maxEntries").asInt() : null)));
-        registry.register("read_repository_text_file", "Read a bounded UTF-8 text file below a configured repository-read-roots root. Rejects symbolic links, special files and binary data; never executes the file. Other directories require explicit user authorization; never expand the allowlist automatically.",
-                typedSchema().requiredText("path").optionalInteger("maxBytes", 0, 1048576).build(),
-                ToolAnnotations.readOnly(false),
-                args -> repositoryCall(() -> repositoryFileService.readTextFile(
-                        requireText(args, "path"),
-                        args.hasNonNull("maxBytes") ? args.get("maxBytes").asInt() : null)));
-        registry.register("search_repository_text", "Search a fixed keyword (no regex) in UTF-8 text files below a configured repository-read-roots root. Bounded match count; skips binary and oversized files.",
-                typedSchema().requiredText("path").requiredText("keyword").optionalInteger("maxMatches", 0, 100).build(),
-                ToolAnnotations.readOnly(false),
-                args -> repositoryCall(() -> repositoryFileService.searchText(
-                        requireText(args, "path"),
-                        requireText(args, "keyword"),
-                        args.hasNonNull("maxMatches") ? args.get("maxMatches").asInt() : null)));
+        if (repositoryFileService == null || !repositoryFileService.enabled()) return;
+        String guidance = " 员工查代码必传 businessLineCode、environmentCode、projectPath 和相对 path（根目录用 .）。"
+                + "指定需求传 intakeId，多部署目标传 bindingId。用 get_business_line_context 的 includeRepositories=true 查仓库。"
+                + "每次核对 GitLab 最新提交，连续读取回传 revision.commitSha 作为 expectedSha，版本变化时重新读取。"
+                + "内部任务仍使用绑定目录。不得自行扩大路径白名单。";
+        registry.register("list_repository_files", "列出受管仓库目录。" + guidance,
+                repositorySchema().optionalInteger("maxDepth", 0, 12).optionalInteger("maxEntries", 0, 2000).build(),
+                ToolAnnotations.readOnly(true),
+                args -> repositoryCall(args, files -> files.list(requireText(args, "path"),
+                        repositoryLimit(args, "maxDepth", 12), repositoryLimit(args, "maxEntries", 2000))));
+        registry.register("read_repository_text_file", "读取仓库 UTF-8 文本文件。" + guidance,
+                repositorySchema().optionalInteger("maxBytes", 0, 1048576).build(),
+                ToolAnnotations.readOnly(true),
+                args -> repositoryCall(args, files -> files.readTextFile(requireText(args, "path"),
+                        repositoryLimit(args, "maxBytes", 1048576))));
+        registry.register("search_repository_text", "按固定关键词检索仓库文本。" + guidance,
+                repositorySchema().requiredText("keyword").optionalInteger("maxMatches", 0, 100).build(),
+                ToolAnnotations.readOnly(true),
+                args -> repositoryCall(args, files -> files.searchText(requireText(args, "path"), requireText(args, "keyword"),
+                        repositoryLimit(args, "maxMatches", 100))));
     }
 
     private void registerBusinessLogTools(McpToolRegistry registry, McpResourceCatalog catalog) {
@@ -1348,6 +1396,14 @@ public class McpRuntimeService {
         }
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("businessLine", businessLineSummary(matched));
+        if (args.path("includeRepositories").asBoolean(false)) {
+            if (repositoryReader == null || repositoryFileService == null || !repositoryFileService.enabled()
+                    || (caller.isExternal() && (mcpAuthorizationService == null
+                    || mcpAuthorizationService.grantFor(caller).allowedTools().stream().noneMatch(McpCapabilityCatalog::isRepositoryRead)))) {
+                throw new org.springframework.security.access.AccessDeniedException("未授权仓库发现");
+            }
+            context.put("projectPaths", repositoryReader.projectPaths(matched.code()));
+        }
         context.put("accessEndpoints", accessEndpointSummaries(catalog, matched.code(), null));
         context.put("gitlab", gitlabContext(effective, matched));
         context.put("knowledge", knowledgeContext(effective, matched));

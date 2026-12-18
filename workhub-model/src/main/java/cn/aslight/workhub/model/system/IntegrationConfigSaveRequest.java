@@ -3,13 +3,47 @@ package cn.aslight.workhub.model.system;
 import java.util.List;
 
 /**
- * 系统集成连接配置保存请求：仅包含对应系统段（zentao 或 jenkins）；
- * password/apiToken 留空表示保留既有凭据，不覆盖。
+ * 系统集成仅提交对应的连接配置。GitLab 切换实例时必须重新填写令牌。
  */
 public class IntegrationConfigSaveRequest {
 
     private ZentaoSave zentao;
     private JenkinsSave jenkins;
+    private GitlabSave gitlab;
+
+    public GitlabSave getGitlab() {
+        return gitlab;
+    }
+
+    public void setGitlab(GitlabSave gitlab) {
+        this.gitlab = gitlab;
+    }
+
+    public static class GitlabSave {
+        private String webApiUrl;
+        private String sshHost;
+        private String productionBranch;
+        private String accessToken;
+
+        public GitlabSave() {}
+
+        public GitlabSave(String webApiUrl, String sshHost, String productionBranch, String accessToken) {
+            this.webApiUrl = webApiUrl;
+            this.sshHost = sshHost;
+            this.productionBranch = productionBranch;
+            this.accessToken = accessToken;
+        }
+
+        public String getWebApiUrl() { return webApiUrl; }
+        public void setWebApiUrl(String webApiUrl) { this.webApiUrl = webApiUrl; }
+        public String getSshHost() { return sshHost; }
+        public void setSshHost(String sshHost) { this.sshHost = sshHost; }
+        public String getProductionBranch() { return productionBranch; }
+        public void setProductionBranch(String productionBranch) { this.productionBranch = productionBranch; }
+        // 只接受输入，不提供可被 JSON 序列化的访问令牌 getter。
+        public void setAccessToken(String accessToken) { this.accessToken = accessToken; }
+        public String accessToken() { return accessToken; }
+    }
 
     public ZentaoSave getZentao() {
         return zentao;

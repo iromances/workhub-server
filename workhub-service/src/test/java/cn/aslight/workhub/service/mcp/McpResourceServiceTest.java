@@ -13,6 +13,7 @@ import cn.aslight.workhub.model.mcp.McpResourceSaveRequest;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.project.ProjectInvolvedSystemEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
+import cn.aslight.workhub.service.system.GitlabSettingsService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
@@ -463,13 +464,14 @@ class McpResourceServiceTest {
         BusinessLineMapper businessLineMapper = mock(BusinessLineMapper.class);
         ProjectInvolvedSystemMapper involvedSystemMapper = mock(ProjectInvolvedSystemMapper.class);
         SysConfigService sysConfigService = mock(SysConfigService.class);
+        GitlabSettingsService gitlab = mock(GitlabSettingsService.class);
         McpResourceService service = new McpResourceService(
                 mapper,
                 cryptoService,
                 bastionService,
                 businessLineMapper,
                 involvedSystemMapper,
-                sysConfigService
+                sysConfigService, gitlab
         );
         McpResourceEntity entity = new McpResourceEntity();
         entity.setId(1L);
@@ -499,12 +501,8 @@ class McpResourceServiceTest {
         ));
         when(sysConfigService.findPlainValue("knowledge.project", "vaultPath"))
                 .thenReturn("/mnt/workhub/project-knowledge");
-        when(sysConfigService.findPlainValue("gitlab.global", "webApiUrl"))
-                .thenReturn("http://gitlab.example.com");
-        when(sysConfigService.findPlainValue("gitlab.global", "sshHost"))
-                .thenReturn("git@gitlab.example.com");
-        when(sysConfigService.findPlainValue("gitlab.global", "accessToken"))
-                .thenReturn("plain-gitlab-token");
+        when(gitlab.catalogSummary()).thenReturn(Map.of("webApiUrl", "http://gitlab.example.com",
+                "sshHost", "git@gitlab.example.com", "accessTokenConfigured", true));
 
         McpCatalogResponse catalog = service.catalog();
 
