@@ -19,6 +19,7 @@ WorkHub 是负责研发协作、平台管理、受控运维、监测与集成配
 
 - **WorkHub 自身（含 `workhub-server`）** 使用[本仓库 SDD 流程](docs/研发规范/SDD/流程.md)和模板。系统现状、迭代日志、测试用例、REQ 规格、证据及平台生成的自身需求文档以数据库为准，按[归档指引](docs/业务线/AGENTS.md)读取。
 - **公司业务线** 按[正式目录](docs/业务线/AGENTS.md#正式目录)定位 `engineering/agents-playbook`，使用该仓库的 `docs/研发规范/SDD/流程.md` 和模板，按其 `docs/AGENTS.md` 的“需求归属与建档”章节归档。从 WorkHub 发起的公司业务线任务也遵循此规则。
+- WorkHub 自身和公司业务线的 Bug 修复分支统一使用 `fix/` 前缀，详见[分支命名](docs/研发规范/代码风格.md#2-分支命名)。
 - 编码与审查遵循本仓库[代码风格](docs/研发规范/代码风格.md)。
 
 ## 运维
