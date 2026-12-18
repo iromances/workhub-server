@@ -282,6 +282,14 @@ public class McpRuntimeService {
         this.mcpGovernanceConfigService = mcpGovernanceConfigService;
     }
 
+    private McpWecomApprovalFallback wecomApprovalFallback;
+
+    /** REQ-47e72fa4：需求清单未命中审批编号时回退读企微审批单；未装配时读需求工具的行为不变。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setWecomApprovalFallback(McpWecomApprovalFallback wecomApprovalFallback) {
+        this.wecomApprovalFallback = wecomApprovalFallback;
+    }
+
     void setGatewayAuditLogger(McpAuditLogger gatewayAuditLogger) {
         this.gatewayAuditLogger = gatewayAuditLogger;
     }
@@ -1182,9 +1190,12 @@ public class McpRuntimeService {
     }
 
     private void registerIntakeTools(McpToolRegistry registry, McpResourceCatalog catalog) {
-        registry.register("get_intake_detail", "Read one requirement-management intake detail by intakeId.",
-                typedSchema().requiredInteger("intakeId", 1, null).build(), ToolAnnotations.readOnly(false),
-                args -> intakeService.detail(requireLong(args, "intakeId"), null, false));
+        registry.register("get_intake_detail",
+                "Read one requirement-management intake detail by intakeId, or by approvalCode (exactly one of them). "
+                        + "When approvalCode matches no intake and is a WeCom approval number, returns the live WeCom approval form "
+                        + "marked source=WECOM_APPROVAL; attachments are names only.",
+                typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").build(),
+                ToolAnnotations.readOnly(true), this::intakeDetail);
         if (attachmentReader != null) {
             registry.register(McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL,
                     "读取需求附件完整可提取正文。ZIP 默认列目录，传 entryIndex 读取成员。可按 Unicode 码点或目录项用 offset、limit 分页，"
@@ -1202,16 +1213,23 @@ public class McpRuntimeService {
                             .optionalText("expectedFileSha256").build(),
                     ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, true));
         }
-        registry.register("search_intakes", "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary.",
+        registry.register("search_intakes",
+                "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary. "
+                        + "When nothing matches and approvalCode is a WeCom approval number, returns that WeCom approval summary instead, "
+                        + "marked source=WECOM_APPROVAL.",
                 typedSchema().optionalText("approvalCode").optionalText("requirementName").optionalText("keyword")
                         .optionalInteger("limit", 1, 50).build(),
-                ToolAnnotations.readOnly(false),
+                ToolAnnotations.readOnly(true),
                 this::searchIntakes);
-        registry.register("get_requirement_test_context", "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, access endpoints, SERVER/DB and GitLab/knowledge context for testing.",
+        registry.register("get_requirement_test_context",
+                "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, "
+                        + "access endpoints, SERVER/DB and GitLab/knowledge context for testing. "
+                        + "When no intake matches an approvalCode that is a WeCom approval number, returns the live WeCom approval form with "
+                        + "resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext unless businessLine is passed.",
                 typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").optionalText("requirementName")
                         .optionalText("keyword").optionalText("businessLine").optionalText("environmentCode")
                         .optionalText("systemName").optionalInteger("limit", 1, 50).build(),
-                ToolAnnotations.readOnly(false),
+                ToolAnnotations.readOnly(true),
                 args -> requirementTestContext(args, catalog));
         registry.register("get_business_line_test_context", "Return access endpoints, SERVER/DB, GitLab, knowledge and involved-system context for testing a business line in one environment.",
                 objectSchema(List.of("businessLine"), "environmentCode", "systemName"), ToolAnnotations.readOnly(false),
@@ -1305,11 +1323,77 @@ public class McpRuntimeService {
         }
         int limit = optionalInt(args, "limit", 10, 1, 50);
         List<IntakeSummaryResponse> matches = searchIntakeCandidates(approvalCode, requirementName, keyword, limit);
-        return Map.of(
-                "count", matches.size(),
-                "limit", limit,
-                "items", matches
-        );
+        // 需求清单零命中：审批编号是企微单号时回退读企微概要（REQ-47e72fa4）。需求名称、关键词不参与企微侧匹配。
+        McpWecomApprovalFallback.Outcome wecom = matches.isEmpty() ? wecomSummary(approvalCode, "search_intakes") : null;
+        if (wecom == null) {
+            return Map.of(
+                    "count", matches.size(),
+                    "limit", limit,
+                    "items", matches
+            );
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("count", wecom.found() == null ? 0 : 1);
+        result.put("limit", limit);
+        if (wecom.found() != null) {
+            result.put("source", McpWecomApprovalFallback.SOURCE);
+            result.put("items", List.of(wecom.found()));
+            result.put("note", McpWecomApprovalFallback.SUMMARY_NOTE);
+        } else {
+            result.put("items", matches);
+            result.put("note", "需求清单未找到该审批编号；企微审批也未读取到：" + wecom.reason());
+        }
+        return result;
+    }
+
+    /** 需求清单零命中后读企微概要。未装配回退或编号不是企微单号时返回 null，调用方保持原结果。 */
+    private McpWecomApprovalFallback.Outcome wecomSummary(String approvalCode, String tool) {
+        return wecomApprovalFallback != null && McpWecomApprovalFallback.appliesTo(approvalCode)
+                ? wecomApprovalFallback.summary(currentCaller(), approvalCode, tool) : null;
+    }
+
+    /** 需求清单零命中后读企微原单正文，适用条件同 wecomSummary。 */
+    private McpWecomApprovalFallback.Outcome wecomDetail(String approvalCode, String tool) {
+        return wecomApprovalFallback != null && McpWecomApprovalFallback.appliesTo(approvalCode)
+                ? wecomApprovalFallback.detail(currentCaller(), approvalCode, tool) : null;
+    }
+
+    /** intakeId 与 approvalCode 二选一。按编号先在需求清单精确匹配；未命中且是企微单号时读企微原单（REQ-47e72fa4）。 */
+    private Object intakeDetail(JsonNode args) {
+        boolean byId = optionalText(args, "intakeId") != null;
+        String approvalCode = optionalText(args, "approvalCode");
+        if (byId == (approvalCode != null)) {
+            throw new IllegalArgumentException("intakeId 与 approvalCode 必须且只能填写一个");
+        }
+        if (byId) {
+            return intakeService.detail(requireLong(args, "intakeId"), null, false);
+        }
+        IntakeSummaryResponse selected = exactRequirement(approvalCode);
+        if (selected != null) {
+            return intakeService.detail(selected.id(), null, false);
+        }
+        McpWecomApprovalFallback.Outcome wecom = wecomDetail(approvalCode, "get_intake_detail");
+        if (wecom == null) {
+            throw new IllegalArgumentException("需求清单未找到该审批编号：" + approvalCode);
+        }
+        if (wecom.found() == null) {
+            throw new IllegalArgumentException("需求清单未找到该审批编号，企微审批也未读取到：" + wecom.reason());
+        }
+        Map<String, Object> detail = wecom.found();
+        detail.put("note", McpWecomApprovalFallback.DETAIL_NOTE);
+        return detail;
+    }
+
+    /** 需求清单按审批编号精确匹配（忽略首尾空白与大小写）。零条返回 null；多条抛错，提示改用 intakeId。 */
+    private IntakeSummaryResponse exactRequirement(String approvalCode) {
+        String normalized = normalizeText(approvalCode);
+        List<IntakeSummaryResponse> exact = searchIntakeCandidates(approvalCode, null, null, 50).stream()
+                .filter(item -> normalized.equals(normalizeText(item.approvalCode())))
+                .toList();
+        if (exact.size() > 1) {
+            throw new IllegalArgumentException("审批编号对应多个需求，请改用 intakeId：" + approvalCode);
+        }
+        return exact.isEmpty() ? null : exact.getFirst();
     }
 
     private Map<String, Object> requirementTestContext(JsonNode args, McpResourceCatalog catalog) {
@@ -1329,11 +1413,20 @@ public class McpRuntimeService {
             List<IntakeSummaryResponse> matches = searchIntakeCandidates(approvalCode, requirementName, keyword, limit);
             IntakeSummaryResponse selected = selectSingleRequirement(matches, approvalCode);
             if (selected == null) {
+                // 需求清单零命中且审批编号是企微单号：回退读企微原单（REQ-47e72fa4）。多条近似命中不回退。
+                McpWecomApprovalFallback.Outcome wecom = matches.isEmpty()
+                        ? wecomDetail(approvalCode, "get_requirement_test_context") : null;
+                if (wecom != null && wecom.found() != null) {
+                    return wecomRequirementContext(args, catalog, wecom.found());
+                }
                 Map<String, Object> unresolved = new LinkedHashMap<>();
                 unresolved.put("resolutionStatus", matches.isEmpty() ? "NOT_FOUND" : "AMBIGUOUS");
                 unresolved.put("criteria", requirementSearchCriteria(approvalCode, requirementName, keyword));
                 unresolved.put("count", matches.size());
                 unresolved.put("items", matches);
+                if (wecom != null) {
+                    unresolved.put("note", "需求清单未找到该审批编号；企微审批也未读取到：" + wecom.reason());
+                }
                 return unresolved;
             }
             detail = intakeService.detail(selected.id(), null, false);
@@ -1356,6 +1449,22 @@ public class McpRuntimeService {
         context.put("requirement", requirementSummary(detail));
         context.put("testContext", buildBusinessLineTestContext(catalog, businessLine, environmentCode, requestedSystems(detail, systemName)));
         context.put("testingGuidance", testingGuidance());
+        return context;
+    }
+
+    /** 企微原单还没有业务线和分支：调用方没指定 businessLine 时没有测试上下文。 */
+    private Map<String, Object> wecomRequirementContext(JsonNode args, McpResourceCatalog catalog,
+                                                         Map<String, Object> approval) {
+        String businessLine = optionalText(args, "businessLine");
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("resolutionStatus", "RESOLVED_WECOM_APPROVAL");
+        context.put("source", McpWecomApprovalFallback.SOURCE);
+        context.put("inIntakeList", false);
+        context.put("requirement", approval);
+        context.put("testContext", businessLine == null ? null : buildBusinessLineTestContext(catalog, businessLine,
+                optionalText(args, "environmentCode"), requestedSystems(null, optionalText(args, "systemName"))));
+        context.put("testingGuidance", testingGuidance());
+        context.put("note", McpWecomApprovalFallback.DETAIL_NOTE);
         return context;
     }
 

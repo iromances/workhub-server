@@ -175,6 +175,26 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 - 旧客户端仅传服务器代码绝对路径会收到 `CONTEXT_REQUIRED`，应刷新工具清单并补齐上下文。内部绑定目录、已授权的规范和业务线文档沿用原有路径。禁止路径穿越、符号链接及 Git 元数据访问。
 - `BRANCH_UNRESOLVED` 表示分支依据不足或策略有变，`BRANCH_NOT_FOUND` 表示远端缺少该分支。遇到 `REMOTE_UNAVAILABLE` 或 `SYNC_FAILED` 应核查连接、权限或磁盘后重试。任何失败都不返回旧代码。审批回查会复核权限和版本，审批记录仅保存读取结果摘要，不保存源码。
 
+## 需求读取与企微审批回退
+
+REQ-47e72fa4。`get_intake_detail`、`search_intakes`、`get_requirement_test_context` 先查需求清单；审批编号在需求清单里没有对应需求、且是企微审批编号（纯数字）时，自动回退读取企微审批单，调用方不用换工具。需求清单有结果、未传审批编号或编号不是纯数字时，返回与改动前一致，也不访问企微。
+
+| 工具 | 回退时机 | 回退结果 |
+| --- | --- | --- |
+| `search_intakes` | 需求清单零命中且传了 `approvalCode` | `count=1`、`source=WECOM_APPROVAL`，`items` 为该单概要（审批编号、模板、提单时间、状态、申请人）；概要先查本地同步表，查不到才实时读一张 |
+| `get_intake_detail` | 新增可选参数 `approvalCode`，与 `intakeId` 必须且只能填一个；按编号在需求清单精确匹配（忽略首尾空白与大小写）未命中 | 企微原单正文：`source=WECOM_APPROVAL`、`inIntakeList=false`，含表单字段 `fields`、审批意见 `opinions`、流程备注 `comments`、附件文件名 `attachments` |
+| `get_requirement_test_context` | 解析后需求清单零命中且传了 `approvalCode`；多条近似命中（`AMBIGUOUS`）不回退 | `resolutionStatus=RESOLVED_WECOM_APPROVAL`，`requirement` 为原单正文；企微原单没有业务线和分支，未传 `businessLine` 时 `testContext` 为 null，传了则按该业务线生成 |
+
+- 企微附件只提供文件名，正文需在需求清单页收录后经 `get_intake_attachment` 读取。回退只读，不收录、不落库，同步表和企微审批单不变。需求名称、关键词不参与企微侧匹配。
+- 可读范围与需求清单页的预览一致：已启用的审批模板、审批中或已通过的单据；已驳回、已撤销或未启用模板的不提供。
+- 权限沿用系统配置 `wecom.approval`：`enabled` 关闭，或模板、企业标识、应用密钥未配置时不回退。外部调用（OAuth/PAT）先通过该工具的角色授权与风控，再按账号校验在 `allowedUsers` 内；平台内部共享 Token 没有操作人，只校验开关与配置。
+- 未读到企微单时（未启用、无权限、企微接口失败、单据不存在或不在可读范围）：`search_intakes` 保持 `count=0`，`get_requirement_test_context` 保持 `NOT_FOUND`，另加 `note` 说明原因；`get_intake_detail` 报参数错误。结果不含企业标识、应用密钥、素材标识和收录指纹，外部调用照常脱敏。
+- 每次回退最多一次企微 `getapprovaldetail` 调用（概要在同步表命中时不调企微），沿用 25 秒超时与限流报错，不重试。每次回退读取记一条信息日志（工具、审批编号、调用者），不记正文。
+
+```json
+{"name":"get_intake_detail","arguments":{"approvalCode":"2026121800011"}}
+```
+
 ## 需求附件读取与原件下载
 
 先通过 `get_intake_detail` 获取需求 ID 和附件 ID。仅支持该需求的截图、附件及阶段交付文件。外部调用按附件所属需求的真实业务线校验权限。升级后刷新 `tools/list`，正文和目录沿用 `INTAKE_READ`。原件下载需单独授予 `INTAKE_ATTACHMENT_DOWNLOAD`，并满足外部工具放行清单及风控规则。原有读取权限不会自动获得原件权限。
@@ -213,7 +233,7 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 
 | 类别 | 工具 | readOnlyHint | destructiveHint | idempotentHint | openWorldHint |
 | --- | --- | --- | --- | --- | --- |
-| 只读 | 其余全部工具（含启用时的 `list_workhub_documents`、`read_workhub_document`） | true | false | true | 访问数据库、服务器、ELK、禅道、Jenkins、GitLab 的为 true，其余为 false |
+| 只读 | 其余全部工具（含启用时的 `list_workhub_documents`、`read_workhub_document`） | true | false | true | 访问数据库、服务器、ELK、禅道、Jenkins、GitLab、企微审批的为 true，其余为 false |
 | 新增型 | `sync_gitlab_group_repositories` | false | false | true | true |
 | 新增型 | `create_issue` | false | false | true | false |
 | 新增型 | `submit_deliverable` | false | false | false | false |
@@ -345,6 +365,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-47f4429c · 数字员工企微机器人巡检推送](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47f4429c-edfd-4572-86e9-cb98647c86d2-数字员工企微机器人巡检推送/proposal.md>)
 - [REQ-44953d44 · MCP客户端兼容与便捷接入](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-44953d44-aba5-4995-8b0f-a9c0af8e2089-MCP客户端兼容与便捷接入/proposal.md>)（两代协议、工具注解与参数类型、缓存、接入信息接口和接入页签；规格为本机草案，尚未入库）
 - [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权）。[v2 个人访问令牌自助管理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v2草案/tasks.md>) 已完成本地验证，待入库、发布。[v3.0 非生产环境放开登录凭据](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3草案/tasks.md>) 已合入 main，未发布。
+- [REQ-47e72fa4 · MCP读取需求增加企微审批回退](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47e72fa4-6e43-41c6-a7e6-a64bdfbcba1d-MCP读取需求增加企微审批回退/proposal.md>)（读需求三工具在需求清单未命中审批编号时回退读企微审批单；规格为本机草案，尚未入库）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

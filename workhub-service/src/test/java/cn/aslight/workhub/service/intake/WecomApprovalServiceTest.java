@@ -10,7 +10,9 @@ import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
+import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomCallbackRequest;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.system.UserOptionResponse;
@@ -139,6 +141,73 @@ class WecomApprovalServiceTest {
         when(config.findPlainValue(GROUP, "enabled")).thenReturn(null);
         assertThrows(IllegalArgumentException.class, () -> service.preview(CODE, OPERATOR));
         verifyNoInteractions(client);
+    }
+
+    @Test
+    void mcpReadReturnsTheOriginalFormForInternalAndPermittedCallers() {
+        var internal = service.read(CODE, null);
+
+        assertEquals(CODE, internal.summary().approvalCode());
+        assertEquals("DEVELOPMENT", internal.summary().templateType());
+        assertEquals("示例审批", internal.summary().templateName());
+        assertEquals(2, internal.summary().status());
+        assertEquals("示例提出人", internal.summary().applicant());
+        // 文件控件也输出为一个表单字段，值是附件名；素材标识不出现
+        assertEquals(List.of(new IntakeStructuredField("需求描述", "原始需求"),
+                new IntakeStructuredField("文件", "附件 1、附件 2")), internal.fields());
+        assertEquals(List.of("附件1", "附件2"), internal.attachments());
+        assertEquals(internal, service.read(CODE, OPERATOR));
+        verify(client, never()).download(any(), any(), any(), anyInt());
+        assertFalse(json.writeValueAsString(internal).contains("mock-only"));
+    }
+
+    @Test
+    void mcpReadSharesPreviewPermissionAndReadableRange() {
+        assertThrows(AccessDeniedException.class, () -> service.read(CODE, "intake"));
+        assertThrows(AccessDeniedException.class, () -> service.lookup(CODE, "intake"));
+        verifyNoInteractions(client);
+
+        info.put("sp_status", 3);
+        assertEquals("审批单不存在、无权访问，或不是已启用模板的审批中、已通过单据",
+                assertThrows(IllegalArgumentException.class, () -> service.read(CODE, null)).getMessage());
+        when(config.findPlainValue(GROUP, "enabled")).thenReturn(null);
+        assertThrows(IllegalArgumentException.class, () -> service.read(CODE, null));
+        assertThrows(IllegalArgumentException.class, () -> service.lookup(CODE, null));
+    }
+
+    @Test
+    void mcpLookupReadsTheSyncTableFirstAndFallsBackToOneLiveRead() {
+        var row = new WecomApprovalRecordEntity();
+        row.setApprovalCode(CODE);
+        row.setTemplateType("OPERATIONS");
+        row.setTemplateName("运维申请");
+        row.setApplyTime(1710000099L);
+        row.setStatus(1);
+        row.setApplicantName("同步提出人");
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(row);
+        assertEquals(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请", 1710000099L, 1, "同步提出人", false),
+                service.lookup(CODE, null));
+        verifyNoInteractions(client);
+
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(null);
+        assertEquals(service.read(CODE, null).summary(), service.lookup(CODE, null));
+        verify(client, times(2)).detail("demo", "mock-only", CODE);
+
+        row.setStatus(4);
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(row);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.lookup(CODE, null))
+                .getMessage().contains("不是已启用模板"));
+        verify(client, times(2)).detail("demo", "mock-only", CODE);
+    }
+
+    @Test
+    void mcpLookupRejectsNonWecomCodesBeforeAnyLookup() {
+        assertFalse(WecomApprovalService.isApprovalCode("SP-1"));
+        assertFalse(WecomApprovalService.isApprovalCode(null));
+        assertTrue(WecomApprovalService.isApprovalCode(CODE));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.lookup("SP-1", null))
+                .getMessage().contains("有效的审批编号"));
+        verifyNoInteractions(client, syncMapper);
     }
 
     @Test

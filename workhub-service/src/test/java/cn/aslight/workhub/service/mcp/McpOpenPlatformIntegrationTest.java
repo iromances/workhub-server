@@ -20,6 +20,8 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
+import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.mcp.McpApprovalResponse;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
@@ -38,6 +40,7 @@ import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
+import cn.aslight.workhub.service.intake.WecomApprovalService;
 import cn.aslight.workhub.service.system.IntegrationQueryService;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -81,8 +84,10 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -110,6 +115,7 @@ class McpOpenPlatformIntegrationTest {
     private McpApprovalMapper approvalMapper;
     private final AttachmentMapper attachments = mock(AttachmentMapper.class);
     private final IntakeMapper intakes = mock(IntakeMapper.class);
+    private final WecomApprovalService wecomApprovals = mock(WecomApprovalService.class);
 
     private McpCapabilityCatalog capabilityCatalog;
     private McpGovernanceConfigService governanceConfigService;
@@ -447,6 +453,95 @@ class McpOpenPlatformIntegrationTest {
         setSecurityCaller(cloudCaller);
         JsonNode cloudBugDenied = callTool("get_zentao_bug", Map.of("bugId", 1001));
         assertTrue(cloudBugDenied.path("result").path("isError").asBoolean());
+    }
+
+    /** REQ-47e72fa4：需求清单未命中审批编号时读企微审批。外部调用者按账号校验 allowedUsers，结果照常脱敏。 */
+    @Test
+    void wecomApprovalFallback_checksAllowedUsersAndMasksTheFormForExternalCallers() throws Exception {
+        enableExternalMcp(false, false);
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("INTAKE_READ"), List.of(), List.of(), "MEMBER_ONLY", List.of(), false, false,
+                List.of("INTERNAL_CLIENT"), "研发"), "admin", "127.0.0.1");
+        McpCallerContext devCaller = new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                2L, "dev_li", "李四", List.of(2L), List.of("DEV_ROLE"), "workhub-zcode", "ZCode", 10L
+        );
+        setSecurityCaller(devCaller);
+        String code = "2026121800011";
+        WecomApproval.Preview form = new WecomApproval.Preview(
+                new WecomApproval.Summary(code, "DEVELOPMENT", "研发需求", 1766000000L, 2, "张三", false), "研发部",
+                List.of(new IntakeStructuredField("联系方式", "13812345678")), List.of(), List.of(), List.of(), "fp-not-exposed");
+
+        // 1. 账号不在 allowedUsers：工具授权通过，企微审批按账号拒绝。保持未命中并说明原因，不返回原单
+        when(wecomApprovals.read(eq(code), eq("dev_li"))).thenThrow(new AccessDeniedException("当前账号没有企微审批导入权限"));
+        when(wecomApprovals.lookup(eq(code), eq("dev_li"))).thenThrow(new AccessDeniedException("当前账号没有企微审批导入权限"));
+        String reason = "需求清单未找到该审批编号；企微审批也未读取到：当前账号没有企微审批导入权限";
+        JsonNode searchDenied = callTool("search_intakes", Map.of("approvalCode", code));
+        assertFalse(searchDenied.path("result").path("isError").asBoolean(), toolText(searchDenied));
+        assertEquals(0, objectMapper.readTree(toolText(searchDenied)).path("count").asInt());
+        assertEquals(reason, objectMapper.readTree(toolText(searchDenied)).path("note").asText());
+
+        JsonNode contextDenied = callTool("get_requirement_test_context", Map.of("approvalCode", code));
+        assertFalse(contextDenied.path("result").path("isError").asBoolean(), toolText(contextDenied));
+        assertEquals("NOT_FOUND", objectMapper.readTree(toolText(contextDenied)).path("resolutionStatus").asText());
+        assertEquals(reason, objectMapper.readTree(toolText(contextDenied)).path("note").asText());
+
+        JsonNode detailDenied = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertTrue(detailDenied.path("result").path("isError").asBoolean());
+        assertEquals("需求清单未找到该审批编号，企微审批也未读取到：当前账号没有企微审批导入权限", toolText(detailDenied));
+        assertFalse(toolText(searchDenied).contains("张三"));
+        verify(wecomApprovals, times(2)).read(code, "dev_li");
+        verify(wecomApprovals, never()).read(any(), isNull());
+        verify(wecomApprovals, never()).lookup(any(), isNull());
+
+        // 2. 账号在 allowedUsers：按账号读到原单；手机号被脱敏，收录指纹不出现
+        when(wecomApprovals.read(eq(code), eq("dev_li"))).thenReturn(form);
+        when(wecomApprovals.lookup(eq(code), eq("dev_li"))).thenReturn(form.summary());
+        JsonNode detail = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertFalse(detail.path("result").path("isError").asBoolean(), toolText(detail));
+        JsonNode formNode = objectMapper.readTree(toolText(detail));
+        assertEquals("WECOM_APPROVAL", formNode.path("source").asText());
+        assertFalse(formNode.path("inIntakeList").asBoolean());
+        assertEquals("研发部", formNode.path("department").asText());
+        assertFalse(toolText(detail).contains("13812345678"));
+        assertTrue(toolText(detail).contains("138****5678"));
+        assertFalse(toolText(detail).contains("fp-not-exposed"));
+
+        JsonNode search = callTool("search_intakes", Map.of("approvalCode", code));
+        JsonNode hit = objectMapper.readTree(toolText(search));
+        assertEquals(1, hit.path("count").asInt());
+        assertEquals("WECOM_APPROVAL", hit.path("source").asText());
+        assertEquals("张三", hit.path("items").get(0).path("applicant").asText());
+        JsonNode context = callTool("get_requirement_test_context", Map.of("approvalCode", code));
+        assertEquals("RESOLVED_WECOM_APPROVAL", objectMapper.readTree(toolText(context)).path("resolutionStatus").asText());
+        // 概要走同步表（两次 search 各一次），正文实时读（两步里的详情与测试上下文各一次）
+        verify(wecomApprovals, times(2)).lookup(code, "dev_li");
+        verify(wecomApprovals, times(4)).read(code, "dev_li");
+        verify(wecomApprovals, never()).read(any(), isNull());
+
+        // 3. 未获授该工具的角色：在工具授权处被拒，不读企微
+        McpCallerContext otherCaller = new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                3L, "other_user", "王五", List.of(3L), List.of("OTHER_ROLE"), "workhub-zcode", "ZCode", 12L
+        );
+        setSecurityCaller(otherCaller);
+        JsonNode unauthorized = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertTrue(unauthorized.path("result").path("isError").asBoolean());
+        assertTrue(toolText(unauthorized).contains("未获授"));
+        verify(wecomApprovals, never()).read(eq(code), eq("other_user"));
+        verify(wecomApprovals, never()).lookup(eq(code), eq("other_user"));
+
+        // 4. 平台内部调用没有操作人：与后台同步一致，只校验开关与配置
+        SecurityContextHolder.clearContext();
+        when(wecomApprovals.read(eq(code), isNull())).thenReturn(form);
+        JsonNode internal = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertFalse(internal.path("result").path("isError").asBoolean(), toolText(internal));
+        assertEquals("WECOM_APPROVAL", objectMapper.readTree(toolText(internal)).path("source").asText());
+        verify(wecomApprovals).read(code, null);
+    }
+
+    private static String toolText(JsonNode response) {
+        return response.path("result").path("content").get(0).path("text").asText();
     }
 
     @Test
@@ -1081,6 +1176,7 @@ class McpOpenPlatformIntegrationTest {
         runtimeService.setMcpApprovalService(approvalService);
         runtimeService.setMcpExternalOutputMasker(outputMasker);
         runtimeService.setMcpGovernanceConfigService(governanceConfigService);
+        runtimeService.setWecomApprovalFallback(new McpWecomApprovalFallback(wecomApprovals));
         tempAuditLog = Files.createTempFile("mcp-open-audit-", ".jsonl");
         runtimeService.setGatewayAuditLogger(new McpAuditLogger(objectMapper, tempAuditLog));
     }
