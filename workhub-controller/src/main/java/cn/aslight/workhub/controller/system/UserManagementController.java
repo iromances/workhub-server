@@ -2,13 +2,20 @@ package cn.aslight.workhub.controller.system;
 
 import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.common.api.PageResponse;
+import cn.aslight.workhub.model.system.SysPageResponse;
 import cn.aslight.workhub.model.system.SysPasswordResetResponse;
 import cn.aslight.workhub.model.system.SysUserCreateResponse;
+import cn.aslight.workhub.model.system.SysUserHistoryResponse;
+import cn.aslight.workhub.model.system.SysUserPasswordRequest;
 import cn.aslight.workhub.model.system.SysUserResponse;
 import cn.aslight.workhub.model.system.SysUserRoleRequest;
 import cn.aslight.workhub.model.system.SysUserSaveRequest;
 import cn.aslight.workhub.model.system.SysUserStatusRequest;
+import cn.aslight.workhub.model.system.WecomLinkRequest;
+import cn.aslight.workhub.model.system.WecomLinkResponse;
+import cn.aslight.workhub.service.system.UserHistoryService;
 import cn.aslight.workhub.service.system.UserManagementService;
+import cn.aslight.workhub.service.system.WecomUserLinkService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -32,17 +39,24 @@ import java.util.List;
 public class UserManagementController {
 
     private final UserManagementService userManagementService;
+    private final UserHistoryService userHistoryService;
+    private final WecomUserLinkService wecomUserLinkService;
 
-    public UserManagementController(UserManagementService userManagementService) {
+    public UserManagementController(UserManagementService userManagementService,
+                                    UserHistoryService userHistoryService,
+                                    WecomUserLinkService wecomUserLinkService) {
         this.userManagementService = userManagementService;
+        this.userHistoryService = userHistoryService;
+        this.wecomUserLinkService = wecomUserLinkService;
     }
 
     @GetMapping
     @PreAuthorize("hasAuthority('system:user:view') or hasAuthority('system:user:manage')")
     public ApiResponse<PageResponse<SysUserResponse>> list(@RequestParam(required = false) String keyword,
-                                                           @RequestParam(required = false) String status) {
-        List<SysUserResponse> items = userManagementService.list(keyword, status);
-        return ApiResponse.success(new PageResponse<>(items.size(), items));
+                                                           @RequestParam(required = false) String status,
+                                                           @RequestParam(defaultValue = "1") int page,
+                                                           @RequestParam(defaultValue = "20") int pageSize) {
+        return ApiResponse.success(toPage(userManagementService.list(keyword, status, page, pageSize)));
     }
 
     @PostMapping
@@ -79,6 +93,33 @@ public class UserManagementController {
         return ApiResponse.success(userManagementService.resetPassword(id, authentication.getName(), clientIp(httpRequest)));
     }
 
+    /** 管理员为指定账号设置新密码；与重置密码同一权限。 */
+    @PostMapping("/{id}/password")
+    @PreAuthorize("hasAuthority('system:user:reset-password') or hasAuthority('system:user:manage')")
+    public ApiResponse<Void> changePassword(@PathVariable Long id,
+                                            @Valid @RequestBody SysUserPasswordRequest request,
+                                            Authentication authentication,
+                                            HttpServletRequest httpRequest) {
+        userManagementService.changePassword(id, request, authentication.getName(), clientIp(httpRequest));
+        return ApiResponse.success();
+    }
+
+    /** 按手机号或邮箱解析企业微信 userid，只读不写库；供账号弹窗的「同步」与新建保存前的自动关联使用。 */
+    @PostMapping("/wecom-link/resolve")
+    @PreAuthorize("hasAuthority('system:user:create') or hasAuthority('system:user:update') or hasAuthority('system:user:manage')")
+    public ApiResponse<WecomLinkResponse> resolveWecomLink(@RequestBody WecomLinkRequest request) {
+        return ApiResponse.success(wecomUserLinkService.resolve(request.getUserId(), request.getMobile(), request.getEmail()));
+    }
+
+    @GetMapping("/{id}/history")
+    @PreAuthorize("hasAuthority('system:user:view') or hasAuthority('system:user:manage')")
+    public ApiResponse<PageResponse<SysUserHistoryResponse>> history(@PathVariable Long id,
+                                                                     @RequestParam(defaultValue = "ALL") String category,
+                                                                     @RequestParam(defaultValue = "1") int page,
+                                                                     @RequestParam(defaultValue = "20") int pageSize) {
+        return ApiResponse.success(toPage(userHistoryService.history(id, category, page, pageSize)));
+    }
+
     @GetMapping("/{id}/roles")
     @PreAuthorize("hasAuthority('system:user:view') or hasAuthority('system:user:manage')")
     public ApiResponse<List<Long>> roles(@PathVariable Long id) {
@@ -92,6 +133,10 @@ public class UserManagementController {
                                                Authentication authentication,
                                                HttpServletRequest httpRequest) {
         return ApiResponse.success(userManagementService.updateRoles(id, request, authentication.getName(), clientIp(httpRequest)));
+    }
+
+    private static <T> PageResponse<T> toPage(SysPageResponse<T> page) {
+        return new PageResponse<>(page.total(), page.items());
     }
 
     private String clientIp(HttpServletRequest request) {
