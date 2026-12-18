@@ -4,6 +4,8 @@ import cn.aslight.workhub.dao.mcp.McpPersonalTokenMapper;
 import cn.aslight.workhub.dao.system.SysRoleMapper;
 import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
+import cn.aslight.workhub.model.mcp.McpGovernanceConfigEntity;
+import cn.aslight.workhub.model.mcp.McpPersonalTokenContextResponse;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenCreateRequest;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenCreateResponse;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenEntity;
@@ -11,6 +13,7 @@ import cn.aslight.workhub.model.mcp.McpPersonalTokenResponse;
 import cn.aslight.workhub.model.system.SysRoleEntity;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.system.SystemAuditService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,6 +21,7 @@ import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -51,6 +55,20 @@ public class McpPersonalTokenService {
         this.auditService = auditService;
     }
 
+    @Transactional(readOnly = true)
+    public McpPersonalTokenContextResponse myContext(String userName, HttpServletRequest request) {
+        SysUserEntity user = requireUser(userName);
+        McpGovernanceConfigEntity config = governanceConfigService.getEntity();
+        List<String> tiers = Arrays.stream(McpCallerContext.ClientTier.values())
+                .filter(tier -> rolePolicyService.evaluateForUser(user.getId(), user.getUserName(), tier).authorized())
+                .map(Enum::name)
+                .toList();
+        return new McpPersonalTokenContextResponse(
+                tiers, patMapper.existsByUserId(user.getId()),
+                Boolean.TRUE.equals(config.getExternalMcpEnabled()), Boolean.TRUE.equals(config.getPatEnabled()),
+                governanceConfigService.resolveBaseUrl(request) + McpAccessService.RUNTIME_PATH);
+    }
+
     public List<McpPersonalTokenResponse> listMyTokens(String userName) {
         SysUserEntity user = requireUser(userName);
         LocalDateTime now = LocalDateTime.now();
@@ -71,11 +89,17 @@ public class McpPersonalTokenService {
         if (expireDays < 1 || expireDays > 365) {
             throw new IllegalArgumentException("令牌有效期需在 1 到 365 天之间");
         }
-        String tier = request != null && "EXTERNAL_CLOUD_AI".equalsIgnoreCase(request.clientTier())
-                ? "EXTERNAL_CLOUD_AI" : "INTERNAL_CLIENT";
+        McpCallerContext.ClientTier tier = McpCallerContext.ClientTier.INTERNAL_CLIENT;
+        if (request != null && StringUtils.hasText(request.clientTier())) {
+            try {
+                tier = McpCallerContext.ClientTier.valueOf(request.clientTier().trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalArgumentException("不支持的客户端等级", ex);
+            }
+        }
 
         McpRolePolicyService.EffectiveRoleGrant grant = rolePolicyService.evaluateForUser(
-                user.getId(), user.getUserName(), McpCallerContext.ClientTier.valueOf(tier));
+                user.getId(), user.getUserName(), tier);
         if (!grant.authorized()) {
             throw new IllegalStateException("当前账号所属角色未获授外部 MCP 权限，无法创建令牌");
         }
@@ -87,7 +111,7 @@ public class McpPersonalTokenService {
         entity.setLabel(label.length() > 120 ? label.substring(0, 120) : label);
         entity.setTokenPrefix(rawToken.substring(0, Math.min(14, rawToken.length())) + "...");
         entity.setTokenHash(McpCryptoSupport.sha256Hex(rawToken));
-        entity.setClientTier(tier);
+        entity.setClientTier(tier.name());
         entity.setExpiresAt(LocalDateTime.now().plusDays(expireDays));
         patMapper.insert(entity);
 
@@ -101,15 +125,16 @@ public class McpPersonalTokenService {
 
     @Transactional
     public void revokeMyToken(String userName, Long id, boolean isAdmin, String ip) {
+        SysUserEntity operator = requireUser(userName);
         McpPersonalTokenEntity entity = patMapper.findById(id);
         if (entity == null) {
             throw new IllegalArgumentException("个人令牌不存在: " + id);
         }
-        if (!isAdmin && !entity.getUserName().equals(userName)) {
+        if (!isAdmin && !operator.getId().equals(entity.getUserId())) {
             throw new IllegalArgumentException("无权吊销他人的个人令牌");
         }
-        patMapper.revokeById(id, LocalDateTime.now());
-        if (auditService != null) {
+        int revoked = patMapper.revokeById(id, entity.getUserId(), LocalDateTime.now());
+        if (revoked > 0 && auditService != null) {
             auditService.operation(userName, "mcp:pat:revoke", "REVOKE", "MCP_PERSONAL_TOKEN",
                     String.valueOf(id), null, "吊销个人 MCP 令牌 " + entity.getLabel(), "SUCCESS", null, ip);
         }

@@ -3,10 +3,15 @@ package cn.aslight.workhub;
 import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.config.RestAuthenticationHandlers;
 import cn.aslight.workhub.config.SecurityConfig;
+import cn.aslight.workhub.controller.mcp.McpGovernanceController;
+import cn.aslight.workhub.controller.mcp.McpResourceController;
+import cn.aslight.workhub.model.mcp.McpPersonalTokenContextResponse;
+import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.security.JwtAuthenticationFilter;
 import cn.aslight.workhub.security.JwtTokenService;
 import cn.aslight.workhub.security.McpAccessTokenAuthenticationFilter;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.mcp.McpPersonalTokenService;
 import jakarta.servlet.DispatcherType;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -18,20 +23,31 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.FilterChainProxy;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class SecurityConfigTest {
 
@@ -162,6 +178,71 @@ class SecurityConfigTest {
                 assertEquals(200, resp.getStatus(), publicPath);
                 assertTrue(passed.get(), publicPath);
             }
+        }
+    }
+
+    @Test
+    void personalTokenContext_shouldUseLoggedInIdentityWithoutGrantingGovernanceAccess() throws Exception {
+        try (var context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.register(TestSecurityConfiguration.class, PersonalTokenControllerConfiguration.class);
+            context.refresh();
+            SysUserEntity user = new SysUserEntity();
+            user.setId(2L);
+            user.setUserName("dev_li");
+            when(context.getBean(JwtTokenService.class).parseUsername("test-session")).thenReturn("dev_li");
+            var permissions = context.getBean(PermissionContextService.class);
+            when(permissions.requireActiveUser("dev_li")).thenReturn(user);
+            when(permissions.authorities(2L)).thenReturn(List.of());
+            var service = context.getBean(McpPersonalTokenService.class);
+            when(service.myContext(eq("dev_li"), any())).thenReturn(new McpPersonalTokenContextResponse(
+                    List.of("INTERNAL_CLIENT"), false, true, true, "https://workhub.example.test/api/mcp/runtime"));
+            var mvc = MockMvcBuilders.standaloneSetup(context.getBean(McpGovernanceController.class),
+                            context.getBean(McpResourceController.class))
+                    .addFilters(context.getBean("springSecurityFilterChain", FilterChainProxy.class))
+                    .build();
+            String path = "/api/mcp/personal-tokens/context";
+            mvc.perform(get(path)).andExpect(status().isUnauthorized());
+            mvc.perform(get(path).header("Authorization", "Bearer test-mcp-token")).andExpect(status().isUnauthorized());
+            mvc.perform(get(path).param("userName", "admin").header("Authorization", "Bearer test-session"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.length()").value(5))
+                    .andExpect(jsonPath("$.data.clientTiers[0]").value("INTERNAL_CLIENT"))
+                    .andExpect(jsonPath("$.data.hasTokens").value(false))
+                    .andExpect(jsonPath("$.data.externalMcpEnabled").value(true))
+                    .andExpect(jsonPath("$.data.patEnabled").value(true))
+                    .andExpect(jsonPath("$.data.mcpEndpoint").value("https://workhub.example.test/api/mcp/runtime"));
+            for (String scope : List.of("resources", "bastions", "catalog", "access", "audits",
+                    "governance/config", "governance/role-policies", "governance/oauth-clients")) {
+                mvc.perform(get("/api/mcp/" + scope).header("Authorization", "Bearer test-session"))
+                        .andExpect(status().isForbidden());
+            }
+            mvc.perform(post("/api/mcp/personal-tokens/42/revoke").param("isAdmin", "true")
+                            .header("Authorization", "Bearer test-session"))
+                    .andExpect(status().isOk());
+            verify(service).revokeMyToken(eq("dev_li"), eq(42L), eq(false), any());
+            when(permissions.authorities(2L)).thenReturn(List.of(new SimpleGrantedAuthority("ops:mcp-governance:manage")));
+            mvc.perform(post("/api/mcp/personal-tokens/42/revoke").header("Authorization", "Bearer test-session"))
+                    .andExpect(status().isOk());
+            verify(service).revokeMyToken(eq("dev_li"), eq(42L), eq(true), any());
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class PersonalTokenControllerConfiguration {
+        @Bean
+        McpPersonalTokenService personalTokenService() {
+            return mock(McpPersonalTokenService.class);
+        }
+
+        @Bean
+        McpGovernanceController governanceController(McpPersonalTokenService service) {
+            return new McpGovernanceController(null, null, null, null, null, service, null);
+        }
+
+        @Bean
+        McpResourceController resourceController() {
+            return new McpResourceController(null, null, null, null, null);
         }
     }
 

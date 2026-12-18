@@ -36,15 +36,18 @@ public interface McpPersonalTokenMapper {
     McpPersonalTokenEntity findByTokenHash(@Param("tokenHash") String tokenHash);
 
     @Select("""
-            SELECT id, user_id, user_name, label, token_prefix, token_hash, client_tier,
+            SELECT id, user_id, user_name, label, token_prefix, client_tier,
                    expires_at, revoked_at, last_used_at, created_at
             FROM mcp_personal_token
             WHERE id = #{id}
             """)
     McpPersonalTokenEntity findById(@Param("id") Long id);
 
+    @Select("SELECT EXISTS (SELECT 1 FROM mcp_personal_token WHERE user_id = #{userId})")
+    boolean existsByUserId(@Param("userId") Long userId);
+
     @Select("""
-            SELECT id, user_id, user_name, label, token_prefix, token_hash, client_tier,
+            SELECT id, user_id, user_name, label, token_prefix, client_tier,
                    expires_at, revoked_at, last_used_at, created_at
             FROM mcp_personal_token
             WHERE user_id = #{userId}
@@ -63,7 +66,8 @@ public interface McpPersonalTokenMapper {
             UPDATE mcp_personal_token
             SET revoked_at = #{revokedAt}
             WHERE id = #{id}
+              AND user_id = #{userId}
               AND revoked_at IS NULL
             """)
-    int revokeById(@Param("id") Long id, @Param("revokedAt") LocalDateTime revokedAt);
+    int revokeById(@Param("id") Long id, @Param("userId") Long userId, @Param("revokedAt") LocalDateTime revokedAt);
 }

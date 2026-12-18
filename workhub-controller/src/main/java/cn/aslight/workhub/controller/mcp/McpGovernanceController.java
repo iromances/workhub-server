@@ -6,6 +6,7 @@ import cn.aslight.workhub.model.mcp.McpGovernanceConfigUpdateRequest;
 import cn.aslight.workhub.model.mcp.McpOAuthClientResponse;
 import cn.aslight.workhub.model.mcp.McpOAuthClientUpdateRequest;
 import cn.aslight.workhub.model.mcp.McpOAuthSessionResponse;
+import cn.aslight.workhub.model.mcp.McpPersonalTokenContextResponse;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenCreateRequest;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenCreateResponse;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenResponse;
@@ -173,6 +174,12 @@ public class McpGovernanceController {
                                                 HttpServletRequest httpRequest) {
         oauthService.revokeSession(id, operator(authentication), clientIp(httpRequest));
         return ApiResponse.success();
+    }
+
+    @GetMapping("/personal-tokens/context")
+    public ApiResponse<McpPersonalTokenContextResponse> myPersonalTokenContext(
+            Authentication authentication, HttpServletRequest httpRequest) {
+        return ApiResponse.success(personalTokenService.myContext(operator(authentication), httpRequest));
     }
 
     @GetMapping("/personal-tokens")
