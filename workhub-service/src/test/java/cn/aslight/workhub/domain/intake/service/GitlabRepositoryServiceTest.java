@@ -19,6 +19,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -430,8 +431,8 @@ class GitlabRepositoryServiceTest {
         });
         http.start();
         try {
-            when(config.requirePlainValue("gitlab.global", "webApiUrl")).thenReturn("http://127.0.0.1:" + http.getAddress().getPort());
-            when(config.requirePlainValue("gitlab.global", "accessToken")).thenReturn("test");
+            when(config.findPlainValues("gitlab.global")).thenReturn(Map.of(
+                    "webApiUrl", "http://127.0.0.1:" + http.getAddress().getPort(), "accessToken", "test"));
             var service = new GitlabRepositoryService(config, mock(BusinessLineMapper.class), new ObjectMapper(), tempDir);
             var synced = service.syncStandards(tempDir, "company/policy", "release/v1", "docs/研发规范/SDD");
             var knowledge = new ProjectKnowledgeBaseService(config, null, new ObjectMapper(),
@@ -518,6 +519,42 @@ class GitlabRepositoryServiceTest {
             serviceOver(gitlab, "expected-token").resolveAndFetch("BL000001");
 
             assertEquals("longer", Files.readString(checkout.resolve(longer)).strip());
+        } finally {
+            gitlab.stop(0);
+        }
+    }
+
+    @Test
+    void globalTokenIsOnlyInheritedInsideTheConfiguredInstanceRoot() throws Exception {
+        Path source = pushInitialCommit();
+        HttpServer gitlab = gitlabOverHttp(tempDir.resolve("origin.git"), "global-test-token");
+        gitlab.start();
+        try {
+            var configs = mock(SysConfigService.class);
+            var lines = mock(BusinessLineMapper.class);
+            var line = new BusinessLineEntity();
+            line.setEnabled(true);
+            line.setGitlabGroupName("scf");
+            when(lines.findByCode("BL000001")).thenReturn(line);
+            String host = "127.0.0.1:" + gitlab.getAddress().getPort();
+            String instance = "http://" + host + "/gitlab";
+            String repo = "/scf/scf-saps.git";
+            when(configs.findPlainValues("gitlab.global"))
+                    .thenReturn(Map.of("webApiUrl", instance, "accessToken", "global-test-token"));
+            var service = new GitlabRepositoryService(configs, lines, new ObjectMapper(), tempDir.resolve("repos"));
+            for (String invalid : List.of(
+                    "http://127.0.0.1:1/gitlab" + repo, "https://" + host + "/gitlab" + repo,
+                    "http://user@" + host + "/gitlab" + repo, "http://" + host + repo,
+                    instance + "-old" + repo, instance + "/.." + repo, instance + "/%2e%2e" + repo,
+                    instance + repo + "?other=1", instance + repo + "#other")) {
+                when(configs.findPlainValue("gitlab.BL000001", "repoUrl")).thenReturn(invalid);
+                var failure = assertThrows(IllegalArgumentException.class, () -> service.resolveAndFetch("BL000001"));
+                assertTrue(failure.getMessage().contains("业务线令牌"));
+                assertFalse(failure.getMessage().contains("global-test-token"));
+            }
+            when(configs.findPlainValue("gitlab.BL000001", "repoUrl")).thenReturn(instance + repo);
+            Path local = service.resolveAndFetch("BL000001").localPath();
+            assertEquals(git(source, "rev-parse", "HEAD"), git(local, "rev-parse", "HEAD"));
         } finally {
             gitlab.stop(0);
         }
@@ -617,11 +654,16 @@ class GitlabRepositoryServiceTest {
 
     /** 仿 GitLab 的 Git over HTTP：只接受 Basic 认证，其余请求返回 401，与真实 GitLab 一致。 */
     private static HttpServer gitlabOverHttp(Path origin, String accessToken) throws Exception {
+        return gitlabOverHttp(origin, accessToken, () -> {});
+    }
+
+    static HttpServer gitlabOverHttp(Path origin, String accessToken, Runnable onAdvertisement) throws Exception {
         String expected = "Basic " + Base64.getEncoder().encodeToString(("oauth2:" + accessToken).getBytes(StandardCharsets.UTF_8));
         HttpServer server = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try (exchange) {
                 boolean advertisement = exchange.getRequestURI().getPath().endsWith("/info/refs");
+                if (advertisement) onAdvertisement.run();
                 if (!expected.equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
                     exchange.getResponseHeaders().add("WWW-Authenticate", "Basic realm=\"GitLab\"");
                     exchange.sendResponseHeaders(401, -1);
@@ -662,8 +704,7 @@ class GitlabRepositoryServiceTest {
         when(businessLines.findByCode("BL000001")).thenReturn(businessLine);
         when(config.findPlainValue("gitlab.BL000001", "repoUrl")).thenReturn(webApiUrl + "/scf/scf-saps.git");
         when(config.findPlainValue("gitlab.BL000001", "accessToken")).thenReturn(accessToken);
-        when(config.requirePlainValue("gitlab.global", "webApiUrl")).thenReturn(webApiUrl);
-        when(config.requirePlainValue("gitlab.global", "accessToken")).thenReturn(accessToken);
+        when(config.findPlainValues("gitlab.global")).thenReturn(Map.of("webApiUrl", webApiUrl, "accessToken", accessToken));
         return new GitlabRepositoryService(config, businessLines, new ObjectMapper(), tempDir.resolve("repos"));
     }
 

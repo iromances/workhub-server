@@ -134,7 +134,7 @@ public class IntegrationController {
     }
 
     /**
-     * 保存连接配置：password/apiToken 留空表示保留既有凭据；Jenkins 实例段覆盖保存，Job 绑定保留。
+     * 保存连接配置及 GitLab 生产分支。GitLab 切换地址须重填令牌，Jenkins 保留 Job 绑定。
      */
     @PutMapping("/{id}/config")
     @PreAuthorize("hasAuthority('system:integration:update')")

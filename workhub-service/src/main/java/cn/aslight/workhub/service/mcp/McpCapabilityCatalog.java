@@ -29,6 +29,11 @@ public class McpCapabilityCatalog {
         return INTAKE_ATTACHMENT_TOOL.equals(name) || INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name);
     }
 
+    static boolean isRepositoryRead(String name) {
+        return "list_repository_files".equals(name) || "read_repository_text_file".equals(name)
+                || "search_repository_text".equals(name);
+    }
+
     private final Map<String, McpToolMetadata> tools;
 
     public McpCapabilityCatalog() {

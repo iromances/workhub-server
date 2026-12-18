@@ -48,8 +48,7 @@ class IntakeTestDeploymentServiceTest {
         var line = new BusinessLineEntity(); line.setEnabled(true); line.setGitlabGroupName("scs");
         when(lines.findByCode("BL000011")).thenReturn(line);
         when(configs.findPlainValue("intake.testDeploy","bindings")).thenReturn(json.writeValueAsString(List.of(binding)));
-        when(configs.requirePlainValue("gitlab.global","webApiUrl")).thenReturn("http://localhost:9876/");
-        when(configs.requirePlainValue("gitlab.global","accessToken")).thenReturn("fake");
+        when(configs.findPlainValues("gitlab.global")).thenReturn(Map.of("webApiUrl", "http://localhost:9876/", "accessToken", "fake"));
         when(configs.requireSecretValue("jenkins.credentials","token")).thenReturn("fake");
         when(policies.current()).thenReturn(new AgentJenkinsPolicy.Policy(List.of(new AgentJenkinsPolicy.Instance(
                 "jenkins","Jenkins",binding.baseUrl(),"tester","jenkins.credentials","token",true)),List.of()));

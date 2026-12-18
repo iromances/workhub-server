@@ -9,6 +9,9 @@ import cn.aslight.workhub.dao.mcp.McpPersonalTokenMapper;
 import cn.aslight.workhub.dao.mcp.McpRiskRuleMapper;
 import cn.aslight.workhub.dao.mcp.McpRolePolicyMapper;
 import cn.aslight.workhub.dao.project.BusinessLineAccessConfigMapper;
+import cn.aslight.workhub.dao.project.BusinessLineMapper;
+import cn.aslight.workhub.model.project.BusinessLineEntity;
+import cn.aslight.workhub.service.intake.GitlabSnapshotService;
 import cn.aslight.workhub.dao.system.SysRoleMapper;
 import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.dao.system.SysUserRoleMapper;
@@ -897,6 +900,66 @@ class McpOpenPlatformIntegrationTest {
         attachment.setFileContent(Base64.getDecoder().decode(encoded));
         grantAttachmentGroups(List.of("INTAKE_READ"));
         assertTrue(callTool(poll, request).at("/result/isError").asBoolean());
+    }
+
+    @Test
+    void repositoryApprovalRechecksGrantAndRevisionWithoutStoringCode(@org.junit.jupiter.api.io.TempDir Path tree) throws Exception {
+        enableExternalMcp(false, true);
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY", "GIT_REPO_READ"), List.of(), List.of(), "MEMBER_ONLY", List.of(),
+                false, false, List.of("INTERNAL_CLIENT"), "仓库只读"), "admin", "127.0.0.1");
+        var lines = mock(BusinessLineMapper.class);
+        var line = new BusinessLineEntity();
+        line.setBusinessLineCode("BL000006");
+        line.setGitlabGroupName("logistics");
+        line.setEnabled(true);
+        when(lines.findAll(null)).thenReturn(List.of(line));
+        var branches = mock(RepositoryBranchResolver.class);
+        when(branches.resolve("BL000006", "TEST", false, "logistics/th-saps", 9L, null))
+                .thenReturn(new RepositoryBranchResolver.Selection("dev/9", "REQUIREMENT", null));
+        var files = new RepositoryFileService("@repositories");
+        var git = mock(GitlabSnapshotService.class);
+        var sha = new java.util.concurrent.atomic.AtomicReference<>("a".repeat(40));
+        when(git.withSnapshot(eq("logistics/th-saps"), eq("dev/9"), eq(false), any())).thenAnswer(invocation -> {
+            GitlabSnapshotService.Reader<?> reader = invocation.getArgument(3);
+            return reader.read(new GitlabSnapshotService.Snapshot(tree, sha.get(), java.time.Instant.now(),
+                    java.time.Instant.EPOCH, "REUSED"));
+        });
+        Files.writeString(tree.resolve("App.java"), "class PrivateExample { /* 13812345678 */ }");
+        runtimeService.setRepositoryFileService(files);
+        runtimeService.setRepositoryReader(new McpRepositoryReader(lines, branches, git, files, null));
+        String read = "read_repository_text_file";
+        riskGovernanceService.createRule(new McpRiskRuleSaveRequest(
+                "REPO_CONFIRM", "仓库读取确认", true, 20, read, "*", "*", null,
+                "REQUIRE_APPROVAL", "SELF_CONFIRM", "仓库读取确认"), "admin", "127.0.0.1");
+        var caller = attachmentCaller("desktop");
+        setSecurityCaller(caller);
+        CompletableFuture<JsonNode> async = CompletableFuture.supplyAsync(() -> {
+            setSecurityCaller(caller);
+            try {
+                return callTool(read, Map.of("businessLineCode", "BL000006", "environmentCode", "TEST",
+                        "projectPath", "logistics/th-saps", "path", "App.java", "intakeId", 9));
+            } finally {
+                SecurityContextHolder.clearContext();
+            }
+        });
+        String approvalNo = waitForLatestPendingApprovalNo();
+        var approved = approvalService.approve(approvalNo, "dev_li", "同意", "http://localhost", "127.0.0.1");
+        assertTrue(approved.resultJson().contains("repositorySha256"));
+        assertFalse(approved.resultJson().contains("PrivateExample"));
+        JsonNode direct = async.get(8, TimeUnit.SECONDS);
+        assertTrue(direct.toString().contains("PrivateExample"), direct::toString);
+        assertFalse(direct.toString().contains("13812345678"));
+        var poll = Map.<String, Object>of("approvalNo", approvalNo);
+        assertTrue(callTool(McpCapabilityCatalog.APPROVAL_RESULT_TOOL, poll).toString().contains("PrivateExample"));
+        sha.set("b".repeat(40));
+        assertTrue(callTool(McpCapabilityCatalog.APPROVAL_RESULT_TOOL, poll).toString().contains("REVISION_CHANGED"));
+        sha.set("a".repeat(40));
+        grantPatTiers("INTERNAL_CLIENT");
+        var revoked = callTool(McpCapabilityCatalog.APPROVAL_RESULT_TOOL, poll);
+        assertTrue(revoked.at("/result/isError").asBoolean());
+        assertFalse(revoked.toString().contains("PrivateExample"));
+        assertFalse(Files.readString(tempAuditLog).contains("PrivateExample"));
     }
 
     private void grantAttachmentGroups(List<String> groups) {

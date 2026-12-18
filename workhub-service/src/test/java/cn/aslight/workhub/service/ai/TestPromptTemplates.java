@@ -30,10 +30,14 @@ public final class TestPromptTemplates {
             "V20261128_170000__agent_conversation.sql",
             "V20261202_100000__agent_description.sql",
             "V20261210_233000__agent_chat_only.sql",
+            "V20261213_140000__mcp_open_authz_and_governance.sql",
             "V20261214_100000__iteration_tickets.sql",
             "V20261217_200000__submit_test_review_structured_output.sql");
     private static final Pattern TEMPLATE_BLOCK = Pattern.compile("SET @tpl := '([\\s\\S]*?)';");
     private static final Pattern USE_CASE_CODE = Pattern.compile("'((?:intake|agent)\\.[a-z0-9.-]+)'");
+    // MCP 风控迁移用 INSERT ... SELECT 直接写入模板，第八列为 prompt_template。
+    private static final Pattern MCP_TEMPLATE = Pattern.compile(
+            "SELECT\\s+'(mcp\\.risk\\.review)'\\s*,(?:\\s*(?:'(?:''|[^'])*'|[^,'\\s]+)\\s*,){6}\\s*'((?:''|[^'])*)',");
 
     private static volatile Map<String, String> templates;
 
@@ -109,6 +113,10 @@ public final class TestPromptTemplates {
                 sql = Files.readString(path).replace("\r\n", "\n");
             } catch (IOException ex) {
                 throw new IllegalStateException("无法读取提示词迁移文件: " + path.toAbsolutePath(), ex);
+            }
+            Matcher inline = MCP_TEMPLATE.matcher(sql);
+            while (inline.find()) {
+                result.put(inline.group(1), inline.group(2).replace("''", "'").replace("\\n", "\n"));
             }
             Matcher block = TEMPLATE_BLOCK.matcher(sql);
             while (block.find()) {

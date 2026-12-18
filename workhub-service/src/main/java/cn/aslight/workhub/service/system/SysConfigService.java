@@ -52,6 +52,7 @@ public class SysConfigService {
 
     @Transactional
     public SysConfigResponse create(SysConfigSaveRequest request, String operator, String ip) {
+        requireUnmanagedKey(request.getConfigGroup(), request.getConfigKey());
         SysConfigItemEntity entity = toEntity(new SysConfigItemEntity(), request);
         sysConfigMapper.insert(entity);
         SysConfigItemEntity created = requireExisting(entity.getId());
@@ -67,6 +68,8 @@ public class SysConfigService {
     @Transactional
     public SysConfigResponse update(Long id, SysConfigSaveRequest request, String operator, String ip) {
         SysConfigItemEntity existing = requireExisting(id);
+        requireUnmanagedKey(existing.getConfigGroup(), existing.getConfigKey());
+        requireUnmanagedKey(request.getConfigGroup(), request.getConfigKey());
         String beforeSnapshot = auditSnapshot(existing);
         SysConfigItemEntity entity = toEntity(existing, request);
         entity.setId(id);
@@ -74,6 +77,40 @@ public class SysConfigService {
         SysConfigItemEntity updated = requireExisting(id);
         audit("UPDATE", beforeSnapshot, updated, operator, ip);
         return toResponse(updated);
+    }
+
+    private void requireUnmanagedKey(String group, String key) {
+        if (GitlabSettingsService.managed(group, key)) {
+            throw new IllegalArgumentException("请到“系统集成 → GitLab”维护该配置");
+        }
+    }
+
+    List<SysConfigItemEntity> gitlabSettings(boolean lock) {
+        return lock ? sysConfigMapper.lockGitlabSettings() : sysConfigMapper.findAll(GitlabSettingsService.GROUP, null);
+    }
+
+    List<String> gitlabOverrideGroups() {
+        return sysConfigMapper.gitlabOverrideGroups();
+    }
+
+    /** 仅供 GitLab 专用表单在持有配置行锁的事务内调用，审计由系统集成统一记录。 */
+    void saveGitlabSetting(SysConfigItemEntity current, String key, String name, String value) {
+        if (!GitlabSettingsService.managed(GitlabSettingsService.GROUP, key)) {
+            throw new IllegalArgumentException("不支持的 GitLab 配置项");
+        }
+        var request = new SysConfigSaveRequest();
+        request.setConfigGroup(GitlabSettingsService.GROUP);
+        request.setConfigKey(key);
+        request.setConfigName(name);
+        request.setValueType("accessToken".equals(key) ? VALUE_TYPE_SECRET : VALUE_TYPE_TEXT);
+        request.setValue(value);
+        request.setRemark(current == null ? null : current.getRemark());
+        var entity = toEntity(current == null ? new SysConfigItemEntity() : current, request);
+        if (current == null) {
+            sysConfigMapper.insert(entity);
+        } else {
+            sysConfigMapper.update(entity);
+        }
     }
 
     public String requirePlainValue(String configGroup, String configKey) {
@@ -157,7 +194,9 @@ public class SysConfigService {
                 entity.getConfigKey(),
                 entity.getConfigName(),
                 entity.getValueType(),
-                VALUE_TYPE_SECRET.equals(entity.getValueType()) ? entity.getMaskedValue() : entity.getPlainValue(),
+                GitlabSettingsService.managed(entity.getConfigGroup(), entity.getConfigKey())
+                        ? GitlabSettingsService.displayValue(entity)
+                        : VALUE_TYPE_SECRET.equals(entity.getValueType()) ? entity.getMaskedValue() : entity.getPlainValue(),
                 entity.getEnabled(),
                 entity.getRemark(),
                 entity.getCreatedAt(),

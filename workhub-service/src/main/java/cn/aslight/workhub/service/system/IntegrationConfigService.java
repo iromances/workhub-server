@@ -21,7 +21,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * 系统集成连接配置服务：禅道与 Jenkins 的地址/账号/凭据表单读写。
+ * 系统集成连接配置服务：禅道、Jenkins 与 GitLab 的连接和策略表单读写。
  * 凭据继续存 sys_config（SECRET 加密，SysConfigService 落库）；Jenkins 实例写回
  * agent.jenkins/policy 的 instances 段并原样保留 bindings 段。响应只回地址与账号，
  * 凭据一律以“已配置”布尔表达，任何路径不回显明文。
@@ -41,19 +41,22 @@ public class IntegrationConfigService {
     private final AgentJenkinsPolicy jenkinsPolicy;
     private final SystemAuditService auditService;
     private final ObjectMapper objectMapper;
+    private final GitlabSettingsService gitlabSettings;
 
     public IntegrationConfigService(IntegrationCatalogService catalogService,
                                     SysConfigService sysConfigService,
                                     SysConfigMapper sysConfigMapper,
                                     AgentJenkinsPolicy jenkinsPolicy,
                                     SystemAuditService auditService,
-                                    ObjectMapper objectMapper) {
+                                    ObjectMapper objectMapper,
+                                    GitlabSettingsService gitlabSettings) {
         this.catalogService = catalogService;
         this.sysConfigService = sysConfigService;
         this.sysConfigMapper = sysConfigMapper;
         this.jenkinsPolicy = jenkinsPolicy;
         this.auditService = auditService;
         this.objectMapper = objectMapper;
+        this.gitlabSettings = gitlabSettings;
     }
 
     /**
@@ -64,6 +67,7 @@ public class IntegrationConfigService {
         return switch (system.getSystemCode()) {
             case "ZENTAO" -> zentaoConfig();
             case "JENKINS" -> jenkinsConfig();
+            case "GITLAB" -> gitlabConfig();
             default -> throw new IllegalArgumentException("该集成系统不支持连接配置表单：" + system.getSystemCode());
         };
     }
@@ -75,6 +79,12 @@ public class IntegrationConfigService {
     @Transactional
     public IntegrationConfigResponse save(Long id, IntegrationConfigSaveRequest request, String operator, String ip) {
         IntegrationSystemEntity system = catalogService.requireExisting(id);
+        if ("GITLAB".equals(system.getSystemCode())) {
+            requireSection(request.getGitlab() != null, "请求缺少 GitLab 配置段（gitlab）");
+            var fields = gitlabSettings.save(request.getGitlab());
+            audit(system, "CONFIG_UPDATE", "{systemCode=GITLAB, fields=" + String.join(",", fields) + "}", operator, ip);
+            return gitlabConfig();
+        }
         IntegrationConfigResponse response = switch (system.getSystemCode()) {
             case "ZENTAO" -> {
                 requireSection(request.getZentao() != null, "请求缺少禅道配置段（zentao）");
@@ -90,6 +100,12 @@ public class IntegrationConfigService {
                 system.getSystemCode(),
                 system.getSystemCode().equals("ZENTAO") ? "baseUrl,account,password" : "instances"),
                 operator, ip);
+        return response;
+    }
+
+    private IntegrationConfigResponse gitlabConfig() {
+        var response = baseResponse("GITLAB");
+        response.setGitlab(gitlabSettings.view());
         return response;
     }
 

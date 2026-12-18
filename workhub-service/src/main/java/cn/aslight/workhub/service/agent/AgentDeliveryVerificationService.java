@@ -5,7 +5,9 @@ import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
+import cn.aslight.workhub.service.system.GitlabSettingsService;
 import cn.aslight.workhub.service.system.SysConfigService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
@@ -29,7 +31,7 @@ public class AgentDeliveryVerificationService {
     private final AgentRunStore store;
     private final AgentAccessService access;
     private final BusinessLineMapper businessLines;
-    private final SysConfigService configs;
+    private final GitlabSettingsService settings;
     private final AgentGitLabClient gitlab;
     private final ObjectMapper json;
     private final TransactionTemplate transaction;
@@ -37,11 +39,18 @@ public class AgentDeliveryVerificationService {
     public AgentDeliveryVerificationService(AgentMapper mapper, AgentRunStore store, AgentAccessService access,
                                             BusinessLineMapper businessLines, SysConfigService configs,
                                             AgentGitLabClient gitlab, ObjectMapper json, TransactionTemplate transactionTemplate) {
+        this(mapper, store, access, businessLines, gitlab, json, transactionTemplate, new GitlabSettingsService(configs));
+    }
+
+    @Autowired
+    AgentDeliveryVerificationService(AgentMapper mapper, AgentRunStore store, AgentAccessService access,
+                                     BusinessLineMapper businessLines, AgentGitLabClient gitlab, ObjectMapper json,
+                                     TransactionTemplate transactionTemplate, GitlabSettingsService settings) {
         this.mapper = mapper;
         this.store = store;
         this.access = access;
         this.businessLines = businessLines;
-        this.configs = configs;
+        this.settings = settings;
         this.gitlab = gitlab;
         this.json = json;
         this.transaction = transactionTemplate;
@@ -109,9 +118,8 @@ public class AgentDeliveryVerificationService {
         String status;
         String message;
         try {
-            String baseUrl = configs.requirePlainValue("gitlab.global", "webApiUrl");
-            String token = configs.requirePlainValue("gitlab.global", "accessToken");
-            var target = gitlab.resolve(URI.create(baseUrl), projectPath, token);
+            var connection = settings.connection();
+            var target = gitlab.resolve(URI.create(connection.webApiUrl()), projectPath, connection.accessToken());
             var head = gitlab.branch(target, branch);
             if (head == null) {
                 status = "BRANCH_NOT_FOUND";
