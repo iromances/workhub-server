@@ -79,13 +79,14 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
  * REQ-12f7aadf 端到端 H2 集成测试：覆盖 Flyway 迁移 SQL、OAuth 2.1 + PKCE、角色授权、
- * 业务线/生产隔离、外部放行与强制脱敏、硬开关 + AI 风控、冻结参数人工二次授权（短等待与回查）、
- * PAT 兜底与私有插件壳生成。
+ * 业务线/生产隔离、外部放行与强制脱敏（非生产环境登录凭据按路径放行）、硬开关 + AI 风控、
+ * 冻结参数人工二次授权（短等待与回查）、PAT 兜底与私有插件壳生成。
  */
 class McpOpenPlatformIntegrationTest {
 
@@ -121,6 +122,7 @@ class McpOpenPlatformIntegrationTest {
     private McpPluginBundleService pluginBundleService;
     private McpRuntimeService runtimeService;
     private IntegrationQueryService integrationQueryService;
+    private McpCryptoService cryptoService;
     private Path tempAuditLog;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -394,12 +396,19 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(prodDenied.path("result").path("isError").asBoolean());
         assertTrue(prodDenied.path("result").path("content").get(0).path("text").asText().contains("生产环境"));
 
-        // 5. get_business_line_context 对外部 AI 屏蔽明文登录密码
+        // 5. get_business_line_context：非生产环境原文返回登录凭据；调用者没有生产授权，生产端点只告知已配置且不解密
         JsonNode blCtx = callTool("get_business_line_context", Map.of("businessLine", "BL000006"));
         assertFalse(blCtx.path("result").path("isError").asBoolean());
         String blCtxText = blCtx.path("result").path("content").get(0).path("text").asText();
-        assertFalse(blCtxText.contains("SuperSecretPwd123"));
-        assertTrue(blCtxText.contains("loginPasswordConfigured"));
+        JsonNode blEndpoints = objectMapper.readTree(blCtxText).path("accessEndpoints");
+        assertEquals("ops_user", accessEndpoint(blEndpoints, "TEST").path("loginUsername").asText());
+        assertEquals("SuperSecretPwd123", accessEndpoint(blEndpoints, "TEST").path("loginPassword").asText());
+        JsonNode blProd = accessEndpoint(blEndpoints, "PROD");
+        assertTrue(blProd.path("loginPasswordConfigured").asBoolean());
+        assertFalse(blProd.has("loginUsername"));
+        assertFalse(blProd.has("loginPassword"));
+        assertFalse(blCtxText.contains("ProdSecretPwd456"));
+        verify(cryptoService, never()).decrypt("enc:ProdSecretPwd456");
 
         // 6. 外部 AI 强制脱敏（手机号、身份证、银行卡、自定义正则）
         governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
@@ -536,7 +545,8 @@ class McpOpenPlatformIntegrationTest {
         assertFalse(fallbackPending.path("result").path("isError").asBoolean());
         assertTrue(fallbackPending.path("result").path("content").get(0).path("text").asText().contains("PENDING_APPROVAL"));
 
-        // 5. Web 审批线程（无 McpCallerContext）批准冻结的 get_business_line_context：仍按发起人外部身份剥离明文密码并裁剪生产库；缺必填参提前拒绝
+        // 5. Web 审批线程（无 McpCallerContext）批准冻结的 get_business_line_context：仍按发起人外部身份裁剪生产库；
+        //    非生产环境登录凭据原文落库，生产端点只告知已配置；缺必填参提前拒绝
         rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
                 true, List.of("DISCOVERY", "ZENTAO_READ"), List.of(), List.of(),
                 "MEMBER_ONLY", List.of(), false, false, List.of("INTERNAL_CLIENT"), "研发"
@@ -560,13 +570,91 @@ class McpOpenPlatformIntegrationTest {
         assertEquals("PENDING_APPROVAL", blPendingPayload.path("status").asText());
         String blApprovalNo = blPendingPayload.path("approvalNo").asText();
 
-        // 模拟 Web 审批线程：清空 MCP CallerContext，放行冻结工具，确认仍按发起人外部身份过滤并屏蔽明文密码
+        // 模拟 Web 审批线程：清空 MCP CallerContext，放行冻结工具，确认仍按发起人外部身份过滤，非生产凭据原文返回、生产凭据不返回
         SecurityContextHolder.clearContext();
         McpApprovalResponse blApproved = approvalService.approve(blApprovalNo, "dev_li", "Web 端核对放行", "http://10.10.1.9:8080", "127.0.0.1");
         assertEquals("EXECUTED", blApproved.status());
-        assertFalse(blApproved.resultJson().contains("SuperSecretPwd123"));
-        assertTrue(blApproved.resultJson().contains("loginPasswordConfigured"));
+        JsonNode blApprovedEndpoints = objectMapper.readTree(blApproved.resultJson()).path("accessEndpoints");
+        assertEquals("SuperSecretPwd123", accessEndpoint(blApprovedEndpoints, "TEST").path("loginPassword").asText());
+        JsonNode blApprovedProd = accessEndpoint(blApprovedEndpoints, "PROD");
+        assertTrue(blApprovedProd.path("loginPasswordConfigured").asBoolean());
+        assertFalse(blApprovedProd.has("loginPassword"));
+        assertFalse(blApproved.resultJson().contains("ProdSecretPwd456"));
         assertFalse(blApproved.resultJson().contains("bl6-prod-db"));
+    }
+
+    @Test
+    void nonprodLoginCredentials_shouldReachExternalCallersWithoutMasking() throws Exception {
+        enableExternalMcp(false, false);
+        // 研发角色没有生产授权：生产端点不因放开非生产环境而返回凭据
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY", "INTAKE_READ", "ZENTAO_READ"), List.of(), List.of(),
+                "ALL", List.of(), false, false, List.of("INTERNAL_CLIENT", "EXTERNAL_CLOUD_AI"), "研发"
+        ), "admin", "127.0.0.1");
+        McpCallerContext devCaller = new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                2L, "dev_li", "李四", List.of(2L), List.of("DEV_ROLE"), "workhub-zcode", "ZCode", 13L
+        );
+        setSecurityCaller(devCaller);
+
+        // 1. 强制脱敏开启且自定义正则命中账号、密码：非生产环境仍原样返回，其他结果里的同名字段和同值文本照旧打码
+        governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
+                true, false, false, null, null, null, null, null, true,
+                List.of("SuperSecretPwd\\d+", "ops_user"), false, null, null, null, null, null, null, null
+        ), "admin", "127.0.0.1");
+        Map<String, Object> testContextArgs = Map.of("businessLine", "BL000006", "environmentCode", "TEST");
+        JsonNode testContext = objectMapper.readTree(callTool("get_business_line_test_context", testContextArgs)
+                .at("/result/content/0/text").asText()).path("testContext");
+        assertEquals(1, testContext.path("accessEndpoints").size());
+        assertEquals("ops_user", testContext.at("/accessEndpoints/0/loginUsername").asText());
+        assertEquals("SuperSecretPwd123", testContext.at("/accessEndpoints/0/loginPassword").asText());
+
+        when(integrationQueryService.getZentaoBug("1002")).thenReturn(Map.of(
+                "id", 1002,
+                "loginPassword", "plain-should-redact",
+                "note", "ops_user"
+        ));
+        JsonNode bug = objectMapper.readTree(callTool("get_zentao_bug", Map.of("bugId", 1002))
+                .at("/result/content/0/text").asText());
+        assertEquals("[REDACTED]", bug.path("loginPassword").asText());
+        assertEquals("[MASKED]", bug.path("note").asText());
+
+        // 2. 命中二次授权且等待期内审批通过：直接返回的结果同样带非生产明文凭据
+        riskGovernanceService.createRule(new McpRiskRuleSaveRequest(
+                "BL_TEST_CTX_APPROVAL", "业务线测试上下文二次确认", true, 15,
+                "get_business_line_test_context", "*", "*", null, "REQUIRE_APPROVAL", "SELF_CONFIRM",
+                "访问业务线测试上下文需二次确认"
+        ), "admin", "127.0.0.1");
+        governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
+                true, false, false, null, null, "http://10.10.1.9:8080",
+                null, null, true, null, false, null, null, null, 5, 300, "SELF_CONFIRM", List.of("SUPER_ADMIN")
+        ), "admin", "127.0.0.1");
+        CompletableFuture<JsonNode> asyncCall = CompletableFuture.supplyAsync(() -> {
+            setSecurityCaller(devCaller);
+            try {
+                return callTool("get_business_line_test_context", testContextArgs);
+            } finally {
+                SecurityContextHolder.clearContext();
+            }
+        });
+        String approvalNo = waitForLatestPendingApprovalNo();
+        McpApprovalResponse approved = approvalService.approve(approvalNo, "dev_li", "同意", "http://10.10.1.9:8080", "127.0.0.1");
+        assertEquals("EXECUTED", approved.status());
+        JsonNode direct = objectMapper.readTree(asyncCall.get(7, TimeUnit.SECONDS).at("/result/content/0/text").asText());
+        assertEquals("ops_user", direct.at("/testContext/accessEndpoints/0/loginUsername").asText());
+        assertEquals("SuperSecretPwd123", direct.at("/testContext/accessEndpoints/0/loginPassword").asText());
+
+        // 3. 之后由 AI 回查：result 是 JSON 字符串，明文凭据同样保留
+        setSecurityCaller(devCaller);
+        JsonNode poll = objectMapper.readTree(callTool(McpCapabilityCatalog.APPROVAL_RESULT_TOOL, Map.of("approvalNo", approvalNo))
+                .at("/result/content/0/text").asText());
+        assertEquals("EXECUTED", poll.path("status").asText());
+        JsonNode polled = objectMapper.readTree(poll.path("result").asText());
+        assertEquals("ops_user", polled.at("/testContext/accessEndpoints/0/loginUsername").asText());
+        assertEquals("SuperSecretPwd123", polled.at("/testContext/accessEndpoints/0/loginPassword").asText());
+
+        // 4. 凭据不进入审计日志
+        assertFalse(Files.readString(tempAuditLog).contains("SuperSecretPwd123"));
     }
 
     @Test
@@ -824,6 +912,16 @@ class McpOpenPlatformIntegrationTest {
         ), "admin", "127.0.0.1");
     }
 
+    private JsonNode accessEndpoint(JsonNode accessEndpoints, String environmentCode) {
+        for (JsonNode endpoint : accessEndpoints) {
+            if (environmentCode.equals(endpoint.path("environmentCode").asText())) {
+                return endpoint;
+            }
+        }
+        fail("未找到环境 " + environmentCode + " 的访问地址");
+        return null;
+    }
+
     private JsonNode callTool(String name, Map<String, Object> arguments) {
         Map<String, Object> req = new LinkedHashMap<>();
         req.put("jsonrpc", "2.0");
@@ -889,9 +987,18 @@ class McpOpenPlatformIntegrationTest {
         endpoint.setLoginUsername("ops_user");
         endpoint.setLoginPasswordEncrypted("enc:SuperSecretPwd123");
         endpoint.setEnabled(true);
-        when(accessConfigMapper.findByBusinessLineCodes(List.of("BL000006"))).thenReturn(List.of(endpoint));
+        BusinessLineAccessConfigEntity prodEndpoint = new BusinessLineAccessConfigEntity();
+        prodEndpoint.setBusinessLineCode("BL000006");
+        prodEndpoint.setEnvironmentCode("PROD");
+        prodEndpoint.setEndpointType("ADMIN");
+        prodEndpoint.setEndpointName("物流生产后台");
+        prodEndpoint.setEndpointUrl("http://10.10.1.2");
+        prodEndpoint.setLoginUsername("prod_user");
+        prodEndpoint.setLoginPasswordEncrypted("enc:ProdSecretPwd456");
+        prodEndpoint.setEnabled(true);
+        when(accessConfigMapper.findByBusinessLineCodes(List.of("BL000006"))).thenReturn(List.of(endpoint, prodEndpoint));
 
-        McpCryptoService cryptoService = mock(McpCryptoService.class);
+        cryptoService = mock(McpCryptoService.class);
         when(cryptoService.decrypt("enc:SuperSecretPwd123")).thenReturn("SuperSecretPwd123");
 
         runtimeService = new McpRuntimeService(

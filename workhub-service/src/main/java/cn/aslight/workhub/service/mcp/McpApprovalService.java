@@ -186,10 +186,11 @@ public class McpApprovalService {
                 throw new IllegalStateException("MCP 冻结工具执行器尚未就绪");
             }
             JsonNode frozenArgs = objectMapper.readTree(entity.getArgumentsJson());
-            String rawResult = executor.executeFrozenTool(entity, frozenArgs);
+            FrozenToolResult executed = executor.executeFrozenTool(entity, frozenArgs);
             // 不把附件全文或原件分块写入审批记录。再次脱敏还会破坏分段边界和哈希。
             resultJson = McpCapabilityCatalog.isIntakeAttachmentTool(entity.getToolName())
-                    ? attachmentReceipt(rawResult) : externalOutputMasker.maskExternalResult(rawResult);
+                    ? attachmentReceipt(executed.rawText())
+                    : externalOutputMasker.maskExternalResult(executed.rawText(), executed.releasedSecretPaths());
             status = "EXECUTED";
         } catch (Exception ex) {
             status = "EXECUTION_FAILED";
@@ -318,7 +319,7 @@ public class McpApprovalService {
         }
         String result;
         try {
-            result = frozenToolExecutor.executeFrozenTool(entity, objectMapper.readTree(entity.getArgumentsJson()));
+            result = frozenToolExecutor.executeFrozenTool(entity, objectMapper.readTree(entity.getArgumentsJson())).rawText();
         } catch (Exception ex) {
             throw new IllegalStateException("附件重读失败，请检查权限和附件版本", ex);
         }
@@ -470,7 +471,11 @@ public class McpApprovalService {
 
     @FunctionalInterface
     public interface FrozenToolExecutor {
-        String executeFrozenTool(McpApprovalRequestEntity approval, JsonNode frozenArguments) throws Exception;
+        FrozenToolResult executeFrozenTool(McpApprovalRequestEntity approval, JsonNode frozenArguments) throws Exception;
+    }
+
+    /** 冻结执行的原文与其中可原样返回外部 AI 的字段路径（JSON Pointer），落库前由审批服务按路径脱敏。 */
+    public record FrozenToolResult(String rawText, Set<String> releasedSecretPaths) {
     }
 
     public record AwaitResult(
