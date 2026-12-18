@@ -144,18 +144,18 @@ class UserAccountMapperSqlTest {
             }
         }
 
-        assertEquals(5L, userMapper.count(null, null));
-        assertEquals(List.of(1L, 2L), ids(userMapper.findPage(null, null, 0, 2)));
-        assertEquals(List.of(5L), ids(userMapper.findPage(null, null, 4, 2)));
-        assertTrue(userMapper.findPage(null, null, 6, 2).isEmpty());
-        assertEquals(5L, userMapper.count("zhangsan", null));
-        assertEquals(5L, userMapper.count("", ""));
-        assertEquals(1L, userMapper.count("san3", null), "关键字匹配用户名");
-        assertEquals(1L, userMapper.count("账号3", null), "关键字也匹配昵称");
-        assertEquals(1L, userMapper.count(null, "DISABLED"));
-        assertEquals(List.of(3L), ids(userMapper.findPage(null, "DISABLED", 0, 20)));
+        assertEquals(5L, userMapper.count(null, null, false));
+        assertEquals(List.of(1L, 2L), ids(userMapper.findPage(null, null, false, 0, 2)));
+        assertEquals(List.of(5L), ids(userMapper.findPage(null, null, false, 4, 2)));
+        assertTrue(userMapper.findPage(null, null, false, 6, 2).isEmpty());
+        assertEquals(5L, userMapper.count("zhangsan", null, false));
+        assertEquals(5L, userMapper.count("", "", false));
+        assertEquals(1L, userMapper.count("san3", null, false), "关键字匹配用户名");
+        assertEquals(1L, userMapper.count("账号3", null, false), "关键字也匹配昵称");
+        assertEquals(1L, userMapper.count(null, "DISABLED", false));
+        assertEquals(List.of(3L), ids(userMapper.findPage(null, "DISABLED", false, 0, 20)));
 
-        SysUserEntity page = userMapper.findPage("san3", null, 0, 20).getFirst();
+        SysUserEntity page = userMapper.findPage("san3", null, false, 0, 20).getFirst();
         assertEquals("账号3", page.getDisplayName());
         assertEquals("13800138003", page.getMobile());
         assertEquals(Boolean.FALSE, page.getDeleted());

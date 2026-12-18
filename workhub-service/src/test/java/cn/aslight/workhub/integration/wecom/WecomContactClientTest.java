@@ -174,6 +174,75 @@ class WecomContactClientTest {
         assertEquals("corpid=corp&corpsecret=new", requests.get(2).uri().getRawQuery());
     }
 
+    @Test
+    void directoryCallsFetchDepartmentsAndMembersWithOneToken() {
+        json(TOKEN);
+        json("""
+                {"errcode":0,"errmsg":"ok","department_id":[
+                  {"id":1,"name":"总部","parentid":0,"order":10},
+                  {"id":2,"name":"研发","parentid":1,"order":1}]}
+                """);
+        json("""
+                {"errcode":0,"errmsg":"ok","userlist":[
+                  {"userid":"zhangsan","name":"张三","department":[1,2],"main_department":2,"position":"工程师","status":1},
+                  {"userid":"lisi","name":"李四","department":[3],"position":"","status":5},
+                  {"userid":"","name":"没有userid的脏数据"}]}
+                """);
+
+        var departments = client.departments("corp", "s");
+        var members = client.members("corp", "s");
+
+        assertEquals(List.of(new WecomContactClient.Department(1L, "总部", null, 10),
+                new WecomContactClient.Department(2L, "研发", 1L, 1)), departments);
+        assertEquals(2, members.size());
+        assertEquals(new WecomContactClient.Member("zhangsan", "张三", "工程师", 1, 2L, List.of(1L, 2L)), members.get(0));
+        assertTrue(members.get(0).employed());
+        assertFalse(members.get(1).employed(), "退出企业的成员不算在职");
+        assertNull(members.get(1).position(), "空串的职务归一成 null");
+        assertNull(members.get(1).mainDepartmentId());
+        assertEquals(3, requests.size(), "取令牌一次，拉部门和成员各一次");
+        assertEquals("/cgi-bin/department/simplelist", requests.get(1).uri().getPath());
+        assertEquals("access_token=token%2B%2F%3D&id=1", requests.get(1).uri().getRawQuery());
+        assertEquals("/cgi-bin/user/list", requests.get(2).uri().getPath());
+        assertEquals("access_token=token%2B%2F%3D&department_id=1&fetch_child=1", requests.get(2).uri().getRawQuery());
+    }
+
+    @Test
+    void loginCodeBecomesUseridAndOpenidOnlyMeansOutOfScope() {
+        json(TOKEN);
+        json("{\"errcode\":0,\"errmsg\":\"ok\",\"userid\":\"zhangsan\"}");
+        json("{\"errcode\":0,\"errmsg\":\"ok\",\"openid\":\"OPENID\"}");
+        json("{\"errcode\":40029,\"errmsg\":\"invalid code\"}");
+
+        assertEquals("zhangsan", client.useridByLoginCode("corp", "s", "CODE+/="));
+        assertNull(client.useridByLoginCode("corp", "s", "outside"), "不在应用范围的人只有 openid");
+        assertTrue(messageOf("corp", "s").contains("登录凭证无效"));
+        assertEquals("/cgi-bin/auth/getuserinfo", requests.get(1).uri().getPath());
+        assertEquals("access_token=token%2B%2F%3D&code=CODE%2B%2F%3D", requests.get(1).uri().getRawQuery());
+    }
+
+    @Test
+    void directoryWithoutPermissionNamesTheAdminAction() {
+        json(TOKEN);
+        json("{\"errcode\":48002,\"errmsg\":\"api forbidden, hint: secret\"}");
+
+        var error = assertThrows(IllegalArgumentException.class, () -> client.departments("corp", "s"));
+
+        assertTrue(error.getMessage().contains("通讯录查看权限"));
+        assertFalse(error.getMessage().contains("secret"));
+    }
+
+    @Test
+    void directoryResponseWithoutExpectedArrayIsRejected() {
+        json(TOKEN);
+        json("{\"errcode\":0,\"errmsg\":\"ok\"}");
+        json("{\"errcode\":0,\"errmsg\":\"ok\",\"userlist\":{}}");
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> client.departments("corp", "s")).getMessage().contains("数据异常"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> client.members("corp", "s")).getMessage().contains("数据异常"),
+                "返回结构变了不能当成零人，否则会被当成全员离开");
+    }
+
     private String messageOf(String corpId, String secret) {
         var error = assertThrows(IllegalArgumentException.class, () -> client.useridByMobile(corpId, secret, "13800138000"));
         assertFalse(error.getMessage().contains("secret"));

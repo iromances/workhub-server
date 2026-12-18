@@ -76,14 +76,23 @@ public class WecomUserLinkService {
     }
 
     /** 凭据只从已启用的系统配置读取，密钥必须是加密类型；按分组顺序取第一套完整的，都缺失才按未配置提示。 */
-    private Credential credential() {
+    public Credential credential() {
+        Credential credential = findCredential();
+        if (credential == null) {
+            throw new IllegalArgumentException(NOT_CONFIGURED);
+        }
+        return credential;
+    }
+
+    /** 与 {@link #credential()} 同样的读取顺序，未配置时返回 null，供通讯录同步和扫码登录判断能否启用。 */
+    public Credential findCredential() {
         for (String group : CONFIG_GROUPS) {
             Credential credential = readCredential(group);
             if (credential != null) {
                 return credential;
             }
         }
-        throw new IllegalArgumentException(NOT_CONFIGURED);
+        return null;
     }
 
     /** 该分组缺企业ID、密钥不是加密类型或未启用，都视为这个分组没有配置。 */
@@ -123,7 +132,7 @@ public class WecomUserLinkService {
         return trimmed.isEmpty() ? null : trimmed;
     }
 
-    private record Credential(String corpId, String secret) {
+    public record Credential(String corpId, String secret) {
         @Override
         public String toString() {
             return "WecomContactCredential[redacted]";
