@@ -36,6 +36,7 @@ import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.system.IntegrationQueryService;
+import cn.aslight.workhub.service.system.SystemAuditService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.ibatis.mapping.Environment;
@@ -76,7 +77,9 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -605,6 +608,107 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(bundle.marketplaceFiles().get("plugins/workhub-mcp/.mcp.json").contains("http://10.10.116.88:8080/api/mcp/runtime"));
         // 插件壳文件不含任何静态 Bearer Token
         assertFalse(bundle.marketplaceFiles().get("plugins/workhub-mcp/.mcp.json").contains("Authorization"));
+    }
+
+    @Test
+    void patContext_shouldUseEffectiveTiersAndKeepGlobalSwitchesIndependent() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Forwarded-Host", "workhub.example.test");
+        request.addHeader("X-Forwarded-Proto", "https");
+        var empty = patService.myContext("other_user", request);
+        assertTrue(empty.clientTiers().isEmpty());
+        assertFalse(empty.hasTokens());
+        assertEquals("https://workhub.example.test/api/mcp/runtime", empty.mcpEndpoint());
+
+        grantPatTiers("EXTERNAL_CLOUD_AI");
+        var closed = patService.myContext("dev_li", request);
+        assertEquals(List.of("EXTERNAL_CLOUD_AI"), closed.clientTiers());
+        assertFalse(closed.externalMcpEnabled());
+        assertFalse(closed.patEnabled());
+        governanceConfigService.update(new McpGovernanceConfigUpdateRequest(
+                false, false, true, null, null, "https://configured.example.test/",
+                null, null, true, null, false, null, null, null, null, null, null, null
+        ), "admin", "127.0.0.1");
+        var cloud = new McpPersonalTokenCreateRequest("云端", 1, "EXTERNAL_CLOUD_AI");
+        assertThrows(IllegalStateException.class, () -> patService.createToken("dev_li", cloud, "127.0.0.1"));
+        enableExternalMcp(false, true);
+        assertThrows(IllegalStateException.class, () -> patService.createToken("dev_li", null, "127.0.0.1"));
+        assertEquals("EXTERNAL_CLOUD_AI", patService.createToken("dev_li", cloud, "127.0.0.1").meta().clientTier());
+        grantPatTiers("EXTERNAL_CLOUD_AI", "INTERNAL_CLIENT");
+        var both = patService.myContext("dev_li", request);
+        assertEquals(List.of("INTERNAL_CLIENT", "EXTERNAL_CLOUD_AI"), both.clientTiers());
+        assertTrue(both.externalMcpEnabled());
+        assertTrue(both.patEnabled());
+        assertTrue(both.hasTokens());
+        assertEquals("https://configured.example.test/api/mcp/runtime", both.mcpEndpoint());
+
+        grantPatTiers("INTERNAL_CLIENT");
+        assertThrows(IllegalStateException.class, () -> patService.createToken("dev_li", cloud, "127.0.0.1"));
+        assertThrows(IllegalArgumentException.class, () -> patService.createToken("dev_li",
+                new McpPersonalTokenCreateRequest("未知等级", 30, "UNKNOWN"), "127.0.0.1"));
+        for (int days : List.of(0, 366)) {
+            assertThrows(IllegalArgumentException.class, () -> patService.createToken("dev_li",
+                    new McpPersonalTokenCreateRequest("无效期限", days, "INTERNAL_CLIENT"), "127.0.0.1"));
+        }
+        assertEquals(1, patService.listMyTokens("dev_li").size());
+    }
+
+    @Test
+    void patSelfService_shouldCheckOwnerIdAndKeepHistoryAfterAccessLost() {
+        grantPatTiers("INTERNAL_CLIENT");
+        enableExternalMcp(false, true);
+        var created = patService.createToken("dev_li", null, "127.0.0.1");
+        Long id = created.meta().id();
+        assertTrue(created.meta().tokenPrefix().endsWith("..."));
+        assertTrue(created.meta().tokenPrefix().length() < created.token().length());
+        assertTrue(created.token().startsWith(created.meta().tokenPrefix().replace("...", "")));
+        assertNull(patMapper.findByUserId(2L).getFirst().getTokenHash());
+        assertTrue(patService.listMyTokens("other_user").isEmpty());
+        assertFalse(patService.myContext("other_user", null).hasTokens());
+
+        // 模拟账号更名后，旧用户名被另一名用户复用。
+        jdbcTemplate.update("UPDATE sys_user SET user_name = 'renamed' WHERE id = 2");
+        jdbcTemplate.update("UPDATE sys_user SET user_name = 'dev_li' WHERE id = 3");
+        assertThrows(IllegalArgumentException.class, () -> patService.revokeMyToken("dev_li", id, false, "127.0.0.1"));
+        assertTrue(patService.listMyTokens("dev_li").isEmpty());
+        assertTrue(patService.listMyTokens("renamed").getFirst().active());
+
+        rolePolicyMapper.deleteByRoleId(2L);
+        var context = patService.myContext("renamed", null);
+        assertTrue(context.clientTiers().isEmpty());
+        assertTrue(context.hasTokens());
+        assertThrows(IllegalStateException.class, () -> patService.createToken("renamed", null, "127.0.0.1"));
+        enableExternalMcp(false, false);
+        SystemAuditService audit = mock(SystemAuditService.class);
+        var service = new McpPersonalTokenService(patMapper, sysUserMapper, sysRoleMapper,
+                governanceConfigService, rolePolicyService, audit);
+        service.revokeMyToken("renamed", id, false, "127.0.0.1");
+        service.revokeMyToken("renamed", id, false, "127.0.0.1");
+        verify(audit).operation(eq("renamed"), eq("mcp:pat:revoke"), eq("REVOKE"), eq("MCP_PERSONAL_TOKEN"),
+                eq(id.toString()), any(), any(), eq("SUCCESS"), any(), any());
+        assertTrue(service.myContext("renamed", null).hasTokens());
+        assertFalse(service.listMyTokens("renamed").getFirst().active());
+    }
+
+    @Test
+    void patSelfService_shouldPreserveAdminRevocationAndRecognizeExpiredRecords() {
+        grantPatTiers("INTERNAL_CLIENT");
+        enableExternalMcp(false, true);
+        var created = patService.createToken("dev_li",
+                new McpPersonalTokenCreateRequest("本地", 365, "INTERNAL_CLIENT"), "127.0.0.1");
+        assertTrue(patService.listMyTokens("admin").isEmpty());
+        patService.revokeMyToken("admin", created.meta().id(), true, "127.0.0.1");
+        assertNull(patService.authenticatePat(created.token()));
+        var expired = patService.createToken("dev_li", null, "127.0.0.1");
+        jdbcTemplate.update("UPDATE mcp_personal_token SET expires_at = '2000-01-01' WHERE id = ?", expired.meta().id());
+        assertNull(patService.authenticatePat(expired.token()));
+        assertFalse(patService.listMyTokens("dev_li").getFirst().active());
+    }
+
+    private void grantPatTiers(String... tiers) {
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY"), List.of(), List.of(), "MEMBER_ONLY", List.of(), false, false,
+                List.of(tiers), null), "admin", "127.0.0.1");
     }
 
     private AttachmentEntity prepareAttachment(int waitSeconds) {

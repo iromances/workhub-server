@@ -16,13 +16,13 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 - 鉴权（三类调用者，REQ-12f7aadf）：
   1. **内部共享 Token**：`workhub.mcp.access-token`（环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先），供平台数字员工 CLI 与内部系统调用，身份为 `workhub-mcp`，拥有全部已注册工具，行为与此前一致；未配置时该通道关闭。
   2. **OAuth 2.1 Access Token**（`wh_at_` 前缀）：员工经浏览器登录授权后由客户端持有，识别到具体员工与角色，按角色授权裁剪工具与数据范围。默认关闭，需管理员在「开放治理」打开总开关。
-  3. **个人访问令牌 PAT**（`wh_pat_` 前缀）：可选兜底，默认关闭，由员工本人在页面创建、随时吊销。
+  3. **个人访问令牌 PAT**（`wh_pat_` 前缀）默认关闭。员工可在「系统管理 → MCP → 个人访问令牌」创建和吊销自己的令牌，详见[个人访问令牌](#个人访问令牌)。
   后两类统称「外部调用」。未带或带了无效凭据访问 `/api/mcp/runtime` 返回 `401`，客户端从响应头 `WWW-Authenticate` 的 `Bearer` 质询中读取 `resource_metadata`，据此发现 OAuth 入口。资源维护等其余 `/api/mcp/**` 接口走常规登录认证与相应权限。
 - 配置：`workhub.mcp.public-base-url` 为页面展示与 OAuth 对外地址的默认值；页面上配置的「对外访问地址」优先，其次本配置，留空时按请求的协议、主机与端口拼接（兼容内网 `http://IP:端口`，将来换公网 HTTPS 域名只改配置）。`workhub.mcp.oauth.authorize-page-url` 可选，配置后 `/oauth2/authorize` 转到该前端页面，否则由后端直出同源登录授权页。
-- 接入信息：MCP 页「AI 客户端接入」页签，数据来自 `GET /api/mcp/access`（需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`），返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。`token`（内部共享 Token）明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人为 `null`；每次返回明文写一条操作日志，记录操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。
+- 管理员在 MCP 页「AI 插件与一键接入」查看接入信息。`GET /api/mcp/access` 需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`，返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。内部共享 Token 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人得到 `null`。每次返回明文记操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。
 - 数字员工（2026-11-10 起）：CLI 渠道运行时也经此入口访问，注入本端点与同一内部共享 Token（地址默认 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖；未配置 Token 时 CLI 无 MCP 运行），AI 依据职责描述自行选择工具，ZCode 会话允许清单为 `McpRuntimeService.toolNames()` 全量；工具调用计入本文件所述审计与策略守卫。
 
-下表的 `<地址>` 指 MCP 接入地址。「AI 客户端接入」页签提供各客户端的配置。Claude Code 示例中的 `WORKHUB_AUTH_HEADER` 环境变量保存完整的 `Authorization` 请求头，头部值由 `Bearer`、一个空格和访问令牌组成。
+下表的 `<地址>` 指 MCP 接入地址。员工应使用个人凭据，勿分发管理页中的内部共享 Token。Claude Code 示例中的 `WORKHUB_AUTH_HEADER` 环境变量保存完整的 `Authorization` 请求头，头部值由 `Bearer`、一个空格和访问令牌组成。
 
 | 客户端 | 写法 | 资料来源 | 核对状态 |
 | --- | --- | --- | --- |
@@ -34,6 +34,23 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | 其他支持 Streamable HTTP 的客户端 | `mcpServers.workhub`：`type: http`、`url`、`headers` | 与 Claude Code、VS Code 同形 | 不适用 |
 
 「核对」指对照资料核对了配置写法，不等于做过真实连接。真实连接的验证结果记录在 REQ-44953d44 的验证证据目录。
+
+### 个人访问令牌
+
+管理员在「系统管理 → MCP → 开放治理与风控」打开外部 MCP 总开关和个人令牌开关，在「角色管理 → MCP 授权」勾选所需工具及客户端等级。员工无需工作台查看或 MCP 资源查看权限。只有自助资格的员工默认登录后直接进入「系统管理 → MCP → 个人访问令牌」。
+
+员工选择用途、客户端等级和期限（默认 30 天，范围 1 至 365 天），创建成功后立即复制令牌。ZCode 桌面端选择用户作用域，粘贴本页 JSON 模板并将 `<个人令牌>` 替换为本人的完整令牌。保留 `Bearer` 后的空格。请使用 HTTPS，不要将令牌写入项目仓库。关闭明文区或离开页面后只能看到前缀。遗失时吊销并重新创建。
+
+下列接口使用 WorkHub 登录态，用户身份取自认证上下文。
+
+| 请求 | 用途 |
+| --- | --- |
+| `GET /api/mcp/personal-tokens/context` | 获取有效客户端等级 `clientTiers`、本人历史记录标志 `hasTokens`、开关 `externalMcpEnabled` 和 `patEnabled`、接入地址 `mcpEndpoint`。有有效客户端授权或历史记录即可进入自助页。 |
+| `GET /api/mcp/personal-tokens` | 列出本人记录及最近使用时间。开关关闭或失去创建授权后仍可查看并吊销。 |
+| `POST /api/mcp/personal-tokens` | 提交 `label`、`clientTier`、`expireDays`，服务端复核开关和角色授权。仅此次返回明文。 |
+| `POST /api/mcp/personal-tokens/{id}/revoke` | 普通用户按用户 ID 校验本人归属。保留原有管理员应急吊销能力。 |
+
+仅需自助服务的角色应移除资源查看、资源管理和开放治理权限，核对其他角色的叠加授权。升级不会自动更改已有权限。管理页与自助页共用入口，保留资源查看权限的账号仍会看到管理界面。
 
 ## 两代协议
 
@@ -304,7 +321,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-0051c0a8 · 禅道Jenkins连接配置与MCP按需查询](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-0051c0a8-bfb5-4f4f-86b5-51e8ca12947e-禅道Jenkins连接配置与MCP按需查询/proposal.md>)
 - [REQ-47f4429c · 数字员工企微机器人巡检推送](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47f4429c-edfd-4572-86e9-cb98647c86d2-数字员工企微机器人巡检推送/proposal.md>)
 - [REQ-44953d44 · MCP客户端兼容与便捷接入](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-44953d44-aba5-4995-8b0f-a9c0af8e2089-MCP客户端兼容与便捷接入/proposal.md>)（两代协议、工具注解与参数类型、缓存、接入信息接口和接入页签；规格为本机草案，尚未入库）
-- [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权；规格为本机草案，尚未入库）
+- [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权）。[v2 个人访问令牌自助管理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v2草案/tasks.md>) 已完成本地验证，待入库、发布。
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 
