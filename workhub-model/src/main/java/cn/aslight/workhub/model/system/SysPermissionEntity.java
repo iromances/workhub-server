@@ -17,6 +17,8 @@ public class SysPermissionEntity {
     private String apiPattern;
     private Integer sortOrder;
     private Boolean enabled;
+    private Boolean visible;
+    private Boolean builtIn;
     private String remark;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
@@ -99,6 +101,22 @@ public class SysPermissionEntity {
 
     public void setEnabled(Boolean enabled) {
         this.enabled = enabled;
+    }
+
+    public Boolean getVisible() {
+        return visible;
+    }
+
+    public void setVisible(Boolean visible) {
+        this.visible = visible;
+    }
+
+    public Boolean getBuiltIn() {
+        return builtIn;
+    }
+
+    public void setBuiltIn(Boolean builtIn) {
+        this.builtIn = builtIn;
     }
 
     public String getRemark() {

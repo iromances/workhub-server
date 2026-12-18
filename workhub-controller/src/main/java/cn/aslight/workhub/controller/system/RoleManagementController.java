@@ -2,8 +2,6 @@ package cn.aslight.workhub.controller.system;
 
 import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.common.api.PageResponse;
-import cn.aslight.workhub.model.system.SysPermissionResponse;
-import cn.aslight.workhub.model.system.SysRolePermissionRequest;
 import cn.aslight.workhub.model.system.SysRoleResponse;
 import cn.aslight.workhub.model.system.SysRoleSaveRequest;
 import cn.aslight.workhub.model.system.SysRoleStatusRequest;
@@ -25,7 +23,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 系统角色管理控制器。
+ * 系统角色管理控制器。权限树、权限矩阵与授权写入见 {@link PermissionManagementController}。
  */
 @RestController
 @RequestMapping("/api/system")
@@ -80,25 +78,10 @@ public class RoleManagementController {
         return ApiResponse.success();
     }
 
-    @GetMapping("/permissions")
-    @PreAuthorize("hasAuthority('system:permission:view') or hasAuthority('system:role:view') or hasAuthority('system:role:manage')")
-    public ApiResponse<List<SysPermissionResponse>> permissions() {
-        return ApiResponse.success(roleManagementService.permissions());
-    }
-
     @GetMapping("/roles/{id}/permissions")
     @PreAuthorize("hasAuthority('system:role:view') or hasAuthority('system:role:manage')")
     public ApiResponse<List<String>> rolePermissions(@PathVariable Long id) {
         return ApiResponse.success(roleManagementService.rolePermissions(id));
-    }
-
-    @PutMapping("/roles/{id}/permissions")
-    @PreAuthorize("hasAuthority('system:role:assign-permission') or hasAuthority('system:role:manage')")
-    public ApiResponse<List<String>> updateRolePermissions(@PathVariable Long id,
-                                                           @RequestBody SysRolePermissionRequest request,
-                                                           Authentication authentication,
-                                                           HttpServletRequest httpRequest) {
-        return ApiResponse.success(roleManagementService.updateRolePermissions(id, request, authentication.getName(), clientIp(httpRequest)));
     }
 
     private String clientIp(HttpServletRequest request) {

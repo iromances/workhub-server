@@ -2,24 +2,17 @@ package cn.aslight.workhub.service.system;
 
 import cn.aslight.workhub.dao.system.SysPermissionMapper;
 import cn.aslight.workhub.dao.system.SysRoleMapper;
-import cn.aslight.workhub.model.system.SysPermissionEntity;
-import cn.aslight.workhub.model.system.SysPermissionResponse;
 import cn.aslight.workhub.model.system.SysRoleEntity;
-import cn.aslight.workhub.model.system.SysRolePermissionRequest;
 import cn.aslight.workhub.model.system.SysRoleResponse;
 import cn.aslight.workhub.model.system.SysRoleSaveRequest;
 import cn.aslight.workhub.model.system.SysRoleStatusRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
- * 系统角色管理服务。
+ * 系统角色管理服务。权限树、权限矩阵与角色授权的写入在 {@link PermissionManagementService}。
  */
 @Service
 public class RoleManagementService {
@@ -100,45 +93,8 @@ public class RoleManagementService {
                 null, "删除角色 " + existing.getRoleCode(), "SUCCESS", null, ip);
     }
 
-    public List<SysPermissionResponse> permissions() {
-        List<SysPermissionEntity> entities = permissionMapper.findEnabledPermissions();
-        Map<String, MutablePermission> byCode = new LinkedHashMap<>();
-        for (SysPermissionEntity entity : entities) {
-            byCode.put(entity.getPermissionCode(), new MutablePermission(entity));
-        }
-        List<MutablePermission> roots = new ArrayList<>();
-        for (MutablePermission permission : byCode.values()) {
-            if (permission.entity.getParentCode() != null && byCode.containsKey(permission.entity.getParentCode())) {
-                byCode.get(permission.entity.getParentCode()).children.add(permission);
-            } else {
-                roots.add(permission);
-            }
-        }
-        return roots.stream()
-                .sorted(Comparator.comparing(permission -> permission.entity.getSortOrder()))
-                .map(MutablePermission::toResponse)
-                .toList();
-    }
-
     public List<String> rolePermissions(Long roleId) {
         requireRole(roleId);
-        return permissionMapper.findPermissionCodesByRoleId(roleId);
-    }
-
-    @Transactional
-    public List<String> updateRolePermissions(Long roleId, SysRolePermissionRequest request, String operator, String ip) {
-        SysRoleEntity existing = requireRole(roleId);
-        List<String> permissionCodes = request.getPermissionCodes().stream()
-                .map(this::trim)
-                .filter(value -> value != null)
-                .distinct()
-                .toList();
-        permissionMapper.deleteRolePermissions(roleId);
-        if (!permissionCodes.isEmpty()) {
-            permissionMapper.insertRolePermissions(roleId, permissionCodes);
-        }
-        auditService.operation(operator, "system:role:manage", "ASSIGN_PERMISSION", "SYS_ROLE", String.valueOf(roleId),
-                null, "更新角色权限 " + existing.getRoleCode(), "SUCCESS", null, ip);
         return permissionMapper.findPermissionCodesByRoleId(roleId);
     }
 
@@ -178,30 +134,5 @@ public class RoleManagementService {
         }
         String trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
-    }
-
-    private static class MutablePermission {
-        private final SysPermissionEntity entity;
-        private final List<MutablePermission> children = new ArrayList<>();
-
-        private MutablePermission(SysPermissionEntity entity) {
-            this.entity = entity;
-        }
-
-        private SysPermissionResponse toResponse() {
-            return new SysPermissionResponse(
-                    entity.getPermissionCode(),
-                    entity.getPermissionName(),
-                    entity.getPermissionType(),
-                    entity.getParentCode(),
-                    entity.getRoutePath(),
-                    entity.getSortOrder(),
-                    entity.getEnabled(),
-                    children.stream()
-                            .sorted(Comparator.comparing(child -> child.entity.getSortOrder()))
-                            .map(MutablePermission::toResponse)
-                            .toList()
-            );
-        }
     }
 }

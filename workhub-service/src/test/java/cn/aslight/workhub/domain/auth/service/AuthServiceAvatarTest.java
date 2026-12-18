@@ -8,6 +8,7 @@ import cn.aslight.workhub.security.JwtTokenService;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.auth.AuthService;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.system.PermissionManagementService;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,13 +39,14 @@ class AuthServiceAvatarTest {
     private final PermissionContextService permissionContextService = mock(PermissionContextService.class);
     private final SystemAuditService auditService = mock(SystemAuditService.class);
     private final AttachmentService attachmentService = mock(AttachmentService.class);
+    private final PermissionManagementService permissionManagementService = mock(PermissionManagementService.class);
     private final SysUserEntity user = new SysUserEntity();
     private AuthService service;
 
     @BeforeEach
     void setUp() {
         service = new AuthService(mock(PasswordEncoder.class), mock(JwtTokenService.class), userMapper,
-                permissionContextService, auditService, attachmentService);
+                permissionContextService, auditService, attachmentService, permissionManagementService);
         user.setId(3L);
         user.setUserName("alice");
         when(permissionContextService.requireActiveUser("alice")).thenReturn(user);

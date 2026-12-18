@@ -9,6 +9,7 @@ import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.security.JwtTokenService;
 import cn.aslight.workhub.service.attachment.AttachmentService;
+import cn.aslight.workhub.service.system.PermissionManagementService;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import org.springframework.core.io.Resource;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -42,19 +43,22 @@ public class AuthService {
     private final PermissionContextService permissionContextService;
     private final SystemAuditService auditService;
     private final AttachmentService attachmentService;
+    private final PermissionManagementService permissionManagementService;
 
     public AuthService(PasswordEncoder passwordEncoder,
                        JwtTokenService jwtTokenService,
                        SysUserMapper userMapper,
                        PermissionContextService permissionContextService,
                        SystemAuditService auditService,
-                       AttachmentService attachmentService) {
+                       AttachmentService attachmentService,
+                       PermissionManagementService permissionManagementService) {
         this.passwordEncoder = passwordEncoder;
         this.jwtTokenService = jwtTokenService;
         this.userMapper = userMapper;
         this.permissionContextService = permissionContextService;
         this.auditService = auditService;
         this.attachmentService = attachmentService;
+        this.permissionManagementService = permissionManagementService;
     }
 
     public LoginResponse login(LoginRequest request, String ip, String userAgent) {
@@ -81,18 +85,21 @@ public class AuthService {
         List<String> roles = permissionContextService.roleCodes(user.getId());
         List<String> permissions = permissionContextService.permissionCodes(user.getId());
         String token = jwtTokenService.generateToken(user.getUserName());
-        return new LoginResponse(token, user.getUserName(), user.getDisplayName(), user.getAvatarUrl(), user.getMustChangePassword(), roles, permissions);
+        return new LoginResponse(token, user.getUserName(), user.getDisplayName(), user.getAvatarUrl(), user.getMustChangePassword(),
+                roles, permissions, permissionManagementService.userMenus(permissions));
     }
 
     public UserProfileResponse currentUser(String username) {
         SysUserEntity user = permissionContextService.requireActiveUser(username);
+        List<String> permissions = permissionContextService.permissionCodes(user.getId());
         return new UserProfileResponse(
                 user.getUserName(),
                 user.getDisplayName(),
                 user.getAvatarUrl(),
                 user.getMustChangePassword(),
                 permissionContextService.roleCodes(user.getId()),
-                permissionContextService.permissionCodes(user.getId())
+                permissions,
+                permissionManagementService.userMenus(permissions)
         );
     }
 
