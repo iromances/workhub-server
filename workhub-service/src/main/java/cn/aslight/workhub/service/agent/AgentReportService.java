@@ -18,6 +18,8 @@ import java.util.*;
 /** 正式报告存档与读取（REQ-c051a911）：对话内 submit_report 工具提交，每轮一份，重复提交内容不同则拒绝。 */
 @Service
 public class AgentReportService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     private final AgentReportMapper mapper;
     private final ObjectMapper json;
 
@@ -46,6 +48,7 @@ public class AgentReportService {
         ordinal = 0;
         for (var row : report.path("evidence")) mapper.insertEvidence(row(row, id, ordinal++, Evidence.class));
         ordinal = 0;
+        if (patrolEvidence != null) patrolEvidence.capture(run, report);
         for (var row : report.path("actions")) mapper.insertAction(row(row, id, ordinal++, Action.class));
         return true;
     }

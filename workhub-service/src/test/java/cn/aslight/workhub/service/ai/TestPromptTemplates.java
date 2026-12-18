@@ -35,9 +35,11 @@ public final class TestPromptTemplates {
             "V20261217_200000__submit_test_review_structured_output.sql");
     private static final Pattern TEMPLATE_BLOCK = Pattern.compile("SET @tpl := '([\\s\\S]*?)';");
     private static final Pattern USE_CASE_CODE = Pattern.compile("'((?:intake|agent)\\.[a-z0-9.-]+)'");
-    // MCP 风控迁移用 INSERT ... SELECT 直接写入模板，第八列为 prompt_template。
-    private static final Pattern MCP_TEMPLATE = Pattern.compile(
-            "SELECT\\s+'(mcp\\.risk\\.review)'\\s*,(?:\\s*(?:'(?:''|[^'])*'|[^,'\\s]+)\\s*,){6}\\s*'((?:''|[^'])*)',");
+    // 风控模板在 INSERT ... SELECT 中直接写入。按显式列名取值，模板中的逗号不是字段分隔符。
+    private static final Pattern MCP_INSERT = Pattern.compile(
+            "(?is)INSERT\\s+INTO\\s+`?ai_use_case_config`?\\s*\\(([^)]+)\\)\\s*SELECT\\s+");
+    private static final Pattern SELECT_VALUE = Pattern.compile(
+            "(?is)\\s*('(?:''|\\\\.|[^'\\\\])*+'|[^,'\\s]+)\\s*(,|FROM\\b)");
 
     private static volatile Map<String, String> templates;
 
@@ -100,6 +102,29 @@ public final class TestPromptTemplates {
         };
     }
 
+    static void readMcpTemplates(String sql, Map<String, String> result) {
+        Matcher insert = MCP_INSERT.matcher(sql);
+        while (insert.find()) {
+            String[] columns = insert.group(1).replace("`", "").split(",");
+            Matcher value = SELECT_VALUE.matcher(sql).region(insert.end(), sql.length());
+            Map<String, String> row = new LinkedHashMap<>();
+            for (int i = 0; i < columns.length; i++) {
+                if (!value.lookingAt() || ",".equals(value.group(2)) != (i < columns.length - 1)) {
+                    throw new IllegalStateException("MCP 场景字段与 SELECT 不匹配");
+                }
+                String raw = value.group(1);
+                if (raw.startsWith("'")) {
+                    row.put(columns[i].strip(), raw.substring(1, raw.length() - 1)
+                            .replace("''", "'").replace("\\'", "'").replace("\\n", "\n"));
+                }
+                value.region(value.end(), sql.length());
+            }
+            if (AiUseCaseDefinitions.MCP_RISK_REVIEW.equals(row.get("use_case_code"))) {
+                result.put(AiUseCaseDefinitions.MCP_RISK_REVIEW, row.get("prompt_template"));
+            }
+        }
+    }
+
     private static Map<String, String> load() {
         Map<String, String> result = new LinkedHashMap<>();
         for (String migrationFile : MIGRATION_FILES) {
@@ -114,10 +139,7 @@ public final class TestPromptTemplates {
             } catch (IOException ex) {
                 throw new IllegalStateException("无法读取提示词迁移文件: " + path.toAbsolutePath(), ex);
             }
-            Matcher inline = MCP_TEMPLATE.matcher(sql);
-            while (inline.find()) {
-                result.put(inline.group(1), inline.group(2).replace("''", "'").replace("\\n", "\n"));
-            }
+            if (migrationFile.startsWith("V20261213_140000")) readMcpTemplates(sql, result);
             Matcher block = TEMPLATE_BLOCK.matcher(sql);
             while (block.find()) {
                 String template = block.group(1);

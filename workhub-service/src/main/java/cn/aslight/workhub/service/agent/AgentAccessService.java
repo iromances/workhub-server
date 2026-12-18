@@ -17,6 +17,9 @@ import java.util.Set;
 /** 数字员工的访问口径（REQ-c051a911 统一为对话口径，不再区分任务与对话）。 */
 @Service
 public class AgentAccessService {
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.collaboration.PatrolEvidence patrol;
     private final PermissionContextService permissions;
     private final BusinessLineMapper businessLines;
     private final AgentMapper mapper;
@@ -68,6 +71,7 @@ public class AgentAccessService {
 
     /** 多步骤外部操作在每次写入前复核同一操作授权，不能只依赖入口时的权限。 */
     public void requireExecution(AgentToolContext context, String toolCode, Set<String> requiredPermissions) {
+        if (patrol!=null && patrol.delegated(context)) throw new AccessDeniedException("协作轮次仅允许专用工具");
         requireRunAuthorization(context);
         AgentDefinitionEntity current = mapper.findAgent(context.agentId());
         Actor requester = actor(context.requestedBy());
@@ -86,7 +90,7 @@ public class AgentAccessService {
     public void requireRunAuthorization(AgentToolContext context) {
         var current = mapper.findAgent(context.agentId());
         var requester = actor(context.requestedBy());
-        requireAgent(requester, current);
+        if (patrol==null || !patrol.delegated(context)) requireAgent(requester, current);
         requester.require("agent:task:operate");
         // 员工归属人可以是仅持 agent:view 的普通用户，放宽为 agent:view。
         actor(current.ownerName()).require("agent:view");

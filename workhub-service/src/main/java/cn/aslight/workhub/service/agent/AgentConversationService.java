@@ -25,6 +25,8 @@ import java.util.UUID;
  */
 @Service
 public class AgentConversationService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     /** 会话列表摘要长度：最近一条消息截断展示，不落全文。 */
     private static final int PREVIEW_CHARS = 120;
     private final AgentMapper mapper;
@@ -149,6 +151,7 @@ public class AgentConversationService {
             throw new IllegalArgumentException("会话存在进行中的对话轮次，请先停止并等待结束后再删除");
         }
         requireVersion(conversation.version(), expectedVersion);
+        if (patrolEvidence != null) patrolEvidence.guard(agentId, conversationId);
         audit("CONVERSATION", conversationId, "DELETE", actor.name(), Map.of("title", conversation.title(),
                 "deletedMessages", mapper.countMessages(conversationId),
                 "deletedRuns", mapper.countRunsByConversation(conversationId)));
@@ -248,6 +251,12 @@ public class AgentConversationService {
      */
     @Transactional
     public SystemTurn startSystemTurn(String agentId, String source, String sourceRef, String title, String content, String requestedBy) {
+        return startPatrolTurn(agentId,source,sourceRef,title,content,requestedBy,null);
+    }
+
+    @Transactional
+    public SystemTurn startPatrolTurn(String agentId,String source,String sourceRef,String title,String content,
+                                      String requestedBy,AgentScope scope) {
         if (!AgentConversationEntity.isKnownSource(source) || AgentConversationEntity.USER.equals(source)) {
             throw new IllegalArgumentException("系统发起的会话须带系统来源: " + source);
         }
@@ -265,7 +274,8 @@ public class AgentConversationService {
         }
         var userMessage = appendUserMessage(conversation, content, null, requestedBy);
         var assistant = appendAssistantMessage(conversation, requestedBy);
-        var run = workbench.enqueueTurn(agentId, conversation.id(), assistant.id(), "system:" + userMessage.id(), content, requestedBy);
+        var run = scope==null ? workbench.enqueueTurn(agentId, conversation.id(), assistant.id(), "system:" + userMessage.id(), content, requestedBy)
+                : workbench.enqueueScoped(agentId,conversation.id(),assistant.id(),"system:"+userMessage.id(),content,requestedBy,scope);
         checkChanged(mapper.updateMessageRun(assistant.id(), run.id()));
         mapper.touchConversation(conversation.id(), now());
         audit("CONVERSATION", conversation.id(), "SEND", requestedBy, Map.of("messageId", userMessage.id(),

@@ -25,6 +25,8 @@ import java.util.UUID;
  */
 @Service
 public class AgentWorkbenchService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     private static final Set<String> TERMINAL = Set.of("COMPLETED", "FAILED", "CANCELLED");
     /** 预警企微机器人地址的密文标识前缀（REQ-2020a468）。 */
     static final String WEBHOOK_CIPHER_PREFIX = "enc:";
@@ -145,6 +147,7 @@ public class AgentWorkbenchService {
         var agent = mapper.lockAgent(id);
         access.requireAgent(actor, agent);
         requireVersion(agent.version(), expectedVersion);
+        if (patrolEvidence != null) patrolEvidence.guard(id, null);
         if (agent.enabled()) throw new IllegalArgumentException("数字员工尚未停用，请先停用后再删除");
         if (agent.scheduleEnabled()) throw new IllegalArgumentException("数字员工存在启用中的定时，请先暂停后再删除");
         if (mapper.countUnfinishedRunsByAgent(id) > 0)
@@ -251,16 +254,23 @@ public class AgentWorkbenchService {
     @Transactional
     public AgentRunEntity enqueueTurn(String agentId, String conversationId, String assistantMessageId,
                                       String triggerKey, String objective, String requestedBy) {
+        return enqueueScoped(agentId,conversationId,assistantMessageId,triggerKey,objective,requestedBy,null);
+    }
+
+    @Transactional
+    AgentRunEntity enqueueScoped(String agentId,String conversationId,String assistantMessageId,
+                                 String triggerKey,String objective,String requestedBy,AgentScope scope) {
         var actor = access.actor(requestedBy);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        if (scope==null) access.requireAgent(actor, agent);
+        else patrolEvidence.validateDispatch(mapper.findConversation(conversationId),agent,scope,requestedBy);
         if (triggerKey.length() > 128) throw new IllegalArgumentException("请求标识过长");
         var existing = mapper.findRunByKey(agentId, triggerKey);
         if (existing != null) return existing;
         if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，不能开始对话轮次");
         var configuration = configuration(agent.configurationJson());
-        var scopes = configuration.scopes() == null || configuration.scopes().isEmpty() ? access.allEnabledScopes() : configuration.scopes();
+        var scopes = scope!=null ? List.of(scope) : configuration.scopes() == null || configuration.scopes().isEmpty() ? access.allEnabledScopes() : configuration.scopes();
         var provider = providers.getEnabledById(configuration.providerConfigId());
         var conversation = conversationId == null ? null : mapper.findConversation(conversationId);
         boolean cliChannel = "CLI".equalsIgnoreCase(provider.getChannelType());
@@ -276,7 +286,7 @@ public class AgentWorkbenchService {
         if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("数字员工待执行的对话轮次达到上限");
         var snapshot = new AgentConfiguration(configuration.name(), configuration.description(),
                 configuration.providerConfigId(), model,
-                configuration.scopes(), configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns(),
+                scope==null?configuration.scopes():scopes, configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns(),
                 configuration.alertLevel(), configuration.alertChannels());
         var run = new AgentRunEntity(id(), agentId, triggerKey, actor.name(),
                 encode(snapshot), encode(new AgentRunSpec(objective, scopes, reasoningLevel)), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,

@@ -46,6 +46,8 @@ import java.util.stream.Collectors;
  */
 @Service
 public class IterationTicketAutomationService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.TicketBaselineGuard baselineGuard;
     private static final Logger log = LoggerFactory.getLogger(IterationTicketAutomationService.class);
     private static final DateTimeFormatter COMPACT_DATE = DateTimeFormatter.BASIC_ISO_DATE;
     private static final String SUBMIT_TEST_REVIEW_USE_CASE = "intake.submit-test.review";
@@ -329,6 +331,7 @@ public class IterationTicketAutomationService {
         }
         ticket.setUpdatedAt(now);
         if (tickets.updateWithVersion(ticket) == 1) {
+            if (baselineGuard!=null) baselineGuard.invalidate(ticket);
             logs.insert(new IterationTicketLogEntity(null, ticket.getId(), "AI_DEV_COMPLETED",
                     fromStatus, ticket.getStatus(), "agent-runtime",
                     "数字员工已完成开发并通过交付核验（" + declarations.size() + " 个仓库，分支 " + firstNonBlank(branch, "-") + "）",
