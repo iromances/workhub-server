@@ -42,6 +42,7 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +85,11 @@ public class McpRuntimeService {
     private static final String SERVER_NAME = "workhub-http-mcp-runtime";
     private static final String SERVER_VERSION = "0.2.0";
     private static final Set<String> MODERN_METHODS = Set.of("server/discover", "tools/list", "tools/call", "ping");
+    /** accessEndpoints 带登录凭据的工具；非生产环境的账号密码只在这些工具的结果里原样返回外部 AI。 */
+    private static final Set<String> LOGIN_CREDENTIAL_TOOLS = Set.of(
+            "get_business_line_context", "get_business_line_test_context", "get_requirement_test_context");
+    /** 与 McpRolePolicyService 的生产编码判定一致，目录标记的生产环境另行并入。 */
+    private static final Set<String> PRODUCTION_ENVIRONMENT_CODES = Set.of("prod", "production");
     /** 新版 server/discover 的缓存提示（毫秒）。 */
     static final long DISCOVER_TTL_MS = 3_600_000;
     /** 新版 tools/list 的缓存提示（毫秒）。 */
@@ -636,7 +642,7 @@ public class McpRuntimeService {
         if (!caller.isExternal() || mcpExternalOutputMasker == null) {
             return rendered;
         }
-        String masked = mcpExternalOutputMasker.maskExternalResult(rendered);
+        String masked = mcpExternalOutputMasker.maskExternalResult(rendered, releasedLoginCredentialPaths(name, outcome));
         if (McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(name) && outcome instanceof Map<?, ?> poll
                 && mcpApprovalService.hasAttachmentReceipt(poll)) {
             ObjectNode response = (ObjectNode) objectMapper.readTree(masked);
@@ -646,7 +652,7 @@ public class McpRuntimeService {
         return masked;
     }
 
-    private String executeFrozenApprovedTool(McpApprovalRequestEntity approval, JsonNode frozenArguments) {
+    private McpApprovalService.FrozenToolResult executeFrozenApprovedTool(McpApprovalRequestEntity approval, JsonNode frozenArguments) {
         McpCallerContext.ClientTier tier = "EXTERNAL_CLOUD_AI".equalsIgnoreCase(approval.getClientTier())
                 ? McpCallerContext.ClientTier.EXTERNAL_CLOUD_AI
                 : McpCallerContext.ClientTier.INTERNAL_CLIENT;
@@ -668,9 +674,55 @@ public class McpRuntimeService {
         frozenCallerOverride.set(requester);
         try {
             Object outcome = registry().call(approval.getToolName(), frozenArguments);
-            return renderText(outcome instanceof McpIntakeAttachmentReader.Reply reply ? reply.fields() : outcome);
+            Object payload = outcome instanceof McpIntakeAttachmentReader.Reply reply ? reply.fields() : outcome;
+            return new McpApprovalService.FrozenToolResult(renderText(payload),
+                    releasedLoginCredentialPaths(approval.getToolName(), payload));
         } finally {
             frozenCallerOverride.remove();
+        }
+    }
+
+    /**
+     * accessEndpointSummary 只在非生产环境写入 loginUsername、loginPassword，据此收集可原样返回外部 AI 的字段路径。
+     * 审批回查的执行结果是 JSON 字符串，路径要落到这段 JSON 内部。
+     */
+    private Set<String> releasedLoginCredentialPaths(String toolName, Object outcome) {
+        boolean approvalResult = McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(toolName);
+        if (!approvalResult && !LOGIN_CREDENTIAL_TOOLS.contains(toolName)) {
+            return Set.of();
+        }
+        Set<String> released = new HashSet<>();
+        JsonNode root = objectMapper.valueToTree(outcome);
+        String resultTool = toolName;
+        String prefix = "";
+        if (approvalResult) {
+            if (!root.path("result").isTextual()) {
+                return released;
+            }
+            prefix = "/result";
+            resultTool = root.path("toolName").asText(null);
+            try {
+                root = objectMapper.readTree(root.path("result").asText());
+            } catch (IOException ex) {
+                return released;
+            }
+        }
+        if (!LOGIN_CREDENTIAL_TOOLS.contains(resultTool)) {
+            return released;
+        }
+        addReleasedLoginCredentials(root.path("accessEndpoints"), prefix + "/accessEndpoints", released);
+        addReleasedLoginCredentials(root.path("testContext").path("accessEndpoints"), prefix + "/testContext/accessEndpoints", released);
+        return released;
+    }
+
+    private void addReleasedLoginCredentials(JsonNode accessEndpoints, String path, Set<String> released) {
+        for (int index = 0; index < accessEndpoints.size(); index++) {
+            JsonNode endpoint = accessEndpoints.get(index);
+            for (String field : List.of("loginUsername", "loginPassword")) {
+                if (endpoint.hasNonNull(field)) {
+                    released.add(path + "/" + index + "/" + field);
+                }
+            }
         }
     }
 
@@ -1296,7 +1348,7 @@ public class McpRuntimeService {
         }
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("businessLine", businessLineSummary(matched));
-        context.put("accessEndpoints", accessEndpointSummaries(matched.code(), null));
+        context.put("accessEndpoints", accessEndpointSummaries(catalog, matched.code(), null));
         context.put("gitlab", gitlabContext(effective, matched));
         context.put("knowledge", knowledgeContext(effective, matched));
         context.put("databaseTargets", effective.databaseTargets().stream()
@@ -1373,7 +1425,7 @@ public class McpRuntimeService {
 
         context.put("businessLine", businessLineSummary(matched));
         context.put("environment", environmentSummary(effectiveCatalog, environmentCode));
-        context.put("accessEndpoints", accessEndpointSummaries(matched.code(), environmentCode));
+        context.put("accessEndpoints", accessEndpointSummaries(catalog, matched.code(), environmentCode));
         context.put("gitlab", gitlabContext(effectiveCatalog, matched));
         context.put("knowledge", knowledgeContext(effectiveCatalog, matched));
         context.put("databaseTargets", effectiveCatalog.databaseTargets().stream()
@@ -1391,7 +1443,9 @@ public class McpRuntimeService {
         return context;
     }
 
-    private List<Map<String, Object>> accessEndpointSummaries(String businessLineCode, String environmentCode) {
+    private List<Map<String, Object>> accessEndpointSummaries(McpResourceCatalog catalog,
+                                                             String businessLineCode,
+                                                             String environmentCode) {
         if (businessLineAccessConfigMapper == null || businessLineCode == null || businessLineCode.isBlank()) {
             return List.of();
         }
@@ -1403,11 +1457,11 @@ public class McpRuntimeService {
         return configs.stream()
                 .filter(config -> Boolean.TRUE.equals(config.getEnabled()))
                 .filter(config -> matchesEnvironment(config.getEnvironmentCode(), environmentCode))
-                .map(this::accessEndpointSummary)
+                .map(config -> accessEndpointSummary(catalog, config))
                 .toList();
     }
 
-    private Map<String, Object> accessEndpointSummary(BusinessLineAccessConfigEntity config) {
+    private Map<String, Object> accessEndpointSummary(McpResourceCatalog catalog, BusinessLineAccessConfigEntity config) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("environmentCode", config.getEnvironmentCode());
         summary.put("endpointType", config.getEndpointType());
@@ -1415,10 +1469,10 @@ public class McpRuntimeService {
         summary.put("endpointUrl", config.getEndpointUrl());
         summary.put("pathPrefix", config.getPathPrefix());
         summary.put("effectiveUrl", resolveEffectiveUrl(config.getEndpointUrl(), config.getPathPrefix()));
-        boolean externalCaller = currentCaller().isExternal();
         boolean passwordConfigured = config.getLoginPasswordEncrypted() != null && !config.getLoginPasswordEncrypted().isBlank();
         summary.put("loginPasswordConfigured", passwordConfigured);
-        if (!externalCaller) {
+        // 所有调用者同一口径：非生产环境原文返回登录凭据供 AI 黑盒登录测试，生产环境只告知是否已配置。
+        if (!isProductionEnvironment(catalog, config.getEnvironmentCode())) {
             if (config.getLoginUsername() != null) {
                 summary.put("loginUsername", config.getLoginUsername());
             }
@@ -1427,6 +1481,16 @@ public class McpRuntimeService {
             }
         }
         return summary;
+    }
+
+    /** 生产判定取目录标记与编码判定的并集；编码为空或环境不在目录中时只看编码，拿不准按生产处理。 */
+    private boolean isProductionEnvironment(McpResourceCatalog catalog, String environmentCode) {
+        String code = normalizeText(environmentCode);
+        if (code.isEmpty() || PRODUCTION_ENVIRONMENT_CODES.contains(code)) {
+            return true;
+        }
+        return catalog.environments().stream()
+                .anyMatch(environment -> code.equals(normalizeText(environment.code())) && environment.production());
     }
 
     private String resolveEffectiveUrl(String endpointUrl, String pathPrefix) {

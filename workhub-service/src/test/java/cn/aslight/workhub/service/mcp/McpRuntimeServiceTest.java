@@ -672,6 +672,53 @@ class McpRuntimeServiceTest {
     }
 
     @Test
+    void handle_shouldWithholdLoginCredentialOnlyForProductionAccessEndpoints() throws Exception {
+        McpResourceService resourceService = resourceService(new McpCatalogResponse(
+                List.of(Map.of("code", "BL000009", "name", "创新保理")),
+                List.of(
+                        Map.of("code", "test", "name", "测试环境", "production", false, "enabled", true),
+                        Map.of("code", "prod", "name", "生产环境", "production", true, "enabled", true)
+                ),
+                List.of(),
+                List.of(),
+                Map.of(),
+                Map.of()
+        ));
+        McpCryptoService cryptoService = new McpCryptoService(new McpProperties());
+        BusinessLineAccessConfigEntity production = accessConfig("BL000009", "prod", "OPERATIONS", "运营端",
+                "https://ops.example.com", null, true);
+        production.setLoginUsername("ops.user");
+        production.setLoginPasswordEncrypted(cryptoService.encrypt("prod-secret"));
+        // SIT 没有数据库或服务器资源，不会出现在目录环境里，只按编码判定为非生产
+        BusinessLineAccessConfigEntity sit = accessConfig("BL000009", "sit", "OPERATIONS", "运营端",
+                "https://ops-sit.example.test", null, true);
+        sit.setLoginUsername("sit.user");
+        sit.setLoginPasswordEncrypted(cryptoService.encrypt("sit-secret"));
+        McpRuntimeService runtimeService = new McpRuntimeService(
+                resourceService,
+                new FakeIntakeService(),
+                new FakeGitlabRepositoryService(),
+                new FakeBusinessLineAccessConfigMapper(List.of(production, sit)),
+                null,
+                null,
+                null,
+                cryptoService
+        );
+
+        JsonNode response = runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_business_line_context","arguments":{"businessLine":"BL000009"}}}
+                """));
+        JsonNode accessEndpoints = objectMapper.readTree(response.at("/result/content/0/text").asText())
+                .path("accessEndpoints");
+
+        assertTrue(accessEndpoints.at("/0/loginPasswordConfigured").asBoolean());
+        assertTrue(!accessEndpoints.get(0).has("loginUsername"));
+        assertTrue(!accessEndpoints.get(0).has("loginPassword"));
+        assertEquals("sit.user", accessEndpoints.at("/1/loginUsername").asText());
+        assertEquals("sit-secret", accessEndpoints.at("/1/loginPassword").asText());
+    }
+
+    @Test
     void handle_shouldSyncGitlabGroupRepositoriesByBusinessLineWithoutReturningToken() throws Exception {
         FakeGitlabRepositoryService gitlabRepositoryService = new FakeGitlabRepositoryService();
         McpRuntimeService runtimeService = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(), gitlabRepositoryService);
