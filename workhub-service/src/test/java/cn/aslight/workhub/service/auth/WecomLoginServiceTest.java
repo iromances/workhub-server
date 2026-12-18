@@ -144,7 +144,7 @@ class WecomLoginServiceTest {
         when(client.useridByLoginCode("corp", "secret", "code")).thenReturn("20001");
         SysUserEntity user = user("20001", "ACTIVE");
         when(userMapper.findByWecomUserid("20001")).thenReturn(user);
-        LoginResponse expected = new LoginResponse("token", "yinjun", "尹军", null, false, List.of("NORMAL_USER"), List.of());
+        LoginResponse expected = new LoginResponse("token", "yinjun", "尹军", null, false, List.of("NORMAL_USER"), List.of(), List.of());
         when(authService.completeLogin(user, "10.0.0.8", "UA", "企业微信扫码登录成功")).thenReturn(expected);
 
         assertEquals(expected, service.login("code", freshState(), "10.0.0.8", "UA"));

@@ -12,5 +12,8 @@ public record SysPermissionResponse(String permissionCode,
                                     String routePath,
                                     Integer sortOrder,
                                     Boolean enabled,
+                                    Boolean visible,
+                                    Boolean builtIn,
+                                    String remark,
                                     List<SysPermissionResponse> children) {
 }

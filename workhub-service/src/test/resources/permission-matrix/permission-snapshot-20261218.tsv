@@ -1,0 +1,161 @@
+# 运行库 sys_permission / sys_role / sys_role_permission 在 2026-12-18（迁移前）的只读快照，用作迁移测试的输入。
+# 只有权限点目录和角色授权，不含账号与业务数据。列之间用制表符分隔，- 表示空。
+# P：id、编码、名称、类型、上级、路由、排序、备注
+P	1	dashboard:view	工作台	MENU	-	/dashboard	10	-
+P	2	intake:record:view	需求管理	MENU	-	/demands	20	-
+P	3	intake:record:create	需求录入	BUTTON	intake:record:view	-	21	-
+P	4	intake:record:update	需求编辑（兼容）	BUTTON	intake:record:view	-	22	-
+P	5	intake:record:delete	删除需求	BUTTON	intake:record:view	-	23	-
+P	6	intake:stage:operate	阶段流转	BUTTON	intake:record:view	-	24	-
+P	7	intake:ai:operate	AI 分析	BUTTON	intake:record:view	-	25	-
+P	8	intake:todo:manage	待办管理	BUTTON	intake:record:view	-	26	-
+P	9	project:project:view	项目列表	MENU	project:view	/projects/list	41	-
+P	10	project:project:manage	项目全部操作（兼容）	BUTTON	project:project:view	-	31	-
+P	11	project:business-line:view	业务线	MENU	project:view	/projects/business-lines	42	-
+P	12	project:business-line:manage	业务线全部操作（兼容）	BUTTON	project:business-line:view	-	33	-
+P	13	project:system:view	中台系统管理	MENU	project:view	/projects/systems	43	-
+P	14	project:system:manage	涉及系统全部操作（兼容）	BUTTON	project:system:view	-	35	-
+P	15	project:developer:view	团队	MENU	project:view	/projects/developers	44	-
+P	16	project:developer:manage	团队全部操作（兼容）	BUTTON	project:developer:view	-	37	-
+P	17	work-item:view	工作项	MENU	-	/work-items	40	-
+P	18	work-item:manage	工作项全部操作（兼容）	BUTTON	work-item:view	-	41	-
+P	19	work-item:transition	状态流转	BUTTON	work-item:view	-	42	-
+P	20	ops:monitor:view	服务监测	MENU	ops:view	/ops/monitors	31	-
+P	21	ops:monitor:manage	服务监测全部操作（兼容）	BUTTON	ops:monitor:view	-	51	-
+P	22	ops:monitor:check	手动采集	BUTTON	ops:monitor:view	-	52	-
+P	23	ops:system-alert:view	系统预警	MENU	ops:view	/ops/system-alerts	32	-
+P	24	ops:system-alert:manage	系统预警全部操作（兼容）	BUTTON	ops:system-alert:view	-	54	-
+P	25	ops:mcp-resource:view	MCP	MENU	system:view	/system/mcp-resources	58	-
+P	26	ops:mcp-resource:manage	MCP 全部操作（兼容）	BUTTON	ops:mcp-resource:view	-	56	-
+P	27	ops:mcp-audit:view	MCP 审计记录	BUTTON	ops:mcp-resource:view	-	57	-
+P	28	payment:config:view	支付配置	MENU	project:view	/payment-config	45	-
+P	29	payment:config:manage	支付配置全部操作（兼容）	BUTTON	payment:config:view	-	61	-
+P	30	payment:secret:manage	秘钥全部操作（兼容）	BUTTON	payment:config:view	-	62	-
+P	31	system:config:view	系统配置	MENU	system:view	/system-config	51	-
+P	32	system:config:manage	系统配置全部操作（兼容）	BUTTON	system:config:view	-	71	-
+P	33	system:user:view	账号管理	MENU	system:view	/system/users	53	-
+P	34	system:user:manage	账号全部操作（兼容）	BUTTON	system:user:view	-	73	-
+P	35	system:role:view	角色管理	MENU	system:view	/system/roles	54	-
+P	36	system:role:manage	角色全部操作（兼容）	BUTTON	system:role:view	-	75	-
+P	37	system:permission:view	查看权限树	BUTTON	system:role:view	-	76	-
+P	38	system:permission:manage	权限点维护（预留）	BUTTON	system:role:view	-	77	-
+P	39	system:audit:view	权限审计	MENU	system:view	/system/audits	55	-
+P	64	intake:attachment:manage	附件管理	BUTTON	intake:record:view	-	27	-
+P	65	intake:metadata:update	基础信息维护	BUTTON	intake:record:view	-	28	-
+P	66	intake:zentao:sync	同步禅道	BUTTON	intake:record:view	-	29	-
+P	67	project:project:create	新增项目	BUTTON	project:project:view	-	31	-
+P	68	project:project:update	编辑项目	BUTTON	project:project:view	-	32	-
+P	69	project:project:delete	删除项目	BUTTON	project:project:view	-	33	-
+P	70	project:business-line:create	新增业务线	BUTTON	project:business-line:view	-	34	-
+P	71	project:business-line:update	编辑业务线	BUTTON	project:business-line:view	-	35	-
+P	72	project:business-line:delete	删除业务线	BUTTON	project:business-line:view	-	36	-
+P	73	project:business-line:sync-system	从 Git 同步系统	BUTTON	project:business-line:view	-	37	-
+P	74	project:system:create	新增涉及系统	BUTTON	project:system:view	-	38	-
+P	75	project:system:update	编辑涉及系统	BUTTON	project:system:view	-	39	-
+P	76	project:system:delete	删除涉及系统	BUTTON	project:system:view	-	40	-
+P	77	project:developer:create	新增研发人员	BUTTON	project:developer:view	-	41	-
+P	78	project:developer:update	编辑研发人员	BUTTON	project:developer:view	-	42	-
+P	79	project:developer:delete	删除研发人员	BUTTON	project:developer:view	-	43	-
+P	80	work-item:create	新建工作项	BUTTON	work-item:view	-	43	-
+P	81	work-item:update	编辑工作项	BUTTON	work-item:view	-	44	-
+P	82	work-item:assign	指派工作项	BUTTON	work-item:view	-	45	-
+P	83	work-item:follow-up	添加跟进记录	BUTTON	work-item:view	-	46	-
+P	84	ops:monitor:create	新增服务监测	BUTTON	ops:monitor:view	-	51	-
+P	85	ops:monitor:update	编辑服务监测	BUTTON	ops:monitor:view	-	52	-
+P	86	ops:monitor:delete	删除服务监测	BUTTON	ops:monitor:view	-	53	-
+P	87	ops:system-alert:create	新增关注业务线	BUTTON	ops:system-alert:view	-	55	-
+P	88	ops:system-alert:update	编辑关注业务线	BUTTON	ops:system-alert:view	-	56	-
+P	89	ops:system-alert:delete	删除关注业务线	BUTTON	ops:system-alert:view	-	57	-
+P	90	ops:mcp-resource:create	新增 MCP 目标	BUTTON	ops:mcp-resource:view	-	58	-
+P	91	ops:mcp-resource:update	编辑 MCP 目标	BUTTON	ops:mcp-resource:view	-	59	-
+P	92	ops:mcp-resource:delete	删除 MCP 目标	BUTTON	ops:mcp-resource:view	-	60	-
+P	93	payment:channel:create	新增渠道	BUTTON	payment:config:view	-	63	-
+P	94	payment:channel:update	编辑渠道	BUTTON	payment:config:view	-	64	-
+P	95	payment:merchant:create	新增商户	BUTTON	payment:config:view	-	65	-
+P	96	payment:merchant:update	编辑商户	BUTTON	payment:config:view	-	66	-
+P	97	payment:param:manage	参数维护	BUTTON	payment:config:view	-	67	-
+P	98	payment:credential:manage	凭据维护	BUTTON	payment:config:view	-	68	-
+P	99	payment:binding:manage	绑定维护	BUTTON	payment:config:view	-	69	-
+P	101	system:config:create	新增配置	BUTTON	system:config:view	-	72	-
+P	102	system:config:update	编辑配置	BUTTON	system:config:view	-	73	-
+P	103	system:user:create	新增账号	BUTTON	system:user:view	-	74	-
+P	104	system:user:update	编辑账号	BUTTON	system:user:view	-	75	-
+P	105	system:user:status	启停账号	BUTTON	system:user:view	-	76	-
+P	106	system:user:reset-password	重置密码	BUTTON	system:user:view	-	77	-
+P	107	system:user:assign-role	分配角色	BUTTON	system:user:view	-	78	-
+P	108	system:role:create	新增角色	BUTTON	system:role:view	-	79	-
+P	109	system:role:update	编辑角色	BUTTON	system:role:view	-	80	-
+P	110	system:role:status	启停角色	BUTTON	system:role:view	-	81	-
+P	111	system:role:delete	删除角色	BUTTON	system:role:view	-	82	-
+P	112	system:role:assign-permission	配置权限	BUTTON	system:role:view	-	83	-
+P	127	intake:record:detail	详情	BUTTON	intake:record:view	-	20	-
+P	128	intake:collaboration:copy	复制协同信息	BUTTON	intake:record:view	-	21	-
+P	129	intake:zentao:open	打开禅道	BUTTON	intake:record:view	-	22	-
+P	130	intake:requirement-folder:open	需求文件	BUTTON	intake:record:view	-	23	-
+P	131	intake:development-plan-folder:open	开发方案	BUTTON	intake:record:view	-	24	-
+P	134	system:ai-config:view	AI配置	MENU	system:view	/system/ai-config	52	-
+P	135	system:ai-config:create	新增AI配置	BUTTON	system:ai-config:view	-	75	-
+P	136	system:ai-config:update	编辑AI配置	BUTTON	system:ai-config:view	-	76	-
+P	137	system:ai-config:manage	AI配置全部操作（兼容）	BUTTON	system:ai-config:view	-	77	-
+P	141	ops:view	运维	MENU	-	/ops	30	权限配置目录节点，对齐前端侧边栏
+P	142	project:view	项目管理	MENU	-	/projects	40	权限配置目录节点，对齐前端侧边栏
+P	143	system:view	系统管理	MENU	-	/system	50	权限配置目录节点，对齐前端侧边栏
+P	144	ops:accounting:view	业务监测	MENU	ops:view	/ops/accounting	33	业务场景预期核对监测
+P	145	ops:accounting:run	业务监测手动对账	BUTTON	ops:accounting:view	-	34	允许发起只读手动对账
+P	146	ops:accounting:manage	业务监测配置管理	BUTTON	ops:accounting:view	-	35	允许维护 DB 目标、schema 和调度开关
+P	147	agent:view	Agent 工作台	MENU	-	/agents	15	查看授权的 Agent 和任务
+P	148	agent:manage	管理 Agent	BUTTON	agent:view	-	16	维护 Agent 配置、职责和工具范围
+P	150	agent:task:view	查看 Agent 任务	BUTTON	agent:view	-	18	查看运行记录和产物
+P	151	agent:task:operate	操作 Agent 任务	BUTTON	agent:view	-	19	补充、取消和重试任务
+P	157	system:integration:view	系统集成	MENU	system:view	/system/integrations	56	-
+P	158	system:integration:create	新增集成系统	BUTTON	system:integration:view	-	57	-
+P	159	system:integration:update	编辑集成系统	BUTTON	system:integration:view	-	58	-
+P	160	ops:job:view	Job管理查看	MENU	system:view	/system/jobs	57	系统定时任务调度与执行历史查看
+P	161	ops:job:manage	Job管理维护	BUTTON	ops:job:view	-	37	允许修改调度时间、启停任务并手动触发（支持参数）
+P	162	ops:job:trigger	Job手动触发	BUTTON	ops:job:view	-	38	允许带参数手动触发任务
+P	163	ops:function-call:view	Function Call查看	MENU	system:view	/system/function-call	59	业务库场景 SQL 登记与调用查看
+P	164	ops:function-call:manage	Function Call维护	BUTTON	ops:function-call:view	-	40	允许维护场景 SQL 模板并试运行
+P	165	ops:function-call:execute	Function Call试运行	BUTTON	ops:function-call:view	-	41	允许带参数试运行只读 SQL
+P	166	ops:mcp-governance:manage	MCP开放治理与风控配置	BUTTON	ops:mcp-resource:view	-	96	管理外部MCP总开关、角色授权、放行脱敏与风控规则
+P	167	ops:mcp-approval:view	MCP二次授权查看	BUTTON	ops:mcp-resource:view	-	97	查看MCP高风险调用二次授权审批单
+P	168	ops:mcp-approval:approve	MCP二次授权审批	BUTTON	ops:mcp-resource:view	-	98	审批通过或拒绝MCP高风险调用
+P	169	demand:ticket:view	工单中心	MENU	intake:record:view	/demands/tickets	45	查看需求管理下工单中心的工单列表与详情
+P	170	demand:ticket:create	新建迭代工单	BUTTON	demand:ticket:view	-	46	手工新建或在数字员工会话中创建迭代工单
+P	171	demand:ticket:operate	流转与管理迭代工单	BUTTON	demand:ticket:view	-	47	编辑迭代工单、推进开发/测试/验收/上线及启用各环节自动化
+# R：id、编码、名称、类型、启用、内置、备注
+R	1	SUPER_ADMIN	超级管理员	BUILT_IN	1	1	系统最高权限，默认绑定 admin
+R	2	SYSTEM_ADMIN	系统管理员	BUILT_IN	1	1	系统管理类预置角色
+R	3	PM_ADMIN	项目管理员	BUILT_IN	1	1	项目管理类预置角色
+R	4	DEMAND_HANDLER	需求处理人	BUILT_IN	1	1	需求处理类预置角色
+R	5	OPS_VIEWER	运维查看员	BUILT_IN	1	1	运维只读类预置角色
+R	6	OPS_ADMIN	运维管理员	BUILT_IN	1	1	运维配置类预置角色
+R	7	PAYMENT_ADMIN	支付配置管理员	BUILT_IN	1	1	支付配置类预置角色
+R	8	NORMAL_USER	普通用户	BUILT_IN	1	1	普通用户预置角色
+R	16	PROJECT_MANAGE	项目管理	CUSTOM	1	0	-
+R	17	DEV	开发人员	CUSTOM	1	0	-
+R	18	SUPER_AI	AI用户角色	CUSTOM	1	0	-
+R	19	TEST	测试人员	CUSTOM	1	0	-
+R	20	AI_TEST	AI测试	CUSTOM	1	0	-
+R	21	AI_PROD	AI生产	CUSTOM	1	0	-
+R	22	TEST_MANAGER	测试管理员	CUSTOM	1	0	-
+# G：角色 id、空格分隔的已授权编码。超级管理员拥有全部权限点，不单独列出。
+G	2	demand:ticket:create demand:ticket:operate demand:ticket:view ops:mcp-approval:approve ops:mcp-approval:view ops:mcp-governance:manage
+G	17	dashboard:view demand:ticket:create demand:ticket:operate demand:ticket:view intake:attachment:manage
+G	17	intake:collaboration:copy intake:metadata:update intake:record:create intake:record:detail intake:record:view
+G	17	intake:todo:manage intake:zentao:open intake:zentao:sync
+G	17	ops:monitor:check ops:monitor:create ops:monitor:delete ops:monitor:manage ops:monitor:update ops:monitor:view
+G	17	ops:system-alert:create ops:system-alert:delete ops:system-alert:manage ops:system-alert:update ops:system-alert:view ops:view
+G	19	agent:task:view agent:view intake:record:detail intake:record:view
+G	19	project:business-line:view project:developer:view project:project:view project:system:view project:view
+G	19	system:role:view system:user:view system:view
+G	20	agent:manage agent:task:operate agent:task:view agent:view
+G	20	project:business-line:view project:project:view project:system:view project:view
+G	22	agent:manage agent:task:operate agent:task:view agent:view
+G	22	demand:ticket:create demand:ticket:operate demand:ticket:view
+G	22	intake:ai:operate intake:attachment:manage intake:collaboration:copy intake:development-plan-folder:open
+G	22	intake:metadata:update intake:record:create intake:record:delete intake:record:detail intake:record:update
+G	22	intake:record:view intake:requirement-folder:open intake:stage:operate intake:todo:manage intake:zentao:open intake:zentao:sync
+G	22	ops:accounting:view ops:monitor:view ops:system-alert:view ops:view
+G	22	project:business-line:create project:business-line:delete project:business-line:manage project:business-line:update project:business-line:view
+G	22	project:project:create project:project:delete project:project:manage project:project:update project:project:view
+G	22	project:system:create project:system:delete project:system:manage project:system:update project:system:view project:view

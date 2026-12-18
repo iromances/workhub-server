@@ -1,6 +1,7 @@
 package cn.aslight.workhub.dao.system;
 
 import cn.aslight.workhub.model.system.SysRoleEntity;
+import cn.aslight.workhub.model.system.SysRoleUserCount;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
@@ -40,6 +41,26 @@ public interface SysRoleMapper {
             WHERE id = #{id}
             """)
     SysRoleEntity findById(@Param("id") Long id);
+
+    /** 改授权前锁定角色行，同一角色的并发写入串行执行。 */
+    @Select("""
+            SELECT id, role_code, role_name, role_type, enabled, built_in, remark, created_at, updated_at
+            FROM sys_role
+            WHERE id = #{id}
+            FOR UPDATE
+            """)
+    SysRoleEntity findByIdForUpdate(@Param("id") Long id);
+
+    /** 各角色下启用且未删除的账号数；没有账号的角色不返回。 */
+    @Select("""
+            SELECT ur.role_id, COUNT(1) AS user_count
+            FROM sys_user_role ur
+            JOIN sys_user u ON u.id = ur.user_id
+            WHERE u.status = 'ACTIVE'
+              AND u.deleted = 0
+            GROUP BY ur.role_id
+            """)
+    List<SysRoleUserCount> countActiveUsersByRole();
 
     @Select("""
             SELECT id, role_code, role_name, role_type, enabled, built_in, remark, created_at, updated_at

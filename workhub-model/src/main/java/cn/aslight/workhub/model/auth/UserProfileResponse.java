@@ -10,5 +10,6 @@ public record UserProfileResponse(String userName,
                                   String avatarUrl,
                                   Boolean mustChangePassword,
                                   List<String> roles,
-                                  List<String> permissions) {
+                                  List<String> permissions,
+                                  List<MenuNodeResponse> menus) {
 }

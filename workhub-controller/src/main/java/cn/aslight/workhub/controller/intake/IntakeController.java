@@ -163,7 +163,7 @@ public class IntakeController {
      * @return 需求看板数据
      */
     @GetMapping("/board")
-    @PreAuthorize("hasAuthority('intake:record:view')")
+    @PreAuthorize("hasAuthority('intake:board:view')")
     public ApiResponse<IntakeBoardResponse> board(@RequestParam(required = false, defaultValue = "false") boolean includeClosed,
                                                   @RequestParam(required = false, defaultValue = "demandOwner") String groupBy) {
         return ApiResponse.success(intakeService.board(includeClosed, groupBy));

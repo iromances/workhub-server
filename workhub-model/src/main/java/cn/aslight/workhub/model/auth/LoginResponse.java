@@ -11,5 +11,6 @@ public record LoginResponse(String token,
                             String avatarUrl,
                             Boolean mustChangePassword,
                             List<String> roles,
-                            List<String> permissions) {
+                            List<String> permissions,
+                            List<MenuNodeResponse> menus) {
 }
