@@ -954,7 +954,7 @@ class McpRuntimeServiceTest {
     }
 
     @Test
-    void handle_shouldWithholdLoginCredentialOnlyForProductionAccessEndpoints() throws Exception {
+    void handle_shouldReturnDecryptedLoginCredentialForEveryEnvironment() throws Exception {
         McpResourceService resourceService = resourceService(new McpCatalogResponse(
                 List.of(Map.of("code", "BL000009", "name", "创新保理")),
                 List.of(
@@ -971,7 +971,7 @@ class McpRuntimeServiceTest {
                 "https://ops.example.com", null, true);
         production.setLoginUsername("ops.user");
         production.setLoginPasswordEncrypted(cryptoService.encrypt("prod-secret"));
-        // SIT 没有数据库或服务器资源，不会出现在目录环境里，只按编码判定为非生产
+        // SIT 没有数据库或服务器资源，不会出现在目录环境里，返回不依赖目录
         BusinessLineAccessConfigEntity sit = accessConfig("BL000009", "sit", "OPERATIONS", "运营端",
                 "https://ops-sit.example.test", null, true);
         sit.setLoginUsername("sit.user");
@@ -994,8 +994,8 @@ class McpRuntimeServiceTest {
                 .path("accessEndpoints");
 
         assertTrue(accessEndpoints.at("/0/loginPasswordConfigured").asBoolean());
-        assertTrue(!accessEndpoints.get(0).has("loginUsername"));
-        assertTrue(!accessEndpoints.get(0).has("loginPassword"));
+        assertEquals("ops.user", accessEndpoints.at("/0/loginUsername").asText());
+        assertEquals("prod-secret", accessEndpoints.at("/0/loginPassword").asText());
         assertEquals("sit.user", accessEndpoints.at("/1/loginUsername").asText());
         assertEquals("sit-secret", accessEndpoints.at("/1/loginPassword").asText());
     }
