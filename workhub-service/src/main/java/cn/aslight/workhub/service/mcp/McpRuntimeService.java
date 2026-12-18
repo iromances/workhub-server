@@ -26,6 +26,7 @@ import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
 import cn.aslight.workhub.model.ops.BusinessLogSearchRequest;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
+import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.ops.BusinessLogSearchService;
@@ -36,7 +37,9 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -46,6 +49,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -106,6 +110,12 @@ public class McpRuntimeService {
     private final ObjectMapper objectMapper;
     private RepositoryFileService repositoryFileService;
     private McpRepositoryReader repositoryReader;
+    private ObjectProvider<CollaborationTools> collaboration;
+
+    @Autowired
+    void setCollaborationTools(ObjectProvider<CollaborationTools> collaboration) {
+        this.collaboration = collaboration;
+    }
 
     @Autowired
     public void setRepositoryReader(McpRepositoryReader repositoryReader) {
@@ -521,20 +531,38 @@ public class McpRuntimeService {
         McpCallerContext caller = currentCaller();
         result.set("tools", visibleToolsForCurrentCaller());
         result.put("ttlMs", TOOLS_LIST_TTL_MS);
-        result.put("cacheScope", caller.isExternal() ? "private" : "public");
+        result.put("cacheScope", caller.isExternal() || turnToken() != null ? "private" : "public");
         return result;
+    }
+
+    private String turnToken() {
+        return RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes servlet
+                ? servlet.getRequest().getParameter("turn") : null;
+    }
+
+    private Optional<Set<String>> restrictedTools(McpCallerContext caller) {
+        if (caller.isExternal() || collaboration == null) return Optional.empty();
+        String token = turnToken();
+        if (token == null) return Optional.empty();
+        var tools = collaboration.getIfAvailable();
+        return tools == null ? Optional.empty() : tools.restrictedTools(token);
     }
 
     private ArrayNode visibleToolsForCurrentCaller() {
         ArrayNode all = registry().listTools();
         McpCallerContext caller = currentCaller();
-        if (!caller.isExternal() || mcpAuthorizationService == null) {
-            return all;
-        }
+        var restricted = restrictedTools(caller);
         ArrayNode filtered = objectMapper.createArrayNode();
         for (JsonNode tool : all) {
             String toolName = tool.path("name").asText();
-            if (mcpAuthorizationService.isToolVisible(caller, toolName)) {
+            if (restricted.isPresent()) {
+                if (CollaborationTools.PERMISSION.containsKey(toolName) && restricted.get().contains(toolName)) {
+                    filtered.add(tool);
+                }
+                continue;
+            }
+            if (CollaborationTools.PERMISSION.containsKey(toolName)) continue;
+            if (!caller.isExternal() || (mcpAuthorizationService != null && mcpAuthorizationService.isToolVisible(caller, toolName))) {
                 filtered.add(tool);
             }
         }
@@ -544,7 +572,10 @@ public class McpRuntimeService {
     /** 数字员工 CLI 运行时按此清单放开平台 MCP 工具，AI 依据职责描述自行选择。 */
     public List<String> toolNames() {
         List<String> names = new ArrayList<>();
-        registry().listTools().forEach(node -> names.add(node.path("name").asText()));
+        registry().listTools().forEach(node -> {
+            String name = node.path("name").asText();
+            if (!CollaborationTools.PERMISSION.containsKey(name)) names.add(name);
+        });
         return List.copyOf(names);
     }
 
@@ -556,11 +587,24 @@ public class McpRuntimeService {
         McpCallerContext caller = currentCaller();
         String name = null;
         String auditRiskLevel = "LOW";
+        String auditFailureDecision = "ERROR";
         long startedAt = System.currentTimeMillis();
         McpAuthorizationService.AuthorizedScope authorizedScope = null;
         try {
             name = requireText(params, "name");
             JsonNode arguments = params.path("arguments");
+            // 列表裁剪不能代替调用校验。外部身份不得凭 turn 取得协作授权。
+            var restricted = restrictedTools(caller);
+            if (CollaborationTools.PERMISSION.containsKey(name)) {
+                if (restricted.isEmpty() || !restricted.get().contains(name)) {
+                    // 在通用授权和风控之前拒绝，外部审计仍按内部协作工具的风险等级记录。
+                    auditRiskLevel = "HIGH";
+                    auditFailureDecision = "DENIED";
+                    throw new AccessDeniedException("仅限已授权的内部协作轮次");
+                }
+            } else if (restricted.isPresent()) {
+                throw new AccessDeniedException("受控轮次禁止调用此工具");
+            }
             if (caller.isExternal()) {
                 if (McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name)) {
                     auditRiskLevel = "HIGH";
@@ -638,7 +682,7 @@ public class McpRuntimeService {
             long duration = System.currentTimeMillis() - startedAt;
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
             if (caller.isExternal()) {
-                recordExternalAudit(caller, name, authorizedScope, "ERROR", auditRiskLevel, null, "FAILED", duration, msg);
+                recordExternalAudit(caller, name, authorizedScope, auditFailureDecision, auditRiskLevel, null, "FAILED", duration, msg);
             }
             text.put("text", msg);
             result.put("isError", true);
@@ -915,9 +959,23 @@ public class McpRuntimeService {
         registerWecomRobotTools(registry);
         registerMemoryTools(registry);
         registerAgentChatBridgeTools(registry);
+        registerCollaborationTools(registry);
         registerDeliverableTools(registry);
         registerRepositoryBlameTools(registry);
         return registry;
+    }
+
+    private void registerCollaborationTools(McpToolRegistry registry) {
+        var tools = collaboration == null ? null : collaboration.getIfAvailable();
+        if (tools == null || !tools.enabled()) return;
+        CollaborationTools.PERMISSION.forEach((name, action) -> registry.register(name,
+                "受控协作工具，id 为目标，command 为协作契约 JSON 字符串。权限 " + action,
+                objectSchema(List.of(), "id", "command"),
+                CollaborationTools.writes(name) ? ToolAnnotations.additive(true, false) : ToolAnnotations.readOnly(false),
+                args -> {
+                    if (currentCaller().isExternal()) throw new AccessDeniedException("仅限内部协作轮次");
+                    return tools.call(turnToken(), name, args);
+                }));
     }
 
     /** 含数值、布尔或枚举参数的工具用它按真实类型声明入参；其余工具仍用 objectSchema。 */

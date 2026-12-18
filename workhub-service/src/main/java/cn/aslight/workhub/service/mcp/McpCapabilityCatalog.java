@@ -98,6 +98,9 @@ public class McpCapabilityCatalog {
         register(map, "update_schedule", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "调整数字员工定时计划", true, true, "HIGH");
         register(map, "list_issues", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出迭代工单", false, true, "LOW");
         register(map, "repository_blame", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "查询仓库文件提交归属", false, true, "LOW");
+        cn.aslight.workhub.service.collaboration.CollaborationTools.PERMISSION.forEach((name,action)->
+                register(map,name,McpCapabilityGroup.INTERNAL_AGENT_ONLY,"受控协作 "+action,
+                        cn.aslight.workhub.service.collaboration.CollaborationTools.writes(name),true,"HIGH"));
         register(map, "submit_report", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工报告", true, true, "HIGH");
         register(map, "run_business_monitor", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "触发数字员工业务监测", true, true, "HIGH");
         register(map, "submit_delivery", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工交付验证", true, true, "HIGH");

@@ -46,6 +46,10 @@ import java.util.*;
  */
 @Service
 public class IterationTicketService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.TicketBaselineGuard baselineGuard;
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     private static final Logger log = LoggerFactory.getLogger(IterationTicketService.class);
     private static final DateTimeFormatter NO_DATE = DateTimeFormatter.BASIC_ISO_DATE;
     private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
@@ -338,7 +342,7 @@ public class IterationTicketService {
 
         List<JsonNode> candidates = new ArrayList<>();
         for (JsonNode finding : report.path("findings")) {
-            if (finding.isObject() && AgentReportContract.ticketable(finding)) candidates.add(finding);
+            if (finding.isObject() && AgentReportContract.ticketable(finding) && (patrolEvidence == null || patrolEvidence.permits(runId, finding.path("key").asText(), "TICKET"))) candidates.add(finding);
         }
         if (candidates.isEmpty()) return none;
 
@@ -370,11 +374,13 @@ public class IterationTicketService {
             if (latest != null) {
                 if (IterationTicketStateRules.CLOSED.equals(latest.getStatus())) {
                     // 尊重人工关闭的结论：同一问题不再自动重建
+                    if (patrolEvidence!=null) patrolEvidence.receipt(runId,finding.path("key").asText(),"TICKET","CLOSED",latest.getId());
                     skipped++;
                     continue;
                 }
                 if (!IterationTicketStateRules.RELEASED.equals(latest.getStatus())) {
                     tickets.bumpOccurrence(latest.getId(), now, runId, reportId);
+                    if (patrolEvidence!=null) patrolEvidence.receipt(runId,finding.path("key").asText(),"TICKET","MERGED",latest.getId());
                     merged++;
                     continue;
                 }
@@ -414,6 +420,7 @@ public class IterationTicketService {
             recordLog(entity.getId(), "CREATE", null, entity.getStatus(), run.requestedBy(),
                     "数字员工「" + agentName + "」巡检报告自动建单" + (seenAfterRelease ? "（上线后再次发现）" : "")
                             + attributionNote(introducer), now);
+            if (patrolEvidence!=null) patrolEvidence.receipt(runId,finding.path("key").asText(),"TICKET","CREATED",entity.getId());
             created++;
             if (introducer != null && introducer.matchedUserName() != null) {
                 notifyAssignee(introducer.matchedUserName(), run.requestedBy(), entity, "巡检自动建单并指派给你",
@@ -664,6 +671,8 @@ public class IterationTicketService {
                     ticket.setJenkinsBuildStatus(jk.buildStatus());
                 }
                 if (ticket.getDevCompletedAt() == null) ticket.setDevCompletedAt(now);
+                // 打回原因已保存在 REJECT 日志。重提测时不能把该原因作为新一轮的测试结论。
+                if ("FAIL".equals(ticket.getTestResult())) ticket.setTestSummary(null);
                 ticket.setTestResult(null);
                 logNote.append("提交测试（环境 ").append(testEnv)
                         .append(autoReview || autoZentao || autoJenkins ? "，启用自动化：" : "，纯手工提测");
@@ -674,7 +683,9 @@ public class IterationTicketService {
             }
             case IterationTicketStateRules.ACTION_TEST_PASS -> {
                 ticket.setTestResult("PASS");
-                if (req.testSummary() != null) ticket.setTestSummary(trimToNull(req.testSummary()));
+                if (req.testSummary() != null || "FAIL".equals(ticket.getAcceptanceResult())) {
+                    ticket.setTestSummary(trimToNull(req.testSummary()));
+                }
                 ticket.setTestedAt(now);
                 boolean autoAccept = Boolean.TRUE.equals(req.autoAiAcceptance());
                 ticket.setAutoAcceptanceEnabled(autoAccept);
@@ -695,8 +706,11 @@ public class IterationTicketService {
                 logNote.append("测试不通过打回开发：").append(reason);
             }
             case IterationTicketStateRules.ACTION_ACCEPT_PASS -> {
+                // 空意见也不能隐式沿用上一次的验收打回原因。首轮已保存的草稿仍可沿用。
+                if (req.acceptanceSummary() != null || "FAIL".equals(ticket.getAcceptanceResult())) {
+                    ticket.setAcceptanceSummary(trimToNull(req.acceptanceSummary()));
+                }
                 ticket.setAcceptanceResult("PASS");
-                if (req.acceptanceSummary() != null) ticket.setAcceptanceSummary(trimToNull(req.acceptanceSummary()));
                 ticket.setAcceptedAt(now);
                 logNote.append("验收通过，进入待上线");
             }
@@ -835,6 +849,7 @@ public class IterationTicketService {
         if (tickets.updateWithVersion(ticket) != 1) {
             throw new IllegalStateException("工单已被其他人更新，请刷新页面后重试");
         }
+        if (baselineGuard!=null) baselineGuard.invalidate(ticket);
     }
 
     private IterationTicketEntity requireTicket(Long id) {

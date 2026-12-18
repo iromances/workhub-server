@@ -14,6 +14,7 @@ import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.ai.ChatConversation;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.collaboration.PatrolExecution;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
@@ -411,6 +412,77 @@ class AgentChatExecutionServiceTest {
             store.finish(run.id(), claim.ownerToken(), "FAILED", null, "cancelled");
             assertEquals("CANCELLED", store.get(run.id()).status());
         }
+    }
+
+    private AgentChatExecutionService dispatcher(PatrolExecution patrol, AiGatewayClient gateway,
+                                                  AgentWorkspaceService workspace, AgentMemoryService memories) {
+        var service = new AgentChatExecutionService(mapper, store, workspace, memories, gateway, List.of(),
+                broadcaster, json, new cn.aslight.workhub.config.McpProperties(), "", "8080", "");
+        service.setPatrolExecution(patrol);
+        return service;
+    }
+
+    @Test
+    void collaborationAndBoundSchedulesOnlyUseTheApprovedPromptAndSubmitOnce() {
+        var agent = enabledAgent("owner", "API");
+        var patrol = mock(PatrolExecution.class);
+        var workspace = mock(AgentWorkspaceService.class);
+        var memories = mock(AgentMemoryService.class);
+        var gateway = mock(AiGatewayClient.class);
+        var service = dispatcher(patrol, gateway, workspace, memories);
+        when(patrol.start(any())).thenReturn(true);
+        when(patrol.prompt(any(), eq("授权快照"))).thenReturn("仅本轮材料");
+        when(gateway.executeAgentApi(any())).thenReturn(AiGatewayResult.succeeded("合成答复", "configured", "configured-model", 10));
+
+        for (String source : List.of(AgentConversationEntity.COLLAB, AgentConversationEntity.SCHEDULE)) {
+            var turn = conversations.startSystemTurn(agent.id(), source, UUID.randomUUID().toString(), "复查", "授权快照", "owner");
+            var claim = store.claim();
+            assertEquals(turn.run().id(), claim.id());
+            service.execute(claim.id(), claim.ownerToken());
+            verify(patrol).submit(argThat(run -> claim.id().equals(run.id())), eq(claim.ownerToken()), eq("合成答复"));
+            assertEquals("COMPLETED", store.get(claim.id()).status());
+        }
+        verify(gateway, times(2)).executeAgentApi(argThat(in -> "仅本轮材料".equals(in.prompt())));
+        verifyNoInteractions(workspace, memories);
+    }
+
+    @Test
+    void missingPatrolLinkOrCliCannotFallBackToAPersonalWorkspace() {
+        var agent = enabledAgent("owner", "API");
+        var patrol = mock(PatrolExecution.class);
+        var workspace = mock(AgentWorkspaceService.class);
+        var memories = mock(AgentMemoryService.class);
+        var gateway = mock(AiGatewayClient.class);
+        var service = dispatcher(patrol, gateway, workspace, memories);
+        conversations.startSystemTurn(agent.id(), AgentConversationEntity.COLLAB, "lost", "复查", "合成快照", "owner");
+        var first = store.claim();
+        var missing = assertThrows(IllegalStateException.class, () -> service.execute(first.id(), first.ownerToken()));
+        assertTrue(missing.getMessage().contains("缺少有效协作轮次"));
+        store.finish(first.id(), first.ownerToken(), "FAILED", null, "缺少关联");
+
+        useCliChannel();
+        var cliAgent = enabledAgent("owner", "CLI");
+        conversations.startSystemTurn(cliAgent.id(), AgentConversationEntity.SCHEDULE, "bound", "复查", "合成快照", "owner");
+        var second = store.claim();
+        var channel = assertThrows(IllegalStateException.class, () -> service.execute(second.id(), second.ownerToken()));
+        assertTrue(channel.getMessage().contains("受控执行不可使用共享工位"));
+        verify(patrol, times(1)).start(any());
+        verify(patrol, never()).submit(any(), any(), any());
+        verifyNoInteractions(gateway, workspace, memories);
+    }
+
+    @Test
+    void ordinaryScheduleStillUsesThePlatformGuideWhenCollaborationIsPresent() {
+        var agent = enabledAgent("owner", "API");
+        var patrol = mock(PatrolExecution.class);
+        var gateway = mock(AiGatewayClient.class);
+        when(gateway.executeAgentApi(any())).thenReturn(AiGatewayResult.succeeded("正常", "configured", "configured-model", 10));
+        conversations.startSystemTurn(agent.id(), AgentConversationEntity.SCHEDULE, null, "原定时", "原有指令", "owner");
+        var claim = store.claim();
+        dispatcher(patrol, gateway, workspaces, memory).execute(claim.id(), claim.ownerToken());
+        verify(gateway).executeAgentApi(argThat(in -> in.prompt().contains("本轮 API 无工具") && in.prompt().contains("原有指令")));
+        verifyNoInteractions(patrol);
+        assertEquals("COMPLETED", store.get(claim.id()).status());
     }
 
     @Test

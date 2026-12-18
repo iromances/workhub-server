@@ -4,7 +4,9 @@ import cn.aslight.workhub.dao.project.BusinessLineAccessConfigMapper;
 import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.integration.wecom.WecomRobotMessageSender;
 import cn.aslight.workhub.integration.wecom.WecomRobotSendResult;
+import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
+import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
@@ -15,6 +17,7 @@ import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
 import cn.aslight.workhub.model.ops.BusinessLogSearchResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
+import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.intake.WecomApprovalService;
@@ -22,18 +25,29 @@ import cn.aslight.workhub.service.ops.BusinessLogSearchService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -1412,6 +1426,114 @@ class McpRuntimeServiceTest {
             + "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","
             + "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"probe\",\"version\":\"0\"},"
             + "\"io.modelcontextprotocol/clientCapabilities\":{}}";
+
+    private void attachCollaboration(McpRuntimeService runtime, CollaborationTools tools) {
+        var beans = new StaticListableBeanFactory(Map.of("collaboration", tools));
+        when(tools.enabled()).thenReturn(true);
+        runtime.setCollaborationTools(beans.getBeanProvider(CollaborationTools.class));
+    }
+
+    @Test
+    void collaborationListAndCallsAreRestrictedPerTurnEvenAfterRevocation() throws Exception {
+        var runtime = legacyRuntime();
+        var tools = mock(CollaborationTools.class);
+        attachCollaboration(runtime, tools);
+        String inbox = "list_collaboration_inbox";
+        String ordinary = "list_mcp_targets";
+        var catalog = new McpCapabilityCatalog();
+        assertTrue(CollaborationTools.PERMISSION.keySet().stream().allMatch(catalog::isInternalOnly));
+        assertTrue(catalog.isWriteTool("mark_collaboration_notice_read"));
+        assertFalse(catalog.isWriteTool(inbox));
+        assertTrue(runtime.toolNames().contains(ordinary));
+        assertTrue(runtime.toolNames().stream().noneMatch(CollaborationTools.PERMISSION::containsKey));
+        assertTrue(errorTextOf(callTool(runtime, inbox, "{}")).contains("内部协作"));
+        var request = new MockHttpServletRequest();
+        var previous = RequestContextHolder.getRequestAttributes();
+        try {
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+            request.setParameter("turn", "ordinary-cli");
+            when(tools.restrictedTools("ordinary-cli")).thenReturn(Optional.empty());
+            var cli = objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).path("result");
+            assertEquals("private", cli.path("cacheScope").asText());
+            assertTrue(cli.path("tools").toString().contains(ordinary));
+            assertFalse(cli.path("tools").toString().contains(inbox));
+            resultOf(callTool(runtime, ordinary, "{}"));
+
+            request.setParameter("turn", "controlled");
+            when(tools.restrictedTools("controlled")).thenReturn(Optional.of(Set.of(inbox)));
+            when(tools.call(eq("controlled"), eq(inbox), any())).thenReturn(Map.of("visible", 1));
+            var listed = objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).path("result");
+            assertEquals("private", listed.path("cacheScope").asText());
+            assertEquals(1, listed.path("tools").size());
+            assertEquals(inbox, listed.at("/tools/0/name").asText());
+            assertEquals(1, resultOf(callTool(runtime, inbox, "{}")).path("visible").asInt());
+            assertTrue(errorTextOf(callTool(runtime, ordinary, "{}")).contains("受控轮次"));
+            assertTrue(errorTextOf(callTool(runtime, "assign_collaboration_item", "{}")).contains("内部协作"));
+
+            when(tools.restrictedTools("controlled")).thenReturn(Optional.of(Set.of()));
+            var legacy = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"));
+            assertTrue(legacy.at("/result/tools").isArray());
+            assertEquals(0, legacy.at("/result/tools").size());
+            assertTrue(errorTextOf(callTool(runtime, inbox, "{}")).contains("内部协作"));
+            assertTrue(errorTextOf(callTool(runtime, ordinary, "{}")).contains("受控轮次"));
+            verify(tools).call(eq("controlled"), eq(inbox), any());
+        } finally {
+            RequestContextHolder.setRequestAttributes(previous);
+        }
+    }
+
+    @Test
+    void externalCallersCannotBorrowTurnAndAttachmentArgumentsStillRequireHighRiskAudit() throws Exception {
+        var runtime = runtimeWithAttachment(attachment("fixture.txt", "text/plain", new byte[0]));
+        var tools = mock(CollaborationTools.class);
+        attachCollaboration(runtime, tools);
+        var audit = mock(McpAuditLogger.class);
+        runtime.setGatewayAuditLogger(audit);
+        var authz = mock(McpAuthorizationService.class);
+        runtime.setMcpAuthorizationService(authz);
+        var risk = mock(McpRiskGovernanceService.class);
+        runtime.setMcpRiskGovernanceService(risk);
+        String download = McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL;
+        String inbox = "list_collaboration_inbox";
+        when(authz.isToolVisible(any(), any())).thenReturn(true);
+        when(authz.authorizeToolCall(any(), eq(download), any(), any()))
+                .thenReturn(new McpAuthorizationService.AuthorizedScope("INTAKE_ATTACHMENT_DOWNLOAD", "A", "TEST"));
+        var previous = RequestContextHolder.getRequestAttributes();
+        var security = SecurityContextHolder.getContext();
+        var request = new MockHttpServletRequest();
+        request.setParameter("turn", "controlled");
+        try {
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            for (var type : List.of(McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.CallerType.EXTERNAL_PAT)) {
+                var auth = UsernamePasswordAuthenticationToken.authenticated("reader", null, List.of());
+                auth.setDetails(new McpCallerContext(type, McpCallerContext.ClientTier.INTERNAL_CLIENT, 42L,
+                        "reader", "Reader", List.of(), List.of(), "client", "Client", null));
+                SecurityContextHolder.getContext().setAuthentication(auth);
+                var list = objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).path("result");
+                assertEquals("private", list.path("cacheScope").asText());
+                assertFalse(list.path("tools").toString().contains(inbox));
+                assertTrue(list.path("tools").toString().contains(download));
+                assertTrue(errorTextOf(callTool(runtime, inbox, "{}")).contains("内部协作"));
+                assertTrue(errorTextOf(callTool(runtime, "mark_collaboration_notice_read", "{}")).contains("内部协作"));
+            }
+            for (String blocked : List.of(inbox, "mark_collaboration_notice_read")) {
+                verify(audit, org.mockito.Mockito.times(2)).record(argThat(row -> blocked.equals(row.get("tool"))
+                        && "HIGH".equals(row.get("riskLevel")) && "DENIED".equals(row.get("decision"))
+                        && "FAILED".equals(row.get("status"))));
+            }
+            assertTrue(errorTextOf(callTool(runtime, download, "{}")).contains("MCP 参数缺少字段"));
+            verify(authz).authorizeToolCall(any(), eq(download), any(), any());
+            verify(audit).record(argThat(row -> download.equals(row.get("tool"))
+                    && "HIGH".equals(row.get("riskLevel")) && "FAILED".equals(row.get("status"))));
+            verify(tools, never()).restrictedTools(any());
+            verify(tools, never()).call(any(), any(), any());
+            verifyNoInteractions(risk);
+        } finally {
+            SecurityContextHolder.setContext(security);
+            RequestContextHolder.setRequestAttributes(previous);
+        }
+    }
 
     private McpRuntimeService legacyRuntime() {
         return new McpRuntimeService(emptyResourceService(), new FakeIntakeService(), new FakeGitlabRepositoryService());

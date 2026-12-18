@@ -12,9 +12,11 @@ import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.ChatConversation;
 import cn.aslight.workhub.service.ai.CliTaskLaunch;
 import cn.aslight.workhub.service.ai.ZCodeCliClient;
+import cn.aslight.workhub.service.collaboration.PatrolExecution;
 import cn.aslight.workhub.service.runtime.PrivateFiles;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -39,7 +41,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * 对话轮次执行（REQ-c051a911 起是唯一的执行形态）。
  * CLI 通道：优先续接会话记录的原生会话（ZCode session/resume），失败或通道不匹配时回放重建；
- * API 通道：单次网关调用，提示词=工位 AGENTS.md + 记忆注入段 + 回放 + 用户消息，无工具。
+ * API 通道：普通轮次使用工位指引、记忆与回放。受控协作轮次仅使用本次授权材料。
  * 文本增量与工具活动经 {@link AgentRunEventBroadcaster} 推给 SSE；工具活动同时写 CHAT_ACTIVITY 运行事件（每轮上限 200 条）。
  * CLI 进程拿到带本轮工具令牌的 MCP 地址：报告、交付、监测、定时都由模型在对话里调用工具完成（AgentChatBridgeService 等）。
  * 收尾：成功走 {@link AgentRunStore#finishChat}；失败/取消/超时走 finish 对应状态。轮次结束后的预警与工单摄取在协调器的钩子里。
@@ -65,6 +67,12 @@ public class AgentChatExecutionService {
     private final String environmentAccessToken;
     private final String serverPort;
     private final String cliMcpEndpoint;
+    private PatrolExecution patrol;
+
+    @Autowired
+    void setPatrolExecution(PatrolExecution patrol) {
+        this.patrol = patrol;
+    }
 
     public AgentChatExecutionService(AgentMapper mapper, AgentRunStore store, AgentWorkspaceService workspaces,
                                      AgentMemoryService memory, AiGatewayClient gateway, List<AgentCliProtocol> protocols,
@@ -113,9 +121,20 @@ public class AgentChatExecutionService {
         if (conversation == null) throw new IllegalArgumentException("会话不存在");
         var provider = store.requireProvider(run);
         var context = store.context(run);
+        // 普通定时没有来源引用。受管定时和专项均绑定执行轮次，失去关联时不能回落到共享工位。
+        boolean controlled = AgentConversationEntity.COLLAB.equals(conversation.source())
+                || (AgentConversationEntity.SCHEDULE.equals(conversation.source()) && StringUtils.hasText(conversation.sourceRef()));
+        if (controlled) {
+            if (!"API".equals(provider.getChannelType())) throw new IllegalStateException("受控执行不可使用共享工位");
+            if (patrol == null || !patrol.start(run)) throw new IllegalStateException("受控执行缺少有效协作轮次");
+            apiTurn(run, owner, context, patrol.prompt(run, context.spec().objective()), true);
+            return;
+        }
         if ("API".equals(provider.getChannelType())) {
             String guide = workspaces.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.API);
-            apiTurn(run, owner, context, guide);
+            String prompt = composePrompt(guide, memory.injectionSection(run.agentId()),
+                    replayTranscript(run.conversationId(), run.messageId()), context.spec().objective());
+            apiTurn(run, owner, context, prompt, false);
             return;
         }
         if (!"CLI".equals(provider.getChannelType())) {
@@ -128,11 +147,9 @@ public class AgentChatExecutionService {
         cliTurn(run, owner, provider, conversation, guide, context);
     }
 
-    /** API 通道：单次网关调用，无工具、无 SSE 增量（收尾一次性 done）；提示词=AGENTS.md+记忆+回放+用户消息。 */
-    private void apiTurn(AgentRunEntity run, String owner, AgentToolContext context, String agentsMd) {
+    /** 两类 API 轮次共用模型快照校验与回执，只有受控轮次按协作契约提交成果。 */
+    private void apiTurn(AgentRunEntity run, String owner, AgentToolContext context, String prompt, boolean controlled) {
         String runId = run.id();
-        String prompt = composePrompt(agentsMd, memory.injectionSection(run.agentId()),
-                replayTranscript(run.conversationId(), run.messageId()), context.spec().objective());
         if (prompt.length() > 180_000) {
             store.finish(runId, owner, "FAILED", null, "对话上下文超过上限，请开启新会话或精简历史");
             return;
@@ -160,6 +177,7 @@ public class AgentChatExecutionService {
         }
         store.record(runId, owner, "step:" + step + ":raw", "API_RAW_RESULT", Map.of("text", answer.output()));
         store.endModel(runId, owner, step, receipt);
+        if (controlled) patrol.submit(run, owner, answer.output());
         store.finishChat(runId, owner, answer.output(), null, null, null);
     }
 
