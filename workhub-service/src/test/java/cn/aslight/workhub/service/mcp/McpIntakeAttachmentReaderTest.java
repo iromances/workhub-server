@@ -4,6 +4,8 @@ import cn.aslight.workhub.dao.attachment.AttachmentMapper;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
+import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
+import cn.aslight.workhub.service.intake.WecomApprovalAttachments;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
@@ -142,6 +144,47 @@ class McpIntakeAttachmentReaderTest {
         assertThrows(IllegalArgumentException.class, () -> read(next));
         replacement.setFileSha256(sha256(original));
         assertThrows(IllegalStateException.class, () -> download(args()));
+    }
+
+    /** REQ-47e72fa4 v1.3：未录入需求清单的企微审批附件没有需求 ID，按审批编号校验归属，结果标明来源与审批编号。 */
+    @Test
+    void readsSyncedWecomApprovalAttachmentsByApprovalCode() {
+        byte[] content = "补一个对账任务".getBytes(UTF_8);
+        var attachment = store("需求说明.txt", content);
+        attachment.setBizId(7L);
+        attachment.setBizType(AttachmentService.WECOM_APPROVAL_ATTACHMENT);
+        ObjectNode request = json.createObjectNode().put("attachmentId", 5);
+        assertEquals("企微审批附件权限服务尚未就绪",
+                assertThrows(IllegalStateException.class, () -> read(request)).getMessage());
+
+        WecomApprovalAttachments wecom = mock(WecomApprovalAttachments.class);
+        var row = new WecomApprovalRecordEntity();
+        row.setApprovalCode("2026121800011");
+        when(wecom.require(attachment, null)).thenReturn(row);
+        when(wecom.require(attachment, "2026121800011")).thenReturn(row);
+        when(wecom.require(attachment, "000")).thenThrow(new IllegalArgumentException("附件不属于该审批编号"));
+        reader.wire(wecom);
+
+        var text = read(request);
+        assertEquals("WECOM_APPROVAL", text.path("source").asText());
+        assertEquals("2026121800011", text.path("approvalCode").asText());
+        assertFalse(text.has("intakeId"));
+        assertEquals("补一个对账任务", text.path("text").asText());
+        assertEquals("补一个对账任务", read(request.deepCopy().put("approvalCode", "2026121800011")).path("text").asText());
+        assertEquals("附件不属于该审批编号", assertThrows(IllegalArgumentException.class,
+                () -> read(request.deepCopy().put("approvalCode", "000"))).getMessage());
+        assertEquals("附件不属于当前需求", assertThrows(IllegalArgumentException.class,
+                () -> read(request.deepCopy().put("intakeId", 9))).getMessage());
+        // 原件下载必须明确指定归属
+        assertEquals("intakeId 与 approvalCode 必须且只能填写一个",
+                assertThrows(IllegalArgumentException.class, () -> download(request.deepCopy())).getMessage());
+        assertDownload(request.deepCopy().put("approvalCode", "2026121800011"), content, content);
+
+        // 需求附件不能借审批编号读取
+        attachment.setBizType(AttachmentService.INTAKE_ATTACHMENT);
+        attachment.setBizId(9L);
+        assertEquals("附件不属于该审批编号", assertThrows(IllegalArgumentException.class,
+                () -> read(request.deepCopy().put("approvalCode", "2026121800011"))).getMessage());
     }
 
     private void assertDownload(ObjectNode request, byte[] archive, byte[] expected) {

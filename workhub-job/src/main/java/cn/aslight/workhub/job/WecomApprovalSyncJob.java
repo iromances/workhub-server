@@ -36,6 +36,12 @@ public class WecomApprovalSyncJob implements WorkhubJob {
         return "120000";
     }
 
+    /** 补读存量单据的正文与附件时一轮可能持续较长时间（REQ-47e72fa4 v1.3），用独立调度线程，不占公共线程池。 */
+    @Override
+    public boolean requiresDedicatedScheduler() {
+        return true;
+    }
+
     @Override
     public String paramDescription() {
         return "无参数；手动触发即同步一轮（含历史回溯，幂等）";

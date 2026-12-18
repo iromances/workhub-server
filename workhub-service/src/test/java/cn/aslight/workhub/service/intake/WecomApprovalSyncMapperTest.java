@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
+import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DuplicateKeyException;
@@ -27,6 +28,15 @@ class WecomApprovalSyncMapperTest extends WecomApprovalSyncTestBase {
                 SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS
                  WHERE UPPER(TABLE_NAME) = 'PM_INTAKE_WECOM_APPROVAL' AND UPPER(COLUMN_NAME) = 'CONTENT_JSON'
                 """, String.class));
+        // REQ-47e72fa4 v1.3：同步状态列不允许为空，存量行取默认值 0（待补读）
+        assertEquals("NO", jdbc.queryForObject("""
+                SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS
+                 WHERE UPPER(TABLE_NAME) = 'PM_INTAKE_WECOM_APPROVAL' AND UPPER(COLUMN_NAME) = 'CONTENT_STATUS'
+                """, String.class));
+        jdbc.update("INSERT INTO pm_intake_wecom_approval (corp_id, approval_code, template_id, template_type, template_name, "
+                + "apply_time, status, detail_hash, detail_synced_at) VALUES ('c', '1', 't', 'DEVELOPMENT', 'n', 1, 2, 'h', 1)");
+        assertEquals(0, jdbc.queryForObject("SELECT content_status FROM pm_intake_wecom_approval", Integer.class),
+                "不写这一列时取默认值 0，存量行因此都是待补读");
     }
 
     /** 真实库里 pm_intake_record 与同步表的排序规则不同，两列直接等值比较会报 1267（H2 测不出来），收录判定必须按字节比。 */
@@ -62,10 +72,17 @@ class WecomApprovalSyncMapperTest extends WecomApprovalSyncTestBase {
         assertEquals(1, mapper.touchApproval(id, NOW + 5));
         assertEquals(NOW + 5, mapper.findApproval(CORP, "001").getDetailSyncedAt());
         assertEquals("{\"department\":\"研发部\"}", mapper.findApproval(CORP, "001").getContentJson(), "只推进读取时间不动正文");
-        assertEquals(1, mapper.fillContent(id, NOW + 10, "{\"department\":\"新部门\"}"));
+        assertEquals(1, mapper.fillContent(id, NOW + 10, "{\"department\":\"新部门\"}", 3));
         assertEquals(NOW + 10, mapper.findApproval(CORP, "001").getDetailSyncedAt());
         assertEquals("{\"department\":\"新部门\"}", mapper.findApproval(CORP, "001").getContentJson());
+        assertEquals(3, mapper.findApproval(CORP, "001").getContentStatus());
         assertEquals(2, mapper.findApproval(CORP, "001").getStatus(), "补正文不动概要");
+        // REQ-47e72fa4 v1.3：附件逐个入库后只记进度，读取时间不动
+        assertEquals(1, mapper.updateContent(id, "{\"department\":\"又变了\"}", 1));
+        assertEquals(NOW + 10, mapper.findApproval(CORP, "001").getDetailSyncedAt());
+        assertEquals("{\"department\":\"又变了\"}", mapper.findById(id).getContentJson());
+        assertEquals(1, mapper.findById(id).getContentStatus());
+        assertNull(mapper.findById(-1L));
 
         assertThrows(DuplicateKeyException.class, () -> seedApproval("001", "OPERATIONS", NOW, 1, NOW),
                 "同一企业的同一审批编号只能有一行");
@@ -142,37 +159,47 @@ class WecomApprovalSyncMapperTest extends WecomApprovalSyncTestBase {
     @Test
     void refreshCandidatesFollowAgeRulesOldestReadFirst() {
         String dev = "DEVELOPMENT";
-        String synced = "{\"department\":\"研发部\"}";
-        long r1 = seedApproval("R1", dev, NOW - 10 * DAY, 1, NOW - 60, synced);
-        seedApproval("R2", dev, NOW - 40 * DAY, 1, NOW - 2 * HOUR, synced);
-        long r3 = seedApproval("R3", dev, NOW - 40 * DAY, 1, NOW - 30 * HOUR, synced);
-        seedApproval("R4", dev, NOW - 10 * DAY, 2, NOW - 2 * HOUR, synced);
-        long r5 = seedApproval("R5", dev, NOW - 10 * DAY, 2, NOW - 25 * HOUR, synced);
-        seedApproval("R6", dev, NOW - 40 * DAY, 2, NOW - 100 * HOUR, synced);
-        long r7 = seedApproval("R7", dev, NOW - 60 * DAY, 1, NOW - 30 * HOUR, synced);
-        seedApproval("R8", "RETIRED", NOW - DAY, 1, NOW - 100 * HOUR, synced);
+        long r1 = seedSyncedApproval("R1", dev, NOW - 10 * DAY, 1, NOW - 60);
+        seedSyncedApproval("R2", dev, NOW - 40 * DAY, 1, NOW - 2 * HOUR);
+        long r3 = seedSyncedApproval("R3", dev, NOW - 40 * DAY, 1, NOW - 30 * HOUR);
+        seedSyncedApproval("R4", dev, NOW - 10 * DAY, 2, NOW - 2 * HOUR);
+        long r5 = seedSyncedApproval("R5", dev, NOW - 10 * DAY, 2, NOW - 25 * HOUR);
+        seedSyncedApproval("R6", dev, NOW - 40 * DAY, 2, NOW - 100 * HOUR);
+        long r7 = seedSyncedApproval("R7", dev, NOW - 60 * DAY, 1, NOW - 30 * HOUR);
+        seedSyncedApproval("R8", "RETIRED", NOW - DAY, 1, NOW - 100 * HOUR);
 
         List<Long> expected = List.of(r3, r7, r5, r1);
-        assertEquals(expected, mapper.findRefreshCandidates(CORP, List.of(dev), NOW - 30 * DAY, NOW - 31 * DAY,
-                NOW - 24 * HOUR, 200).stream().map(row -> row.getId()).toList(),
+        assertEquals(expected, candidates(dev, 200),
                 "审批中 30 天内每轮读；其余近 31 天的超过 24 小时读；已结束且超过 31 天、未启用模板的不读");
-        assertEquals(expected.subList(0, 2), mapper.findRefreshCandidates(CORP, List.of(dev), NOW - 30 * DAY,
-                NOW - 31 * DAY, NOW - 24 * HOUR, 2).stream().map(row -> row.getId()).toList(), "受数量上限约束");
+        assertEquals(expected.subList(0, 2), candidates(dev, 2), "受数量上限约束");
     }
 
-    /** REQ-47e72fa4 v1.2：正文还没入库的行不限时间与状态都要补读，读得最早的在前；24 小时内读过或模板未启用的不读。 */
+    /**
+     * REQ-47e72fa4 v1.3：正文或附件还没按当前口径同步的行（状态 0）不限时间与状态立即补读；
+     * 有附件同步失败的（状态 3）满 1 小时再试；重试用完的（状态 4）与模板未启用的不读。
+     */
     @Test
-    void refreshCandidatesIncludeRowsWhoseContentIsNotStoredYet() {
+    void refreshCandidatesBackfillPendingRowsAtOnceAndRetryFailedAttachmentsAfterAnHour() {
         String dev = "DEVELOPMENT";
-        long legacy = seedApproval("L1", dev, NOW - 300 * DAY, 2, NOW - 2 * DAY);
-        long unreadable = seedApproval("L2", dev, NOW - 5 * DAY, 3, NOW - 25 * HOUR);
-        seedApproval("L3", dev, NOW - 300 * DAY, 2, NOW - HOUR);
-        seedApproval("L4", "RETIRED", NOW - DAY, 2, NOW - 100 * HOUR);
-        seedApproval("L5", dev, NOW - 300 * DAY, 2, NOW - 100 * HOUR, "{\"department\":\"研发部\"}");
+        long justSynced = seedApproval("P1", dev, NOW - 300 * DAY, 2, NOW - 60);
+        seedApproval("P2", "RETIRED", NOW - DAY, 2, NOW - 100 * HOUR);
+        long retryable = seedApproval("P3", dev, NOW - 300 * DAY, 2, NOW - 2 * HOUR, SYNCED_CONTENT,
+                WecomApproval.ContentStatus.PARTIAL.code);
+        seedApproval("P4", dev, NOW - 5 * DAY, 2, NOW - 30 * 60, SYNCED_CONTENT, WecomApproval.ContentStatus.PARTIAL.code);
+        seedApproval("P5", dev, NOW - 300 * DAY, 2, NOW - 100 * HOUR, SYNCED_CONTENT,
+                WecomApproval.ContentStatus.INCOMPLETE.code);
+        long unparsable = seedApproval("P6", dev, NOW - 300 * DAY, 2, NOW - 100 * HOUR, SYNCED_CONTENT,
+                WecomApproval.ContentStatus.FAILED.code);
+        seedApproval("P7", dev, NOW - 300 * DAY, 2, NOW - HOUR, SYNCED_CONTENT, WecomApproval.ContentStatus.FAILED.code);
 
-        assertEquals(List.of(legacy, unreadable), mapper.findRefreshCandidates(CORP, List.of(dev), NOW - 30 * DAY,
-                NOW - 31 * DAY, NOW - 24 * HOUR, 200).stream().map(row -> row.getId()).toList(),
-                "已结束超过 31 天的存量行、已驳回且上次解析失败的单都要补；刚读过的、模板未启用的、已有正文的不读");
+        assertEquals(List.of(unparsable, retryable, justSynced), candidates(dev, 200),
+                "刚读过的待补读行也立即补，上次读得最早的排前面；解析失败的满一天再读；"
+                        + "失败未满 1 小时、重试用完的都不补");
+    }
+
+    private List<Long> candidates(String type, int limit) {
+        return mapper.findRefreshCandidates(CORP, List.of(type), NOW - 30 * DAY, NOW - 31 * DAY, NOW - 24 * HOUR,
+                NOW - WecomApprovalSyncService.CONTENT_RETRY_SECONDS, limit).stream().map(row -> row.getId()).toList();
     }
 
     @Test

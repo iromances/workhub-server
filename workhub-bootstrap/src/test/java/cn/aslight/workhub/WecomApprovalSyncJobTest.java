@@ -25,6 +25,8 @@ class WecomApprovalSyncJobTest {
         assertEquals("120000", job.defaultScheduleValue());
         assertTrue(job.defaultEnabled());
         assertNotNull(job.paramDescription());
+        // REQ-47e72fa4 v1.3：补读存量单据时一轮可能持续较长时间，用独立调度线程
+        assertTrue(job.requiresDedicatedScheduler());
 
         var scheduler = new DynamicJobScheduler(mock(SysJobMapper.class), List.of(job));
         scheduler.shutdown();

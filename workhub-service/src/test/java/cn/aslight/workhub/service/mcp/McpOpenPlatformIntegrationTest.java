@@ -21,6 +21,7 @@ import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
+import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.mcp.McpApprovalResponse;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
@@ -37,6 +38,7 @@ import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiGatewayResult;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
 import cn.aslight.workhub.service.attachment.AttachmentService;
+import cn.aslight.workhub.service.intake.WecomApprovalAttachments;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
@@ -468,10 +470,12 @@ class McpOpenPlatformIntegrationTest {
                 new WecomApproval.Summary(code, "DEVELOPMENT", "研发需求13812345678", 1766000000L, 3, "张三", false),
                 new WecomApproval.Content("研发部",
                         List.of(new IntakeStructuredField("需求描述", "联系 13912345678 补一个对账任务")),
-                        List.of("同意"), List.of("流程事项"), List.of("需求说明.pdf")));
+                        List.of("同意"), List.of("流程事项"),
+                        List.of(new WecomApproval.Attachment("需求说明.pdf", 501L, 2048L, "b".repeat(64), "SYNCED", null))),
+                WecomApproval.ContentStatus.SYNCED);
         when(wecomApprovals.lookup(code)).thenReturn(synced);
 
-        // 1. 外部调用者：角色获授了该工具就能读到同步表里的概要与正文；附件只有文件名
+        // 1. 外部调用者：角色获授了该工具就能读到同步表里的概要、正文与已入库的附件
         JsonNode detail = callTool("get_intake_detail", Map.of("approvalCode", code));
         assertFalse(detail.path("result").path("isError").asBoolean(), toolText(detail));
         JsonNode record = objectMapper.readTree(toolText(detail));
@@ -482,11 +486,15 @@ class McpOpenPlatformIntegrationTest {
         assertEquals("已驳回", record.path("statusLabel").asText());
         assertEquals("张三", record.path("applicant").asText());
         assertTrue(record.path("contentSynced").asBoolean());
+        assertEquals("SYNCED", record.path("contentStatus").asText());
         assertEquals("研发部", record.path("department").asText());
         assertEquals("联系 139****5678 补一个对账任务", record.path("fields").get(0).path("value").asText());
         assertEquals("同意", record.path("opinions").get(0).asText());
         assertEquals("流程事项", record.path("comments").get(0).asText());
-        assertEquals("需求说明.pdf", record.path("attachments").get(0).asText());
+        assertEquals("需求说明.pdf", record.path("attachments").get(0).path("fileName").asText());
+        assertEquals(501, record.path("attachments").get(0).path("attachmentId").asInt());
+        assertEquals("SYNCED", record.path("attachments").get(0).path("status").asText());
+        assertTrue(record.path("note").asText().contains("get_intake_attachment"));
         assertFalse(toolText(detail).contains("13812345678"));
         assertTrue(toolText(detail).contains("138****5678"));
         assertFalse(toolText(detail).contains("13912345678"), "表单字段里的手机号也要脱敏");
@@ -1100,6 +1108,48 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(revoked.at("/result/isError").asBoolean());
         assertFalse(revoked.toString().contains("PrivateExample"));
         assertFalse(Files.readString(tempAuditLog).contains("PrivateExample"));
+    }
+
+    /** REQ-47e72fa4 v1.3：未录入需求清单的企微审批附件——按审批编号校验归属；原件下载仍需独立授权，输出照常脱敏。 */
+    @Test
+    void syncedWecomApprovalAttachmentIsReadByApprovalCodeAndDownloadNeedsItsOwnGrant() throws Exception {
+        enableExternalMcp(false, false);
+        var attachment = prepareAttachment(0);
+        attachment.setBizType(AttachmentService.WECOM_APPROVAL_ATTACHMENT);
+        attachment.setBizId(7L);
+        attachment.setFileName("需求说明13812345678.txt");
+        byte[] content = "联系 13912345678 补一个对账任务".getBytes(StandardCharsets.UTF_8);
+        attachment.setFileContent(content);
+        attachment.setContentType("text/plain");
+        WecomApprovalAttachments wecom = mock(WecomApprovalAttachments.class);
+        var row = new WecomApprovalRecordEntity();
+        row.setId(7L);
+        row.setApprovalCode("2026121800011");
+        when(wecom.require(attachment, "2026121800011")).thenReturn(row);
+        when(wecom.require(attachment, "000")).thenThrow(new IllegalArgumentException("附件不属于该审批编号"));
+        runtimeService.setWecomApprovalAttachments(wecom);
+        authorizationService.setWecomApprovalAttachments(wecom);
+
+        // 读正文：结果带来源与审批编号，文本照常脱敏；审批编号对不上按参数错误处理
+        JsonNode text = callTool(McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL,
+                Map.of("attachmentId", 5, "approvalCode", "2026121800011"));
+        assertFalse(text.path("result").path("isError").asBoolean(), toolText(text));
+        JsonNode record = objectMapper.readTree(toolText(text));
+        assertEquals("WECOM_APPROVAL", record.path("source").asText());
+        assertEquals("2026121800011", record.path("approvalCode").asText());
+        assertEquals("联系 139****5678 补一个对账任务", record.path("text").asText());
+        assertEquals("附件不属于该审批编号", toolText(callTool(McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL,
+                Map.of("attachmentId", 5, "approvalCode", "000"))));
+
+        // 原件下载需要独立授权；授权后按审批编号下载，文件名里的手机号照常脱敏
+        String download = McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL;
+        Map<String, Object> args = Map.of("attachmentId", 5, "approvalCode", "2026121800011");
+        assertTrue(callTool(download, args).at("/result/isError").asBoolean());
+        grantAttachmentGroups(List.of("INTAKE_READ", "INTAKE_ATTACHMENT_DOWNLOAD"));
+        JsonNode direct = objectMapper.readTree(callTool(download, args).at("/result/content/0/text").asText());
+        assertEquals(Base64.getEncoder().encodeToString(content), direct.path("content").asText());
+        assertEquals("需求说明138****5678.txt", direct.path("fileName").asText());
+        assertTrue(callTool(download, Map.of("attachmentId", 5)).at("/result/isError").asBoolean(), "不指定归属不能下载");
     }
 
     private void grantAttachmentGroups(List<String> groups) {

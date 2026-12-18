@@ -20,7 +20,7 @@ public interface WecomApprovalSyncMapper {
 
     String APPROVAL_COLUMNS = """
             id, corp_id, approval_code, template_id, template_type, template_name, apply_time, status,
-            applicant_name, detail_hash, detail_synced_at, content_json
+            applicant_name, detail_hash, detail_synced_at, content_json, content_status
             """;
 
     /**
@@ -43,6 +43,10 @@ public interface WecomApprovalSyncMapper {
     @Select("SELECT " + APPROVAL_COLUMNS + " FROM pm_intake_wecom_approval WHERE corp_id = #{corpId} AND approval_code = #{approvalCode}")
     WecomApprovalRecordEntity findApproval(@Param("corpId") String corpId, @Param("approvalCode") String approvalCode);
 
+    /** 按主键取同步单。MCP 附件工具用它由附件的业务 ID 找到所属的企微审批。 */
+    @Select("SELECT " + APPROVAL_COLUMNS + " FROM pm_intake_wecom_approval WHERE id = #{id}")
+    WecomApprovalRecordEntity findById(@Param("id") Long id);
+
     @Select("""
             <script>
             SELECT approval_code FROM pm_intake_wecom_approval
@@ -56,9 +60,9 @@ public interface WecomApprovalSyncMapper {
     @Insert("""
             INSERT INTO pm_intake_wecom_approval
                 (corp_id, approval_code, template_id, template_type, template_name, apply_time, status,
-                 applicant_name, detail_hash, detail_synced_at, content_json)
+                 applicant_name, detail_hash, detail_synced_at, content_json, content_status)
             VALUES (#{corpId}, #{approvalCode}, #{templateId}, #{templateType}, #{templateName}, #{applyTime}, #{status},
-                    #{applicantName}, #{detailHash}, #{detailSyncedAt}, #{contentJson})
+                    #{applicantName}, #{detailHash}, #{detailSyncedAt}, #{contentJson}, #{contentStatus})
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insertApproval(WecomApprovalRecordEntity entity);
@@ -67,7 +71,8 @@ public interface WecomApprovalSyncMapper {
             UPDATE pm_intake_wecom_approval
                SET template_id = #{templateId}, template_type = #{templateType}, template_name = #{templateName},
                    apply_time = #{applyTime}, status = #{status}, applicant_name = #{applicantName},
-                   detail_hash = #{detailHash}, detail_synced_at = #{detailSyncedAt}, content_json = #{contentJson}
+                   detail_hash = #{detailHash}, detail_synced_at = #{detailSyncedAt},
+                   content_json = #{contentJson}, content_status = #{contentStatus}
              WHERE id = #{id}
             """)
     int updateApproval(WecomApprovalRecordEntity entity);
@@ -76,19 +81,31 @@ public interface WecomApprovalSyncMapper {
     @Update("UPDATE pm_intake_wecom_approval SET detail_synced_at = #{syncedAt} WHERE id = #{id}")
     int touchApproval(@Param("id") Long id, @Param("syncedAt") long syncedAt);
 
-    /** 详情摘要没变、正文还没入库的存量行（REQ-47e72fa4 v1.2）：只补正文并推进读取时间。 */
+    /**
+     * 详情摘要没变时重写正文与同步状态并推进读取时间（REQ-47e72fa4 v1.2、v1.3）：
+     * 加列前同步的存量行补正文，或附件同步失败后重试。审批人不重写。
+     */
     @Update("""
             UPDATE pm_intake_wecom_approval
-               SET content_json = #{contentJson}, detail_synced_at = #{syncedAt}
+               SET content_json = #{contentJson}, content_status = #{contentStatus}, detail_synced_at = #{syncedAt}
              WHERE id = #{id}
             """)
-    int fillContent(@Param("id") Long id, @Param("syncedAt") long syncedAt,
-                    @Param("contentJson") String contentJson);
+    int fillContent(@Param("id") Long id, @Param("syncedAt") long syncedAt, @Param("contentJson") String contentJson,
+                    @Param("contentStatus") int contentStatus);
+
+    /** 附件逐个入库后记进度（REQ-47e72fa4 v1.3）：只改正文与同步状态，读取时间不动。 */
+    @Update("""
+            UPDATE pm_intake_wecom_approval
+               SET content_json = #{contentJson}, content_status = #{contentStatus}
+             WHERE id = #{id}
+            """)
+    int updateContent(@Param("id") Long id, @Param("contentJson") String contentJson,
+                      @Param("contentStatus") int contentStatus);
 
     /**
      * 状态跟进要重读的单：审批中且提单未满 30 天的每轮都读，其余近 31 天的每天读一次；
-     * 正文还没入库的（REQ-47e72fa4 v1.2 之前同步的存量行，或上次正文解析失败）不限时间与状态，每天读一次直到补上。
-     * 上次读得最早的排在前面，数量受 limit 约束。
+     * 正文或附件还没按当前口径同步的（REQ-47e72fa4 v1.3：加列前同步的存量行、上一轮没做完的）不限时间与状态立即读，
+     * 正文解析失败的每天读一次，有附件同步失败的满 1 小时再试。上次读得最早的排在前面，数量受 limit 约束。
      */
     @Select("""
             <script>
@@ -101,7 +118,9 @@ public interface WecomApprovalSyncMapper {
                AND (
                     (status = 1 AND (apply_time &gt;= #{inflightCutoff} OR detail_synced_at &lt;= #{staleBefore}))
                  OR (status &lt;&gt; 1 AND apply_time &gt;= #{endedCutoff} AND detail_synced_at &lt;= #{staleBefore})
-                 OR (content_json IS NULL AND detail_synced_at &lt;= #{staleBefore})
+                 OR content_status = 0
+                 OR (content_status = 2 AND detail_synced_at &lt;= #{staleBefore})
+                 OR (content_status = 3 AND detail_synced_at &lt;= #{retryBefore})
                )
              ORDER BY detail_synced_at ASC, id ASC
              LIMIT #{limit}
@@ -112,6 +131,7 @@ public interface WecomApprovalSyncMapper {
                                                           @Param("inflightCutoff") long inflightCutoff,
                                                           @Param("endedCutoff") long endedCutoff,
                                                           @Param("staleBefore") long staleBefore,
+                                                          @Param("retryBefore") long retryBefore,
                                                           @Param("limit") int limit);
 
     /** 页面列表。approverUserid 为空表示不限审批人；alreadyImported 为空表示不限收录状态；游标为上一页最后一行的提单时间与 id。 */

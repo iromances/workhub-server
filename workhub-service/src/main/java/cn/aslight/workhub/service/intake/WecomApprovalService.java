@@ -186,7 +186,7 @@ public class WecomApprovalService {
     /**
      * MCP 回退检索（REQ-47e72fa4）：只查同步表，不调企微。可读范围是已启用的模板，不看审批状态。
      * 同步表没有这张单、或它的模板已停用时抛出 IllegalArgumentException，由调用方按未找到处理。
-     * 正文来自同步任务落库的 content_json；存量行还没补读、或上次解析失败时为 null，由调用方如实说明。
+     * 正文与附件来自同步任务落库的结果；contentStatus 说明同步到哪一步，没同步或解析失败时 content 为 null。
      */
     public WecomApproval.Synced lookup(String code) {
         if (!validCode(code)) {
@@ -204,7 +204,8 @@ public class WecomApprovalService {
                 row.getApplyTime(), row.getStatus(), row.getApplicantName(),
                 mapper.existsApproval(externalId(scope, code), code));
         return new WecomApproval.Synced(summary,
-                row.getContentJson() == null ? null : WecomApprovalContent.fromJson(row.getContentJson()));
+                row.getContentJson() == null ? null : WecomApprovalContent.fromJson(row.getContentJson()).toPublic(),
+                WecomApproval.ContentStatus.of(row.getContentStatus()));
     }
 
     public IntakeDetailResponse importApproval(WecomApproval.Import request, String operator) {
@@ -247,7 +248,8 @@ public class WecomApprovalService {
         String fingerprint = fingerprint(externalId + "\n" + type + "\n" + summary.applicant()
                 + "\n" + content.department() + "\n" + info);
         return new Source(externalId, new WecomApproval.Preview(summary, content.department(), content.fields(),
-                content.opinions(), content.comments(), content.attachments(), fingerprint), parsed.media());
+                content.opinions(), content.comments(),
+                content.attachments().stream().map(WecomApproval.Attachment::fileName).toList(), fingerprint), parsed.media());
     }
 
     private boolean validCode(String code) {
@@ -282,7 +284,12 @@ public class WecomApprovalService {
             if (limit <= 0) {
                 throw new IllegalArgumentException("审批单附件总大小不能超过 50 MB");
             }
-            Download file = client.download(scope.corpId(), scope.secret(), medium.id(), limit);
+            Download file;
+            try {
+                file = client.download(scope.corpId(), scope.secret(), medium.id(), limit);
+            } catch (WecomApprovalClient.TooLarge ex) {
+                throw new IllegalArgumentException("附件为空或超过大小限制，单个 20 MB，合计 50 MB");
+            }
             if (file.bytes() == null || file.bytes().length == 0 || file.bytes().length > limit) {
                 throw new IllegalArgumentException("附件为空或超过大小限制，单个 20 MB，合计 50 MB");
             }

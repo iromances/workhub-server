@@ -128,7 +128,17 @@ class McpRuntimeServiceTest {
         var text = toolNamed(list, "get_intake_attachment");
         assertEquals("integer", text.at("/inputSchema/properties/entryIndex/type").asText());
         var download = toolNamed(list, "download_intake_attachment");
-        assertTrue(download.at("/inputSchema/required").toString().contains("intakeId"));
+        assertEquals("[\"attachmentId\"]", download.at("/inputSchema/required").toString());
+        // REQ-47e72fa4 v1.3：归属二选一——需求附件传 intakeId，未收录的企微审批附件传 approvalCode
+        assertTrue(download.at("/inputSchema/properties").has("intakeId"));
+        assertTrue(download.at("/inputSchema/properties").has("approvalCode"));
+        assertEquals("[{\"required\":[\"intakeId\"]},{\"required\":[\"approvalCode\"]}]",
+                download.at("/inputSchema/oneOf").toString());
+        var noOwner = modern(runtime, "tools/call", """
+                "name":"download_intake_attachment","arguments":{"attachmentId":5}
+                """, "download_intake_attachment");
+        assertEquals("intakeId 与 approvalCode 必须且只能填写一个", objectMapper.readTree(noOwner.body())
+                .at("/result/content/0/text").asText());
         assertEquals(65536, download.at("/inputSchema/properties/limit/maximum").asInt());
         var response = modern(runtime, "tools/call", """
                 "name":"download_intake_attachment","arguments":{"intakeId":9,"attachmentId":5,"offset":"3","limit":3}
@@ -511,22 +521,38 @@ class McpRuntimeServiceTest {
 
     private static final String WECOM_CODE = "2026121800011";
     private static final String NOT_IN_INTAKE_LIST = "需求清单未找到该审批编号";
-    private static final String CONTENT_NOTE = McpWecomApprovalFallback.CONTENT_NOTE;
-    private static final String SUMMARY_NOTE = McpWecomApprovalFallback.SUMMARY_NOTE;
+    private static final String SYNCED_NOTE = McpWecomApprovalFallback.SYNCED_NOTE;
+    private static final String PARTIAL_NOTE = McpWecomApprovalFallback.PARTIAL_NOTE;
+    private static final String FAILED_NOTE = McpWecomApprovalFallback.FAILED_NOTE;
+    private static final String PENDING_NOTE = McpWecomApprovalFallback.PENDING_NOTE;
 
-    /** 同步表里的一张单：概要加正文（v1.2）。已驳回的单也读得到（v1.1 不看审批状态）。 */
-    private WecomApproval.Synced syncedApproval() {
-        return new WecomApproval.Synced(
-                new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 3, "张三", false),
-                new WecomApproval.Content("研发部",
-                        List.of(new IntakeStructuredField("需求名称", "对账优化"), new IntakeStructuredField("需求描述", "补一个对账任务")),
-                        List.of("同意"), List.of("流程事项"), List.of("需求说明.pdf")));
+    private static WecomApproval.Summary syncedSummary() {
+        return new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 3, "张三", false);
     }
 
-    /** 同步表里只有概要：加正文列之前同步的存量行还没补读。 */
+    private static WecomApproval.Content syncedContent() {
+        return new WecomApproval.Content("研发部",
+                List.of(new IntakeStructuredField("需求名称", "对账优化"), new IntakeStructuredField("需求描述", "补一个对账任务")),
+                List.of("同意"), List.of("流程事项"), List.of(
+                        new WecomApproval.Attachment("需求说明.pdf", 501L, 2048L, "a".repeat(64), "SYNCED", null),
+                        new WecomApproval.Attachment("原型图.zip", null, null, null, "FAILED", "企微附件不存在或已失效")));
+    }
+
+    /** 同步表里的一张单：概要加正文与附件，有一个附件没同步成功（v1.2、v1.3）。已驳回的单也读得到（v1.1 不看审批状态）。 */
+    private WecomApproval.Synced syncedApproval() {
+        return new WecomApproval.Synced(syncedSummary(), syncedContent(), WecomApproval.ContentStatus.PARTIAL);
+    }
+
+    /** 正文与附件都已同步的单。 */
+    private WecomApproval.Synced fullySyncedApproval() {
+        return new WecomApproval.Synced(syncedSummary(), new WecomApproval.Content("研发部", syncedContent().fields(),
+                List.of("同意"), List.of("流程事项"), List.of(syncedContent().attachments().get(0))),
+                WecomApproval.ContentStatus.SYNCED);
+    }
+
+    /** 同步表里只有概要：加列之前同步的存量行还没补读。 */
     private WecomApproval.Synced summaryOnlyApproval() {
-        return new WecomApproval.Synced(
-                new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 3, "张三", false), null);
+        return new WecomApproval.Synced(syncedSummary(), null, WecomApproval.ContentStatus.PENDING);
     }
 
     /** 企微审批读取用模拟服务：只查同步表，不调企微。 */
@@ -567,9 +593,10 @@ class McpRuntimeServiceTest {
         return response.at("/result/content/0/text").asText();
     }
 
-    /** 回退结果里的正文（v1.2）：提单部门、表单字段、审批意见、流程备注、附件文件名。 */
+    /** 回退结果里的正文（v1.2、v1.3）：提单部门、表单字段、审批意见、流程备注、附件（已入库的给附件 ID）。 */
     private void assertSyncedContent(JsonNode item) {
         assertTrue(item.at("/contentSynced").asBoolean());
+        assertEquals("PARTIAL", item.at("/contentStatus").asText());
         assertEquals("研发部", item.at("/department").asText());
         assertEquals(2, item.at("/fields").size());
         assertEquals("需求名称", item.at("/fields/0/label").asText());
@@ -578,11 +605,22 @@ class McpRuntimeServiceTest {
         assertEquals(1, item.at("/opinions").size());
         assertEquals("同意", item.at("/opinions/0").asText());
         assertEquals("流程事项", item.at("/comments/0").asText());
-        assertEquals(1, item.at("/attachments").size());
-        assertEquals("需求说明.pdf", item.at("/attachments/0").asText());
+        // 附件给出附件 ID、大小、摘要与状态，调用方拿 attachmentId 去读正文或下原件；失败的附件说明原因
+        JsonNode file = item.at("/attachments/0");
+        assertEquals(501L, file.at("/attachmentId").asLong());
+        assertEquals("需求说明.pdf", file.at("/fileName").asText());
+        assertEquals(2048L, file.at("/fileSize").asLong());
+        assertEquals("a".repeat(64), file.at("/fileSha256").asText());
+        assertEquals("SYNCED", file.at("/status").asText());
+        assertFalse(file.has("note"));
+        JsonNode failed = item.at("/attachments/1");
+        assertEquals("原型图.zip", failed.at("/fileName").asText());
+        assertEquals("FAILED", failed.at("/status").asText());
+        assertEquals("企微附件不存在或已失效", failed.at("/note").asText());
+        assertFalse(failed.has("attachmentId"));
     }
 
-    /** 正文还没同步：只有概要，contentSynced=false，不给空数组冒充「没有内容」。 */
+    /** 正文与附件还没同步：只有概要，contentSynced=false，不给空数组冒充「没有内容」。 */
     private void assertSummaryOnly(JsonNode item) {
         assertFalse(item.at("/contentSynced").asBoolean());
         assertEquals("已驳回", item.at("/statusLabel").asText());
@@ -701,7 +739,7 @@ class McpRuntimeServiceTest {
         assertEquals("已驳回", item.at("/statusLabel").asText());
         assertEquals("张三", item.at("/applicant").asText());
         assertSyncedContent(item);
-        assertEquals(CONTENT_NOTE, result.at("/note").asText());
+        assertEquals(PARTIAL_NOTE, result.at("/note").asText());
         verify(approvals).lookup(WECOM_CODE);
 
         // 同步表里没有、或企微审批未启用：保持未命中，不报错，note 说明原因
@@ -721,10 +759,10 @@ class McpRuntimeServiceTest {
 
     @Test
     void intakeDetail_fallsBackToTheSyncedApprovalWithContentAndReportsWhyItDidNot() throws Exception {
-        WecomApprovalService approvals = wecomApprovals(syncedApproval());
+        WecomApprovalService approvals = wecomApprovals(fullySyncedApproval());
         McpRuntimeService runtime = runtimeWithWecom(new FakeIntakeService(), approvals, emptyResourceService());
 
-        // 概要加正文；附件只有文件名
+        // 概要加正文与附件；附件给附件 ID、大小、摘要与状态
         JsonNode result = resultOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
         assertEquals("WECOM_APPROVAL", result.at("/source").asText());
         assertFalse(result.at("/inIntakeList").asBoolean());
@@ -733,25 +771,33 @@ class McpRuntimeServiceTest {
         assertEquals(3, result.at("/status").asInt());
         assertEquals("已驳回", result.at("/statusLabel").asText());
         assertEquals("张三", result.at("/applicant").asText());
-        assertSyncedContent(result);
-        assertEquals(CONTENT_NOTE, result.at("/note").asText());
-        assertTrue(result.at("/note").asText().contains("文件内容需收录后读取"));
+        assertEquals("SYNCED", result.at("/contentStatus").asText());
+        assertEquals(1, result.at("/attachments").size());
+        assertEquals(501L, result.at("/attachments/0/attachmentId").asLong());
+        assertEquals("需求说明.pdf", result.at("/attachments/0/fileName").asText());
+        assertEquals(SYNCED_NOTE, result.at("/note").asText());
+        assertTrue(result.at("/note").asText().contains("download_intake_attachment"));
         verify(approvals).lookup(WECOM_CODE);
 
         // 没有收录的状态取值：只给数字，不猜测显示名
         when(approvals.lookup(WECOM_CODE)).thenReturn(new WecomApproval.Synced(
-                new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 99, "张三", false), null));
+                new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 99, "张三", false), null,
+                WecomApproval.ContentStatus.FAILED));
         JsonNode unknownStatus = resultOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
         assertEquals(99, unknownStatus.at("/status").asInt());
         assertTrue(unknownStatus.at("/statusLabel").isNull());
-        assertEquals(SUMMARY_NOTE, unknownStatus.at("/note").asText());
+        assertFalse(unknownStatus.at("/contentSynced").asBoolean());
+        assertFalse(unknownStatus.has("fields"), "解析失败的行没有正文");
+        assertFalse(unknownStatus.has("attachments"));
+        assertEquals("FAILED", unknownStatus.at("/contentStatus").asText());
+        assertEquals(FAILED_NOTE, unknownStatus.at("/note").asText());
 
         when(approvals.lookup(WECOM_CODE)).thenThrow(new IllegalArgumentException("该审批单的审批模板未启用"));
         assertEquals(NOT_IN_INTAKE_LIST + "；该审批单的审批模板未启用",
                 errorTextOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}")));
     }
 
-    /** v1.2：加正文列之前同步的存量行还没补读（或上一轮正文解析失败）时，三个工具都只给概要并如实说明。 */
+    /** 正文与附件还没同步到同步表时，三个工具都只给概要并如实说明（v1.2、v1.3）。 */
     @Test
     void wecomFallback_reportsWhenTheContentIsNotSyncedYet() throws Exception {
         McpRuntimeService runtime = runtimeWithWecom(new FakeIntakeService(), wecomApprovals(summaryOnlyApproval()),
@@ -760,14 +806,15 @@ class McpRuntimeServiceTest {
 
         JsonNode item = resultOf(callTool(runtime, "search_intakes", code)).at("/items/0");
         assertSummaryOnly(item);
-        assertEquals(SUMMARY_NOTE, resultOf(callTool(runtime, "search_intakes", code)).at("/note").asText());
+        assertEquals("PENDING", item.at("/contentStatus").asText());
+        assertEquals(PENDING_NOTE, resultOf(callTool(runtime, "search_intakes", code)).at("/note").asText());
         JsonNode detail = resultOf(callTool(runtime, "get_intake_detail", code));
         assertSummaryOnly(detail);
-        assertEquals(SUMMARY_NOTE, detail.at("/note").asText());
+        assertEquals(PENDING_NOTE, detail.at("/note").asText());
         JsonNode context = resultOf(callTool(runtime, "get_requirement_test_context", code));
         assertEquals("RESOLVED_WECOM_APPROVAL", context.at("/resolutionStatus").asText());
         assertSummaryOnly(context.at("/requirement"));
-        assertEquals(SUMMARY_NOTE, context.at("/note").asText());
+        assertEquals(PENDING_NOTE, context.at("/note").asText());
     }
 
     @Test
@@ -795,7 +842,7 @@ class McpRuntimeServiceTest {
         assertSyncedContent(result.at("/requirement"));
         assertTrue(result.at("/testContext").isNull());
         assertFalse(result.at("/requirement").has("note"));
-        assertEquals(CONTENT_NOTE, result.at("/note").asText());
+        assertEquals(PARTIAL_NOTE, result.at("/note").asText());
 
         // 指定了业务线：按该业务线给出测试上下文
         JsonNode withLine = resultOf(callTool(runtime, "get_requirement_test_context",

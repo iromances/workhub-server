@@ -150,19 +150,36 @@ class WecomApprovalServiceTest {
         row.setApplicantName("同步提出人");
         when(syncMapper.findApproval("demo", CODE)).thenReturn(row);
 
-        // 审批状态不影响可读：审批中、已通过、已驳回、已撤销的单都给出概要
+        // 审批状态不影响可读：审批中、已通过、已驳回、已撤销的单都给出记录
+        row.setContentStatus(WecomApproval.ContentStatus.PENDING.code);
         for (int status : new int[]{1, 2, 3, 4}) {
             row.setStatus(status);
             assertEquals(new WecomApproval.Synced(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请",
-                    1710000099L, status, "同步提出人", false), null), service.lookup(CODE),
-                    "存量行还没补读正文：content 为 null，不猜内容");
+                    1710000099L, status, "同步提出人", false), null, WecomApproval.ContentStatus.PENDING), service.lookup(CODE),
+                    "还没补读的行：content 为 null，不猜内容");
         }
-        // REQ-47e72fa4 v1.2：正文来自同步任务落库的 content_json，这里只解析 JSON
+        // 正文与附件来自同步任务落库的结果；素材标识留在同步表里，不随 lookup 对外
+        var stored = new WecomApprovalContent.Stored("运维部", List.of(new IntakeStructuredField("需求描述", "重启服务")),
+                List.of("同意"), List.of(), List.of(
+                new WecomApprovalContent.StoredAttachment("MEDIA-1", "日志.txt", 77L, 12L, "abc", WecomApprovalContent.SYNCED,
+                        null, 1, null),
+                new WecomApprovalContent.StoredAttachment("MEDIA-2", "截图.png", null, null, null, WecomApprovalContent.FAILED,
+                        "企微附件不存在或已失效", 2, 1710000000L)));
+        row.setContentJson(WecomApprovalContent.toJson(stored));
+        row.setContentStatus(WecomApproval.ContentStatus.PARTIAL.code);
         var content = new WecomApproval.Content("运维部", List.of(new IntakeStructuredField("需求描述", "重启服务")),
-                List.of("同意"), List.of(), List.of("日志.txt"));
-        row.setContentJson(WecomApprovalContent.toJson(content));
+                List.of("同意"), List.of(), List.of(
+                        new WecomApproval.Attachment("日志.txt", 77L, 12L, "abc", "SYNCED", null),
+                        new WecomApproval.Attachment("截图.png", null, null, null, "FAILED", "企微附件不存在或已失效")));
         assertEquals(new WecomApproval.Synced(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请",
-                1710000099L, 4, "同步提出人", false), content), service.lookup(CODE));
+                1710000099L, 4, "同步提出人", false), content, WecomApproval.ContentStatus.PARTIAL), service.lookup(CODE));
+        assertFalse(json.writeValueAsString(service.lookup(CODE)).contains("MEDIA-1"), "素材标识不对外");
+        // v1.2 只存了附件文件名的行：按待下载处理
+        row.setContentJson(
+                "{\"department\":\"运维部\",\"fields\":[],\"opinions\":[],\"comments\":[],\"attachments\":[\"日志.txt\"]}");
+        row.setContentStatus(WecomApproval.ContentStatus.PENDING.code);
+        assertEquals(List.of(new WecomApproval.Attachment("日志.txt", null, null, null, "PENDING", "附件尚未同步")),
+                service.lookup(CODE).content().attachments());
         // 只读同步表：不调企微、不下载附件
         verifyNoInteractions(client);
 
@@ -231,6 +248,15 @@ class WecomApprovalServiceTest {
         assertThrows(IllegalArgumentException.class, () -> service.importApproval(selection, OPERATOR));
         verify(records, never()).insert(any());
         verifyNoInteractions(attachments, enrichment);
+    }
+
+    @Test
+    void oversizeAttachmentIsReportedWithTheSizeLimitAndPreventsWrites() {
+        var selection = selection();
+        doThrow(new WecomApprovalClient.TooLarge()).when(client).download("demo", "mock-only", "a", LIMIT);
+        var error = assertThrows(IllegalArgumentException.class, () -> service.importApproval(selection, OPERATOR));
+        assertEquals("附件为空或超过大小限制，单个 20 MB，合计 50 MB", error.getMessage());
+        verify(records, never()).insert(any());
     }
 
     @Test

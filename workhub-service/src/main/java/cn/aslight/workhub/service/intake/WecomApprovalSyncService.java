@@ -36,18 +36,23 @@ import java.util.regex.Pattern;
 
 /**
  * REQ-1a5980f6：企微审批单同步。一轮 = 增量发现 → 状态跟进 → 历史回溯（仅定时）→ 收尾。
- * 每读到一张单的详情，就把概要和解析后的正文（表单字段、审批意见、流程备注、附件文件名，REQ-47e72fa4 v1.2）一起落库。
+ * 每读到一张单的详情，就把概要和解析后的正文（表单字段、审批意见、流程备注）一起落库（REQ-47e72fa4 v1.2），
+ * 附件文件从企微下载后存进附件表（v1.3），逐个入库、逐个记进度，一轮没做完下一轮接着做。
  * 多个实例共用一个库时靠状态表的租约保证同一时刻只有一个在同步。
  * 任一步预算用完或企微限流即收尾，已入库的数据保留，没做完的留给下一轮。
  */
 @Service
 public class WecomApprovalSyncService {
     static final long DAY = 86400;
-    static final int SCHEDULED_CALL_BUDGET = 300;
-    static final long SCHEDULED_TIME_BUDGET = 60;
+    /**
+     * 定时一轮的预算（REQ-47e72fa4 v1.3 调大，让存量单据的正文与附件尽快补齐）：
+     * 企微详情接口限频 600 次/分钟，调用间隔仍由 minCallIntervalMillis 限制在约 400 次/分钟以内。
+     */
+    static final int SCHEDULED_CALL_BUDGET = 6000;
+    static final long SCHEDULED_TIME_BUDGET = 1800;
     static final int MANUAL_CALL_BUDGET = 100;
     static final long MANUAL_TIME_BUDGET = 20;
-    static final int REFRESH_LIMIT = 200;
+    static final int REFRESH_LIMIT = 2000;
     static final int LIST_PAGE_SIZE = 100;
     static final long LEASE_SECONDS = 90;
     static final int RENEW_EVERY_CALLS = 20;
@@ -58,6 +63,14 @@ public class WecomApprovalSyncService {
     static final int WINDOW_DAYS = 31;
     static final long INFLIGHT_EVERY_RUN_DAYS = 30;
     static final long ENDED_REFRESH_DAYS = 31;
+    /**
+     * 已结束的单据有附件没同步成功时，隔这么久才再读一次详情做粗筛（REQ-47e72fa4 v1.3）；
+     * 到读详情时能不能重试由附件自己的失败时间加上同一个间隔决定（见 WecomApprovalContent 的 retryAt）。
+     */
+    static final long CONTENT_RETRY_SECONDS = WecomApprovalContent.RETRY_DELAY_SECONDS;
+    /** 单个附件与一张单的附件总大小上限，与页面收录一致；超出的附件不入库，如实标记失败。 */
+    static final int ATTACHMENT_LIMIT = 20 * 1024 * 1024;
+    static final int ATTACHMENT_TOTAL_LIMIT = 50 * 1024 * 1024;
     static final String SUCCESS = "SUCCESS";
     static final String ERROR = "ERROR";
     /** 回溯天数填 0 时的下限：2016-01-01（北京时间）。 */
@@ -74,6 +87,7 @@ public class WecomApprovalSyncService {
     private final WecomApprovalClient client;
     private final WecomApprovalAccess access;
     private final WecomApprovalSyncMapper mapper;
+    private final WecomApprovalAttachments attachments;
     private final SysConfigService settings;
     private final TransactionTemplate transaction;
     private final ObjectMapper json;
@@ -83,17 +97,19 @@ public class WecomApprovalSyncService {
 
     @Autowired
     public WecomApprovalSyncService(WecomApprovalClient client, WecomApprovalAccess access,
-                                    WecomApprovalSyncMapper mapper, SysConfigService settings,
-                                    PlatformTransactionManager transactions, ObjectMapper json) {
-        this(client, access, mapper, settings, transactions, json, Clock.systemUTC(), 150);
+                                    WecomApprovalSyncMapper mapper, WecomApprovalAttachments attachments,
+                                    SysConfigService settings, PlatformTransactionManager transactions, ObjectMapper json) {
+        this(client, access, mapper, attachments, settings, transactions, json, Clock.systemUTC(), 150);
     }
 
     WecomApprovalSyncService(WecomApprovalClient client, WecomApprovalAccess access, WecomApprovalSyncMapper mapper,
-                             SysConfigService settings, PlatformTransactionManager transactions, ObjectMapper json,
+                             WecomApprovalAttachments attachments, SysConfigService settings,
+                             PlatformTransactionManager transactions, ObjectMapper json,
                              Clock clock, long minCallIntervalMillis) {
         this.client = client;
         this.access = access;
         this.mapper = mapper;
+        this.attachments = attachments;
         this.settings = settings;
         this.transaction = new TransactionTemplate(transactions);
         this.json = json;
@@ -174,7 +190,8 @@ public class WecomApprovalSyncService {
 
     private void refresh(Run run, Scope scope, long now) {
         var candidates = mapper.findRefreshCandidates(scope.corpId(), new ArrayList<>(scope.templates().keySet()),
-                now - INFLIGHT_EVERY_RUN_DAYS * DAY, now - ENDED_REFRESH_DAYS * DAY, now - DAY, REFRESH_LIMIT);
+                now - INFLIGHT_EVERY_RUN_DAYS * DAY, now - ENDED_REFRESH_DAYS * DAY, now - DAY, now - CONTENT_RETRY_SECONDS,
+                REFRESH_LIMIT);
         for (var row : candidates) {
             fetch(run, scope, row.getTemplateType(), row.getTemplateId(), row.getApprovalCode());
         }
@@ -224,7 +241,10 @@ public class WecomApprovalSyncService {
         return new HashSet<>(codes.isEmpty() ? List.of() : mapper.findExistingCodes(scope.corpId(), codes));
     }
 
-    /** 读一张单的详情并把概要、正文一起入库。一轮里一张单只尝试一次；单张读失败只跳过，连续多张失败按企微限流处理，本轮提前结束。 */
+    /**
+     * 读一张单的详情并把概要、正文一起入库，再把还没入库的附件逐个下载入库。
+     * 一轮里一张单只尝试一次；单张读失败只跳过，连续多张失败按企微限流处理，本轮提前结束。
+     */
     private void fetch(Run run, Scope scope, String type, String templateId, String code) {
         // 历史回溯的第一个窗口和增量发现重叠，读失败的单不能在同一轮里再读一遍。
         if (!run.attempted.add(code)) {
@@ -248,7 +268,7 @@ public class WecomApprovalSyncService {
             return;
         }
         List<Approver> approvers = approvers(info);
-        WecomApproval.Content content = content(code, info);
+        WecomApprovalContent.Stored content = content(code, info);
         if (content == null) {
             run.failed++;
         }
@@ -256,8 +276,17 @@ public class WecomApprovalSyncService {
         String detailTemplate = info.path("template_id").asString("").strip();
         String templateName = info.path("sp_name").asString("").strip();
         long syncedAt = now();
-        transaction.executeWithoutResult(status -> {
+        Saved saved = transaction.execute(status -> {
             var existing = mapper.findApproval(scope.corpId(), code);
+            // 上一次存的正文只用来沿用已入库的附件；读不出来（被改过）就按没有处理，本次重写。
+            WecomApprovalContent.Stored previous = existing == null || existing.getContentJson() == null ? null
+                    : previousContent(code, existing.getContentJson());
+            boolean detailChanged = existing == null || !hash.equals(existing.getDetailHash());
+            // 上次失败的附件：详情变了马上重试；否则要满 1 小时，哪怕这张单因为审批中每轮都被重读。
+            Long retryAt = previous == null ? null : previous.retryAt();
+            boolean retryDue = retryAt == null || syncedAt >= retryAt;
+            WecomApprovalContent.Stored stored = content == null || previous == null ? content
+                    : content.keepSynced(previous, detailChanged, retryDue);
             var row = new WecomApprovalRecordEntity();
             row.setCorpId(scope.corpId());
             row.setApprovalCode(code);
@@ -269,38 +298,150 @@ public class WecomApprovalSyncService {
             row.setApplicantName(applicant(scope, info));
             row.setDetailHash(hash);
             row.setDetailSyncedAt(syncedAt);
-            row.setContentJson(content == null ? null : WecomApprovalContent.toJson(content));
+            row.setContentJson(stored == null ? null : WecomApprovalContent.toJson(stored));
+            row.setContentStatus(stored == null ? WecomApproval.ContentStatus.FAILED.code : stored.status().code);
+            Long id;
             if (existing == null) {
                 mapper.insertApproval(row);
-                replaceApprovers(row.getId(), approvers);
+                id = row.getId();
+                replaceApprovers(id, approvers);
                 run.created++;
-            } else if (hash.equals(existing.getDetailHash())) {
-                if (content != null && existing.getContentJson() == null) {
-                    // 加正文列之前同步的存量行：摘要没变也要把正文补上。
-                    mapper.fillContent(existing.getId(), syncedAt, row.getContentJson());
-                    run.updated++;
-                } else {
-                    mapper.touchApproval(existing.getId(), syncedAt);
-                }
-            } else {
+            } else if (detailChanged) {
                 row.setId(existing.getId());
                 mapper.updateApproval(row);
-                replaceApprovers(existing.getId(), approvers);
+                id = existing.getId();
+                replaceApprovers(id, approvers);
                 run.updated++;
+            } else if (content != null && needsContent(existing.getContentStatus())) {
+                // 加正文、附件列之前同步的存量行，或上次没做完的行：摘要没变也要把正文与附件补上。
+                mapper.fillContent(existing.getId(), syncedAt, row.getContentJson(), row.getContentStatus());
+                id = existing.getId();
+                run.updated++;
+            } else {
+                mapper.touchApproval(existing.getId(), syncedAt);
+                id = existing.getId();
             }
+            if (previous != null && content != null) {
+                // 详情里已经不再引用的附件文件删掉。
+                List<String> mediaIds = content.attachments().stream()
+                        .map(WecomApprovalContent.StoredAttachment::mediaId).toList();
+                for (var orphan : previous.orphaned(mediaIds)) {
+                    attachments.delete(id, orphan.attachmentId());
+                }
+            }
+            return new Saved(id, stored);
         });
+        download(run, scope, code, saved.id(), saved.stored());
+    }
+
+    /** 正文或附件还没按当前口径同步完的状态；已同步与重试用完的不用再写。 */
+    private static boolean needsContent(Integer status) {
+        return status != null && status != WecomApproval.ContentStatus.SYNCED.code
+                && status != WecomApproval.ContentStatus.INCOMPLETE.code;
+    }
+
+    private WecomApprovalContent.Stored previousContent(String code, String json) {
+        try {
+            return WecomApprovalContent.fromJson(json);
+        } catch (IllegalStateException ex) {
+            log.warn("Wecom approval content unreadable, rebuilding. code={}", code);
+            return null;
+        }
+    }
+
+    private record Saved(Long id, WecomApprovalContent.Stored stored) {
     }
 
     /**
-     * 正文解析失败不影响概要入库：状态、申请人照常更新，正文留空并记一次失败，
-     * 同步任务下次按「正文未入库」重读（每天最多一次），不在这里猜内容。
+     * 正文解析失败不影响概要入库：状态、申请人照常更新，正文留空并记一次失败，不在这里猜内容。
      */
-    private WecomApproval.Content content(String code, JsonNode info) {
+    private WecomApprovalContent.Stored content(String code, JsonNode info) {
         try {
-            return WecomApprovalContent.parse(info, WecomApprovalParser.parse(info), access);
+            return WecomApprovalContent.stored(info, WecomApprovalParser.parse(info), access);
         } catch (IllegalArgumentException ex) {
             log.warn("Wecom approval content not parsable. code={}, reason={}", code, ex.getMessage());
             return null;
+        }
+    }
+
+    /**
+     * 把还没入库的附件逐个从企微下载并存进附件表，每存一个就记一次进度，一轮没做完下一轮接着做。
+     * 超过大小上限的附件放不下，直接记为不再重试；其余失败只让该附件记为失败，满 1 小时再试。
+     * 连续多个失败按企微限流处理，本轮提前结束。
+     * 企微调用都在事务之外，入库与记进度在同一个事务里，不会留下没有记录的附件文件。
+     */
+    private void download(Run run, Scope scope, String code, Long id, WecomApprovalContent.Stored stored) {
+        if (stored == null) {
+            return;
+        }
+        List<WecomApprovalContent.StoredAttachment> current = new ArrayList<>(stored.attachments());
+        long used = current.stream().filter(attachment -> WecomApprovalContent.SYNCED.equals(attachment.status()))
+                .mapToLong(attachment -> attachment.fileSize() == null ? 0 : attachment.fileSize()).sum();
+        for (int index = 0; index < current.size(); index++) {
+            WecomApprovalContent.StoredAttachment entry = current.get(index);
+            if (!WecomApprovalContent.PENDING.equals(entry.status())) {
+                continue;
+            }
+            // 循环变量不是最终变量，事务里要用的位置单独记一份。
+            int at = index;
+            if (used >= ATTACHMENT_TOTAL_LIMIT) {
+                save(id, stored, current, at, entry.gaveUp("该审批单附件总大小超过 50 MB，这个附件未同步"));
+                continue;
+            }
+            beforeCall(run, scope.corpId());
+            // 本次下载的上限取单个附件上限与这张单剩余额度中小的那个；放不下时按哪个上限说明原因。
+            boolean bySingleLimit = ATTACHMENT_TOTAL_LIMIT - used >= ATTACHMENT_LIMIT;
+            int maxBytes = (int) Math.min(ATTACHMENT_LIMIT, ATTACHMENT_TOTAL_LIMIT - used);
+            try {
+                var file = client.download(scope.corpId(), scope.secret(), entry.mediaId(), maxBytes);
+                String name = storedName(file.filename(), entry);
+                used += transaction.execute(status -> {
+                    var saved = attachments.store(id, name, file.contentType(), file.bytes());
+                    current.set(at, entry.downloaded(saved.id(), name, saved.fileSize(), saved.fileSha256()));
+                    save(id, stored, current);
+                    return saved.fileSize();
+                });
+                run.consecutiveFailures = 0;
+            } catch (WecomApprovalClient.TooLarge oversize) {
+                // 放不下不是临时问题：不重试，也不算读取失败，原因如实记在这个附件上。
+                log.warn("Wecom approval attachment too large. code={}, file={}", code, entry.fileName());
+                save(id, stored, current, at, entry.gaveUp(bySingleLimit
+                        ? "附件超过单个附件 20 MB 的上限，未同步"
+                        : "附件加上该审批单已同步的附件超过 50 MB，未同步"));
+            } catch (IllegalArgumentException ex) {
+                log.warn("Wecom approval attachment not downloaded. code={}, file={}, reason={}", code, entry.fileName(),
+                        ex.getMessage());
+                run.failed++;
+                save(id, stored, current, at, entry.failed(ex.getMessage(), now()));
+                if (++run.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT) {
+                    throw new Stop("连续 " + CONSECUTIVE_FAILURE_LIMIT + " 个附件下载失败（" + ex.getMessage() + "），提前结束");
+                }
+            }
+        }
+    }
+
+    private void save(Long id, WecomApprovalContent.Stored stored,
+                      List<WecomApprovalContent.StoredAttachment> current, int index,
+                      WecomApprovalContent.StoredAttachment entry) {
+        transaction.executeWithoutResult(status -> {
+            current.set(index, entry);
+            save(id, stored, current);
+        });
+    }
+
+    private void save(Long id, WecomApprovalContent.Stored stored, List<WecomApprovalContent.StoredAttachment> current) {
+        var progress = stored.with(current);
+        mapper.updateContent(id, WecomApprovalContent.toJson(progress), progress.status().code);
+    }
+
+    /** 入库的文件名：优先企微下载响应里的名字，没有或就是素材标识本身时用详情里的名字。 */
+    private static String storedName(String downloaded, WecomApprovalContent.StoredAttachment entry) {
+        try {
+            String name = WecomApprovalContent.safeName(downloaded, entry.fileName());
+            return name.equals(entry.mediaId()) || (entry.mediaId().length() > 16 && name.contains(entry.mediaId()))
+                    ? entry.fileName() : name;
+        } catch (IllegalArgumentException ex) {
+            return entry.fileName();
         }
     }
 
@@ -370,7 +511,7 @@ public class WecomApprovalSyncService {
         return access.displayName("user", info.path("applyer").path("userid").asString(""), name.isEmpty() ? "待核实" : name);
     }
 
-    /** 每次调企微前检查预算、限速并续租。 */
+    /** 每次调企微前检查预算、限速并续租。续租既按次数也按时间：下载附件时单次调用可能很慢，只按次数租约会过期。 */
     private void beforeCall(Run run, String corpId) {
         if (run.calls >= run.callBudget) {
             throw new Stop("本轮调用次数用完，下一轮继续");
@@ -387,10 +528,12 @@ public class WecomApprovalSyncService {
                 throw new Stop("同步被中断");
             }
         }
-        if (run.calls > 0 && run.calls % RENEW_EVERY_CALLS == 0
-                && mapper.renewLease(corpId, ownerId, now() + LEASE_SECONDS) != 1) {
+        long now = now();
+        if (run.calls > 0 && (run.calls % RENEW_EVERY_CALLS == 0 || now - run.renewedAt >= LEASE_SECONDS / 3)
+                && mapper.renewLease(corpId, ownerId, now + LEASE_SECONDS) != 1) {
             throw new Stop("同步租约已失效，本轮停止");
         }
+        run.renewedAt = now;
         run.lastCallAt = clock.millis();
         run.calls++;
     }
@@ -499,6 +642,8 @@ public class WecomApprovalSyncService {
         private final long startedMillis = clock.millis();
         private final int callBudget;
         private final long timeBudgetSeconds;
+        /** 上一次续租的时间。Run 建立前刚拿到租约，从这里起算。 */
+        private long renewedAt = now();
         private long since;
         private long covered;
         private int calls;

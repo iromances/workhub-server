@@ -31,6 +31,8 @@ public class AttachmentService {
     public static final String INTAKE_DELIVERY_FILE = "INTAKE_DELIVERY_FILE";
     public static final String INTAKE_TODO_SCREENSHOT = "INTAKE_TODO_SCREENSHOT";
     public static final String USER_AVATAR = "USER_AVATAR";
+    /** 未收录企微审批的附件（REQ-47e72fa4 v1.3）：业务 ID 指向企微审批同步表 pm_intake_wecom_approval 的主键。 */
+    public static final String WECOM_APPROVAL_ATTACHMENT = "WECOM_APPROVAL_ATTACHMENT";
 
     private final AttachmentMapper attachmentMapper;
 
@@ -250,6 +252,25 @@ public class AttachmentService {
         persistFile(intakeId, prepareFile(filename, contentType, content), INTAKE_ATTACHMENT);
     }
 
+    /** 保存企微审批同步任务下载的附件（REQ-47e72fa4 v1.3），内容只存数据库；返回附件 ID、大小与摘要。 */
+    @Transactional
+    public StoredAttachment saveWecomApprovalAttachment(Long approvalId, String filename, String contentType,
+                                                        byte[] content) {
+        StoredFile file = prepareFile(filename, contentType, content);
+        return new StoredAttachment(persistFile(approvalId, file, WECOM_APPROVAL_ATTACHMENT), file.fileSize(),
+                file.fileSha256());
+    }
+
+    /** 删除企微审批同步附件（详情里已不再引用的文件）。ID 指向其他业务或其他审批的附件时不删除。 */
+    @Transactional
+    public void deleteWecomApprovalAttachment(Long approvalId, Long attachmentId) {
+        AttachmentEntity entity = attachmentMapper.findById(attachmentId);
+        if (entity != null && WECOM_APPROVAL_ATTACHMENT.equals(entity.getBizType())
+                && approvalId.equals(entity.getBizId())) {
+            attachmentMapper.deleteById(attachmentId);
+        }
+    }
+
     private Long persistFile(Long bizId, StoredFile storedFile, String bizType) {
         AttachmentEntity entity = new AttachmentEntity();
         entity.setBizType(bizType);
@@ -382,6 +403,10 @@ public class AttachmentService {
     }
 
     public record AttachmentDigest(Long id, String fileName, Long fileSize, String fileSha256) {
+    }
+
+    /** 刚入库的附件：主键、字节数与 SHA-256。 */
+    public record StoredAttachment(Long id, Long fileSize, String fileSha256) {
     }
 
     public record AttachmentResource(AttachmentEntity entity, Resource resource) {

@@ -1,9 +1,11 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
+import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,6 +13,7 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
@@ -36,6 +39,7 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     private static final String GROUP = "wecom.approval";
     private static final long DAY = WecomApprovalSyncService.DAY;
     private static final long HOUR = 3600;
+    private static final int MB = 1024 * 1024;
 
     private final SysConfigService config = mock(SysConfigService.class);
     private final WecomApprovalClient client = mock(WecomApprovalClient.class);
@@ -44,7 +48,13 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     /** 内存版企微：模板 → 单号 → 详情。 */
     private final Map<String, Map<String, ObjectNode>> remote = new HashMap<>();
     private final List<String> detailCalls = new ArrayList<>();
+    private final List<String> downloadCalls = new ArrayList<>();
     private final Set<String> unreadable = new HashSet<>();
+    /** 下载会失败的素材标识。 */
+    private final Set<String> undownloadable = new HashSet<>();
+    /** 各素材的文件内容与下载响应里的文件名；没配置的素材内容是「内容:素材标识」，响应不带文件名。 */
+    private final Map<String, byte[]> bytes = new HashMap<>();
+    private final Map<String, String> downloadNames = new HashMap<>();
     private int listCalls;
     private boolean listFails;
     private String lookback;
@@ -60,8 +70,10 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         when(config.requirePlainValue(GROUP, "corpId")).thenReturn(CORP);
         when(config.requireSecretValue(GROUP, "secret")).thenReturn("mock-only");
         stubWecom();
-        service = new WecomApprovalSyncService(client, new WecomApprovalAccess(config), mapper, config, transactions,
-                json, clock, 0);
+        var access = new WecomApprovalAccess(config);
+        service = new WecomApprovalSyncService(client, access, mapper,
+                new WecomApprovalAttachments(new AttachmentService(attachmentMapper), mapper, access),
+                config, transactions, json, clock, 0);
     }
 
     @Test
@@ -98,6 +110,7 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         assertEquals("配置里的提出人", row.getApplicantName());
         assertEquals("提出人102", row("102").getApplicantName());
         assertEquals("待核实", row("201").getApplicantName(), "没配映射、企微也没给名字时沿用待核实");
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row.getContentStatus(), "没有附件的单读一次就同步完");
         WecomApprovalSyncStateEntity state = mapper.findState(CORP);
         assertEquals("SUCCESS", state.getLastStatus());
         assertEquals(NOW, state.getLastStartedAt());
@@ -229,6 +242,7 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         assertTrue(detailCalls.isEmpty());
         verify(client, never()).list(any(), any(), any(), anyLong(), anyLong(), any(), anyInt());
         verify(client, never()).detail(any(), any(), any());
+        verify(client, never()).download(any(), any(), any(), anyInt());
     }
 
     @Test
@@ -311,6 +325,32 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         assertEquals("thief", mapper.findState(CORP).getLeaseOwner(), "不是自己的租约不能释放");
     }
 
+    /** 下载附件时单次调用可能很慢：租约不能只按调用次数续，要按时间续，否则会被别的实例抢走造成重复同步。 */
+    @Test
+    void renewsTheLeaseByTimeWhenCallsAreSlow() {
+        for (int i = 0; i < 40; i++) {
+            remote("dev", approval("dev", "7" + String.format("%03d", i), NOW - DAY - i * 60, 2, "u1"));
+        }
+        clock.stepSeconds = WecomApprovalSyncService.LEASE_SECONDS / 2 - 5;
+        doAnswer(call -> {
+            clock.tick();
+            String code = call.getArgument(2);
+            detailCalls.add(code);
+            if (detailCalls.size() >= 2) {
+                jdbc.update("UPDATE pm_intake_wecom_approval_sync_state SET lease_owner = 'thief' WHERE corp_id = ?", CORP);
+            }
+            return remote.get("dev").get(code);
+        }).when(client).detail(any(), any(), any());
+
+        var result = service.runScheduled();
+
+        assertTrue(result.message().contains("同步租约已失效"), result.message());
+        assertEquals(2, result.created(), "列表调用加两次详情之后租约被抢，下一次调用按时间续租失败即停，只入库这两张");
+        assertTrue(result.created() + listCalls < WecomApprovalSyncService.RENEW_EVERY_CALLS,
+                "远没到按次数续租的时候就停了：实际调用 " + (result.created() + listCalls) + " 次");
+        assertEquals("thief", mapper.findState(CORP).getLeaseOwner());
+    }
+
     @Test
     void disabledFeatureMakesScheduledRunNoopButManualRunReportsIt() {
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("false");
@@ -350,9 +390,11 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         assertEquals(WecomApprovalSyncService.UNBOUNDED_SINCE, historySince(), "回溯起点只往前挪，配置调小不缩回");
     }
 
-    /** REQ-47e72fa4 v1.2：每读到一张单的详情，正文（部门、表单字段、审批意见、流程备注、附件文件名）与概要一起入库。 */
+    // ---- REQ-47e72fa4 v1.2、v1.3：正文与附件随单据一起入库 ----
+
+    /** 每读到一张单的详情，正文（部门、表单字段、审批意见、流程备注）与附件文件一起入库；素材标识只留在同步表，不对外。 */
     @Test
-    void storesTheFormContentTogetherWithTheSummaryAndKeepsMediaIdsOut() {
+    void storesTheFormContentAndDownloadsTheAttachments() {
         when(config.findPlainValue(GROUP, "department.8")).thenReturn("配置里的部门");
         remote("dev", detailed("dev", "910", NOW - DAY, 2));
         ObjectNode unmapped = detailed("dev", "911", NOW - DAY, 2);
@@ -363,51 +405,63 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
 
         assertEquals(2, result.created());
         assertEquals(0, result.failed());
+        WecomApprovalRecordEntity row = row("910");
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row.getContentStatus());
+        List<AttachmentEntity> files = attachmentRows(row.getId());
+        assertEquals(1, files.size());
+        assertEquals(AttachmentService.WECOM_APPROVAL_ATTACHMENT, files.get(0).getBizType());
+        assertEquals(row.getId(), files.get(0).getBizId());
+        assertEquals("需求说明.pdf", files.get(0).getFileName());
+        assertEquals("application/pdf", files.get(0).getContentType());
+        assertArrayEquals(content("MEDIA-ID-1"), files.get(0).getFileContent());
         assertEquals(new WecomApproval.Content("配置里的部门",
                 List.of(new IntakeStructuredField("需求描述", "做一件事"), new IntakeStructuredField("附件", "需求说明.pdf")),
-                List.of("同意，按方案做"), List.of("流程事项"), List.of("需求说明.pdf")),
-                WecomApprovalContent.fromJson(row("910").getContentJson()), "部门显示名：配置的映射优先");
-        assertEquals("企微里的部门", WecomApprovalContent.fromJson(row("911").getContentJson()).department(),
-                "没配映射时用企微给的部门名");
-        assertFalse(row("910").getContentJson().contains("MEDIA-ID-1"), "素材标识不落库");
+                List.of("同意，按方案做"), List.of("流程事项"),
+                List.of(new WecomApproval.Attachment("需求说明.pdf", files.get(0).getId(), (long) content("MEDIA-ID-1").length,
+                        AttachmentService.sha256(content("MEDIA-ID-1")), WecomApprovalContent.SYNCED, null))),
+                publicContent("910"));
+        assertEquals("企微里的部门", publicContent("911").department(), "没配映射时用企微给的部门名");
+        assertTrue(row.getContentJson().contains("MEDIA-ID-1"), "素材标识留在同步表里，用来去重与补下载");
+        assertFalse(json.writeValueAsString(publicContent("910")).contains("MEDIA-ID-1"), "对外的正文不带素材标识");
     }
 
-    /** 加正文列之前同步的存量行：摘要没变也要补上正文，计入更新，审批人不重写。 */
+    /** 加正文、附件列之前同步的存量行：摘要没变也补正文、下载附件，计入更新，审批人不重写。 */
     @Test
-    void backfillsTheContentOfRowsSyncedBeforeTheColumnExisted() {
+    void backfillsContentAndAttachmentsOfRowsSyncedBeforeTheColumnsExisted() {
         ObjectNode info = detailed("dev", "920", NOW - 5 * DAY, 2);
         remote("dev", info);
-        long legacy = seedApproval("920", "DEVELOPMENT", NOW - 5 * DAY, 2, NOW - 25 * HOUR);
+        long legacy = seedApproval("920", "DEVELOPMENT", NOW - 5 * DAY, 2, NOW - 60);
         jdbc.update("UPDATE pm_intake_wecom_approval SET detail_hash = ? WHERE id = ?", hashOf(info), legacy);
         seedApprover(legacy, "old-approver");
 
         var result = service.runScheduled();
 
         assertEquals(0, result.created());
-        assertEquals(1, result.updated());
+        assertEquals(1, result.updated(), "刚读过不久的存量行也立即补，不用等到满 24 小时");
         assertEquals(0, result.failed());
-        assertEquals(List.of("需求说明.pdf"), WecomApprovalContent.fromJson(row("920").getContentJson()).attachments());
+        assertEquals(List.of("MEDIA-ID-1"), downloadCalls);
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row("920").getContentStatus());
         assertEquals(NOW, row("920").getDetailSyncedAt());
-        assertEquals(List.of("old-approver"), approversOf("920"), "摘要没变只补正文，审批人不重写");
-        assertEquals(1, Collections.frequency(detailCalls, "920"));
+        assertEquals(List.of("old-approver"), approversOf("920"), "摘要没变只补正文与附件，审批人不重写");
 
-        // 正文已有、摘要没变：24 小时内不再重读
+        // 正文与附件都有了、摘要没变：24 小时内不再重读
         clock.advance(HOUR);
         service.runScheduled();
         assertEquals(1, Collections.frequency(detailCalls, "920"));
 
-        // 单据后来有变化（多了流程备注）：正文随概要一起更新，审批人重写
+        // 单据后来有变化（多了流程备注）：正文随概要一起更新，已入库的附件不重复下载，审批人重写
         info.putArray("comments").addObject().put("commentcontent", "补充说明");
         clock.advance(25 * HOUR);
         var changed = service.runScheduled();
         assertEquals(1, changed.updated());
-        assertEquals(List.of("补充说明"), WecomApprovalContent.fromJson(row("920").getContentJson()).comments());
+        assertEquals(List.of("补充说明"), publicContent("920").comments());
+        assertEquals(1, downloadCalls.size());
         assertEquals(List.of("u1"), approversOf("920"));
     }
 
-    /** 正文解析失败不丢概要、不猜内容：正文留空并记一次失败，满 24 小时按「正文未入库」重读。 */
+    /** 正文解析失败不丢概要、不猜内容：正文留空并记一次失败，按普通规则重读。 */
     @Test
-    void keepsTheSummaryWhenTheContentIsNotParsableAndRetriesOnceADay() {
+    void keepsTheSummaryWhenTheContentIsNotParsable() {
         ObjectNode info = detailed("dev", "930", NOW - DAY, 2);
         ObjectNode files = (ObjectNode) info.path("apply_data").path("contents").get(1).path("value");
         files.put("files", "not-an-array");
@@ -421,14 +475,15 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         assertEquals("SUCCESS", mapper.findState(CORP).getLastStatus(), "概要照常入库，不算整轮失败");
         assertEquals(2, row("930").getStatus());
         assertNull(row("930").getContentJson());
+        assertEquals(WecomApproval.ContentStatus.FAILED.code, row("930").getContentStatus());
+        assertTrue(downloadCalls.isEmpty(), "没有正文就不知道有哪些附件，不去下载");
 
         clock.advance(HOUR);
         assertEquals(0, service.runScheduled().failed(), "刚读过，本轮不重读");
         assertEquals(1, Collections.frequency(detailCalls, "930"));
 
         clock.advance(25 * HOUR);
-        assertEquals(1, service.runScheduled().failed(), "满 24 小时重读一次，仍失败");
-        assertNull(row("930").getContentJson());
+        assertEquals(1, service.runScheduled().failed(), "满 24 小时按普通规则重读一次，仍失败");
         assertEquals(2, Collections.frequency(detailCalls, "930"));
 
         // 企微侧数据恢复正常后补上
@@ -436,11 +491,248 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         clock.advance(25 * HOUR);
         var recovered = service.runScheduled();
         assertEquals(0, recovered.failed());
-        assertEquals(List.of("需求说明.pdf"), WecomApprovalContent.fromJson(row("930").getContentJson()).attachments());
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row("930").getContentStatus());
+        assertEquals(1, publicContent("930").attachments().size());
     }
 
-    /** 带表单字段、附件、审批意见和流程备注的企微详情，部门取企微给的 party_name。 */
-    private ObjectNode detailed(String template, String code, long applyTime, int status) {
+    /** 每个附件只下载一次：详情没变不重复下载，详情新增附件时只下载新的。 */
+    @Test
+    void downloadsEachAttachmentOnceAndOnlyNewOnesWhenTheDetailChanges() {
+        ObjectNode info = detailed("dev", "940", NOW - DAY, 1);
+        remote("dev", info);
+        service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-1"), downloadCalls);
+
+        // 审批中的单每轮都重读详情：附件没变就不再下载
+        clock.advance(HOUR);
+        service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-1"), downloadCalls);
+
+        // 新增一条带附件的流程备注：只下载新附件
+        info.putArray("comments").addObject().put("commentcontent", "补充材料").putArray("media_ids").add("MEDIA-ID-2");
+        clock.advance(HOUR);
+        var changed = service.runScheduled();
+        assertEquals(1, changed.updated());
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-2"), downloadCalls);
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row("940").getContentStatus());
+        assertEquals(2, attachmentRows(row("940").getId()).size());
+        assertEquals(List.of("需求说明.pdf", "附件2"), publicContent("940").attachments().stream()
+                .map(WecomApproval.Attachment::fileName).toList(), "备注附件企微不给文件名，用序号兜底");
+    }
+
+    /** 一个附件下载失败只让它自己记为失败并说明原因，单据其余内容照常可用；满 1 小时后重试。 */
+    @Test
+    void marksAFailedAttachmentAndRetriesItAfterAnHour() {
+        remote("dev", detailed("dev", "950", NOW - 300 * DAY, 2));
+        undownloadable.add("MEDIA-ID-1");
+
+        var first = service.runScheduled();
+
+        assertEquals(1, first.created());
+        assertEquals(1, first.failed());
+        WecomApprovalRecordEntity row = row("950");
+        assertEquals(WecomApproval.ContentStatus.PARTIAL.code, row.getContentStatus());
+        WecomApproval.Attachment attachment = publicContent("950").attachments().get(0);
+        assertEquals("FAILED", attachment.status());
+        assertEquals("企微附件不存在或已失效", attachment.note());
+        assertNull(attachment.attachmentId());
+        assertEquals("做一件事", publicContent("950").fields().get(0).value(), "表单正文照常可用");
+        assertTrue(attachmentRows(row.getId()).isEmpty());
+
+        // 没满 1 小时不重试
+        clock.advance(30 * 60);
+        service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-1"), downloadCalls);
+
+        // 满 1 小时重试，企微侧恢复后补上
+        undownloadable.clear();
+        clock.advance(31 * 60);
+        var retried = service.runScheduled();
+        assertEquals(0, retried.failed());
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row("950").getContentStatus());
+        assertEquals(2, downloadCalls.size());
+        assertEquals(1, attachmentRows(row.getId()).size());
+    }
+
+    /** 同一个附件试了 3 次仍失败就不再自动重试，避免坏数据每轮都消耗预算。 */
+    @Test
+    void stopsRetryingAnAttachmentAfterThreeFailedAttempts() {
+        remote("dev", detailed("dev", "951", NOW - 300 * DAY, 2));
+        undownloadable.add("MEDIA-ID-1");
+        service.runScheduled();
+        clock.advance(61 * 60);
+        service.runScheduled();
+        clock.advance(61 * 60);
+        service.runScheduled();
+        assertEquals(3, downloadCalls.size());
+        assertEquals(WecomApproval.ContentStatus.INCOMPLETE.code, row("951").getContentStatus());
+        assertEquals(3, WecomApprovalContent.fromJson(row("951").getContentJson()).attachments().get(0).attempts());
+
+        clock.advance(25 * HOUR);
+        service.runScheduled();
+        assertEquals(3, downloadCalls.size(), "重试用完不再自动重试");
+    }
+
+    /** 一轮的时间预算在下载途中用完：已入库的附件和进度都保留，下一轮只补剩下的，不重复下载。 */
+    @Test
+    void resumesDownloadingNextRoundWithoutRedownloading() {
+        when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn(null);
+        remote("dev", detailed("dev", "960", NOW - DAY, 2, "MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3"));
+        // 每次调用过去 10 分钟：列表、详情、第 1 个附件之后时间预算用完
+        clock.stepSeconds = WecomApprovalSyncService.SCHEDULED_TIME_BUDGET / 3;
+
+        var first = service.runScheduled();
+
+        assertTrue(first.message().contains("本轮时间用完"), first.message());
+        assertEquals(1, first.created());
+        assertEquals(List.of("MEDIA-ID-1"), downloadCalls);
+        assertEquals(WecomApproval.ContentStatus.PENDING.code, row("960").getContentStatus());
+        assertEquals(1, attachmentRows(row("960").getId()).size());
+
+        clock.stepSeconds = 0;
+        var second = service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3"), downloadCalls, "已入库的附件不重复下载，只补剩下的");
+        assertEquals(0, second.created());
+        assertEquals(1, second.updated());
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row("960").getContentStatus());
+        assertEquals(3, attachmentRows(row("960").getId()).size());
+    }
+
+    /** 一张单的附件总大小上限 50 MB（与页面收录一致）：超出的附件不再下载，如实标记，不算读取失败。 */
+    @Test
+    void givesUpAttachmentsBeyondTheTotalSizeOfOneApproval() {
+        bytes.put("MEDIA-ID-1", new byte[WecomApprovalSyncService.ATTACHMENT_LIMIT]);
+        bytes.put("MEDIA-ID-2", new byte[WecomApprovalSyncService.ATTACHMENT_LIMIT]);
+        bytes.put("MEDIA-ID-3", new byte[WecomApprovalSyncService.ATTACHMENT_LIMIT]);
+        remote("dev", detailed("dev", "970", NOW - DAY, 2, "MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3"));
+
+        var result = service.runScheduled();
+
+        assertEquals(1, result.created());
+        assertEquals(0, result.failed());
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3"), downloadCalls, "第 3 个附件试过了，但只剩 10 MB 余量放不下");
+        assertEquals(2, attachmentRows(row("970").getId()).size());
+        List<WecomApproval.Attachment> attachments = publicContent("970").attachments();
+        assertEquals(List.of("SYNCED", "SYNCED", "FAILED"), attachments.stream()
+                .map(WecomApproval.Attachment::status).toList());
+        assertTrue(attachments.get(2).note().contains("50 MB"), attachments.get(2).note());
+        assertEquals(WecomApproval.ContentStatus.INCOMPLETE.code, row("970").getContentStatus(),
+                "放不下的附件不重试：重试也放不下");
+    }
+
+    /** 单个附件超过 20 MB：直接记为不再重试并说明原因，不算读取失败。 */
+    @Test
+    void givesUpAFileBeyondTheSingleAttachmentLimitWithoutRetrying() {
+        bytes.put("MEDIA-ID-1", new byte[WecomApprovalSyncService.ATTACHMENT_LIMIT + 1]);
+        remote("dev", detailed("dev", "971", NOW - DAY, 2));
+
+        var result = service.runScheduled();
+
+        assertEquals(1, result.created());
+        assertEquals(0, result.failed());
+        WecomApproval.Attachment attachment = publicContent("971").attachments().get(0);
+        assertEquals("FAILED", attachment.status());
+        assertEquals("附件超过单个附件 20 MB 的上限，未同步", attachment.note());
+        assertEquals(WecomApproval.ContentStatus.INCOMPLETE.code, row("971").getContentStatus());
+        assertTrue(attachmentRows(row("971").getId()).isEmpty());
+
+        clock.advance(25 * HOUR);
+        service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-1"), downloadCalls, "放不下的附件不再下载");
+    }
+
+    /**
+     * 一张单只剩不到 20 MB 额度时，小附件下载失败多半是临时问题（素材失效、限流、网络），
+     * 不能因为额度不足就当成放不下而放弃。
+     */
+    @Test
+    void retriesATransientFailureEvenWhenLittleOfTheTotalBudgetIsLeft() {
+        bytes.put("MEDIA-ID-1", new byte[WecomApprovalSyncService.ATTACHMENT_LIMIT]);
+        bytes.put("MEDIA-ID-2", new byte[15 * 1024 * 1024]);
+        undownloadable.add("MEDIA-ID-3");
+        remote("dev", detailed("dev", "972", NOW - DAY, 2, "MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3"));
+
+        var first = service.runScheduled();
+
+        assertEquals(2, attachmentRows(row("972").getId()).size());
+        assertEquals(1, first.failed());
+        WecomApproval.Attachment attachment = publicContent("972").attachments().get(2);
+        assertEquals("FAILED", attachment.status());
+        assertEquals("企微附件不存在或已失效", attachment.note(), "失败原因是企微给的，不添油加醋");
+        assertEquals(WecomApproval.ContentStatus.PARTIAL.code, row("972").getContentStatus(), "还有重试机会");
+        assertEquals(1, WecomApprovalContent.fromJson(row("972").getContentJson()).attachments().get(2).attempts());
+
+        undownloadable.clear();
+        clock.advance(61 * 60);
+        var retried = service.runScheduled();
+        assertEquals(0, retried.failed());
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row("972").getContentStatus());
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3", "MEDIA-ID-3"), downloadCalls);
+    }
+
+    /** 审批中的单每轮都会重读详情，失败的附件也要满 1 小时才重试，不然限流时每轮都在撞。 */
+    @Test
+    void waitsAnHourBeforeRetryingAFailedAttachmentOfAnInflightApproval() {
+        remote("dev", detailed("dev", "973", NOW - DAY, 1));
+        undownloadable.add("MEDIA-ID-1");
+        service.runScheduled();
+        assertEquals(WecomApproval.ContentStatus.PARTIAL.code, row("973").getContentStatus());
+
+        clock.advance(30 * 60);
+        service.runScheduled();
+        assertEquals(2, Collections.frequency(detailCalls, "973"), "审批中的单这一轮确实重读了详情");
+        assertEquals(List.of("MEDIA-ID-1"), downloadCalls, "没满 1 小时，重读了也不重试");
+        assertEquals(WecomApproval.ContentStatus.PARTIAL.code, row("973").getContentStatus());
+
+        undownloadable.clear();
+        clock.advance(31 * 60);
+        service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-1"), downloadCalls, "满 1 小时后重试");
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row("973").getContentStatus());
+    }
+
+    /** 详情里已经不再引用的附件，文件跟着删掉，不留孤儿。 */
+    @Test
+    void deletesAttachmentFilesTheDetailNoLongerReferences() {
+        ObjectNode info = detailed("dev", "980", NOW - DAY, 2);
+        remote("dev", info);
+        service.runScheduled();
+        long id = row("980").getId();
+        long oldAttachment = attachmentRows(id).get(0).getId();
+
+        ((ObjectNode) info.path("apply_data").path("contents").get(1).path("value").path("files").get(0))
+                .put("file_id", "MEDIA-ID-9");
+        clock.advance(25 * HOUR);
+        var changed = service.runScheduled();
+
+        assertEquals(1, changed.updated());
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-9"), downloadCalls);
+        assertEquals(1, attachmentRows(id).size());
+        assertNotEquals(oldAttachment, attachmentRows(id).get(0).getId());
+        assertNull(attachmentMapper.findByIdWithContent(oldAttachment), "不再引用的附件文件已删除");
+    }
+
+    /** 企微下载响应有时把素材标识当文件名返回：这时用详情里的文件名。 */
+    @Test
+    void usesTheDetailFileNameWhenTheDownloadNameIsTheMediaId() {
+        downloadNames.put("MEDIA-ID-00000001", "MEDIA-ID-00000001.pdf");
+        remote("dev", detailed("dev", "981", NOW - DAY, 2, "MEDIA-ID-00000001"));
+
+        service.runScheduled();
+
+        assertEquals("需求说明.pdf", attachmentRows(row("981").getId()).get(0).getFileName());
+    }
+
+    private byte[] content(String mediaId) {
+        return bytes.getOrDefault(mediaId, ("内容:" + mediaId).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private WecomApproval.Content publicContent(String code) {
+        return WecomApprovalContent.fromJson(row(code).getContentJson()).toPublic();
+    }
+
+    /** 带表单字段、附件、审批意见和流程备注的企微详情，部门取企微给的 party_name；fileIds 为附件控件的素材标识。 */
+    private ObjectNode detailed(String template, String code, long applyTime, int status, String... fileIds) {
         ObjectNode info = approval(template, code, applyTime, status, "u1");
         ((ObjectNode) info.path("applyer")).put("partyid", 8).put("party_name", "企微里的部门");
         ArrayNode contents = info.putObject("apply_data").putArray("contents");
@@ -451,7 +743,10 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         ObjectNode file = contents.addObject();
         file.put("control", "File");
         file.putArray("title").addObject().put("text", "附件");
-        file.putObject("value").putArray("files").addObject().put("file_id", "MEDIA-ID-1").put("file_name", "需求说明.pdf");
+        ArrayNode files = file.putObject("value").putArray("files");
+        for (String fileId : fileIds.length == 0 ? new String[]{"MEDIA-ID-1"} : fileIds) {
+            files.addObject().put("file_id", fileId).put("file_name", "需求说明.pdf");
+        }
         ((ObjectNode) info.path("sp_record").get(0).path("details").get(0)).put("speech", "同意，按方案做");
         info.putArray("comments").addObject().put("commentcontent", "流程事项");
         return info;
@@ -533,6 +828,21 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
             }
             throw new IllegalArgumentException("企微审批单不存在或无权访问");
         }).when(client).detail(any(), any(), any());
+        doAnswer(call -> {
+            clock.tick();
+            String mediaId = call.getArgument(2);
+            downloadCalls.add(mediaId);
+            if (undownloadable.contains(mediaId)) {
+                throw new IllegalArgumentException("企微附件不存在或已失效");
+            }
+            // 与真实客户端一致：超过给定上限的字节不下发，按超限报错。
+            int maxBytes = call.getArgument(3);
+            byte[] content = content(mediaId);
+            if (content.length > maxBytes) {
+                throw new WecomApprovalClient.TooLarge();
+            }
+            return new WecomApprovalClient.Download(downloadNames.get(mediaId), "application/pdf", content);
+        }).when(client).download(any(), any(), any(), anyInt());
     }
 
     private void remote(String template, ObjectNode info) {

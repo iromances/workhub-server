@@ -19,7 +19,7 @@
 - 单个需求的用例和执行结果分别放在需求下的 `测试用例/` 和 `验证证据/`。可跨需求使用的用例归入业务线下的 `模块回归用例/{模块名}/`。
 - 已确认自动评估索引：WorkHub 平台为 `workhub-cache/docs/index.md`（确认后自动生成）；其余业务线为 agents-playbook 仓库 `docs/业务线/index.md`。
 - 需求原件与附件以数据库为准。AI 先用 `get_intake_detail` 查附件 ID，再用 `get_intake_attachment` 读正文或 ZIP 清单和成员。需要原始字节且已获授权时，按[需求附件读取与原件下载](../研发规范/mcp-server.md#需求附件读取与原件下载)调用 `download_intake_attachment`。仓库内只保存需求原文版本和附件清单（附件 ID、大小、SHA-256），不保存附件文件。2026-11-25 前的原始材料位于本仓库 `docs/requirement-sources/`，该目录已下线，历史可按 git 历史定位。
-- 审批编号对应的需求尚未录入需求清单时，`get_intake_detail`（传 `approvalCode`）、`search_intakes`、`get_requirement_test_context` 会回退给出企微审批同步记录（概要与表单正文，`source=WECOM_APPROVAL`）。正文含提单部门、表单字段、审批意见、流程备注和附件文件名；附件文件内容需收录后读取。同步记录里没有就是没有，不实时读企微。口径见[需求读取与企微审批回退](../研发规范/mcp-server.md#需求读取与企微审批回退)。
+- 审批编号对应的需求尚未录入需求清单时，`get_intake_detail`（传 `approvalCode`）、`search_intakes`、`get_requirement_test_context` 会回退给出企微审批同步记录（概要、表单正文与附件列表，`source=WECOM_APPROVAL`）。正文含提单部门、表单字段、审批意见、流程备注和附件列表；已入库的附件（`status=SYNCED`）不必先收录，按[需求附件读取与原件下载](../研发规范/mcp-server.md#需求附件读取与原件下载)传 `approvalCode` 读取或下载，没同步成功的附件带原因说明。同步记录里没有就是没有，不实时读企微。口径见[需求读取与企微审批回退](../研发规范/mcp-server.md#需求读取与企微审批回退)。
 - 自动分析、澄清回复与过程调整只保留数据库中的历次分析记录和需求历史，不写入 `docs/notes.md` 或知识库 `notes.md`；未确认草稿不生成文件，确认后才发布 `研发评估.md`。
 - 具体业务代码仍在经核实的业务线仓库维护；WorkHub 平台源码即本仓库。
 

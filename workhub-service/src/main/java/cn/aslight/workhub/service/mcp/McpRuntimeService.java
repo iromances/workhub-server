@@ -292,6 +292,14 @@ public class McpRuntimeService {
 
     private McpWecomApprovalFallback wecomApprovalFallback;
 
+    /** REQ-47e72fa4：未收录企微审批的附件归属校验，由附件服务装配。未装配时这类附件经 MCP 读不了。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setWecomApprovalAttachments(cn.aslight.workhub.service.intake.WecomApprovalAttachments wecomAttachments) {
+        if (attachmentReader != null) {
+            attachmentReader.wire(wecomAttachments);
+        }
+    }
+
     /** REQ-47e72fa4：需求清单未命中审批编号时回退读企微审批单；未装配时读需求工具的行为不变。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setWecomApprovalFallback(McpWecomApprovalFallback wecomApprovalFallback) {
@@ -1250,31 +1258,36 @@ public class McpRuntimeService {
                 "Read one requirement-management intake detail by intakeId, or by approvalCode (exactly one of them). "
                         + "When approvalCode matches no intake and is a WeCom approval number, returns that approval from the "
                         + "synced WeCom approval records instead, marked source=WECOM_APPROVAL: the summary plus, once the "
-                        + "content has been synced (contentSynced=true), department, form fields, approval opinions, process "
-                        + "comments and attachment file names. Attachment files are only available after the approval is imported.",
+                        + "content has been synced (contentStatus=SYNCED), department, form fields, approval opinions, process "
+                        + "comments and attachments. Read a synced attachment by its attachmentId with get_intake_attachment "
+                        + "or download_intake_attachment, passing the same approvalCode.",
                 typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").build(),
                 ToolAnnotations.readOnly(false), this::intakeDetail);
         if (attachmentReader != null) {
             registry.register(McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL,
                     "读取需求附件完整可提取正文。ZIP 默认列目录，传 entryIndex 读取成员。可按 Unicode 码点或目录项用 offset、limit 分页，"
-                            + "续读时以 nextOffset 作为 offset，以 fileSha256 作为 expectedFileSha256。图片返回说明，原件使用 download_intake_attachment。",
+                            + "续读时以 nextOffset 作为 offset，以 fileSha256 作为 expectedFileSha256。图片返回说明，原件使用 download_intake_attachment。"
+                            + "未录入需求清单的企微审批附件（附件 ID 来自 get_intake_detail 等工具的同步记录）传 approvalCode 读取。",
                     typedSchema().requiredInteger("attachmentId", 1, null).optionalInteger("intakeId", 1, null)
+                            .optionalText("approvalCode")
                             .optionalInteger("entryIndex", 0, null).optionalInteger("offset", 0, null)
                             .optionalInteger("limit", 1, null).optionalText("expectedFileSha256").build(),
                     ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, false));
             registry.register(McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL,
                     "独立授权获取需求附件原件，包括截图、ZIP 整包或指定 entryIndex 的成员。按字节读取，每块最多 65536 字节。"
-                            + "逐块解码 Base64 content，以 nextOffset 作为 offset，以 fileSha256 作为 expectedFileSha256，读至 complete=true，拼接后校验 sha256。",
-                    typedSchema().requiredInteger("attachmentId", 1, null).requiredInteger("intakeId", 1, null)
+                            + "逐块解码 Base64 content，以 nextOffset 作为 offset，以 fileSha256 作为 expectedFileSha256，读至 complete=true，拼接后校验 sha256。"
+                            + "归属必须明确：需求附件传 intakeId，未录入需求清单的企微审批附件传 approvalCode，两者必须且只能填一个。",
+                    typedSchema().requiredInteger("attachmentId", 1, null).optionalInteger("intakeId", 1, null)
+                            .optionalText("approvalCode")
                             .optionalInteger("entryIndex", 0, null).optionalInteger("offset", 0, null)
                             .optionalInteger("limit", 1, McpIntakeAttachmentReader.CHUNK_BYTES)
-                            .optionalText("expectedFileSha256").build(),
+                            .optionalText("expectedFileSha256").exactlyOneOf("intakeId", "approvalCode").build(),
                     ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, true));
         }
         registry.register("search_intakes",
                 "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary. "
                         + "When nothing matches and approvalCode is a WeCom approval number, returns that approval from "
-                        + "the synced WeCom approval records instead (summary, plus form content when contentSynced=true), "
+                        + "the synced WeCom approval records instead (summary, plus form content and attachments when synced), "
                         + "marked source=WECOM_APPROVAL.",
                 typedSchema().optionalText("approvalCode").optionalText("requirementName").optionalText("keyword")
                         .optionalInteger("limit", 1, 50).build(),

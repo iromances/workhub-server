@@ -190,22 +190,41 @@ public class WecomApprovalClient {
             if (response.statusCode() == 429) {
                 throw new IllegalArgumentException(RATE_LIMIT);
             }
-            if (response.statusCode() != 200 || response.body() == null || response.body().length == 0
-                    || response.body().length > limit) {
-                throw new IllegalArgumentException("企微请求失败，响应为空、超限或不可用");
+            if (response.body() != null && response.body().length > limit) {
+                throw new TooLarge();
+            }
+            if (response.statusCode() != 200 || response.body() == null || response.body().length == 0) {
+                throw new IllegalArgumentException("企微请求失败，响应为空或不可用");
             }
             return response;
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new IllegalArgumentException("企微请求已中断");
         } catch (ExecutionException | TimeoutException ex) {
+            if (ex instanceof ExecutionException failure && exceedsCapacity(failure)) {
+                throw new TooLarge();
+            }
             // 原始异常可能包含带密钥的请求 URL，不透传到全局异常日志。
-            throw new IllegalArgumentException("企微请求失败，请检查网络、超时或附件大小限制");
+            throw new IllegalArgumentException("企微请求失败，请检查网络或超时");
         } finally {
             if (!future.isDone()) {
                 future.cancel(true);
             }
         }
+    }
+
+    /**
+     * 限长订阅器超限时会带着固定措辞的 IOException 结束。对不上（比如 JDK 改了措辞）就按普通失败处理，
+     * 调用方只是多重试几次，不会误判。
+     */
+    private static boolean exceedsCapacity(ExecutionException ex) {
+        for (Throwable cause = ex.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.io.IOException io && io.getMessage() != null
+                    && io.getMessage().startsWith("body exceeds capacity")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private JsonNode readJson(byte[] body) {
@@ -226,6 +245,16 @@ public class WecomApprovalClient {
             case 48002, 301055 -> throw new IllegalArgumentException("企微应用缺少审批读取权限，请联系管理员");
             case 40007, 41005 -> throw new IllegalArgumentException("企微附件不存在或已失效");
             default -> throw new IllegalArgumentException("企微审批数据不可用或无权访问，请核对单据和应用权限");
+        }
+    }
+
+    /**
+     * 响应正文超过读取上限。附件放不下不是临时故障，调用方据此直接记为不再重试；
+     * 其余失败（网络、限流、素材失效等）仍是普通的 IllegalArgumentException。
+     */
+    static final class TooLarge extends IllegalArgumentException {
+        TooLarge() {
+            super("企微返回的数据超过大小上限");
         }
     }
 

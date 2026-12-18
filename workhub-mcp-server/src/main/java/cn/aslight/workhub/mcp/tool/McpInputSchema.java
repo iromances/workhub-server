@@ -12,6 +12,7 @@ public final class McpInputSchema {
     private final ObjectMapper objectMapper;
     private final ObjectNode properties;
     private final ArrayNode required;
+    private ArrayNode oneOf;
 
     private McpInputSchema(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
@@ -54,11 +55,26 @@ public final class McpInputSchema {
         return this;
     }
 
+    /**
+     * 几个参数必须且只能填一个（例如归属二选一），用 oneOf 写进 Schema 提示客户端；服务端执行时仍会再校验一次。
+     * 这些参数本身要先用 optional 系列方法声明。
+     */
+    public McpInputSchema exactlyOneOf(String... names) {
+        oneOf = objectMapper.createArrayNode();
+        for (String name : names) {
+            oneOf.addObject().putArray("required").add(name);
+        }
+        return this;
+    }
+
     public ObjectNode build() {
         ObjectNode schema = objectMapper.createObjectNode();
         schema.put("type", "object");
         schema.set("properties", properties);
         schema.set("required", required);
+        if (oneOf != null) {
+            schema.set("oneOf", oneOf);
+        }
         return schema;
     }
 

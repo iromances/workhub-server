@@ -8,6 +8,7 @@ import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpToolMetadata;
 import cn.aslight.workhub.service.attachment.AttachmentService;
+import cn.aslight.workhub.service.intake.WecomApprovalAttachments;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
@@ -33,6 +34,13 @@ public class McpAuthorizationService {
     private final McpCapabilityCatalog capabilityCatalog;
     private final AttachmentMapper attachmentMapper;
     private final IntakeMapper intakeMapper;
+    private WecomApprovalAttachments wecomAttachments;
+
+    /** 未录入需求清单的企微审批附件的归属校验（REQ-47e72fa4 v1.3）；没装配时外部调用读不了这类附件。 */
+    @Autowired(required = false)
+    public void setWecomApprovalAttachments(WecomApprovalAttachments wecomAttachments) {
+        this.wecomAttachments = wecomAttachments;
+    }
 
     public McpAuthorizationService(McpGovernanceConfigService governanceConfigService,
                                    McpRolePolicyService rolePolicyService,
@@ -117,7 +125,7 @@ public class McpAuthorizationService {
         return scope;
     }
 
-    /** 附件的授权和风控范围只取自所属需求，忽略调用方附加的业务线、环境及目标资源。 */
+    /** 附件的授权和风控范围只取自所属需求或所属企微审批，忽略调用方附加的业务线、环境及目标资源。 */
     private AuthorizedScope authorizeIntakeAttachment(McpRolePolicyService.EffectiveRoleGrant grant,
                                                       McpToolMetadata meta,
                                                       JsonNode arguments) {
@@ -126,14 +134,48 @@ public class McpAuthorizationService {
         }
         long attachmentId = positiveId(arguments, "attachmentId");
         boolean download = McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(meta.toolName());
-        Long intakeId = download || arguments.hasNonNull("intakeId") ? positiveId(arguments, "intakeId") : null;
+        Long intakeId = arguments.hasNonNull("intakeId") ? positiveId(arguments, "intakeId") : null;
+        String approvalCode = textArg(arguments, "approvalCode");
+        requireOwnerLocator(download, intakeId, approvalCode);
         AttachmentEntity attachment = attachmentMapper.findById(attachmentId);
+        if (WecomApprovalAttachments.owns(attachment)) {
+            return authorizeWecomApprovalAttachment(meta, attachment, intakeId, approvalCode);
+        }
+        if (approvalCode != null) {
+            throw new IllegalArgumentException("附件不属于该审批编号");
+        }
         requireIntakeAttachment(attachment, intakeId);
         IntakeRecordEntity intake = intakeMapper.findById(attachment.getBizId());
         if (intake == null || !grant.allowsBusinessLine(intake.getBusinessLineCode())) {
             throw new AccessDeniedException("无权读取该需求附件");
         }
         return new AuthorizedScope(meta.capabilityGroup().name(), intake.getBusinessLineCode(), null);
+    }
+
+    /**
+     * 未录入需求清单的企微审批附件（REQ-47e72fa4 v1.3）：没有业务线，授权范围与回退查同步表同一口径——
+     * 角色获授该工具（前面已校验），企微审批导入与该审批模板仍启用，传了审批编号时还要对得上。
+     */
+    private AuthorizedScope authorizeWecomApprovalAttachment(McpToolMetadata meta, AttachmentEntity attachment,
+                                                             Long intakeId, String approvalCode) {
+        if (intakeId != null) {
+            throw new IllegalArgumentException("附件不属于当前需求");
+        }
+        if (wecomAttachments == null) {
+            throw new AccessDeniedException("企微审批附件权限服务尚未就绪");
+        }
+        wecomAttachments.require(attachment, approvalCode);
+        return new AuthorizedScope(meta.capabilityGroup().name(), null, null);
+    }
+
+    /**
+     * 归属参数（REQ-47e72fa4 v1.3）：原件下载必须明确指定归属，需求附件传 intakeId、
+     * 未录入需求清单的企微审批附件传 approvalCode，二选一；读正文时两者都可以不传，但不能同时传。
+     */
+    static void requireOwnerLocator(boolean download, Long intakeId, String approvalCode) {
+        if (intakeId != null && approvalCode != null || download && intakeId == null && approvalCode == null) {
+            throw new IllegalArgumentException("intakeId 与 approvalCode 必须且只能填写一个");
+        }
     }
 
     /** 与需求详情的三类附件保持一致。待办截图的业务 ID 指向待办，不能作为需求 ID 使用。 */

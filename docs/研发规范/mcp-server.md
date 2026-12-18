@@ -177,7 +177,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 ## 需求读取与企微审批回退
 
-REQ-47e72fa4（v1.2）。`get_intake_detail`、`search_intakes`、`get_requirement_test_context` 先查需求清单；审批编号在需求清单里没有对应需求、且是企微审批编号（纯数字）时，回退查企微审批同步表 `pm_intake_wecom_approval`（由 `WecomApprovalSyncService` 从企微定时同步，概要与正文一起保存），调用方不用换工具。只读本地这两张表，不调企微接口，同步表里没有就是没有。需求清单有结果、未传审批编号或编号不是纯数字时，返回与没有本功能时一致。
+REQ-47e72fa4（v1.3）。`get_intake_detail`、`search_intakes`、`get_requirement_test_context` 先查需求清单；审批编号在需求清单里没有对应需求、且是企微审批编号（纯数字）时，回退查企微审批同步表 `pm_intake_wecom_approval`（由 `WecomApprovalSyncService` 从企微定时同步，概要、正文与附件文件一起保存），调用方不用换工具。只读本地这两张表，不调企微接口，同步表里没有就是没有。需求清单有结果、未传审批编号或编号不是纯数字时，返回与没有本功能时一致。
 
 | 工具 | 回退时机 | 回退结果 |
 | --- | --- | --- |
@@ -186,8 +186,10 @@ REQ-47e72fa4（v1.2）。`get_intake_detail`、`search_intakes`、`get_requireme
 | `get_requirement_test_context` | 解析后需求清单零命中且传了 `approvalCode`；多条近似命中（`AMBIGUOUS`）不回退 | `resolutionStatus=RESOLVED_WECOM_APPROVAL`，`requirement` 为同一份记录；未传 `businessLine` 时 `testContext` 为 null，传了则按该业务线生成 |
 
 - 概要字段：`approvalCode`、`templateType`、`templateName`、`applyTime`（Unix 秒）、`appliedAt`（北京时间）、`status`、`statusLabel`、`applicant`。`statusLabel` 只覆盖企微已定义的状态（1 审批中、2 已通过、3 已驳回、4 已撤销、6 通过后撤销、7 已删除、10 已支付），其余取值为 null，以 `status` 的数字为准。
-- 正文字段（`contentSynced=true` 时才有）：`department`（提单部门）、`fields`（表单字段，`label`、`value` 的数组）、`opinions`（审批意见）、`comments`（流程备注）、`attachments`（附件文件名）。正文是同步任务读企微详情后的解析结果，与需求清单页预览的口径一致；不含素材标识和附件文件内容，附件原件要在需求清单页收录后经 `get_intake_attachment` 读取。
-- `contentSynced=false` 表示同步表里这条记录只有概要：加正文列之前同步的存量记录在等同步任务补读，或这张单上一轮正文解析失败。这时不返回正文字段，`note` 如实说明，可稍后重试或先收录。
+- 正文字段（`contentSynced=true` 时才有）：`department`（提单部门）、`fields`（表单字段，`label`、`value` 的数组）、`opinions`（审批意见）、`comments`（流程备注）、`attachments`（附件列表，每项含 `fileName`、`status`，已入库的还有 `attachmentId`、`fileSize`、`fileSha256`，没同步成功的带 `note` 说明原因）。正文是同步任务读企微详情后的解析结果，与需求清单页预览的口径一致；不含素材标识。已入库的附件（`status=SYNCED`）不必先收录，按[需求附件读取与原件下载](#需求附件读取与原件下载)传 `approvalCode` 读正文或下载原件。
+- `contentStatus` 说明同步到哪一步：`SYNCED` 正文与附件都已同步；`PENDING` 还没同步完（加正文、附件列之前同步的存量记录在等同步任务补读，或上一轮没做完）；`PARTIAL` 有附件没能同步；`FAILED` 正文解析失败。`contentSynced=false` 时这条记录只有概要，不返回正文字段，`note` 如实说明，可稍后重试或先收录。
+- 附件同步的边界：单个附件不超过 20 MB、一张审批单合计不超过 50 MB，超出的不入库，该附件 `status=FAILED` 并在 `note` 写明；其余下载失败（素材失效、限流、网络）满 1 小时重试，最多 3 次。企微素材可能已失效（企微文档对临时素材写明有效期 3 天），较早单据的附件可能取不到，这时正文照常可读，该附件如实标为失败。
+- 同步与补读：定时任务每轮预算 6,000 次调用、30 分钟、2,000 张单（页面手动同步仍是 100 次、20 秒），调用间隔不变，约 400 次/分钟，低于企微详情接口 600 次/分钟的限频；任务使用独立调度线程，不占用其他任务的线程。升级后存量记录从下一轮起立即补读正文与附件，不用再等一天；附件逐个入库并记进度，一轮没做完下一轮接着做，不重复下载。
 - 可读范围是已启用的审批模板（系统配置 `wecom.approval` 的 `developmentTemplateId`、`operationsTemplateId`），不看审批状态。需求名称、关键词不参与同步表匹配。
 - 不按账号设限，系统配置 `wecom.approval.allowedUsers` 已取消：页面的查询、预览、收录和手动同步只要求 `intake:record:create`；MCP 外部调用（OAuth/PAT）先通过该工具的角色授权与风控，平台内部共享 Token 不另设限。`wecom.approval.enabled` 关闭，或模板、企业标识、应用密钥未配置时不回退。
 - 同步表里没有该编号、模板已停用或企微审批未启用时：`search_intakes` 保持 `count=0`，`get_requirement_test_context` 保持 `NOT_FOUND`，另加 `note` 说明原因；`get_intake_detail` 报参数错误。回退只读，不收录、不落库，外部调用照常脱敏。每次回退查询记一条信息日志（工具、审批编号、正文是否已同步、调用者）。
@@ -200,10 +202,18 @@ REQ-47e72fa4（v1.2）。`get_intake_detail`、`search_intakes`、`get_requireme
 
 先通过 `get_intake_detail` 获取需求 ID 和附件 ID。仅支持该需求的截图、附件及阶段交付文件。外部调用按附件所属需求的真实业务线校验权限。升级后刷新 `tools/list`，正文和目录沿用 `INTAKE_READ`。原件下载需单独授予 `INTAKE_ATTACHMENT_DOWNLOAD`，并满足外部工具放行清单及风控规则。原有读取权限不会自动获得原件权限。
 
+未录入需求清单的企微审批也能读（REQ-47e72fa4 v1.3）：附件来自[回退结果](#需求读取与企微审批回退)里 `status=SYNCED` 的附件，归属参数把 `intakeId` 换成 `approvalCode`，结果带 `source=WECOM_APPROVAL` 和 `approvalCode`，没有 `intakeId`。原件下载的归属参数必须且只能填 `intakeId`、`approvalCode` 之一。
+
 以下为 `tools/call` 的 `params` 示例。假设需求 ID 为 9，附件 5 为产品方案，附件 6 为 ZIP。
 
 ```json
 {"name":"get_intake_attachment","arguments":{"attachmentId":5}}
+```
+
+企微审批附件（审批编号 `2026121800011` 的附件 501）：
+
+```json
+{"name":"get_intake_attachment","arguments":{"approvalCode":"2026121800011","attachmentId":501}}
 ```
 
 省略分页参数时，`text` 返回完整可提取正文。MCP 不再截取前 8,000 字，也不再限制 Excel 的行列数。自动摘要仍限长，历史摘要保持原样。图片不做 OCR，图片及无法提取的文件通过 `note` 解释原因。客户端有消息长度限制时可主动传 `limit` 分段。
@@ -222,6 +232,12 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 
 ```json
 {"name":"download_intake_attachment","arguments":{"intakeId":9,"attachmentId":6,"entryIndex":2,"offset":0,"limit":65536}}
+```
+
+企微审批附件的归属参数换成 `approvalCode`：
+
+```json
+{"name":"download_intake_attachment","arguments":{"approvalCode":"2026121800011","attachmentId":501,"offset":0,"limit":65536}}
 ```
 
 - 下载 ZIP 整包或普通附件时省略 `entryIndex`。下载的 `limit` 默认及最大均为 65,536 字节，越界会报错。对每块的 `content` 分别做 Base64 解码，按偏移拼接字节，最终核对长度 `total` 和 `sha256`。选择成员时 `sha256` 对应完整成员，`fileSha256` 始终对应原附件。
@@ -366,7 +382,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-47f4429c · 数字员工企微机器人巡检推送](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47f4429c-edfd-4572-86e9-cb98647c86d2-数字员工企微机器人巡检推送/proposal.md>)
 - [REQ-44953d44 · MCP客户端兼容与便捷接入](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-44953d44-aba5-4995-8b0f-a9c0af8e2089-MCP客户端兼容与便捷接入/proposal.md>)（两代协议、工具注解与参数类型、缓存、接入信息接口和接入页签；规格为本机草案，尚未入库）
 - [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权）。[v2 个人访问令牌自助管理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v2草案/tasks.md>) 已完成本地验证，待入库、发布。[v3.0 非生产环境放开登录凭据](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3草案/tasks.md>) 已合入 main，未发布。[v3.1 取消登录凭据的环境限制](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3.1草案/tasks.md>) 已合入 main，未发布。
-- [REQ-47e72fa4 · MCP读取需求增加企微审批回退](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47e72fa4-6e43-41c6-a7e6-a64bdfbcba1d-MCP读取需求增加企微审批回退/proposal.md>)（读需求三工具在需求清单未命中审批编号时回退查企微审批同步表的概要与表单正文，不调企微；v1.2 起同步任务把正文也落库，迁移 `V20261218_180000`；规格为本机草案，尚未入库）
+- [REQ-47e72fa4 · MCP读取需求增加企微审批回退](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47e72fa4-6e43-41c6-a7e6-a64bdfbcba1d-MCP读取需求增加企微审批回退/proposal.md>)（读需求三工具在需求清单未命中审批编号时回退查企微审批同步表，不调企微；v1.2 起同步任务把正文也落库，迁移 `V20261218_180000`；v1.3 起附件文件也入库，两个附件工具按 `approvalCode` 读取，迁移 `V20261218_193000`；规格为本机草案，尚未入库）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

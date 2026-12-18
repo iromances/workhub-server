@@ -4,6 +4,7 @@ import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.attachment.IntakeZipReader;
+import cn.aslight.workhub.service.intake.WecomApprovalAttachments;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -15,13 +16,14 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 
-/** 需求附件按需读取。每次都重新校验归属和文件完整性，无会话、无解压缓存。 */
+/** 需求附件按需读取。每次都重新校验归属和文件完整性，无会话、无解压缓存。未录入需求清单的企微审批附件按审批编号校验归属。 */
 final class McpIntakeAttachmentReader {
     static final int CHUNK_BYTES = 64 * 1024;
 
     private final AttachmentService attachments;
     private final AttachmentTextExtractionService extraction;
     private final ObjectMapper mapper;
+    private WecomApprovalAttachments wecomAttachments;
 
     McpIntakeAttachmentReader(AttachmentService attachments, AttachmentTextExtractionService extraction,
                               ObjectMapper mapper) {
@@ -30,12 +32,19 @@ final class McpIntakeAttachmentReader {
         this.mapper = mapper;
     }
 
+    /** 未收录企微审批的附件归属校验由运行时装配（REQ-47e72fa4 v1.3）；没装配时这类附件读不了。 */
+    void wire(WecomApprovalAttachments wecomAttachments) {
+        this.wecomAttachments = wecomAttachments;
+    }
+
     /** 只有本类构造的已脱敏结果可保留原件分块和哈希，避免对序列化后的数据二次替换。 */
     record Reply(ObjectNode fields) {}
 
     Reply read(JsonNode args, boolean download, McpExternalOutputMasker masker) {
         long id = number(args, "attachmentId", 1, Long.MAX_VALUE);
-        Long intakeId = download || args.hasNonNull("intakeId") ? number(args, "intakeId", 1, Long.MAX_VALUE) : null;
+        Long intakeId = args.hasNonNull("intakeId") ? number(args, "intakeId", 1, Long.MAX_VALUE) : null;
+        String approvalCode = args.hasNonNull("approvalCode") ? args.path("approvalCode").asText().trim() : null;
+        McpAuthorizationService.requireOwnerLocator(download, intakeId, approvalCode);
         Integer index = args.has("entryIndex") ? (int) number(args, "entryIndex", 0, Integer.MAX_VALUE) : null;
         int offset = args.has("offset") ? (int) number(args, "offset", 0, Integer.MAX_VALUE) : 0;
         int max = download ? CHUNK_BYTES : Integer.MAX_VALUE;
@@ -43,7 +52,7 @@ final class McpIntakeAttachmentReader {
 
         AttachmentService.AttachmentResource resource = attachments.loadAsResource(id);
         AttachmentEntity entity = resource.entity();
-        McpAuthorizationService.requireIntakeAttachment(entity, intakeId);
+        String ownerApprovalCode = requireOwner(entity, intakeId, approvalCode);
         byte[] bytes = content(resource);
         String fileHash = entity.getFileSha256();
         if (fileHash == null || fileHash.isBlank()) {
@@ -61,7 +70,12 @@ final class McpIntakeAttachmentReader {
                 : "application/zip".equalsIgnoreCase(type) || "application/x-zip-compressed".equalsIgnoreCase(type);
         ObjectNode result = mapper.createObjectNode();
         result.put("attachmentId", id);
-        result.put("intakeId", entity.getBizId());
+        if (ownerApprovalCode == null) {
+            result.put("intakeId", entity.getBizId());
+        } else {
+            result.put("source", McpWecomApprovalFallback.SOURCE);
+            result.put("approvalCode", ownerApprovalCode);
+        }
         result.put("bizType", entity.getBizType());
         result.put("fileName", name);
         result.put("fileSize", bytes.length);
@@ -125,6 +139,27 @@ final class McpIntakeAttachmentReader {
             throw new IllegalArgumentException("该附件没有可分页正文");
         }
         return result;
+    }
+
+    /**
+     * 校验附件归属（REQ-47e72fa4 v1.3）：需求附件按 intakeId 校验；未录入需求清单的企微审批附件没有需求 ID，
+     * 按审批编号校验，返回所属同步单的审批编号；需求附件返回 null。
+     */
+    private String requireOwner(AttachmentEntity entity, Long intakeId, String approvalCode) {
+        if (!WecomApprovalAttachments.owns(entity)) {
+            if (approvalCode != null) {
+                throw new IllegalArgumentException("附件不属于该审批编号");
+            }
+            McpAuthorizationService.requireIntakeAttachment(entity, intakeId);
+            return null;
+        }
+        if (intakeId != null) {
+            throw new IllegalArgumentException("附件不属于当前需求");
+        }
+        if (wecomAttachments == null) {
+            throw new IllegalStateException("企微审批附件权限服务尚未就绪");
+        }
+        return wecomAttachments.require(entity, approvalCode).getApprovalCode();
     }
 
     private ObjectNode mask(ObjectNode fields, McpExternalOutputMasker masker) {

@@ -43,15 +43,53 @@ public final class WecomApproval {
     }
 
     /**
-     * 企微审批单的正文（REQ-47e72fa4 v1.2），都是解析后的展示值：提单部门、表单字段、审批意见、流程备注、附件文件名。
-     * 同步表按这个结构保存 JSON；不含素材标识和附件文件内容。
+     * 企微审批单的正文（REQ-47e72fa4 v1.2），都是解析后的展示值：提单部门、表单字段、审批意见、流程备注、附件。
+     * v1.3 起附件是同步任务下载入库的文件，见 {@link Attachment}。不含素材标识。
      */
     public record Content(String department, List<IntakeStructuredField> fields, List<String> opinions,
-                          List<String> comments, List<String> attachments) {
+                          List<String> comments, List<Attachment> attachments) {
     }
 
-    /** 同步表里的一张单：概要加正文。正文还没同步到同步表时 content 为 null。 */
-    public record Synced(Summary summary, Content content) {
+    /**
+     * 企微审批同步入库的一个附件（REQ-47e72fa4 v1.3）。attachmentId 是附件表的主键，用它经
+     * get_intake_attachment 读正文、经 download_intake_attachment 下载原件。status 取 SYNCED、FAILED、PENDING，
+     * 未同步成功时没有 attachmentId，note 说明原因。
+     */
+    public record Attachment(String fileName, Long attachmentId, Long fileSize, String fileSha256, String status,
+                             String note) {
+    }
+
+    /** 正文与附件的同步状态，code 是同步表 content_status 的取值。 */
+    public enum ContentStatus {
+        /** 还没按当前口径读过正文与附件，同步任务会立即补读。 */
+        PENDING(0),
+        /** 正文与附件都已同步。 */
+        SYNCED(1),
+        /** 企微返回的数据解析失败，没有正文；详情变化后会再读。 */
+        FAILED(2),
+        /** 有附件未同步成功，满 1 小时后重试。 */
+        PARTIAL(3),
+        /** 有附件重试后仍未同步，不再自动重试；详情变化后会再读。 */
+        INCOMPLETE(4);
+
+        public final int code;
+
+        ContentStatus(int code) {
+            this.code = code;
+        }
+
+        public static ContentStatus of(int code) {
+            for (ContentStatus status : values()) {
+                if (status.code == code) {
+                    return status;
+                }
+            }
+            throw new IllegalArgumentException("未知的正文同步状态：" + code);
+        }
+    }
+
+    /** 同步表里的一张单：概要、正文与同步状态。正文没同步或解析失败时 content 为 null，看 contentStatus 区分。 */
+    public record Synced(Summary summary, Content content, ContentStatus contentStatus) {
     }
 
     /** 同步表里查出来的一行，id 用于翻页定位。组件顺序须与 Mapper 的列顺序一致。 */

@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -160,6 +161,29 @@ class WecomApprovalClientTest {
             assertThrows(IllegalArgumentException.class, () -> client.download("c", "s", "m", 100));
         }
         assertEquals(6, requests.size());
+    }
+
+    /** 超过读取上限与网络故障分开报：附件放不下不是临时问题，调用方据此不重试。 */
+    @Test
+    void oversizeAttachmentIsReportedAsTooLarge() {
+        json(TOKEN);
+        reply(200, Map.of(), "x".repeat(101));
+        var error = assertThrows(WecomApprovalClient.TooLarge.class, () -> client.download("c", "s", "m", 100));
+        assertEquals("企微返回的数据超过大小上限", error.getMessage());
+        assertEquals(2, requests.size(), "超限不重试");
+    }
+
+    @Test
+    void capacityErrorOfTheLimitingReaderIsTooLargeButOtherIOErrorsAreNot() {
+        json(TOKEN);
+        responses.add(CompletableFuture.failedFuture(
+                new ExecutionException(new IOException("body exceeds capacity: 100"))));
+        assertThrows(WecomApprovalClient.TooLarge.class, () -> client.download("c", "s", "m", 100));
+
+        responses.add(CompletableFuture.failedFuture(new ExecutionException(new IOException("connection reset"))));
+        var error = assertThrows(IllegalArgumentException.class, () -> client.download("c", "s", "m", 100));
+        assertFalse(error instanceof WecomApprovalClient.TooLarge);
+        assertEquals("企微请求失败，请检查网络或超时", error.getMessage());
     }
 
     @Test
