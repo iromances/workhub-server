@@ -92,6 +92,8 @@ public class McpRuntimeService {
     /** accessEndpoints 带登录凭据的工具；登录凭据只在这些工具的结果里原样返回外部 AI。 */
     private static final Set<String> LOGIN_CREDENTIAL_TOOLS = Set.of(
             "get_business_line_context", "get_business_line_test_context", "get_requirement_test_context");
+    /** REQ-2f35ccc2 沿组织关系的写工具：汇报会话里不列出，调用也拒绝。 */
+    private static final Set<String> ORG_WRITE_TOOLS = Set.of("assign_subordinate_task", "report_to_superior");
     /** 新版 server/discover 的缓存提示（毫秒）。 */
     static final long DISCOVER_TTL_MS = 3_600_000;
     /** 新版 tools/list 的缓存提示（毫秒）。 */
@@ -212,6 +214,22 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setAgentChatBridgeService(cn.aslight.workhub.service.agent.AgentChatBridgeService agentChatBridgeService) {
         this.agentChatBridgeService = agentChatBridgeService;
+    }
+
+    private cn.aslight.workhub.service.agent.AgentOrganizationService agentOrganizationService;
+
+    /** REQ-2f35ccc2：读组织关系与读下属报告两个工具由组织关系服务装配；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentOrganizationService(cn.aslight.workhub.service.agent.AgentOrganizationService agentOrganizationService) {
+        this.agentOrganizationService = agentOrganizationService;
+    }
+
+    private cn.aslight.workhub.service.agent.AgentOrgTasks agentOrgTasks;
+
+    /** REQ-2f35ccc2：派发、汇报与任务列表三个工具由组织任务服务装配；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentOrgTasks(cn.aslight.workhub.service.agent.AgentOrgTasks agentOrgTasks) {
+        this.agentOrgTasks = agentOrgTasks;
     }
 
     private cn.aslight.workhub.service.agent.AgentReportToolService agentReportToolService;
@@ -570,6 +588,8 @@ public class McpRuntimeService {
                 continue;
             }
             if (CollaborationTools.PERMISSION.containsKey(toolName)) continue;
+            // REQ-2f35ccc2：汇报会话只读，派发与汇报两个工具不列出（调用侧同样拒绝）。
+            if (ORG_WRITE_TOOLS.contains(toolName) && agentOrgTasks != null && agentOrgTasks.reportConversation()) continue;
             if (!caller.isExternal() || (mcpAuthorizationService != null && mcpAuthorizationService.isToolVisible(caller, toolName))) {
                 filtered.add(tool);
             }
@@ -968,6 +988,7 @@ public class McpRuntimeService {
         registerMemoryTools(registry);
         registerAgentChatBridgeTools(registry);
         registerCollaborationTools(registry);
+        registerAgentOrganizationTools(registry);
         registerDeliverableTools(registry);
         registerRepositoryBlameTools(registry);
         return registry;
@@ -984,6 +1005,54 @@ public class McpRuntimeService {
                     if (currentCaller().isExternal()) throw new AccessDeniedException("仅限内部协作轮次");
                     return tools.call(turnToken(), name, args);
                 }));
+    }
+
+    /**
+     * REQ-2f35ccc2：数字员工组织关系工具。都只认本轮令牌（不回落到唯一进行中的轮次），登记为内部专用，
+     * 外部调用者与受控协作轮次都到不了这里。派发与汇报会在对方的员工上新开一轮运行，不幂等。
+     */
+    private void registerAgentOrganizationTools(McpToolRegistry registry) {
+        if (agentOrganizationService != null) {
+            registry.register("get_agent_organization",
+                    "读取当前数字员工的组织关系（管理员设定的直接上级与直接下属）。组织关系只说明责任分工，不扩大授权范围。"
+                            + "只能在数字员工的对话轮次中调用。",
+                    typedSchema().build(), ToolAnnotations.readOnly(true),
+                    args -> agentOrganizationService.readForChatTurn());
+            registry.register("list_subordinate_reports",
+                    "读取直接下属最近已结束轮次的正式巡检报告。返回投影：报告头、检查项、问题、行动与证据引用，不含证据的原始结果与定位。"
+                            + "关系限定业务线时只返回执行范围完全落在该业务线内的报告。subordinateAgentId 省略时对每个直接下属各取最近几份。",
+                    typedSchema().optionalText("subordinateAgentId").optionalInteger("limit", 1, 10).build(),
+                    ToolAnnotations.readOnly(true),
+                    args -> agentOrganizationService.reportsForChatTurn(optionalText(args, "subordinateAgentId"),
+                            optionalInt(args, "limit", 3, 1, 10)));
+        }
+        if (agentOrgTasks != null) {
+            registry.register("assign_subordinate_task",
+                    "给当前数字员工的一名直接下属派发任务：平台在下属的新会话（来源「上级派发」）里排一轮运行，"
+                            + "范围限定为所指的一个业务线与环境，须在下属的授权范围内且在组织关系覆盖的业务线内。"
+                            + "task 写清要做什么与验收要求；dueMinutes 是截止分钟数；reportBack 缺省为真，任务结束后结果会作为汇报回到你的会话。"
+                            + "汇报会话内不能调用。",
+                    typedSchema().requiredText("subordinateAgentId").requiredText("businessLineCode").requiredText("environmentCode")
+                            .requiredText("task").optionalText("title").optionalInteger("dueMinutes", 5, 1440).optionalBoolean("reportBack").build(),
+                    ToolAnnotations.additive(false, false),
+                    args -> agentOrgTasks.assignForChatTurn(requireText(args, "subordinateAgentId"),
+                            requireText(args, "businessLineCode"), requireText(args, "environmentCode"), requireText(args, "task"),
+                            optionalText(args, "title"), args.hasNonNull("dueMinutes") ? optionalInt(args, "dueMinutes", 30, 5, 1440) : null,
+                            optionalBooleanValue(args, "reportBack")));
+            registry.register("report_to_superior",
+                    "向当前数字员工的一名直接上级汇报：平台在上级的新会话（来源「下属汇报」）里排一轮运行，上级会在其中读到内容。"
+                            + "限定业务线的上级只接受本轮范围全部落在该业务线内的汇报。汇报会话内不能调用。",
+                    typedSchema().requiredText("superiorAgentId").requiredText("content").optionalText("title").build(),
+                    ToolAnnotations.additive(false, false),
+                    args -> agentOrgTasks.reportForChatTurn(requireText(args, "superiorAgentId"), requireText(args, "content"),
+                            optionalText(args, "title")));
+            registry.register("list_org_tasks",
+                    "列出当前数字员工发出与收到的组织任务（派发与汇报），含方向、对方、状态、是否逾期与结果摘要。"
+                            + "status 可选 OPEN、SUCCEEDED、FAILED、CANCELLED。",
+                    typedSchema().optionalText("status").optionalInteger("limit", 1, 50).build(),
+                    ToolAnnotations.readOnly(true),
+                    args -> agentOrgTasks.listForChatTurn(optionalText(args, "status"), args.hasNonNull("limit") ? optionalInt(args, "limit", 10, 1, 50) : null));
+        }
     }
 
     /** 含数值、布尔或枚举参数的工具用它按真实类型声明入参；其余工具仍用 objectSchema。 */
@@ -1985,6 +2054,15 @@ public class McpRuntimeService {
         } catch (NumberFormatException ex) {
             throw new IllegalArgumentException("MCP 参数必须是数字：" + name, ex);
         }
+    }
+
+    /** 可选布尔参数：接受布尔值，也接受 "true"/"false" 文本；缺省为 null。 */
+    private Boolean optionalBooleanValue(JsonNode node, String field) {
+        if (node == null || !node.hasNonNull(field)) return null;
+        var value = node.path(field);
+        if (value.isBoolean()) return value.booleanValue();
+        String text = value.asText("");
+        return text.isBlank() ? null : Boolean.parseBoolean(text.trim());
     }
 
     private String optionalText(JsonNode node, String field) {

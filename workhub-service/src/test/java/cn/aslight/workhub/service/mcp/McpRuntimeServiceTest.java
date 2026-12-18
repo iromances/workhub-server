@@ -1976,6 +1976,97 @@ class McpRuntimeServiceTest {
         org.junit.jupiter.api.Assertions.assertNotSame(first, runtime.registry());
     }
 
+    @Test
+    void organizationTools_areInternalFollowTurnTokensAndAreHiddenInReportConversations() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+        var organization = mock(cn.aslight.workhub.service.agent.AgentOrganizationService.class);
+        var tasks = mock(cn.aslight.workhub.service.agent.AgentOrgTasks.class);
+        runtime.setAgentOrganizationService(organization);
+        runtime.setAgentOrgTasks(tasks);
+        var collaboration = mock(CollaborationTools.class);
+        attachCollaboration(runtime, collaboration);
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
+        // REQ-2f35ccc2：五个工具都登记为数字员工内部专用，外部调用者的只读清单里没有它们
+        var catalog = new McpCapabilityCatalog();
+        List<String> organizationTools = List.of("get_agent_organization", "list_subordinate_reports", "list_org_tasks",
+                "assign_subordinate_task", "report_to_superior");
+        for (String name : organizationTools) {
+            assertTrue(catalog.isInternalOnly(name), name);
+            assertTrue(runtime.toolNames().contains(name), name);
+        }
+        // 三个只读工具访问数据库；两个写工具不幂等、不破坏已有内容，风险等级 HIGH
+        for (String name : List.of("get_agent_organization", "list_subordinate_reports", "list_org_tasks")) {
+            assertAnnotation(Map.of(name, toolNamed(tools, name).at("/annotations")), name, true, false, true, true);
+            assertEquals("LOW", catalog.find(name).orElseThrow().defaultRiskLevel(), name);
+        }
+        for (String name : List.of("assign_subordinate_task", "report_to_superior")) {
+            assertAnnotation(Map.of(name, toolNamed(tools, name).at("/annotations")), name, false, false, false, false);
+            assertTrue(catalog.isWriteTool(name), name);
+            assertEquals("HIGH", catalog.find(name).orElseThrow().defaultRiskLevel(), name);
+        }
+        assertTrue(catalog.externalReadOnlyToolNames().stream().noneMatch(organizationTools::contains));
+        // 入参按真实类型声明
+        List<String> required = new java.util.ArrayList<>();
+        toolNamed(tools, "assign_subordinate_task").at("/inputSchema/required").forEach(node -> required.add(node.asText()));
+        assertEquals(List.of("businessLineCode", "environmentCode", "subordinateAgentId", "task"), required.stream().sorted().toList());
+        assertEquals("integer", toolNamed(tools, "assign_subordinate_task").at("/inputSchema/properties/dueMinutes/type").asText());
+        assertEquals(5, toolNamed(tools, "assign_subordinate_task").at("/inputSchema/properties/dueMinutes/minimum").asInt());
+        assertEquals(1440, toolNamed(tools, "assign_subordinate_task").at("/inputSchema/properties/dueMinutes/maximum").asInt());
+        assertEquals("boolean", toolNamed(tools, "assign_subordinate_task").at("/inputSchema/properties/reportBack/type").asText());
+        assertEquals(10, toolNamed(tools, "list_subordinate_reports").at("/inputSchema/properties/limit/maximum").asInt());
+        assertEquals(50, toolNamed(tools, "list_org_tasks").at("/inputSchema/properties/limit/maximum").asInt());
+
+        // 只认本轮令牌：定位交给服务层，这里不回落到“唯一进行中的轮次”
+        when(organization.readForChatTurn()).thenThrow(new IllegalArgumentException("get_agent_organization 工具只能在数字员工的对话轮次中调用"));
+        assertTrue(errorTextOf(callTool(runtime, "get_agent_organization", "{}")).contains("只能在数字员工的对话轮次中调用"));
+        // 数值与布尔按真实类型到达服务层，也接受文本形式；缺省为 null
+        when(tasks.assignForChatTurn(any(), any(), any(), any(), any(), any(), any())).thenReturn(Map.of("taskId", "task-1"));
+        String base = "\"subordinateAgentId\":\"agent-2\",\"businessLineCode\":\"BL000012\",\"environmentCode\":\"PROD\",\"task\":\"复查对账差异\"";
+        assertEquals("task-1", resultOf(callTool(runtime, "assign_subordinate_task",
+                "{" + base + ",\"title\":\"复查\",\"dueMinutes\":30,\"reportBack\":false}")).at("/taskId").asText());
+        verify(tasks).assignForChatTurn("agent-2", "BL000012", "PROD", "复查对账差异", "复查", 30, false);
+        resultOf(callTool(runtime, "assign_subordinate_task", "{" + base + ",\"dueMinutes\":\"45\",\"reportBack\":\"true\"}"));
+        verify(tasks).assignForChatTurn("agent-2", "BL000012", "PROD", "复查对账差异", null, 45, true);
+        resultOf(callTool(runtime, "assign_subordinate_task", "{" + base + "}"));
+        verify(tasks).assignForChatTurn("agent-2", "BL000012", "PROD", "复查对账差异", null, null, null);
+        assertTrue(errorTextOf(callTool(runtime, "assign_subordinate_task", "{\"task\":\"x\"}")).contains("MCP 参数缺少字段：subordinateAgentId"));
+        when(tasks.reportForChatTurn("agent-1", "夜间对账有两笔差异", "对账汇报")).thenReturn(Map.of("taskId", "report-1"));
+        when(tasks.listForChatTurn("open", 20)).thenReturn(Map.of("count", 0, "items", List.of()));
+        assertEquals("report-1", resultOf(callTool(runtime, "report_to_superior",
+                "{\"superiorAgentId\":\"agent-1\",\"content\":\"夜间对账有两笔差异\",\"title\":\"对账汇报\"}")).at("/taskId").asText());
+        resultOf(callTool(runtime, "list_org_tasks", "{\"status\":\"open\",\"limit\":20}"));
+        verify(tasks).listForChatTurn("open", 20);
+        resultOf(callTool(runtime, "list_subordinate_reports", "{}"));
+        verify(organization).reportsForChatTurn(null, 3);
+
+        // 汇报会话只读：两个写工具不出现在清单里，读工具照常
+        var request = new MockHttpServletRequest();
+        var previous = RequestContextHolder.getRequestAttributes();
+        try {
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+            request.setParameter("turn", "report-turn");
+            when(tasks.reportConversation()).thenReturn(true);
+            var readOnly = names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools"));
+            assertEquals(List.of("get_agent_organization", "list_org_tasks", "list_subordinate_reports"),
+                    readOnly.stream().filter(organizationTools::contains).sorted().toList());
+            when(tasks.reportConversation()).thenReturn(false);
+            assertTrue(names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools"))
+                    .containsAll(organizationTools));
+            // 受控协作轮次沿用既有规则：清单里没有这些工具，调用即被拒
+            request.setParameter("turn", "controlled");
+            when(collaboration.restrictedTools("controlled")).thenReturn(Optional.of(Set.of("list_collaboration_inbox")));
+            assertEquals(List.of("list_collaboration_inbox"), names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools")));
+            assertTrue(errorTextOf(callTool(runtime, "get_agent_organization", "{}")).contains("受控轮次禁止调用此工具"));
+            assertTrue(errorTextOf(callTool(runtime, "assign_subordinate_task", "{" + base + "}")).contains("受控轮次禁止调用此工具"));
+        } finally {
+            RequestContextHolder.setRequestAttributes(previous);
+        }
+    }
+
+    private static List<String> names(JsonNode tools) {
+        return java.util.stream.StreamSupport.stream(tools.spliterator(), false).map(node -> node.path("name").asText()).toList();
+    }
+
     private McpCatalogResponse emptyCatalog() {
         return new McpCatalogResponse(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of());
     }

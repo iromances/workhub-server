@@ -106,6 +106,12 @@ public class McpCapabilityCatalog {
         register(map, "submit_delivery", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工交付验证", true, true, "HIGH");
         register(map, "memory_save", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "保存数字员工记忆", true, true, "HIGH");
         register(map, "memory_delete", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "删除数字员工记忆", true, true, "HIGH");
+        // REQ-2f35ccc2：组织关系。只说明责任分工，沿关系派发与汇报会消耗对方的模型调用，同样不对外部开放。
+        register(map, "get_agent_organization", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "读取数字员工组织关系", false, true, "LOW");
+        register(map, "list_subordinate_reports", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "读取直接下属的正式报告投影", false, true, "LOW");
+        register(map, "list_org_tasks", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出数字员工的组织任务", false, true, "LOW");
+        register(map, "assign_subordinate_task", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向直接下属派发任务", true, true, "HIGH");
+        register(map, "report_to_superior", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向直接上级汇报", true, true, "HIGH");
 
         this.tools = Collections.unmodifiableMap(map);
     }

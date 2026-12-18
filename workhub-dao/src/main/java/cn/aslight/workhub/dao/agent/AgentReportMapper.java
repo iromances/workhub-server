@@ -17,6 +17,18 @@ public interface AgentReportMapper {
     @Select("SELECT `id` AS `id`,`run_id` AS `runId`,`agent_id` AS `agentId`,`schema_version` AS `schemaVersion`,`report_type` AS `reportType`,`title` AS `title`,`conclusion` AS `conclusion`,`assessment` AS `assessment`,`scope_json` AS `scopeJson`,`limitations_json` AS `limitationsJson`,`original_event_id` AS `originalEventId`,`payload_hash` AS `payloadHash`,`created_at` AS `createdAt` FROM pm_agent_report WHERE run_id=#{runId}")
     Report find(String runId);
 
+    /** 某员工最近提交过正式报告且已正常结束的轮次，按轮次结束时间倒序（REQ-2f35ccc2，上级读下属报告）。 */
+    @Select("""
+            SELECT r.id AS id, r.run_id AS runId, r.agent_id AS agentId, r.schema_version AS schemaVersion,
+              r.report_type AS reportType, r.title AS title, r.conclusion AS conclusion, r.assessment AS assessment,
+              r.scope_json AS scopeJson, r.limitations_json AS limitationsJson, r.original_event_id AS originalEventId,
+              r.payload_hash AS payloadHash, r.created_at AS createdAt
+            FROM pm_agent_report r JOIN pm_agent_run ru ON ru.id = r.run_id
+            WHERE r.agent_id = #{agentId} AND r.schema_version = 2 AND ru.status = 'COMPLETED'
+            ORDER BY ru.updated_at DESC, r.created_at DESC LIMIT #{limit}
+            """)
+    List<Report> listRecentByAgent(@Param("agentId") String agentId, @Param("limit") int limit);
+
     @Select("SELECT COUNT(*) FROM pm_agent_report WHERE run_id=#{runId}")
     long countByRun(@Param("runId") String runId);
 

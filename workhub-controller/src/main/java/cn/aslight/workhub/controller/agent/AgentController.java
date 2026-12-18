@@ -3,6 +3,7 @@ package cn.aslight.workhub.controller.agent;
 import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.service.agent.AgentOptionsService;
+import cn.aslight.workhub.service.agent.AgentOrganizationService;
 import cn.aslight.workhub.service.agent.AgentWorkbenchService;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
@@ -10,16 +11,41 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
-/** 数字员工接口：员工增删改查与启停、定时（读取/暂停恢复）、轮次详情/停止/报告（REQ-c051a911）。 */
+/** 数字员工接口：员工增删改查与启停、定时（读取/暂停恢复）、轮次详情/停止/报告（REQ-c051a911），组织关系（REQ-2f35ccc2）。 */
 @RestController
 @RequestMapping("/api/agents")
 public class AgentController {
     private final AgentWorkbenchService service;
     private final AgentOptionsService options;
+    private final AgentOrganizationService organization;
 
-    public AgentController(AgentWorkbenchService service, AgentOptionsService options) {
+    public AgentController(AgentWorkbenchService service, AgentOptionsService options, AgentOrganizationService organization) {
         this.service = service;
         this.options = options;
+        this.organization = organization;
+    }
+
+    /** 员工的上级、下属与近期组织任务；可见性为归属人或 agent:manage（服务内校验）。 */
+    @GetMapping("/{id}/organization")
+    @PreAuthorize("hasAuthority('agent:view')")
+    public ApiResponse<AgentOrganizationResponse> organization(@PathVariable String id, Authentication auth) {
+        return ApiResponse.success(organization.organization(id, auth.getName()));
+    }
+
+    /** 给员工添加下属；操作人须对两名员工都有管理权（服务内校验）。 */
+    @PostMapping("/{id}/subordinates")
+    @PreAuthorize("hasAuthority('agent:view')")
+    public ApiResponse<AgentRelationView> addSubordinate(@PathVariable String id, @Valid @RequestBody AgentSubordinateRequest request,
+                                                         Authentication auth) {
+        return ApiResponse.success(organization.addSubordinate(id, request, auth.getName()));
+    }
+
+    /** 解除关系：从上级或下属任一侧都可以发起。 */
+    @DeleteMapping("/{id}/organization/{relationId}")
+    @PreAuthorize("hasAuthority('agent:view')")
+    public ApiResponse<Void> removeRelation(@PathVariable String id, @PathVariable String relationId, Authentication auth) {
+        organization.remove(id, relationId, auth.getName());
+        return ApiResponse.success(null);
     }
 
     @GetMapping("/options")

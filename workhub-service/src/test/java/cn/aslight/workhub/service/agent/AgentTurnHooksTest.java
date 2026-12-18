@@ -107,6 +107,26 @@ class AgentTurnHooksTest {
         verify(tickets, times(3)).ingestReport("run-1");
     }
 
+    @Test
+    void orgTaskSettlementRunsForEveryTerminalTurnAndItsFailureDoesNotBlockTheRest() {
+        // REQ-2f35ccc2：组织任务的收尾对每个到终态的轮次都尝试，任务与轮次对不上时什么都不做
+        turn("FAILED", AgentConversationEntity.ORG_TASK);
+        var orgTasks = mock(AgentOrgTasks.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "orgTasks", orgTasks);
+        hooks.afterTurn("run-1");
+        verify(orgTasks).afterTurn("run-1");
+        verifyNoInteractions(notifier, tickets, ticketAutomation);
+
+        // 收尾失败重试后成功；同一次钩子里的预警与工单摄取照常
+        turn("COMPLETED", AgentConversationEntity.USER);
+        when(reports.count("run-1")).thenReturn(1L);
+        doThrow(new IllegalStateException("数据库不可用")).doNothing().when(orgTasks).afterTurn("run-1");
+        hooks.afterTurn("run-1");
+        verify(orgTasks, times(3)).afterTurn("run-1");
+        verify(notifier).notifyCompletion("run-1");
+        verify(tickets).ingestReport("run-1");
+    }
+
     private void turn(String status, String conversationSource) {
         var spec = new ObjectMapper().writeValueAsString(new AgentRunSpec("巡检", List.of(new AgentScope("BL000001", "PROD"))));
         when(mapper.findRun("run-1")).thenReturn(new AgentRunEntity("run-1", "agent-1", "trigger", "admin", "{}", spec, "{}",

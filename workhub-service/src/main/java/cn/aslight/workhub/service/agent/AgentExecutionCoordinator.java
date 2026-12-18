@@ -26,6 +26,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class AgentExecutionCoordinator {
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolExecution patrol;
+    /** REQ-2f35ccc2：组织任务对账（轮次已结束而任务仍未结束的记录）；延迟注入，未配置时跳过。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private AgentOrgTasks orgTasks;
     private static final Logger log = LoggerFactory.getLogger(AgentExecutionCoordinator.class);
     private final AgentMapper mapper;
     private final AgentRunStore store;
@@ -53,6 +57,10 @@ public class AgentExecutionCoordinator {
         if (patrol != null) {
             try { patrol.tick(); }
             catch (RuntimeException ex) { log.warn("协作对账失败 {}", ex.getClass().getSimpleName()); }
+        }
+        if (orgTasks != null) {
+            try { orgTasks.reconcile(); }
+            catch (RuntimeException ex) { log.warn("组织任务对账失败 {}", ex.getClass().getSimpleName()); }
         }
         var now = LocalDateTime.now(ZoneOffset.UTC);
         for (String run : mapper.findExpiredRunIds(now)) {

@@ -165,6 +165,38 @@ class AgentWorkspaceServiceTest {
     }
 
     @Test
+    void organizationSectionIsAppendedAfterTheTemplateAndBeforeTheChannelNote() throws Exception {
+        var configuration = json.readValue(agent.configurationJson(), AgentConfiguration.class);
+        var context = new AgentToolContext("run-1", agent.id(), "owner", configuration, new AgentRunSpec("巡检", configuration.scopes()));
+        String bare = service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.CLI_WITH_MCP);
+        // REQ-2f35ccc2：组织关系段在模板渲染之后追加。没有关系（或未装配）时输出与原来逐字一致
+        var organization = mock(AgentOrganizationService.class);
+        when(organization.guideSection(any(), any(), any())).thenReturn("");
+        service.setOrganization(organization);
+        assertEquals(bare, service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.CLI_WITH_MCP));
+        assertEquals(bare, Files.readString(service.workspaceRoot(agent.id()).resolve("AGENTS.md")));
+        verify(organization).guideSection("agent-1", "run-1", AgentPlatformGuide.Channel.CLI_WITH_MCP);
+
+        // 有关系时：段落在模板之后、通道说明之前，并写进工位文件
+        String section = "## 组织关系\n你负责以下数字员工的工作：\n- 「保费巡检员」：范围 BL000012/PROD\n";
+        when(organization.guideSection("agent-1", "run-1", AgentPlatformGuide.Channel.API)).thenReturn(section + "\n\n");
+        String api = service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.API);
+        int templateEnd = api.indexOf("未配置平台数据指南");
+        int sectionAt = api.indexOf("## 组织关系");
+        int noteAt = api.indexOf("本轮 API 无工具");
+        assertTrue(templateEnd > 0 && templateEnd < sectionAt && sectionAt < noteAt, api);
+        assertTrue(api.contains("## 组织关系\n你负责以下数字员工的工作：\n- 「保费巡检员」：范围 BL000012/PROD\n\n本轮 API 无工具"), api);
+        assertEquals(api, Files.readString(service.workspaceRoot(agent.id()).resolve("AGENTS.md")));
+        // 带工具的通道没有通道说明：段落在末尾；不带轮次标识的渲染（配置回显）同样带上
+        when(organization.guideSection("agent-1", "run-1", AgentPlatformGuide.Channel.CLI_WITH_MCP)).thenReturn(section);
+        assertEquals(bare + "\n\n" + section.stripTrailing(), service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.CLI_WITH_MCP));
+        when(organization.guideSection(any(), any(), any())).thenReturn(section);
+        assertTrue(service.renderAgentsMd(agent).endsWith(section.stripTrailing()));
+        // 管理员模板里的占位与组织关系段互不影响
+        assertFalse(service.renderAgentsMd(agent).contains("${"));
+    }
+
+    @Test
     void deleteWorkspaceIsBestEffortAndToleratesMissingDirectory() throws Exception {
         Path workspace = service.ensureWorkspace(agent.id());
         Files.writeString(workspace.resolve("work").resolve("scratch.txt"), "临时文件", java.nio.charset.StandardCharsets.UTF_8);
