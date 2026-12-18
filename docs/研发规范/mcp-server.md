@@ -157,6 +157,8 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 ## 员工按远端分支读取代码
 
+完整的分支判定、接口示例、只读快照、故障处理与回滚步骤见 [WorkHub Git 仓库管理方案](Git仓库管理方案.md)。可通过 `read_workhub_guide` 传 `path=docs/研发规范/Git仓库管理方案.md` 读取构建时收录的版本。
+
 使用 OAuth 或 PAT 时，先确定业务线、环境和目标仓库。可调用 `get_business_line_context`，传 `businessLine` 和 `includeRepositories=true`，从 `projectPaths` 选取含子组的完整项目路径。普通上下文查询无需读取 GitLab。三个读取工具都要求仓库权限和 `workhub.mcp.repository-read-roots` 白名单。白名单为空时关闭。无需给员工开放整组同步权限。
 
 员工代码上下文必填 `businessLineCode`、`environmentCode`、`projectPath`。另传仓库内相对 `path`，根目录用 `.`。以下是 `search_repository_text` 的示例参数，标识均为示例值。
