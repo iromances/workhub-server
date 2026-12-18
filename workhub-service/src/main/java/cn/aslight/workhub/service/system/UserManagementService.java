@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.system;
 import cn.aslight.workhub.dao.system.SysRoleMapper;
 import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.dao.system.SysUserRoleMapper;
+import cn.aslight.workhub.dao.system.WecomContactMapper;
 import cn.aslight.workhub.model.system.SysPageResponse;
 import cn.aslight.workhub.model.system.SysPasswordResetResponse;
 import cn.aslight.workhub.model.system.SysRoleEntity;
@@ -14,6 +15,8 @@ import cn.aslight.workhub.model.system.SysUserRoleCode;
 import cn.aslight.workhub.model.system.SysUserRoleRequest;
 import cn.aslight.workhub.model.system.SysUserSaveRequest;
 import cn.aslight.workhub.model.system.SysUserStatusRequest;
+import cn.aslight.workhub.model.system.WecomCandidateResponse;
+import cn.aslight.workhub.model.system.WecomMemberDepartmentRow;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -25,7 +28,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 /**
@@ -52,6 +57,7 @@ public class UserManagementService {
     private final SysUserMapper userMapper;
     private final SysRoleMapper roleMapper;
     private final SysUserRoleMapper userRoleMapper;
+    private final WecomContactMapper wecomContactMapper;
     private final PasswordEncoder passwordEncoder;
     private final PasswordGenerator passwordGenerator;
     private final SystemAuditService auditService;
@@ -60,6 +66,7 @@ public class UserManagementService {
     public UserManagementService(SysUserMapper userMapper,
                                  SysRoleMapper roleMapper,
                                  SysUserRoleMapper userRoleMapper,
+                                 WecomContactMapper wecomContactMapper,
                                  PasswordEncoder passwordEncoder,
                                  PasswordGenerator passwordGenerator,
                                  SystemAuditService auditService,
@@ -67,27 +74,47 @@ public class UserManagementService {
         this.userMapper = userMapper;
         this.roleMapper = roleMapper;
         this.userRoleMapper = userRoleMapper;
+        this.wecomContactMapper = wecomContactMapper;
         this.passwordEncoder = passwordEncoder;
         this.passwordGenerator = passwordGenerator;
         this.auditService = auditService;
         this.wecomUserLinkService = wecomUserLinkService;
     }
 
-    /** 账号列表分页，按 id 升序；page 从 1 起，pageSize 越界时取边界值。角色编码按当前页一次取齐。 */
-    public SysPageResponse<SysUserResponse> list(String keyword, String status, int page, int pageSize) {
+    /** 账号列表分页，按 id 升序；page 从 1 起，pageSize 越界时取边界值。角色编码和企微部门、职位按当前页各取一次。 */
+    public SysPageResponse<SysUserResponse> list(String keyword, String status, boolean wecomUnlinked, int page, int pageSize) {
         String filteredKeyword = trim(keyword);
         String filteredStatus = trim(status);
         int size = Math.min(Math.max(pageSize, 1), MAX_PAGE_SIZE);
         int offset = (Math.max(page, 1) - 1) * size;
-        long total = userMapper.count(filteredKeyword, filteredStatus);
-        List<SysUserEntity> users = userMapper.findPage(filteredKeyword, filteredStatus, offset, size);
+        long total = userMapper.count(filteredKeyword, filteredStatus, wecomUnlinked);
+        List<SysUserEntity> users = userMapper.findPage(filteredKeyword, filteredStatus, wecomUnlinked, offset, size);
         if (users.isEmpty()) {
             return new SysPageResponse<>(total, List.of());
         }
         Map<Long, List<String>> roleCodes = roleCodesByUser(users.stream().map(SysUserEntity::getId).toList());
+        Map<String, List<WecomMemberDepartmentRow>> wecomRows = wecomRowsByUserid(users);
         return new SysPageResponse<>(total, users.stream()
-                .map(user -> toResponse(user, roleCodes.getOrDefault(user.getId(), List.of())))
+                .map(user -> toResponse(user, roleCodes.getOrDefault(user.getId(), List.of()),
+                        wecomRows.getOrDefault(user.getWecomUserid(), List.of())))
                 .toList());
+    }
+
+    /**
+     * 可以关联到这个账号的企微成员：账号名等于成员 userid，或昵称与某个在职成员同名且该姓名只有一个在职成员。
+     * 已关联的账号、内置管理员、重名或没有匹配时返回空列表。只读。
+     */
+    public List<WecomCandidateResponse> wecomCandidates(Long id) {
+        SysUserEntity user = requireUser(id);
+        if (user.getWecomUserid() != null || "admin".equals(user.getUserName())) {
+            return List.of();
+        }
+        List<WecomMemberDepartmentRow> rows = wecomContactMapper.findActiveMemberWithDepartments(user.getUserName());
+        if (rows.isEmpty()) {
+            rows = wecomContactMapper.findActiveMembersByNameWithDepartments(user.getDisplayName());
+        }
+        Set<String> userids = rows.stream().map(WecomMemberDepartmentRow::getWecomUserid).collect(Collectors.toSet());
+        return userids.size() == 1 ? List.of(toCandidate(rows)) : List.of();
     }
 
     @Transactional
@@ -253,12 +280,33 @@ public class UserManagementService {
         return roleMapper.findByUserId(userId).stream().map(SysRoleEntity::getRoleCode).toList();
     }
 
-    private SysUserResponse toResponse(SysUserEntity entity) {
-        List<String> roleCodes = entity.getId() == null ? List.of() : roleCodesOf(entity.getId());
-        return toResponse(entity, roleCodes);
+    /** 当前页账号关联的企微成员行，按 userid 归组；没有关联或还没同步到的账号不在结果里。 */
+    private Map<String, List<WecomMemberDepartmentRow>> wecomRowsByUserid(List<SysUserEntity> users) {
+        List<String> userids = users.stream().map(SysUserEntity::getWecomUserid).filter(Objects::nonNull).toList();
+        Map<String, List<WecomMemberDepartmentRow>> rows = new HashMap<>();
+        if (userids.isEmpty()) {
+            return rows;
+        }
+        for (WecomMemberDepartmentRow row : wecomContactMapper.findMembersWithDepartments(userids)) {
+            rows.computeIfAbsent(row.getWecomUserid(), ignored -> new ArrayList<>()).add(row);
+        }
+        return rows;
     }
 
-    private SysUserResponse toResponse(SysUserEntity entity, List<String> roleCodes) {
+    private SysUserResponse toResponse(SysUserEntity entity) {
+        List<String> roleCodes = entity.getId() == null ? List.of() : roleCodesOf(entity.getId());
+        return toResponse(entity, roleCodes, List.of());
+    }
+
+    /** 企微部门、职位来自成员镜像行；账号没有关联企微或还没同步到时为空和 NONE。 */
+    private SysUserResponse toResponse(SysUserEntity entity, List<String> roleCodes, List<WecomMemberDepartmentRow> wecomRows) {
+        WecomMemberDepartmentRow member = wecomRows.isEmpty() ? null : wecomRows.getFirst();
+        List<String> departmentNames = wecomRows.stream()
+                .map(WecomMemberDepartmentRow::getDepartmentName)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        String wecomActive = member == null ? "NONE" : Boolean.TRUE.equals(member.getActive()) ? "ACTIVE" : "LEFT";
         return new SysUserResponse(
                 entity.getId(),
                 entity.getUserName(),
@@ -275,8 +323,17 @@ public class UserManagementService {
                 entity.getLastLoginIp(),
                 roleCodes,
                 entity.getCreatedAt(),
-                entity.getUpdatedAt()
+                entity.getUpdatedAt(),
+                member == null ? null : member.getPosition(),
+                departmentNames,
+                wecomActive
         );
+    }
+
+    private static WecomCandidateResponse toCandidate(List<WecomMemberDepartmentRow> rows) {
+        WecomMemberDepartmentRow member = rows.getFirst();
+        return new WecomCandidateResponse(member.getWecomUserid(), member.getName(), member.getPosition(),
+                rows.stream().map(WecomMemberDepartmentRow::getDepartmentName).filter(Objects::nonNull).distinct().toList());
     }
 
     private static List<FieldValue> read(SysUserEntity user) {

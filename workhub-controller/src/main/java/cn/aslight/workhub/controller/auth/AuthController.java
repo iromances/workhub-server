@@ -6,7 +6,11 @@ import cn.aslight.workhub.model.auth.LoginRequest;
 import cn.aslight.workhub.model.auth.LoginResponse;
 import cn.aslight.workhub.model.auth.UpdateProfileRequest;
 import cn.aslight.workhub.model.auth.UserProfileResponse;
+import cn.aslight.workhub.model.auth.WecomAuthorizeResponse;
+import cn.aslight.workhub.model.auth.WecomLoginRequest;
+import cn.aslight.workhub.model.auth.WecomLoginStatusResponse;
 import cn.aslight.workhub.service.auth.AuthService;
+import cn.aslight.workhub.service.auth.WecomLoginService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.core.io.Resource;
@@ -32,9 +36,11 @@ import org.springframework.web.multipart.MultipartFile;
 public class AuthController {
 
     private final AuthService authService;
+    private final WecomLoginService wecomLoginService;
 
-    public AuthController(AuthService authService) {
+    public AuthController(AuthService authService, WecomLoginService wecomLoginService) {
         this.authService = authService;
+        this.wecomLoginService = wecomLoginService;
     }
 
     /**
@@ -47,6 +53,26 @@ public class AuthController {
     public ApiResponse<LoginResponse> login(@Valid @RequestBody LoginRequest request,
                                             HttpServletRequest httpRequest) {
         return ApiResponse.success(authService.login(request, clientIp(httpRequest), httpRequest.getHeader("User-Agent")));
+    }
+
+    /** 企业微信扫码登录是否已启用，登录页据此显示或隐藏入口。 */
+    @GetMapping("/wecom/status")
+    public ApiResponse<WecomLoginStatusResponse> wecomStatus() {
+        return ApiResponse.success(new WecomLoginStatusResponse(wecomLoginService.enabled()));
+    }
+
+    /** 取企业微信 Web 登录链接，前端拿到后整页跳转；服务端同时下发一次性的 state。 */
+    @GetMapping("/wecom/authorize")
+    public ApiResponse<WecomAuthorizeResponse> wecomAuthorize() {
+        return ApiResponse.success(new WecomAuthorizeResponse(wecomLoginService.authorizeUrl()));
+    }
+
+    /** 企微跳回回调页后，用 code 和 state 完成登录并返回 JWT。 */
+    @PostMapping("/wecom/login")
+    public ApiResponse<LoginResponse> wecomLogin(@Valid @RequestBody WecomLoginRequest request,
+                                                 HttpServletRequest httpRequest) {
+        return ApiResponse.success(wecomLoginService.login(request.getCode(), request.getState(),
+                clientIp(httpRequest), httpRequest.getHeader("User-Agent")));
     }
 
     /**

@@ -76,8 +76,16 @@ public class AuthService {
             handleLoginFailure(user, ip, userAgent);
             throw new IllegalArgumentException("用户名或密码错误");
         }
+        return completeLogin(user, ip, userAgent, null);
+    }
+
+    /**
+     * 身份已经核实之后的登录收尾：清登录失败计数、记登录日志、签发令牌。密码登录和企业微信扫码登录共用，
+     * successNote 是写进登录日志的说明，密码登录没有。
+     */
+    public LoginResponse completeLogin(SysUserEntity user, String ip, String userAgent, String successNote) {
         userMapper.markLoginSuccess(user.getId(), ip);
-        auditService.login(userName, "SUCCESS", null, ip, userAgent);
+        auditService.login(user.getUserName(), "SUCCESS", successNote, ip, userAgent);
         List<String> roles = permissionContextService.roleCodes(user.getId());
         List<String> permissions = permissionContextService.permissionCodes(user.getId());
         String token = jwtTokenService.generateToken(user.getUserName());

@@ -11,10 +11,13 @@ import cn.aslight.workhub.model.system.SysUserResponse;
 import cn.aslight.workhub.model.system.SysUserRoleRequest;
 import cn.aslight.workhub.model.system.SysUserSaveRequest;
 import cn.aslight.workhub.model.system.SysUserStatusRequest;
+import cn.aslight.workhub.model.system.WecomCandidateResponse;
 import cn.aslight.workhub.model.system.WecomLinkRequest;
 import cn.aslight.workhub.model.system.WecomLinkResponse;
+import cn.aslight.workhub.model.system.WecomSyncResponse;
 import cn.aslight.workhub.service.system.UserHistoryService;
 import cn.aslight.workhub.service.system.UserManagementService;
+import cn.aslight.workhub.service.system.WecomContactSyncService;
 import cn.aslight.workhub.service.system.WecomUserLinkService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
@@ -41,22 +44,40 @@ public class UserManagementController {
     private final UserManagementService userManagementService;
     private final UserHistoryService userHistoryService;
     private final WecomUserLinkService wecomUserLinkService;
+    private final WecomContactSyncService wecomContactSyncService;
 
     public UserManagementController(UserManagementService userManagementService,
                                     UserHistoryService userHistoryService,
-                                    WecomUserLinkService wecomUserLinkService) {
+                                    WecomUserLinkService wecomUserLinkService,
+                                    WecomContactSyncService wecomContactSyncService) {
         this.userManagementService = userManagementService;
         this.userHistoryService = userHistoryService;
         this.wecomUserLinkService = wecomUserLinkService;
+        this.wecomContactSyncService = wecomContactSyncService;
     }
 
     @GetMapping
     @PreAuthorize("hasAuthority('system:user:view') or hasAuthority('system:user:manage')")
     public ApiResponse<PageResponse<SysUserResponse>> list(@RequestParam(required = false) String keyword,
                                                            @RequestParam(required = false) String status,
+                                                           @RequestParam(defaultValue = "false") boolean wecomUnlinked,
                                                            @RequestParam(defaultValue = "1") int page,
                                                            @RequestParam(defaultValue = "20") int pageSize) {
-        return ApiResponse.success(toPage(userManagementService.list(keyword, status, page, pageSize)));
+        return ApiResponse.success(toPage(userManagementService.list(keyword, status, wecomUnlinked, page, pageSize)));
+    }
+
+    /** 手动同步企微通讯录。dryRun=true 只返回计划（将建号、将停用、建议关联），不写库、不写审计。 */
+    @PostMapping("/wecom-sync")
+    @PreAuthorize("hasAuthority('system:user:manage')")
+    public ApiResponse<WecomSyncResponse> wecomSync(@RequestParam(defaultValue = "false") boolean dryRun) {
+        return ApiResponse.success(wecomContactSyncService.sync(dryRun));
+    }
+
+    /** 可以关联到这个账号的企微成员候选，只读；供编辑弹窗在没有关联时提示一键关联。 */
+    @GetMapping("/{id}/wecom-candidates")
+    @PreAuthorize("hasAuthority('system:user:update') or hasAuthority('system:user:manage')")
+    public ApiResponse<List<WecomCandidateResponse>> wecomCandidates(@PathVariable Long id) {
+        return ApiResponse.success(userManagementService.wecomCandidates(id));
     }
 
     @PostMapping
