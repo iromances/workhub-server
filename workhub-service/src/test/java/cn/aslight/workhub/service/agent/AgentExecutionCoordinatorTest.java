@@ -68,4 +68,22 @@ class AgentExecutionCoordinatorTest {
             assertFalse(interrupted.get(), "轮次结束后的钩子不应再被心跳中断");
         } finally { coordinator.close(); }
     }
+
+    @Test
+    void tickReconcilesOrgTasksAndSurvivesItsFailure() {
+        // REQ-2f35ccc2：每个派发周期对账一次；对账出错只记日志，不影响领取与恢复
+        var store = mock(AgentRunStore.class);
+        var orgTasks = mock(AgentOrgTasks.class);
+        var coordinator = new AgentExecutionCoordinator(mock(AgentMapper.class), store, mock(AgentScheduleDispatcher.class),
+                mock(AgentChatExecutionService.class), mock(AgentTurnHooks.class));
+        try {
+            org.springframework.test.util.ReflectionTestUtils.setField(coordinator, "orgTasks", orgTasks);
+            coordinator.tick();
+            verify(orgTasks).reconcile();
+            doThrow(new IllegalStateException("数据库不可用")).when(orgTasks).reconcile();
+            assertDoesNotThrow(coordinator::tick);
+            verify(orgTasks, times(2)).reconcile();
+            verify(store, times(2)).claim();
+        } finally { coordinator.close(); }
+    }
 }

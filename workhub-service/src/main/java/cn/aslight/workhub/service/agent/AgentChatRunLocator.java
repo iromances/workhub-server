@@ -36,6 +36,20 @@ final class AgentChatRunLocator {
         return requireRun(mapper, tool).agentId();
     }
 
+    /**
+     * 只认本轮令牌的定位（REQ-2f35ccc2）：组织关系、组织任务与读下属报告这类按员工身份生效的工具用它。
+     * 不回落到“全平台唯一进行中的轮次”，回落会把身份归到错的员工上。
+     */
+    static AgentRunEntity requireRunByToken(AgentMapper mapper, String tool) {
+        String token = currentTurnToken();
+        if (token == null || token.isBlank()) {
+            throw new IllegalArgumentException(tool + " 工具只能在数字员工的对话轮次中调用");
+        }
+        var run = mapper.findActiveRunByToolToken(token);
+        if (run == null) throw new IllegalArgumentException(tool + " 工具只能在数字员工的对话轮次中调用，本轮对话已结束或令牌已失效");
+        return run;
+    }
+
     /** 当前 MCP 请求携带的轮次令牌（地址参数 turn）；不在请求线程中时返回 null。 */
     static String currentTurnToken() {
         RequestAttributes attributes = RequestContextHolder.getRequestAttributes();

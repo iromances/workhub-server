@@ -21,6 +21,10 @@ import org.springframework.stereotype.Service;
 public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
+    /** REQ-2f35ccc2：组织任务的轮次结束后落结果并回报；延迟注入，未配置时跳过（对账另由派发循环兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private AgentOrgTasks orgTasks;
     private static final Logger log = LoggerFactory.getLogger(AgentTurnHooks.class);
     private final AgentMapper mapper;
     private final AgentReportService reports;
@@ -42,6 +46,7 @@ public class AgentTurnHooks {
         var run = mapper.findRun(runId);
         if (run == null) return;
         if (patrolEvidence != null) patrolEvidence.finish(run);
+        if (orgTasks != null) bestEffort("org task settlement", runId, orgTasks::afterTurn);
         if ("COMPLETED".equals(run.status()) && reports.count(runId) > 0) {
             bestEffort("report notification", runId, notifier::notifyCompletion);
             bestEffort("inspection ticket ingest", runId, tickets::ingestReport);

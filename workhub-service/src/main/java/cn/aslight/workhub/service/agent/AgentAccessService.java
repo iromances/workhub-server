@@ -20,6 +20,10 @@ public class AgentAccessService {
     @org.springframework.beans.factory.annotation.Autowired
     @org.springframework.context.annotation.Lazy
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrol;
+    /** REQ-2f35ccc2：组织任务的轮次按关系准入；延迟注入，避免与运行存储成环。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private AgentOrgTasks orgTasks;
     private final PermissionContextService permissions;
     private final BusinessLineMapper businessLines;
     private final AgentMapper mapper;
@@ -85,12 +89,15 @@ public class AgentAccessService {
 
     /**
      * 轮次准入：发起人是员工归属人或持 agent:manage，持 agent:task:operate，员工归属人持 agent:view，员工启用，AI 接入未变更。
+     * 受控协作的轮次与组织任务的轮次例外：按协作执行记录或组织关系准入，不要求发起人是员工的归属人，执行中持续复核。
      * 执行前重新检查账号、员工和所选 AI 接入；快照不能延续被撤销的授权。
      */
     public void requireRunAuthorization(AgentToolContext context) {
         var current = mapper.findAgent(context.agentId());
         var requester = actor(context.requestedBy());
-        if (patrol==null || !patrol.delegated(context)) requireAgent(requester, current);
+        boolean delegated = patrol != null && patrol.delegated(context) || orgTasks != null && orgTasks.delegated(context);
+        if (current == null) throw new IllegalArgumentException("数字员工不存在");
+        if (!delegated) requireAgent(requester, current);
         requester.require("agent:task:operate");
         // 员工归属人可以是仅持 agent:view 的普通用户，放宽为 agent:view。
         actor(current.ownerName()).require("agent:view");

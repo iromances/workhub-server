@@ -27,6 +27,10 @@ import java.util.UUID;
 public class AgentConversationService {
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
+    /** REQ-2f35ccc2：删除会话时一并清理它的组织任务；延迟注入，未配置时跳过。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private AgentOrgTasks orgTasks;
     /** 会话列表摘要长度：最近一条消息截断展示，不落全文。 */
     private static final int PREVIEW_CHARS = 120;
     private final AgentMapper mapper;
@@ -157,6 +161,8 @@ public class AgentConversationService {
                 "deletedRuns", mapper.countRunsByConversation(conversationId)));
         monitorRuns.deleteByConversation(conversationId);
         reports.deleteConversation(conversationId);
+        // 组织任务随它的会话删除，任务的会话与轮次引用因此不会悬空。
+        if (orgTasks != null) orgTasks.deleteByConversation(conversationId);
         mapper.deleteDeliverablesByConversation(conversationId);
         mapper.deleteEventsByConversation(conversationId);
         mapper.deleteRunsByConversation(conversationId);

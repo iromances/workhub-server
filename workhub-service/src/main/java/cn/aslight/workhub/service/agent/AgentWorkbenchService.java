@@ -40,6 +40,15 @@ public class AgentWorkbenchService {
     /** 删除员工时清理工位目录；可选注入，未配置时跳过（测试与裁剪组装不受影响）。 */
     @Autowired(required = false)
     public void setWorkspaces(AgentWorkspaceService workspaces) { this.workspaces = workspaces; }
+    /** REQ-2f35ccc2：组织任务与组织关系按需装配（延迟，避免与会话服务成环）；未配置时入队走原有准入、删除不做级联。 */
+    private AgentOrgTasks orgTasks;
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    public void setOrgTasks(AgentOrgTasks orgTasks) { this.orgTasks = orgTasks; }
+    private AgentOrganizationService organization;
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    public void setOrganization(AgentOrganizationService organization) { this.organization = organization; }
     private final AgentMapper mapper;
     private final AgentAccessService access;
     private final AiProviderConfigService providers;
@@ -152,11 +161,15 @@ public class AgentWorkbenchService {
         if (agent.scheduleEnabled()) throw new IllegalArgumentException("数字员工存在启用中的定时，请先暂停后再删除");
         if (mapper.countUnfinishedRunsByAgent(id) > 0)
             throw new IllegalArgumentException("数字员工存在未结束的对话轮次（排队或执行中），请先停止并等待结束");
+        // REQ-2f35ccc2：它作为上级或下级的关系、发出或收到的组织任务一并删除，条数写进删除审计。
+        int deletedOrgRelations = organization == null ? 0 : organization.deleteByAgent(id);
+        int deletedOrgTasks = orgTasks == null ? 0 : orgTasks.deleteByAgent(id);
         audit("AGENT", id, "DELETE", actor.name(), Map.of("name", agent.name(),
                 "deletedConversations", mapper.countConversationsByAgent(id),
                 "deletedMessages", mapper.countMessagesByAgent(id),
                 "deletedRuns", mapper.countRunsByAgent(id),
-                "deletedDeliverables", mapper.countDeliverablesByAgent(id)));
+                "deletedDeliverables", mapper.countDeliverablesByAgent(id),
+                "deletedOrgRelations", deletedOrgRelations, "deletedOrgTasks", deletedOrgTasks));
         if (reports != null) reports.deleteAgent(id);
         if (monitorRuns != null) monitorRuns.deleteByAgent(id);
         mapper.deleteDeliverablesByAgent(id);
@@ -263,8 +276,13 @@ public class AgentWorkbenchService {
         var actor = access.actor(requestedBy);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        if (scope==null) access.requireAgent(actor, agent);
-        else patrolEvidence.validateDispatch(mapper.findConversation(conversationId),agent,scope,requestedBy);
+        var conversation = conversationId == null ? null : mapper.findConversation(conversationId);
+        // REQ-2f35ccc2：组织任务的首条轮次按关系准入，不要求发起人是本员工的归属人；之后的追问与重发走原有准入。
+        if (orgTasks != null && conversation != null && AgentConversationEntity.orgSource(conversation.source())
+                && mapper.countRunsByConversation(conversationId) == 0) {
+            orgTasks.validateDispatch(conversation, agent, scope, requestedBy);
+        } else if (scope==null) access.requireAgent(actor, agent);
+        else patrolEvidence.validateDispatch(conversation,agent,scope,requestedBy);
         if (triggerKey.length() > 128) throw new IllegalArgumentException("请求标识过长");
         var existing = mapper.findRunByKey(agentId, triggerKey);
         if (existing != null) return existing;
@@ -272,7 +290,6 @@ public class AgentWorkbenchService {
         var configuration = configuration(agent.configurationJson());
         var scopes = scope!=null ? List.of(scope) : configuration.scopes() == null || configuration.scopes().isEmpty() ? access.allEnabledScopes() : configuration.scopes();
         var provider = providers.getEnabledById(configuration.providerConfigId());
-        var conversation = conversationId == null ? null : mapper.findConversation(conversationId);
         boolean cliChannel = "CLI".equalsIgnoreCase(provider.getChannelType());
         String conversationModel = cliChannel && conversation != null ? normalizeOptional(conversation.model()) : null;
         String model = conversationModel != null ? conversationModel

@@ -50,6 +50,12 @@ public class AgentWorkspaceService {
         this.root = expand(Path.of(configuredRoot));
     }
 
+    /** REQ-2f35ccc2：组织关系段按需装配；未配置时指引与原来逐字一致（测试与裁剪组装不受影响）。 */
+    private AgentOrganizationService organization;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    public void setOrganization(AgentOrganizationService organization) { this.organization = organization; }
+
     /** 员工工位根目录（{root}/{agentId}）；不存在时重建，含 work/、storage/、logs/ 三个子目录。 */
     public Path ensureWorkspace(String agentId) {
         Path workspace = root.resolve(agentId);
@@ -85,7 +91,7 @@ public class AgentWorkspaceService {
                 .filter(allowed::contains)
                 .distinct().toList();
         boolean allEnabled = unrestricted(current) && unrestricted(context.configuration()) && effective.size() == allowed.size();
-        String rendered = renderAgentsMd(current, effective, allEnabled, channel);
+        String rendered = renderAgentsMd(current, effective, allEnabled, channel, agent.id(), context.runId());
         writeAgentsMd(agent.id(), rendered);
         return rendered;
     }
@@ -106,11 +112,12 @@ public class AgentWorkspaceService {
     /** 渲染工位指引文本：变量白名单 agentName、agentInstructions（员工描述）、scopeSummary、platformGuide。 */
     public String renderAgentsMd(AgentDefinitionEntity agent) {
         var configuration = json.readValue(agent.configurationJson(), AgentConfiguration.class);
-        return renderAgentsMd(configuration, scopes(configuration), unrestricted(configuration), AgentPlatformGuide.Channel.CLI_WITH_MCP);
+        return renderAgentsMd(configuration, scopes(configuration), unrestricted(configuration), AgentPlatformGuide.Channel.CLI_WITH_MCP,
+                agent.id(), null);
     }
 
     private String renderAgentsMd(AgentConfiguration configuration, List<AgentScope> scopes, boolean allEnabled,
-                                  AgentPlatformGuide.Channel channel) {
+                                  AgentPlatformGuide.Channel channel, String agentId, String runId) {
         var template = aiUseCaseConfigService.requireEnabledByCode(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
         Map<String, Object> variables = new LinkedHashMap<>();
         variables.put("agentName", configuration.name());
@@ -119,6 +126,9 @@ public class AgentWorkspaceService {
         variables.put("platformGuide", platformGuide.guide(scopes, channel));
         String rendered = promptRenderer.render(template.getPromptTemplate(), variables,
                 AiUseCaseDefinitions.require(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT));
+        // REQ-2f35ccc2：组织关系段在模板渲染之后追加，不放进管理员可改的模板；没有关系时为空，输出与原来逐字一致。
+        String relations = organization == null ? "" : organization.guideSection(agentId, runId, channel);
+        if (!relations.isBlank()) rendered = rendered + "\n\n" + relations.stripTrailing();
         // 管理员模板可列出全部工具。最后明确本轮的实际能力，不改动持久化模板。
         return switch (channel) {
             case CLI_WITH_MCP -> rendered;

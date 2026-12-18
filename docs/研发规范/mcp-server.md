@@ -244,6 +244,22 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 - 正文、目录和原件的 `unit` 分别为 `codePoints`、`entries` 和 `bytes`。首段 `offset` 默认为 0。若 `complete=false`，将 `nextOffset` 作为下一次的 `offset`，并用首段的 `fileSha256` 填入 `expectedFileSha256`，直到 `complete=true`。版本不符时从头读取。外部正文先整体脱敏再分段。
 - 这两个工具若触发二次授权，审批记录只保存响应指纹。原发起人须使用同一客户端在有效期内取回结果，服务端重新校验权限及结果。审计日志不记录原件内容。
 
+### 数字员工组织关系工具（REQ-2f35ccc2，内部专用）
+
+以下五个工具只供数字员工在自己的对话轮次里使用：按本轮令牌（地址参数 `turn`）定位轮次，不回落到“全平台唯一进行中的轮次”；轮次结束或令牌失效时返回“只能在数字员工的对话轮次中调用”。它们登记为「数字员工内部专用」——外部调用者（个人令牌、OAuth）在 `tools/list` 里看不到也调不到，受控协作轮次同样不列出、调用即被拒。汇报会话（来源「下属汇报」）里两个写工具不出现，调用返回「汇报会话内不能再派发或汇报」。
+
+| 工具 | 必填参数 | 可选参数 | 说明 |
+| --- | --- | --- | --- |
+| `get_agent_organization` | 无 | 无 | 当前员工的直接上级与直接下属（关系视图：对方员工、有效范围、职责说明），以及与工位指引相同的行为要求 |
+| `list_subordinate_reports` | 无 | subordinateAgentId、limit | 直接下属最近已结束轮次的正式报告投影；limit 是每个下属的份数，默认 3、最多 10。关系限定业务线时只返回执行范围完全落在该业务线内的轮次（在该下属最近 100 份报告里筛选）；投影不含证据的原始结果与定位，不含问题引入人，单个文本截断到 2000 字 |
+| `list_org_tasks` | 无 | status、limit | 当前员工发出与收到的组织任务；status 取 `OPEN`、`SUCCEEDED`、`FAILED`、`CANCELLED`，默认 10 条、最多 50 条 |
+| `assign_subordinate_task` | subordinateAgentId、businessLineCode、environmentCode、task | title、dueMinutes（5–1440）、reportBack | 给直接下属派发任务：在下属的新会话（来源「上级派发」）里排一轮运行，范围限定为所指的一个业务线与环境，须在下属的授权范围内且在关系覆盖的业务线内。reportBack 缺省为真，任务结束后结果作为汇报回到上级会话 |
+| `report_to_superior` | superiorAgentId、content | title | 向直接上级汇报：在上级的新会话（来源「下属汇报」）里排一轮运行，不带范围。限定业务线的上级只接受本轮范围全部落在该业务线内的汇报 |
+
+- 组织关系由管理员或员工归属人在员工配置页维护，只说明责任分工，不进入鉴权链路：关系范围之外的数据与工具仍不可用，下属读不到上级的任何产出。
+- 用量上限：一轮运行里经工具创建的组织任务不超过 5 个；一条关系同时未结束的任务不超过 3 个（含等待上级消化的结果回报）、每个 UTC 自然日创建的不超过 20 个（含自动回报）；派发最多向下传 2 层；任务、汇报与结果各不超过 4000 字。汇报会话只读，链条到此为止。
+- 组织任务的轮次按关系准入，不要求发起人是目标员工的归属人（发起人仍须持 `agent:task:operate`），执行中持续复核任务与关系；关系解除或员工停用后，未结束的任务在下一次复核时按失败收尾。
+
 ## 工具注解
 
 `tools/list` 的每个工具都带四个注解，供客户端判断调用前是否需要向用户确认。注解只是提示，服务端的策略守卫与审计不依赖它。两代协议拿到的是同一份清单。
@@ -257,8 +273,9 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 | 有副作用 | `send_wecom_robot_markdown` | false | true | false | true |
 | 有副作用 | `update_duty_schedule` | false | true | true | false |
 | 有副作用 | `memory_save`、`memory_delete` | false | true | true | false |
+| 新增型 | `assign_subordinate_task`、`report_to_superior` | false | false | false | false |
 
-`send_wecom_robot_markdown` 对外发消息，按保守口径标为有副作用，让客户端对它保持确认。
+`send_wecom_robot_markdown` 对外发消息，按保守口径标为有副作用，让客户端对它保持确认。`assign_subordinate_task`、`report_to_superior` 只新增任务与会话、不改已有内容，所以按新增型标注；同样的参数重复调用会产生第二个任务，不幂等。
 
 ## 资源与目标模型
 
