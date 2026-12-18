@@ -31,7 +31,7 @@ import java.util.regex.Pattern;
 /**
  * 查询和下载均在写事务之外进行，保存时只信任本次从企微重新取得的数据。
  * 列表查同步表（REQ-1a5980f6），不调企微；预览与收录仍实时读企微。
- * MCP 在需求清单未命中审批编号时回退读取（REQ-47e72fa4）：概要先查同步表，正文实时读。
+ * MCP 在需求清单未命中审批编号时回退查同步表（REQ-47e72fa4），同样不调企微。
  */
 @Service
 public class WecomApprovalService {
@@ -41,7 +41,8 @@ public class WecomApprovalService {
     private static final int APPROVER_OPTIONS = 50;
     private static final Pattern USERID = Pattern.compile("[A-Za-z0-9_.@-]{1,64}");
     private static final String UNAVAILABLE = "审批单不存在、无权访问或状态不支持导入";
-    private static final String UNREADABLE = "审批单不存在、无权访问，或不是已启用模板的审批中、已通过单据";
+    private static final String NOT_SYNCED = "企微审批同步记录中没有该审批编号";
+    private static final String TEMPLATE_DISABLED = "该审批单的审批模板未启用";
     private final WecomApprovalClient client;
     private final WecomApprovalAccess access;
     private final IntakeMapper mapper;
@@ -60,7 +61,7 @@ public class WecomApprovalService {
 
     /** 全程只查本地同步表。mineOnly 按当前登录人绑定的企微账号筛选；没绑定时按不限审批人返回，me 为 null。 */
     public WecomApproval.Page search(WecomApproval.Search request, String operator) {
-        Scope scope = access.require(operator);
+        Scope scope = access.require();
         String type = request.templateType() == null ? "" : request.templateType().trim();
         if (!type.isEmpty() && !scope.templates().containsKey(type)) {
             throw new IllegalArgumentException("当前审批模板未启用");
@@ -174,49 +175,40 @@ public class WecomApprovalService {
         return value == null || value.isBlank() ? null : value.trim();
     }
 
-    public WecomApproval.Preview preview(String code, String operator) {
-        return load(access.require(operator), code, true).preview();
+    public WecomApproval.Preview preview(String code) {
+        return load(access.require(), code).preview();
     }
 
-    /** 企微审批编号：纯数字。MCP 用它判断需求清单未命中的编号是否值得去企微读一次。 */
+    /** 企微审批编号：纯数字。MCP 用它判断需求清单未命中的编号是否去同步表查一次。 */
     public static boolean isApprovalCode(String code) {
         return code != null && code.matches("[0-9]{1,64}");
     }
 
     /**
-     * MCP 读取（REQ-47e72fa4）：需求清单没有该审批编号时读企微原单，读取、解析和可读范围与页面预览相同。
-     * operator 为 null 表示平台内部调用，只校验开关和配置；否则与页面预览同一套权限。
+     * MCP 回退检索（REQ-47e72fa4 v1.1）：只查同步表的概要，不调企微。可读范围是已启用的模板，不看审批状态。
+     * 同步表没有这张单、或它的模板已停用时抛出 IllegalArgumentException，由调用方按未找到处理。
      */
-    public WecomApproval.Preview read(String code, String operator) {
-        return load(accessFor(operator), code, false).preview();
-    }
-
-    /** MCP 检索：先查同步表，不调企微；同步表没有这张单时才实时读一张。 */
-    public WecomApproval.Summary lookup(String code, String operator) {
-        Scope scope = accessFor(operator);
+    public WecomApproval.Summary lookup(String code) {
         if (!validCode(code)) {
             throw new IllegalArgumentException("请输入有效的审批编号");
         }
+        Scope scope = access.require();
         WecomApprovalRecordEntity row = syncMapper.findApproval(scope.corpId(), code);
         if (row == null) {
-            return load(scope, code, false).preview().summary();
+            throw new IllegalArgumentException(NOT_SYNCED);
         }
-        if (row.getStatus() == null || (row.getStatus() != 1 && row.getStatus() != 2)) {
-            throw new IllegalArgumentException(UNREADABLE);
+        if (!scope.templates().containsKey(row.getTemplateType())) {
+            throw new IllegalArgumentException(TEMPLATE_DISABLED);
         }
         return new WecomApproval.Summary(row.getApprovalCode(), row.getTemplateType(), row.getTemplateName(),
                 row.getApplyTime(), row.getStatus(), row.getApplicantName(),
                 mapper.existsApproval(externalId(scope, code), code));
     }
 
-    private Scope accessFor(String operator) {
-        return operator == null ? access.requireEnabled() : access.require(operator);
-    }
-
     public IntakeDetailResponse importApproval(WecomApproval.Import request, String operator) {
-        Scope scope = access.require(operator);
+        Scope scope = access.require();
         intake.validateApprovalAssignment(request);
-        Source source = load(scope, request.approvalCode(), true);
+        Source source = load(scope, request.approvalCode());
         if (source.preview().summary().alreadyImported()) {
             throw new IllegalArgumentException("该审批单已录入或已删除，请先核对历史记录");
         }
@@ -234,8 +226,7 @@ public class WecomApprovalService {
         }
     }
 
-    /** importing 为 false 是 MCP 只读：模板或状态不符合、单据无内容时，提示不说“导入”。 */
-    private Source load(Scope scope, String code, boolean importing) {
+    private Source load(Scope scope, String code) {
         if (!validCode(code)) {
             throw new IllegalArgumentException("请输入有效的审批编号");
         }
@@ -243,12 +234,10 @@ public class WecomApprovalService {
         String type = scope.templates().entrySet().stream()
                 .filter(entry -> eligible(info, code, entry.getValue()))
                 .map(Map.Entry::getKey).findFirst()
-                .orElseThrow(() -> new IllegalArgumentException(importing ? UNAVAILABLE : UNREADABLE));
+                .orElseThrow(() -> new IllegalArgumentException(UNAVAILABLE));
         var parsed = WecomApprovalParser.parse(info);
         if (parsed.fields().isEmpty() && parsed.media().isEmpty()) {
-            throw new IllegalArgumentException(importing
-                    ? "审批单无可导入的表单内容或附件，请核对原单"
-                    : "审批单没有可读取的表单内容或附件，请核对原单");
+            throw new IllegalArgumentException("审批单无可导入的表单内容或附件，请核对原单");
         }
         var summary = summary(scope, info, type, parsed);
         String department = access.displayName("department", info.path("applyer").path("partyid").asString(""),

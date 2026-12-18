@@ -1192,10 +1192,11 @@ public class McpRuntimeService {
     private void registerIntakeTools(McpToolRegistry registry, McpResourceCatalog catalog) {
         registry.register("get_intake_detail",
                 "Read one requirement-management intake detail by intakeId, or by approvalCode (exactly one of them). "
-                        + "When approvalCode matches no intake and is a WeCom approval number, returns the live WeCom approval form "
-                        + "marked source=WECOM_APPROVAL; attachments are names only.",
+                        + "When approvalCode matches no intake and is a WeCom approval number, returns the summary of that approval "
+                        + "from the synced WeCom approval records instead, marked source=WECOM_APPROVAL; the form content and "
+                        + "attachments are only available after the approval is imported.",
                 typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").build(),
-                ToolAnnotations.readOnly(true), this::intakeDetail);
+                ToolAnnotations.readOnly(false), this::intakeDetail);
         if (attachmentReader != null) {
             registry.register(McpCapabilityCatalog.INTAKE_ATTACHMENT_TOOL,
                     "读取需求附件完整可提取正文。ZIP 默认列目录，传 entryIndex 读取成员。可按 Unicode 码点或目录项用 offset、limit 分页，"
@@ -1215,21 +1216,22 @@ public class McpRuntimeService {
         }
         registry.register("search_intakes",
                 "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary. "
-                        + "When nothing matches and approvalCode is a WeCom approval number, returns that WeCom approval summary instead, "
-                        + "marked source=WECOM_APPROVAL.",
+                        + "When nothing matches and approvalCode is a WeCom approval number, returns the summary of that approval from "
+                        + "the synced WeCom approval records instead, marked source=WECOM_APPROVAL.",
                 typedSchema().optionalText("approvalCode").optionalText("requirementName").optionalText("keyword")
                         .optionalInteger("limit", 1, 50).build(),
-                ToolAnnotations.readOnly(true),
+                ToolAnnotations.readOnly(false),
                 this::searchIntakes);
         registry.register("get_requirement_test_context",
                 "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, "
                         + "access endpoints, SERVER/DB and GitLab/knowledge context for testing. "
-                        + "When no intake matches an approvalCode that is a WeCom approval number, returns the live WeCom approval form with "
-                        + "resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext unless businessLine is passed.",
+                        + "When no intake matches an approvalCode that is a WeCom approval number, returns the summary of that approval "
+                        + "from the synced WeCom approval records with resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext "
+                        + "unless businessLine is passed.",
                 typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").optionalText("requirementName")
                         .optionalText("keyword").optionalText("businessLine").optionalText("environmentCode")
                         .optionalText("systemName").optionalInteger("limit", 1, 50).build(),
-                ToolAnnotations.readOnly(true),
+                ToolAnnotations.readOnly(false),
                 args -> requirementTestContext(args, catalog));
         registry.register("get_business_line_test_context", "Return access endpoints, SERVER/DB, GitLab, knowledge and involved-system context for testing a business line in one environment.",
                 objectSchema(List.of("businessLine"), "environmentCode", "systemName"), ToolAnnotations.readOnly(false),
@@ -1323,8 +1325,8 @@ public class McpRuntimeService {
         }
         int limit = optionalInt(args, "limit", 10, 1, 50);
         List<IntakeSummaryResponse> matches = searchIntakeCandidates(approvalCode, requirementName, keyword, limit);
-        // 需求清单零命中：审批编号是企微单号时回退读企微概要（REQ-47e72fa4）。需求名称、关键词不参与企微侧匹配。
-        McpWecomApprovalFallback.Outcome wecom = matches.isEmpty() ? wecomSummary(approvalCode, "search_intakes") : null;
+        // 需求清单零命中：审批编号是企微单号时回退查企微审批同步表（REQ-47e72fa4）。需求名称、关键词不参与同步表匹配。
+        McpWecomApprovalFallback.Outcome wecom = matches.isEmpty() ? wecomLookup(approvalCode, "search_intakes") : null;
         if (wecom == null) {
             return Map.of(
                     "count", matches.size(),
@@ -1341,24 +1343,18 @@ public class McpRuntimeService {
             result.put("note", McpWecomApprovalFallback.SUMMARY_NOTE);
         } else {
             result.put("items", matches);
-            result.put("note", "需求清单未找到该审批编号；企微审批也未读取到：" + wecom.reason());
+            result.put("note", McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
         }
         return result;
     }
 
-    /** 需求清单零命中后读企微概要。未装配回退或编号不是企微单号时返回 null，调用方保持原结果。 */
-    private McpWecomApprovalFallback.Outcome wecomSummary(String approvalCode, String tool) {
+    /** 需求清单零命中后查企微审批同步表的概要。未装配回退或编号不是企微单号时返回 null，调用方保持原结果。 */
+    private McpWecomApprovalFallback.Outcome wecomLookup(String approvalCode, String tool) {
         return wecomApprovalFallback != null && McpWecomApprovalFallback.appliesTo(approvalCode)
-                ? wecomApprovalFallback.summary(currentCaller(), approvalCode, tool) : null;
+                ? wecomApprovalFallback.lookup(approvalCode, tool, currentCaller()) : null;
     }
 
-    /** 需求清单零命中后读企微原单正文，适用条件同 wecomSummary。 */
-    private McpWecomApprovalFallback.Outcome wecomDetail(String approvalCode, String tool) {
-        return wecomApprovalFallback != null && McpWecomApprovalFallback.appliesTo(approvalCode)
-                ? wecomApprovalFallback.detail(currentCaller(), approvalCode, tool) : null;
-    }
-
-    /** intakeId 与 approvalCode 二选一。按编号先在需求清单精确匹配；未命中且是企微单号时读企微原单（REQ-47e72fa4）。 */
+    /** intakeId 与 approvalCode 二选一。按编号先在需求清单精确匹配；未命中且是企微单号时查同步表（REQ-47e72fa4）。 */
     private Object intakeDetail(JsonNode args) {
         boolean byId = optionalText(args, "intakeId") != null;
         String approvalCode = optionalText(args, "approvalCode");
@@ -1372,16 +1368,16 @@ public class McpRuntimeService {
         if (selected != null) {
             return intakeService.detail(selected.id(), null, false);
         }
-        McpWecomApprovalFallback.Outcome wecom = wecomDetail(approvalCode, "get_intake_detail");
+        McpWecomApprovalFallback.Outcome wecom = wecomLookup(approvalCode, "get_intake_detail");
         if (wecom == null) {
-            throw new IllegalArgumentException("需求清单未找到该审批编号：" + approvalCode);
+            throw new IllegalArgumentException(McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "：" + approvalCode);
         }
         if (wecom.found() == null) {
-            throw new IllegalArgumentException("需求清单未找到该审批编号，企微审批也未读取到：" + wecom.reason());
+            throw new IllegalArgumentException(McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
         }
-        Map<String, Object> detail = wecom.found();
-        detail.put("note", McpWecomApprovalFallback.DETAIL_NOTE);
-        return detail;
+        Map<String, Object> summary = wecom.found();
+        summary.put("note", McpWecomApprovalFallback.DETAIL_NOTE);
+        return summary;
     }
 
     /** 需求清单按审批编号精确匹配（忽略首尾空白与大小写）。零条返回 null；多条抛错，提示改用 intakeId。 */
@@ -1413,9 +1409,9 @@ public class McpRuntimeService {
             List<IntakeSummaryResponse> matches = searchIntakeCandidates(approvalCode, requirementName, keyword, limit);
             IntakeSummaryResponse selected = selectSingleRequirement(matches, approvalCode);
             if (selected == null) {
-                // 需求清单零命中且审批编号是企微单号：回退读企微原单（REQ-47e72fa4）。多条近似命中不回退。
+                // 需求清单零命中且审批编号是企微单号：回退查企微审批同步表（REQ-47e72fa4）。多条近似命中不回退。
                 McpWecomApprovalFallback.Outcome wecom = matches.isEmpty()
-                        ? wecomDetail(approvalCode, "get_requirement_test_context") : null;
+                        ? wecomLookup(approvalCode, "get_requirement_test_context") : null;
                 if (wecom != null && wecom.found() != null) {
                     return wecomRequirementContext(args, catalog, wecom.found());
                 }
@@ -1425,7 +1421,7 @@ public class McpRuntimeService {
                 unresolved.put("count", matches.size());
                 unresolved.put("items", matches);
                 if (wecom != null) {
-                    unresolved.put("note", "需求清单未找到该审批编号；企微审批也未读取到：" + wecom.reason());
+                    unresolved.put("note", McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
                 }
                 return unresolved;
             }
@@ -1452,7 +1448,7 @@ public class McpRuntimeService {
         return context;
     }
 
-    /** 企微原单还没有业务线和分支：调用方没指定 businessLine 时没有测试上下文。 */
+    /** 企微审批同步记录还没有业务线和分支：调用方没指定 businessLine 时没有测试上下文。 */
     private Map<String, Object> wecomRequirementContext(JsonNode args, McpResourceCatalog catalog,
                                                          Map<String, Object> approval) {
         String businessLine = optionalText(args, "businessLine");

@@ -121,7 +121,7 @@ public class WecomApprovalSyncService {
     private Run execute(boolean manual, String operator) {
         Scope scope;
         try {
-            scope = manual ? access.require(operator) : access.requireEnabled();
+            scope = access.require();
         } catch (IllegalArgumentException ex) {
             if (manual) {
                 throw ex;

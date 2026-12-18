@@ -1,14 +1,12 @@
 package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.service.system.SysConfigService;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Component;
 
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** 每次调用均重新验证开关、录入人及可读取的模板，不依赖客户端过滤。 */
+/** 每次调用均重新验证开关及可读取的模板，不依赖客户端过滤；不按账号设限（REQ-47e72fa4 v1.1 取消 allowedUsers）。 */
 @Component
 class WecomApprovalAccess {
     private static final String GROUP = "wecom.approval";
@@ -18,18 +16,8 @@ class WecomApprovalAccess {
         this.settings = settings;
     }
 
-    Scope require(String operator) {
-        requireEnabledFlag();
-        String allowed = settings.findPlainValue(GROUP, "allowedUsers");
-        if (allowed == null || operator == null || operator.isBlank()
-                || Arrays.stream(allowed.split("[,，\\s]+")).noneMatch(operator::equals)) {
-            throw new AccessDeniedException("当前账号没有企微审批导入权限");
-        }
-        return scope();
-    }
-
-    /** 后台同步没有操作人：只校验开关、模板和凭据。 */
-    Scope requireEnabled() {
+    /** 页面查询、预览、收录，手动与定时同步，MCP 回退共用：只校验开关、模板和凭据。 */
+    Scope require() {
         requireEnabledFlag();
         return scope();
     }

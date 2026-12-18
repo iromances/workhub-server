@@ -38,10 +38,10 @@ public class WecomApprovalController {
         return ApiResponse.success(syncService.runManual(authentication.getName()));
     }
 
+    /** 预览实时读企微原单；不按账号设限，入口权限同上。 */
     @PostMapping("/preview")
-    public ApiResponse<WecomApproval.Preview> preview(@Valid @RequestBody WecomApproval.Lookup request,
-                                                     Authentication authentication) {
-        return ApiResponse.success(service.preview(request.approvalCode(), authentication.getName()));
+    public ApiResponse<WecomApproval.Preview> preview(@Valid @RequestBody WecomApproval.Lookup request) {
+        return ApiResponse.success(service.preview(request.approvalCode()));
     }
 
     @PostMapping("/import")

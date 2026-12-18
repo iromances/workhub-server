@@ -20,7 +20,6 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
-import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.mcp.McpApprovalResponse;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
@@ -84,7 +83,6 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -455,9 +453,9 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(cloudBugDenied.path("result").path("isError").asBoolean());
     }
 
-    /** REQ-47e72fa4：需求清单未命中审批编号时读企微审批。外部调用者按账号校验 allowedUsers，结果照常脱敏。 */
+    /** REQ-47e72fa4 v1.1：需求清单未命中审批编号时回退查企微审批同步表。不按账号设限，不调企微，外部输出照常脱敏。 */
     @Test
-    void wecomApprovalFallback_checksAllowedUsersAndMasksTheFormForExternalCallers() throws Exception {
+    void wecomApprovalFallback_readsTheSyncedSummaryWithoutAccountRestriction() throws Exception {
         enableExternalMcp(false, false);
         rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
                 true, List.of("INTAKE_READ"), List.of(), List.of(), "MEMBER_ONLY", List.of(), false, false,
@@ -468,58 +466,49 @@ class McpOpenPlatformIntegrationTest {
         );
         setSecurityCaller(devCaller);
         String code = "2026121800011";
-        WecomApproval.Preview form = new WecomApproval.Preview(
-                new WecomApproval.Summary(code, "DEVELOPMENT", "研发需求", 1766000000L, 2, "张三", false), "研发部",
-                List.of(new IntakeStructuredField("联系方式", "13812345678")), List.of(), List.of(), List.of(), "fp-not-exposed");
+        // 已驳回的单也读得到；模板名里放一个手机号，用来确认外部输出仍走脱敏
+        WecomApproval.Summary synced = new WecomApproval.Summary(code, "DEVELOPMENT", "研发需求13812345678",
+                1766000000L, 3, "张三", false);
+        when(wecomApprovals.lookup(code)).thenReturn(synced);
 
-        // 1. 账号不在 allowedUsers：工具授权通过，企微审批按账号拒绝。保持未命中并说明原因，不返回原单
-        when(wecomApprovals.read(eq(code), eq("dev_li"))).thenThrow(new AccessDeniedException("当前账号没有企微审批导入权限"));
-        when(wecomApprovals.lookup(eq(code), eq("dev_li"))).thenThrow(new AccessDeniedException("当前账号没有企微审批导入权限"));
-        String reason = "需求清单未找到该审批编号；企微审批也未读取到：当前账号没有企微审批导入权限";
-        JsonNode searchDenied = callTool("search_intakes", Map.of("approvalCode", code));
-        assertFalse(searchDenied.path("result").path("isError").asBoolean(), toolText(searchDenied));
-        assertEquals(0, objectMapper.readTree(toolText(searchDenied)).path("count").asInt());
-        assertEquals(reason, objectMapper.readTree(toolText(searchDenied)).path("note").asText());
-
-        JsonNode contextDenied = callTool("get_requirement_test_context", Map.of("approvalCode", code));
-        assertFalse(contextDenied.path("result").path("isError").asBoolean(), toolText(contextDenied));
-        assertEquals("NOT_FOUND", objectMapper.readTree(toolText(contextDenied)).path("resolutionStatus").asText());
-        assertEquals(reason, objectMapper.readTree(toolText(contextDenied)).path("note").asText());
-
-        JsonNode detailDenied = callTool("get_intake_detail", Map.of("approvalCode", code));
-        assertTrue(detailDenied.path("result").path("isError").asBoolean());
-        assertEquals("需求清单未找到该审批编号，企微审批也未读取到：当前账号没有企微审批导入权限", toolText(detailDenied));
-        assertFalse(toolText(searchDenied).contains("张三"));
-        verify(wecomApprovals, times(2)).read(code, "dev_li");
-        verify(wecomApprovals, never()).read(any(), isNull());
-        verify(wecomApprovals, never()).lookup(any(), isNull());
-
-        // 2. 账号在 allowedUsers：按账号读到原单；手机号被脱敏，收录指纹不出现
-        when(wecomApprovals.read(eq(code), eq("dev_li"))).thenReturn(form);
-        when(wecomApprovals.lookup(eq(code), eq("dev_li"))).thenReturn(form.summary());
+        // 1. 外部调用者：角色获授了该工具就能读到同步表概要；只有概要，没有表单正文与附件
         JsonNode detail = callTool("get_intake_detail", Map.of("approvalCode", code));
         assertFalse(detail.path("result").path("isError").asBoolean(), toolText(detail));
-        JsonNode formNode = objectMapper.readTree(toolText(detail));
-        assertEquals("WECOM_APPROVAL", formNode.path("source").asText());
-        assertFalse(formNode.path("inIntakeList").asBoolean());
-        assertEquals("研发部", formNode.path("department").asText());
+        JsonNode summary = objectMapper.readTree(toolText(detail));
+        assertEquals("WECOM_APPROVAL", summary.path("source").asText());
+        assertFalse(summary.path("inIntakeList").asBoolean());
+        assertEquals(code, summary.path("approvalCode").asText());
+        assertEquals(3, summary.path("status").asInt());
+        assertEquals("已驳回", summary.path("statusLabel").asText());
+        assertEquals("张三", summary.path("applicant").asText());
+        assertFalse(summary.has("fields"));
+        assertFalse(summary.has("attachments"));
         assertFalse(toolText(detail).contains("13812345678"));
         assertTrue(toolText(detail).contains("138****5678"));
-        assertFalse(toolText(detail).contains("fp-not-exposed"));
 
         JsonNode search = callTool("search_intakes", Map.of("approvalCode", code));
         JsonNode hit = objectMapper.readTree(toolText(search));
         assertEquals(1, hit.path("count").asInt());
         assertEquals("WECOM_APPROVAL", hit.path("source").asText());
-        assertEquals("张三", hit.path("items").get(0).path("applicant").asText());
         JsonNode context = callTool("get_requirement_test_context", Map.of("approvalCode", code));
         assertEquals("RESOLVED_WECOM_APPROVAL", objectMapper.readTree(toolText(context)).path("resolutionStatus").asText());
-        // 概要走同步表（两次 search 各一次），正文实时读（两步里的详情与测试上下文各一次）
-        verify(wecomApprovals, times(2)).lookup(code, "dev_li");
-        verify(wecomApprovals, times(4)).read(code, "dev_li");
-        verify(wecomApprovals, never()).read(any(), isNull());
+        verify(wecomApprovals, times(3)).lookup(code);
 
-        // 3. 未获授该工具的角色：在工具授权处被拒，不读企微
+        // 2. 同步表里没有：保持未命中并说明原因
+        when(wecomApprovals.lookup(code)).thenThrow(new IllegalArgumentException("企微审批同步记录中没有该审批编号"));
+        JsonNode missing = callTool("search_intakes", Map.of("approvalCode", code));
+        assertFalse(missing.path("result").path("isError").asBoolean(), toolText(missing));
+        assertEquals(0, objectMapper.readTree(toolText(missing)).path("count").asInt());
+        assertEquals("需求清单未找到该审批编号；企微审批同步记录中没有该审批编号",
+                objectMapper.readTree(toolText(missing)).path("note").asText());
+        JsonNode unresolved = callTool("get_requirement_test_context", Map.of("approvalCode", code));
+        assertEquals("NOT_FOUND", objectMapper.readTree(toolText(unresolved)).path("resolutionStatus").asText());
+        JsonNode detailMissing = callTool("get_intake_detail", Map.of("approvalCode", code));
+        assertTrue(detailMissing.path("result").path("isError").asBoolean());
+        assertEquals("需求清单未找到该审批编号；企微审批同步记录中没有该审批编号", toolText(detailMissing));
+        verify(wecomApprovals, times(6)).lookup(code);
+
+        // 3. 未获授该工具的角色：在工具授权处被拒，不查同步表
         McpCallerContext otherCaller = new McpCallerContext(
                 McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.INTERNAL_CLIENT,
                 3L, "other_user", "王五", List.of(3L), List.of("OTHER_ROLE"), "workhub-zcode", "ZCode", 12L
@@ -528,16 +517,16 @@ class McpOpenPlatformIntegrationTest {
         JsonNode unauthorized = callTool("get_intake_detail", Map.of("approvalCode", code));
         assertTrue(unauthorized.path("result").path("isError").asBoolean());
         assertTrue(toolText(unauthorized).contains("未获授"));
-        verify(wecomApprovals, never()).read(eq(code), eq("other_user"));
-        verify(wecomApprovals, never()).lookup(eq(code), eq("other_user"));
+        verify(wecomApprovals, times(6)).lookup(code);
 
-        // 4. 平台内部调用没有操作人：与后台同步一致，只校验开关与配置
+        // 4. 平台内部调用：同样只查同步表，原文不脱敏
         SecurityContextHolder.clearContext();
-        when(wecomApprovals.read(eq(code), isNull())).thenReturn(form);
+        org.mockito.Mockito.doReturn(synced).when(wecomApprovals).lookup(code);
         JsonNode internal = callTool("get_intake_detail", Map.of("approvalCode", code));
         assertFalse(internal.path("result").path("isError").asBoolean(), toolText(internal));
         assertEquals("WECOM_APPROVAL", objectMapper.readTree(toolText(internal)).path("source").asText());
-        verify(wecomApprovals).read(code, null);
+        assertTrue(toolText(internal).contains("13812345678"));
+        verify(wecomApprovals, times(7)).lookup(code);
     }
 
     private static String toolText(JsonNode response) {

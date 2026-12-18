@@ -8,7 +8,6 @@ import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
-import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.IntakeSummaryResponse;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
@@ -22,7 +21,6 @@ import cn.aslight.workhub.service.ops.BusinessLogSearchService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import org.springframework.security.access.AccessDeniedException;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -34,12 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -498,23 +492,20 @@ class McpRuntimeServiceTest {
                 .contains("审批编号、需求名称或摘要关键词至少填写一个"));
     }
 
-    // ---- REQ-47e72fa4：需求清单未命中审批编号时回退读企微审批 ----
+    // ---- REQ-47e72fa4：需求清单未命中审批编号时回退查企微审批同步表 ----
 
     private static final String WECOM_CODE = "2026121800011";
+    private static final String NOT_IN_INTAKE_LIST = "需求清单未找到该审批编号";
 
-    private WecomApproval.Preview wecomPreview() {
-        return new WecomApproval.Preview(
-                new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 2, "张三", false),
-                "研发部",
-                List.of(new IntakeStructuredField("需求名称", "企微原单里的需求")),
-                List.of("同意，按方案排期"), List.of("流程事项"), List.of("方案.docx"), "fingerprint-not-exposed");
+    /** 同步表里的概要：已驳回的单也读得到（v1.1 不看审批状态）。 */
+    private WecomApproval.Summary syncedApproval() {
+        return new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 3, "张三", false);
     }
 
-    /** 企微读取用模拟服务：内部调用没有操作人，第二个参数为 null。 */
-    private WecomApprovalService wecomApprovals(WecomApproval.Preview preview) {
+    /** 企微审批读取用模拟服务：v1.1 起只查同步表，不调企微。 */
+    private WecomApprovalService wecomApprovals(WecomApproval.Summary summary) {
         WecomApprovalService approvals = mock(WecomApprovalService.class);
-        when(approvals.read(eq(WECOM_CODE), isNull())).thenReturn(preview);
-        when(approvals.lookup(eq(WECOM_CODE), isNull())).thenReturn(preview.summary());
+        when(approvals.lookup(WECOM_CODE)).thenReturn(summary);
         return approvals;
     }
 
@@ -554,7 +545,7 @@ class McpRuntimeServiceTest {
         FakeIntakeService intakeService = new FakeIntakeService();
         intakeService.summaryResponses = List.of(summary(88L));
         intakeService.detailResponse = intakeDetail(88L);
-        WecomApprovalService approvals = wecomApprovals(wecomPreview());
+        WecomApprovalService approvals = wecomApprovals(syncedApproval());
         McpRuntimeService runtime = runtimeWithWecom(intakeService, approvals, emptyResourceService());
 
         // 清单精确命中（忽略首尾空白与大小写）：返回与 intakeId 相同的需求详情，不带来源字段
@@ -571,7 +562,7 @@ class McpRuntimeServiceTest {
         assertFalse(search.has("source"));
         assertFalse(search.has("note"));
 
-        // 清单零命中但编号不是企微单号：保持原结果，不去企微
+        // 清单零命中但编号不是企微单号：保持原结果，不查同步表
         intakeService.summaryResponses = List.of();
         JsonNode miss = resultOf(callTool(runtime, "search_intakes", "{\"approvalCode\":\"SP-404\"}"));
         assertEquals(0, miss.at("/count").asInt());
@@ -580,7 +571,7 @@ class McpRuntimeServiceTest {
         JsonNode unresolved = resultOf(callTool(runtime, "get_requirement_test_context", "{\"approvalCode\":\"SP-404\"}"));
         assertEquals("NOT_FOUND", unresolved.at("/resolutionStatus").asText());
         assertFalse(unresolved.has("note"));
-        assertEquals("需求清单未找到该审批编号：SP-404",
+        assertEquals(NOT_IN_INTAKE_LIST + "：SP-404",
                 errorTextOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"SP-404\"}")));
         verifyNoInteractions(approvals);
     }
@@ -596,12 +587,12 @@ class McpRuntimeServiceTest {
         JsonNode unresolved = resultOf(callTool(runtime, "get_requirement_test_context", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
         assertEquals("NOT_FOUND", unresolved.at("/resolutionStatus").asText());
         assertFalse(unresolved.has("note"));
-        assertEquals("需求清单未找到该审批编号：" + WECOM_CODE,
+        assertEquals(NOT_IN_INTAKE_LIST + "：" + WECOM_CODE,
                 errorTextOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}")));
     }
 
     @Test
-    void wecomFallback_doesNotReadWeComForAnImportedApprovalWhoseCodeIsInTheIntakeList() throws Exception {
+    void wecomFallback_doesNotQueryTheSyncTableForAnImportedApprovalWhoseCodeIsInTheIntakeList() throws Exception {
         // 已收录的企微审批：需求清单里的审批编号就是企微单号，三个工具都只返回清单结果
         FakeIntakeService intakeService = new FakeIntakeService();
         intakeService.summaryResponses = List.of(summary(88L, WECOM_CODE));
@@ -623,7 +614,7 @@ class McpRuntimeServiceTest {
 
     @Test
     void intakeDetail_requiresExactlyOneLocatorAndRejectsAmbiguousApprovalCodes() throws Exception {
-        McpRuntimeService runtime = runtimeWithWecom(new FakeIntakeService(), wecomApprovals(wecomPreview()), emptyResourceService());
+        McpRuntimeService runtime = runtimeWithWecom(new FakeIntakeService(), wecomApprovals(syncedApproval()), emptyResourceService());
         for (String arguments : List.of("{}", "{\"intakeId\":\"88\",\"approvalCode\":\"SP-20260601\"}")) {
             assertEquals("intakeId 与 approvalCode 必须且只能填写一个",
                     errorTextOf(callTool(runtime, "get_intake_detail", arguments)));
@@ -631,17 +622,17 @@ class McpRuntimeServiceTest {
 
         FakeIntakeService ambiguous = new FakeIntakeService();
         ambiguous.summaryResponses = List.of(summary(88L), summary(89L));
-        runtime = runtimeWithWecom(ambiguous, wecomApprovals(wecomPreview()), emptyResourceService());
+        runtime = runtimeWithWecom(ambiguous, wecomApprovals(syncedApproval()), emptyResourceService());
         assertEquals("审批编号对应多个需求，请改用 intakeId：SP-20260601",
                 errorTextOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"SP-20260601\"}")));
     }
 
     @Test
-    void searchIntakes_fallsBackToAWecomSummaryAndExplainsWhenWeComIsUnavailable() throws Exception {
-        WecomApprovalService approvals = wecomApprovals(wecomPreview());
+    void searchIntakes_fallsBackToTheSyncedApprovalSummaryAndExplainsWhenItIsMissing() throws Exception {
+        WecomApprovalService approvals = wecomApprovals(syncedApproval());
         McpRuntimeService runtime = runtimeWithWecom(new FakeIntakeService(), approvals, emptyResourceService());
 
-        // 需求名称、关键词不参与企微侧匹配：仍然返回该编号的企微概要
+        // 需求名称、关键词不参与同步表匹配：仍然返回该编号的概要；已驳回的单照样给出
         JsonNode result = resultOf(callTool(runtime, "search_intakes",
                 "{\"approvalCode\":\"" + WECOM_CODE + "\",\"keyword\":\"支付\",\"limit\":3}"));
         assertEquals(1, result.at("/count").asInt());
@@ -655,55 +646,62 @@ class McpRuntimeServiceTest {
         assertEquals("研发需求", item.at("/templateName").asText());
         assertEquals(1766000000L, item.at("/applyTime").asLong());
         assertEquals("2025/12/18 03:33:20", item.at("/appliedAt").asText());
-        assertEquals(2, item.at("/status").asInt());
-        assertEquals("已通过", item.at("/statusLabel").asText());
+        assertEquals(3, item.at("/status").asInt());
+        assertEquals("已驳回", item.at("/statusLabel").asText());
         assertEquals("张三", item.at("/applicant").asText());
         assertFalse(item.has("fields"));
-        assertTrue(result.at("/note").asText().contains("尚未录入需求清单"));
-        verify(approvals).lookup(WECOM_CODE, null);
-        verify(approvals, never()).read(any(), any());
+        assertTrue(result.at("/note").asText().startsWith(NOT_IN_INTAKE_LIST));
+        verify(approvals).lookup(WECOM_CODE);
 
-        // 企微侧读不到：保持未命中，不报错，note 说明原因
-        when(approvals.lookup(eq(WECOM_CODE), isNull())).thenThrow(new IllegalArgumentException("企微接口调用频繁，请稍后重试"));
-        JsonNode unavailable = resultOf(callTool(runtime, "search_intakes", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
-        assertEquals(0, unavailable.at("/count").asInt());
-        assertEquals(0, unavailable.at("/items").size());
-        assertFalse(unavailable.has("source"));
-        assertEquals("需求清单未找到该审批编号；企微审批也未读取到：企微接口调用频繁，请稍后重试", unavailable.at("/note").asText());
+        // 同步表里没有、或企微审批未启用：保持未命中，不报错，note 说明原因
+        when(approvals.lookup(WECOM_CODE)).thenThrow(new IllegalArgumentException("企微审批同步记录中没有该审批编号"));
+        JsonNode missing = resultOf(callTool(runtime, "search_intakes", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
+        assertEquals(0, missing.at("/count").asInt());
+        assertEquals(0, missing.at("/items").size());
+        assertFalse(missing.has("source"));
+        assertEquals(NOT_IN_INTAKE_LIST + "；企微审批同步记录中没有该审批编号", missing.at("/note").asText());
 
-        when(approvals.lookup(eq(WECOM_CODE), isNull())).thenThrow(new AccessDeniedException("当前账号没有企微审批导入权限"));
-        assertEquals("需求清单未找到该审批编号；企微审批也未读取到：当前账号没有企微审批导入权限",
+        // 上一个桩会抛异常，再改桩要用 doThrow，否则设桩时先抛出旧异常
+        org.mockito.Mockito.doThrow(new IllegalArgumentException("企微审批导入尚未启用，请联系管理员或切换到手工录入"))
+                .when(approvals).lookup(WECOM_CODE);
+        assertEquals(NOT_IN_INTAKE_LIST + "；企微审批导入尚未启用，请联系管理员或切换到手工录入",
                 resultOf(callTool(runtime, "search_intakes", "{\"approvalCode\":\"" + WECOM_CODE + "\"}")).at("/note").asText());
     }
 
     @Test
-    void intakeDetail_fallsBackToTheWecomFormAndReportsWhyItDidNot() throws Exception {
-        WecomApprovalService approvals = wecomApprovals(wecomPreview());
+    void intakeDetail_fallsBackToTheSyncedApprovalSummaryAndReportsWhyItDidNot() throws Exception {
+        WecomApprovalService approvals = wecomApprovals(syncedApproval());
         McpRuntimeService runtime = runtimeWithWecom(new FakeIntakeService(), approvals, emptyResourceService());
 
+        // 同步表只有概要：没有表单正文与附件
         JsonNode result = resultOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
         assertEquals("WECOM_APPROVAL", result.at("/source").asText());
         assertFalse(result.at("/inIntakeList").asBoolean());
         assertEquals(WECOM_CODE, result.at("/approvalCode").asText());
-        assertEquals("研发部", result.at("/department").asText());
-        assertEquals("企微原单里的需求", result.at("/fields/0/value").asText());
-        assertEquals("同意，按方案排期", result.at("/opinions/0").asText());
-        assertEquals("流程事项", result.at("/comments/0").asText());
-        assertEquals("方案.docx", result.at("/attachments/0").asText());
-        assertEquals("已通过", result.at("/statusLabel").asText());
-        assertTrue(result.at("/note").asText().contains("get_intake_attachment"));
-        assertFalse(result.has("fingerprint"));
-        assertFalse(result.toString().contains("fingerprint-not-exposed"));
-        verify(approvals).read(WECOM_CODE, null);
-        verify(approvals, never()).lookup(any(), any());
+        assertEquals("研发需求", result.at("/templateName").asText());
+        assertEquals(3, result.at("/status").asInt());
+        assertEquals("已驳回", result.at("/statusLabel").asText());
+        assertEquals("张三", result.at("/applicant").asText());
+        assertFalse(result.has("fields"));
+        assertFalse(result.has("attachments"));
+        assertTrue(result.at("/note").asText().startsWith(NOT_IN_INTAKE_LIST));
+        assertTrue(result.at("/note").asText().contains("收录后才能读取"));
+        verify(approvals).lookup(WECOM_CODE);
 
-        when(approvals.read(eq(WECOM_CODE), isNull())).thenThrow(new IllegalArgumentException("企微审批导入尚未启用"));
-        assertEquals("需求清单未找到该审批编号，企微审批也未读取到：企微审批导入尚未启用",
+        // 没有收录的状态取值：只给数字，不猜测显示名
+        when(approvals.lookup(WECOM_CODE)).thenReturn(
+                new WecomApproval.Summary(WECOM_CODE, "DEVELOPMENT", "研发需求", 1766000000L, 99, "张三", false));
+        JsonNode unknownStatus = resultOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
+        assertEquals(99, unknownStatus.at("/status").asInt());
+        assertTrue(unknownStatus.at("/statusLabel").isNull());
+
+        when(approvals.lookup(WECOM_CODE)).thenThrow(new IllegalArgumentException("该审批单的审批模板未启用"));
+        assertEquals(NOT_IN_INTAKE_LIST + "；该审批单的审批模板未启用",
                 errorTextOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}")));
     }
 
     @Test
-    void requirementTestContext_resolvesAWecomApprovalWithoutTestContextUnlessBusinessLineIsGiven() throws Exception {
+    void requirementTestContext_resolvesASyncedApprovalWithoutTestContextUnlessBusinessLineIsGiven() throws Exception {
         McpResourceService resources = resourceService(new McpCatalogResponse(
                 List.of(Map.of(
                         "code", "BL000007",
@@ -715,7 +713,7 @@ class McpRuntimeServiceTest {
                 )),
                 List.of(Map.of("code", "test", "name", "测试环境", "production", false, "enabled", true)),
                 List.of(), List.of(), Map.of(), Map.of()));
-        WecomApprovalService approvals = wecomApprovals(wecomPreview());
+        WecomApprovalService approvals = wecomApprovals(syncedApproval());
         McpRuntimeService runtime = runtimeWithWecom(new FakeIntakeService(), approvals, resources);
 
         JsonNode result = resultOf(callTool(runtime, "get_requirement_test_context", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
@@ -723,11 +721,9 @@ class McpRuntimeServiceTest {
         assertEquals("WECOM_APPROVAL", result.at("/source").asText());
         assertFalse(result.at("/inIntakeList").asBoolean());
         assertEquals(WECOM_CODE, result.at("/requirement/approvalCode").asText());
-        assertEquals("企微原单里的需求", result.at("/requirement/fields/0/value").asText());
+        assertEquals("已驳回", result.at("/requirement/statusLabel").asText());
         assertTrue(result.at("/testContext").isNull());
         assertFalse(result.at("/requirement").has("note"));
-        assertFalse(result.toString().contains("fingerprint-not-exposed"));
-        verify(approvals).read(WECOM_CODE, null);
 
         // 指定了业务线：按该业务线给出测试上下文
         JsonNode withLine = resultOf(callTool(runtime, "get_requirement_test_context",
@@ -736,20 +732,20 @@ class McpRuntimeServiceTest {
         assertEquals("FOUND", withLine.at("/testContext/businessLineLookupStatus").asText());
         assertEquals("BL000007", withLine.at("/testContext/businessLine/code").asText());
 
-        // 企微侧读不到：保持 NOT_FOUND 并说明原因；一次调用只读一次企微
-        when(approvals.read(eq(WECOM_CODE), isNull())).thenThrow(new IllegalArgumentException("企微审批导入尚未启用"));
+        // 同步表里没有：保持 NOT_FOUND 并说明原因；一次调用只查一次同步表
+        when(approvals.lookup(WECOM_CODE)).thenThrow(new IllegalArgumentException("企微审批同步记录中没有该审批编号"));
         JsonNode unresolved = resultOf(callTool(runtime, "get_requirement_test_context", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
         assertEquals("NOT_FOUND", unresolved.at("/resolutionStatus").asText());
         assertEquals(0, unresolved.at("/count").asInt());
-        assertEquals("需求清单未找到该审批编号；企微审批也未读取到：企微审批导入尚未启用", unresolved.at("/note").asText());
-        verify(approvals, org.mockito.Mockito.times(3)).read(WECOM_CODE, null);
+        assertEquals(NOT_IN_INTAKE_LIST + "；企微审批同步记录中没有该审批编号", unresolved.at("/note").asText());
+        verify(approvals, org.mockito.Mockito.times(3)).lookup(WECOM_CODE);
     }
 
     @Test
     void requirementTestContext_doesNotFallBackWhenIntakeListHasNearMatches() throws Exception {
         FakeIntakeService intakeService = new FakeIntakeService();
         intakeService.summaryResponses = List.of(summary(88L), summary(89L));
-        WecomApprovalService approvals = wecomApprovals(wecomPreview());
+        WecomApprovalService approvals = wecomApprovals(syncedApproval());
         McpRuntimeService runtime = runtimeWithWecom(intakeService, approvals, emptyResourceService());
 
         JsonNode result = resultOf(callTool(runtime, "get_requirement_test_context", "{\"approvalCode\":\"SP-202606\"}"));
@@ -770,7 +766,8 @@ class McpRuntimeServiceTest {
         assertEquals(1, detail.at("/inputSchema/properties/intakeId/minimum").asInt());
         assertEquals("string", detail.at("/inputSchema/properties/approvalCode/type").asText());
         assertTrue(detail.at("/description").asText().contains("source=WECOM_APPROVAL"));
-        assertTrue(toolNamed(tools, "search_intakes").at("/description").asText().contains("source=WECOM_APPROVAL"));
+        assertTrue(detail.at("/description").asText().contains("synced WeCom approval records"));
+        assertTrue(toolNamed(tools, "search_intakes").at("/description").asText().contains("synced WeCom approval records"));
         assertTrue(toolNamed(tools, "get_requirement_test_context").at("/description").asText()
                 .contains("RESOLVED_WECOM_APPROVAL"));
     }
@@ -1621,10 +1618,10 @@ class McpRuntimeServiceTest {
         assertAnnotation(annotations, "read_server_file", true, false, true, true);
         assertAnnotation(annotations, "read_workhub_guide", true, false, true, false);
         assertAnnotation(annotations, "list_issues", true, false, true, false);
-        // 三个读需求工具会回退访问企微接口（REQ-47e72fa4）：只读、开放世界
-        assertAnnotation(annotations, "get_intake_detail", true, false, true, true);
-        assertAnnotation(annotations, "search_intakes", true, false, true, true);
-        assertAnnotation(annotations, "get_requirement_test_context", true, false, true, true);
+        // 三个读需求工具回退时也只查本地同步表（REQ-47e72fa4 v1.1）：只读、不访问外部系统
+        assertAnnotation(annotations, "get_intake_detail", true, false, true, false);
+        assertAnnotation(annotations, "search_intakes", true, false, true, false);
+        assertAnnotation(annotations, "get_requirement_test_context", true, false, true, false);
     }
 
     @Test

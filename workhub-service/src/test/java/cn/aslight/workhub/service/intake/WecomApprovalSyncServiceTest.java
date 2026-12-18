@@ -5,7 +5,6 @@ import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.security.access.AccessDeniedException;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
@@ -48,7 +47,6 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     @BeforeEach
     void setUp() {
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
-        when(config.findPlainValue(GROUP, "allowedUsers")).thenReturn("tester");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");
         when(config.findPlainValue(GROUP, "user.applicant-101")).thenReturn("配置里的提出人");
@@ -207,7 +205,7 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     }
 
     @Test
-    void skipsWhenAnotherInstanceHoldsTheLeaseAndRejectsStrangers() {
+    void skipsForAnyoneWhenAnotherInstanceHoldsTheLease() {
         remote("dev", approval("dev", "701", NOW - DAY, 2, "u1"));
         mapper.insertState(state(NOW - 365 * DAY, NOW));
         assertEquals(1, mapper.acquireLease(CORP, "other-instance", NOW + 90, NOW));
@@ -218,7 +216,10 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         var manual = service.runManual("tester");
         assertTrue(manual.skipped());
         assertFalse(manual.historyComplete());
-        assertThrows(AccessDeniedException.class, () -> service.runManual("stranger"));
+        // REQ-47e72fa4 v1.1：手动同步不再按账号设限
+        var stranger = service.runManual("stranger");
+        assertTrue(stranger.skipped());
+        assertEquals("同步正在进行中，请稍后刷新列表", stranger.message());
         assertTrue(detailCalls.isEmpty());
         verify(client, never()).list(any(), any(), any(), anyLong(), anyLong(), any(), anyInt());
         verify(client, never()).detail(any(), any(), any());
