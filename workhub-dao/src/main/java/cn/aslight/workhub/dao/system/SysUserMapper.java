@@ -18,22 +18,30 @@ import java.util.List;
 @Mapper
 public interface SysUserMapper {
 
-    @Select({
-            "<script>",
-            "SELECT id, user_name, display_name, email, mobile, wecom_userid, avatar_url, password_hash, status,",
-            "must_change_password, login_fail_count, locked_until, last_login_at, last_login_ip, deleted, created_at, updated_at",
-            "FROM sys_user",
-            "WHERE deleted = 0",
-            "<if test='keyword != null and keyword != \"\"'>",
-            "AND (user_name LIKE CONCAT('%', #{keyword}, '%') OR display_name LIKE CONCAT('%', #{keyword}, '%'))",
-            "</if>",
-            "<if test='status != null and status != \"\"'>",
-            "AND status = #{status}",
-            "</if>",
-            "ORDER BY id ASC",
-            "</script>"
-    })
-    List<SysUserEntity> findAll(@Param("keyword") String keyword, @Param("status") String status);
+    String COLUMNS = """
+            id, user_name, display_name, email, mobile, wecom_userid, avatar_url, password_hash, status,
+            must_change_password, login_fail_count, locked_until, last_login_at, last_login_ip, deleted, created_at, updated_at
+            """;
+
+    String LIST_FILTERS = """
+            <if test='keyword != null and keyword != ""'>
+            AND (user_name LIKE CONCAT('%', #{keyword}, '%') OR display_name LIKE CONCAT('%', #{keyword}, '%'))
+            </if>
+            <if test='status != null and status != ""'>
+            AND status = #{status}
+            </if>
+            """;
+
+    @Select("<script> SELECT COUNT(*) FROM sys_user WHERE deleted = 0 " + LIST_FILTERS + " </script>")
+    long count(@Param("keyword") String keyword, @Param("status") String status);
+
+    /** 账号列表分页，按 id 升序；筛选条件与 count 一致。 */
+    @Select("<script> SELECT " + COLUMNS + " FROM sys_user WHERE deleted = 0 " + LIST_FILTERS
+            + " ORDER BY id ASC LIMIT #{limit} OFFSET #{offset} </script>")
+    List<SysUserEntity> findPage(@Param("keyword") String keyword,
+                                 @Param("status") String status,
+                                 @Param("offset") int offset,
+                                 @Param("limit") int limit);
 
     @Select("""
             SELECT id, user_name, display_name, email, mobile, wecom_userid, avatar_url, password_hash, status,
@@ -53,6 +61,10 @@ public interface SysUserMapper {
             LIMIT 1
             """)
     SysUserEntity findByUserName(@Param("userName") String userName);
+
+    /** 按企微 userid 找占用账号；与唯一键 uk_sys_user_wecom_userid 一致，不排除已删除账号。 */
+    @Select("SELECT " + COLUMNS + " FROM sys_user WHERE wecom_userid = #{wecomUserid} LIMIT 1")
+    SysUserEntity findByWecomUserid(@Param("wecomUserid") String wecomUserid);
 
     @Insert("""
             INSERT INTO sys_user (

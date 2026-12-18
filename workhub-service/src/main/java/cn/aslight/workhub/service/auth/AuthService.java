@@ -109,12 +109,16 @@ public class AuthService {
                 null, "修改本人密码", "SUCCESS", null, ip);
     }
 
+    /** 昵称没有变化时不写库、不写审计；审计快照记录昵称前后值，供账号历史展示。 */
     public UserProfileResponse updateProfile(String username, UpdateProfileRequest request, String ip) {
         SysUserEntity user = permissionContextService.requireActiveUser(username);
         String displayName = trimRequired(request.getDisplayName(), "昵称不能为空");
-        userMapper.updateProfile(user.getId(), displayName);
-        auditService.operation(username, null, "UPDATE_PROFILE", "SYS_USER", String.valueOf(user.getId()),
-                null, "修改本人昵称", "SUCCESS", null, ip);
+        if (!displayName.equals(user.getDisplayName())) {
+            userMapper.updateProfile(user.getId(), displayName);
+            auditService.operation(username, null, "UPDATE_PROFILE", "SYS_USER", String.valueOf(user.getId()),
+                    "昵称=" + (user.getDisplayName() == null ? "空" : user.getDisplayName()),
+                    "昵称=" + displayName, "SUCCESS", null, ip);
+        }
         return currentUser(username);
     }
 

@@ -1,5 +1,6 @@
 package cn.aslight.workhub.dao.system;
 
+import cn.aslight.workhub.model.system.SysUserRoleCode;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
@@ -21,6 +22,19 @@ public interface SysUserRoleMapper {
             ORDER BY role_id ASC
             """)
     List<Long> findRoleIdsByUserId(@Param("userId") Long userId);
+
+    /** 多个账号的角色编码，按账号、角色 ID 升序，供列表页一次取齐。userIds 不能为空。 */
+    @Select("""
+            <script>
+            SELECT ur.user_id, r.role_code
+              FROM sys_user_role ur
+              JOIN sys_role r ON r.id = ur.role_id
+             WHERE ur.user_id IN
+            <foreach collection='userIds' item='userId' open='(' separator=',' close=')'>#{userId}</foreach>
+             ORDER BY ur.user_id ASC, r.id ASC
+            </script>
+            """)
+    List<SysUserRoleCode> findRoleCodesByUserIds(@Param("userIds") List<Long> userIds);
 
     @Delete("DELETE FROM sys_user_role WHERE user_id = #{userId}")
     int deleteByUserId(@Param("userId") Long userId);
