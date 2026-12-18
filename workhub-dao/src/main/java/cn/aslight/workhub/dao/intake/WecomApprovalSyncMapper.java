@@ -20,7 +20,7 @@ public interface WecomApprovalSyncMapper {
 
     String APPROVAL_COLUMNS = """
             id, corp_id, approval_code, template_id, template_type, template_name, apply_time, status,
-            applicant_name, detail_hash, detail_synced_at
+            applicant_name, detail_hash, detail_synced_at, content_json
             """;
 
     /**
@@ -56,9 +56,9 @@ public interface WecomApprovalSyncMapper {
     @Insert("""
             INSERT INTO pm_intake_wecom_approval
                 (corp_id, approval_code, template_id, template_type, template_name, apply_time, status,
-                 applicant_name, detail_hash, detail_synced_at)
+                 applicant_name, detail_hash, detail_synced_at, content_json)
             VALUES (#{corpId}, #{approvalCode}, #{templateId}, #{templateType}, #{templateName}, #{applyTime}, #{status},
-                    #{applicantName}, #{detailHash}, #{detailSyncedAt})
+                    #{applicantName}, #{detailHash}, #{detailSyncedAt}, #{contentJson})
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insertApproval(WecomApprovalRecordEntity entity);
@@ -67,7 +67,7 @@ public interface WecomApprovalSyncMapper {
             UPDATE pm_intake_wecom_approval
                SET template_id = #{templateId}, template_type = #{templateType}, template_name = #{templateName},
                    apply_time = #{applyTime}, status = #{status}, applicant_name = #{applicantName},
-                   detail_hash = #{detailHash}, detail_synced_at = #{detailSyncedAt}
+                   detail_hash = #{detailHash}, detail_synced_at = #{detailSyncedAt}, content_json = #{contentJson}
              WHERE id = #{id}
             """)
     int updateApproval(WecomApprovalRecordEntity entity);
@@ -76,8 +76,18 @@ public interface WecomApprovalSyncMapper {
     @Update("UPDATE pm_intake_wecom_approval SET detail_synced_at = #{syncedAt} WHERE id = #{id}")
     int touchApproval(@Param("id") Long id, @Param("syncedAt") long syncedAt);
 
+    /** 详情摘要没变、正文还没入库的存量行（REQ-47e72fa4 v1.2）：只补正文并推进读取时间。 */
+    @Update("""
+            UPDATE pm_intake_wecom_approval
+               SET content_json = #{contentJson}, detail_synced_at = #{syncedAt}
+             WHERE id = #{id}
+            """)
+    int fillContent(@Param("id") Long id, @Param("syncedAt") long syncedAt,
+                    @Param("contentJson") String contentJson);
+
     /**
-     * 状态跟进要重读的单：审批中且提单未满 30 天的每轮都读，其余近 31 天的每天读一次。
+     * 状态跟进要重读的单：审批中且提单未满 30 天的每轮都读，其余近 31 天的每天读一次；
+     * 正文还没入库的（REQ-47e72fa4 v1.2 之前同步的存量行，或上次正文解析失败）不限时间与状态，每天读一次直到补上。
      * 上次读得最早的排在前面，数量受 limit 约束。
      */
     @Select("""
@@ -91,6 +101,7 @@ public interface WecomApprovalSyncMapper {
                AND (
                     (status = 1 AND (apply_time &gt;= #{inflightCutoff} OR detail_synced_at &lt;= #{staleBefore}))
                  OR (status &lt;&gt; 1 AND apply_time &gt;= #{endedCutoff} AND detail_synced_at &lt;= #{staleBefore})
+                 OR (content_json IS NULL AND detail_synced_at &lt;= #{staleBefore})
                )
              ORDER BY detail_synced_at ASC, id ASC
              LIMIT #{limit}

@@ -20,6 +20,7 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.mcp.McpApprovalResponse;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
@@ -449,9 +450,9 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(cloudBugDenied.path("result").path("isError").asBoolean());
     }
 
-    /** REQ-47e72fa4 v1.1：需求清单未命中审批编号时回退查企微审批同步表。不按账号设限，不调企微，外部输出照常脱敏。 */
+    /** REQ-47e72fa4：需求清单未命中审批编号时回退查企微审批同步表（概要与正文）。不按账号设限，不调企微，外部输出照常脱敏。 */
     @Test
-    void wecomApprovalFallback_readsTheSyncedSummaryWithoutAccountRestriction() throws Exception {
+    void wecomApprovalFallback_readsTheSyncedRecordWithoutAccountRestriction() throws Exception {
         enableExternalMcp(false, false);
         rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
                 true, List.of("INTAKE_READ"), List.of(), List.of(), "MEMBER_ONLY", List.of(), false, false,
@@ -462,25 +463,34 @@ class McpOpenPlatformIntegrationTest {
         );
         setSecurityCaller(devCaller);
         String code = "2026121800011";
-        // 已驳回的单也读得到；模板名里放一个手机号，用来确认外部输出仍走脱敏
-        WecomApproval.Summary synced = new WecomApproval.Summary(code, "DEVELOPMENT", "研发需求13812345678",
-                1766000000L, 3, "张三", false);
+        // 已驳回的单也读得到；模板名和表单字段里各放一个手机号，用来确认外部输出（含正文）仍走脱敏
+        WecomApproval.Synced synced = new WecomApproval.Synced(
+                new WecomApproval.Summary(code, "DEVELOPMENT", "研发需求13812345678", 1766000000L, 3, "张三", false),
+                new WecomApproval.Content("研发部",
+                        List.of(new IntakeStructuredField("需求描述", "联系 13912345678 补一个对账任务")),
+                        List.of("同意"), List.of("流程事项"), List.of("需求说明.pdf")));
         when(wecomApprovals.lookup(code)).thenReturn(synced);
 
-        // 1. 外部调用者：角色获授了该工具就能读到同步表概要；只有概要，没有表单正文与附件
+        // 1. 外部调用者：角色获授了该工具就能读到同步表里的概要与正文；附件只有文件名
         JsonNode detail = callTool("get_intake_detail", Map.of("approvalCode", code));
         assertFalse(detail.path("result").path("isError").asBoolean(), toolText(detail));
-        JsonNode summary = objectMapper.readTree(toolText(detail));
-        assertEquals("WECOM_APPROVAL", summary.path("source").asText());
-        assertFalse(summary.path("inIntakeList").asBoolean());
-        assertEquals(code, summary.path("approvalCode").asText());
-        assertEquals(3, summary.path("status").asInt());
-        assertEquals("已驳回", summary.path("statusLabel").asText());
-        assertEquals("张三", summary.path("applicant").asText());
-        assertFalse(summary.has("fields"));
-        assertFalse(summary.has("attachments"));
+        JsonNode record = objectMapper.readTree(toolText(detail));
+        assertEquals("WECOM_APPROVAL", record.path("source").asText());
+        assertFalse(record.path("inIntakeList").asBoolean());
+        assertEquals(code, record.path("approvalCode").asText());
+        assertEquals(3, record.path("status").asInt());
+        assertEquals("已驳回", record.path("statusLabel").asText());
+        assertEquals("张三", record.path("applicant").asText());
+        assertTrue(record.path("contentSynced").asBoolean());
+        assertEquals("研发部", record.path("department").asText());
+        assertEquals("联系 139****5678 补一个对账任务", record.path("fields").get(0).path("value").asText());
+        assertEquals("同意", record.path("opinions").get(0).asText());
+        assertEquals("流程事项", record.path("comments").get(0).asText());
+        assertEquals("需求说明.pdf", record.path("attachments").get(0).asText());
         assertFalse(toolText(detail).contains("13812345678"));
         assertTrue(toolText(detail).contains("138****5678"));
+        assertFalse(toolText(detail).contains("13912345678"), "表单字段里的手机号也要脱敏");
+        assertTrue(toolText(detail).contains("139****5678"));
 
         JsonNode search = callTool("search_intakes", Map.of("approvalCode", code));
         JsonNode hit = objectMapper.readTree(toolText(search));

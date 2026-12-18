@@ -3,7 +3,6 @@ package cn.aslight.workhub.service.intake;
 import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
-import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
@@ -31,7 +30,7 @@ import java.util.regex.Pattern;
 /**
  * 查询和下载均在写事务之外进行，保存时只信任本次从企微重新取得的数据。
  * 列表查同步表（REQ-1a5980f6），不调企微；预览与收录仍实时读企微。
- * MCP 在需求清单未命中审批编号时回退查同步表（REQ-47e72fa4），同样不调企微。
+ * MCP 在需求清单未命中审批编号时回退查同步表的概要与正文（REQ-47e72fa4），同样不调企微。
  */
 @Service
 public class WecomApprovalService {
@@ -185,10 +184,11 @@ public class WecomApprovalService {
     }
 
     /**
-     * MCP 回退检索（REQ-47e72fa4 v1.1）：只查同步表的概要，不调企微。可读范围是已启用的模板，不看审批状态。
+     * MCP 回退检索（REQ-47e72fa4）：只查同步表，不调企微。可读范围是已启用的模板，不看审批状态。
      * 同步表没有这张单、或它的模板已停用时抛出 IllegalArgumentException，由调用方按未找到处理。
+     * 正文来自同步任务落库的 content_json；存量行还没补读、或上次解析失败时为 null，由调用方如实说明。
      */
-    public WecomApproval.Summary lookup(String code) {
+    public WecomApproval.Synced lookup(String code) {
         if (!validCode(code)) {
             throw new IllegalArgumentException("请输入有效的审批编号");
         }
@@ -200,9 +200,11 @@ public class WecomApprovalService {
         if (!scope.templates().containsKey(row.getTemplateType())) {
             throw new IllegalArgumentException(TEMPLATE_DISABLED);
         }
-        return new WecomApproval.Summary(row.getApprovalCode(), row.getTemplateType(), row.getTemplateName(),
+        var summary = new WecomApproval.Summary(row.getApprovalCode(), row.getTemplateType(), row.getTemplateName(),
                 row.getApplyTime(), row.getStatus(), row.getApplicantName(),
                 mapper.existsApproval(externalId(scope, code), code));
+        return new WecomApproval.Synced(summary,
+                row.getContentJson() == null ? null : WecomApprovalContent.fromJson(row.getContentJson()));
     }
 
     public IntakeDetailResponse importApproval(WecomApproval.Import request, String operator) {
@@ -240,19 +242,12 @@ public class WecomApprovalService {
             throw new IllegalArgumentException("审批单无可导入的表单内容或附件，请核对原单");
         }
         var summary = summary(scope, info, type, parsed);
-        String department = access.displayName("department", info.path("applyer").path("partyid").asString(""),
-                parsed.department());
-        List<IntakeStructuredField> fields = parsed.fields().stream()
-                .map(field -> new IntakeStructuredField(field.label(), field.value())).toList();
-        List<String> names = new ArrayList<>();
-        for (Media media : parsed.media()) {
-            names.add(safeName(media.filename(), "附件" + (names.size() + 1)));
-        }
+        var content = WecomApprovalContent.parse(info, parsed, access);
         String externalId = externalId(scope, code);
         String fingerprint = fingerprint(externalId + "\n" + type + "\n" + summary.applicant()
-                + "\n" + department + "\n" + info);
-        return new Source(externalId, new WecomApproval.Preview(summary, department, fields, parsed.opinions(),
-                parsed.comments(), names, fingerprint), parsed.media());
+                + "\n" + content.department() + "\n" + info);
+        return new Source(externalId, new WecomApproval.Preview(summary, content.department(), content.fields(),
+                content.opinions(), content.comments(), content.attachments(), fingerprint), parsed.media());
     }
 
     private boolean validCode(String code) {
@@ -293,28 +288,13 @@ public class WecomApprovalService {
             }
             remaining -= file.bytes().length;
             String fallback = source.preview().attachments().get(files.size());
-            String name = safeName(file.filename(), fallback);
+            String name = WecomApprovalContent.safeName(file.filename(), fallback);
             if (name.equals(medium.id()) || (medium.id().length() > 16 && name.contains(medium.id()))) {
                 name = fallback;
             }
             files.add(new Download(name, file.contentType(), file.bytes()));
         }
         return files;
-    }
-
-    private String safeName(String filename, String fallback) {
-        if (filename == null || filename.isBlank()) {
-            return fallback;
-        }
-        String name = filename.replace('\\', '/');
-        name = name.substring(name.lastIndexOf('/') + 1).replaceAll("\\p{Cntrl}", "").strip();
-        if (name.isBlank() || name.equals(".") || name.equals("..")) {
-            return fallback;
-        }
-        if (name.length() > 255) {
-            throw new IllegalArgumentException("企微附件文件名过长，请核对原单");
-        }
-        return name;
     }
 
     private String fingerprint(String value) {

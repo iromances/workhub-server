@@ -36,6 +36,7 @@ import java.util.regex.Pattern;
 
 /**
  * REQ-1a5980f6：企微审批单同步。一轮 = 增量发现 → 状态跟进 → 历史回溯（仅定时）→ 收尾。
+ * 每读到一张单的详情，就把概要和解析后的正文（表单字段、审批意见、流程备注、附件文件名，REQ-47e72fa4 v1.2）一起落库。
  * 多个实例共用一个库时靠状态表的租约保证同一时刻只有一个在同步。
  * 任一步预算用完或企微限流即收尾，已入库的数据保留，没做完的留给下一轮。
  */
@@ -223,7 +224,7 @@ public class WecomApprovalSyncService {
         return new HashSet<>(codes.isEmpty() ? List.of() : mapper.findExistingCodes(scope.corpId(), codes));
     }
 
-    /** 读一张单的详情并入库。一轮里一张单只尝试一次；单张读失败只跳过，连续多张失败按企微限流处理，本轮提前结束。 */
+    /** 读一张单的详情并把概要、正文一起入库。一轮里一张单只尝试一次；单张读失败只跳过，连续多张失败按企微限流处理，本轮提前结束。 */
     private void fetch(Run run, Scope scope, String type, String templateId, String code) {
         // 历史回溯的第一个窗口和增量发现重叠，读失败的单不能在同一轮里再读一遍。
         if (!run.attempted.add(code)) {
@@ -247,6 +248,10 @@ public class WecomApprovalSyncService {
             return;
         }
         List<Approver> approvers = approvers(info);
+        WecomApproval.Content content = content(code, info);
+        if (content == null) {
+            run.failed++;
+        }
         String hash = hash(info);
         String detailTemplate = info.path("template_id").asString("").strip();
         String templateName = info.path("sp_name").asString("").strip();
@@ -264,12 +269,19 @@ public class WecomApprovalSyncService {
             row.setApplicantName(applicant(scope, info));
             row.setDetailHash(hash);
             row.setDetailSyncedAt(syncedAt);
+            row.setContentJson(content == null ? null : WecomApprovalContent.toJson(content));
             if (existing == null) {
                 mapper.insertApproval(row);
                 replaceApprovers(row.getId(), approvers);
                 run.created++;
             } else if (hash.equals(existing.getDetailHash())) {
-                mapper.touchApproval(existing.getId(), syncedAt);
+                if (content != null && existing.getContentJson() == null) {
+                    // 加正文列之前同步的存量行：摘要没变也要把正文补上。
+                    mapper.fillContent(existing.getId(), syncedAt, row.getContentJson());
+                    run.updated++;
+                } else {
+                    mapper.touchApproval(existing.getId(), syncedAt);
+                }
             } else {
                 row.setId(existing.getId());
                 mapper.updateApproval(row);
@@ -277,6 +289,19 @@ public class WecomApprovalSyncService {
                 run.updated++;
             }
         });
+    }
+
+    /**
+     * 正文解析失败不影响概要入库：状态、申请人照常更新，正文留空并记一次失败，
+     * 同步任务下次按「正文未入库」重读（每天最多一次），不在这里猜内容。
+     */
+    private WecomApproval.Content content(String code, JsonNode info) {
+        try {
+            return WecomApprovalContent.parse(info, WecomApprovalParser.parse(info), access);
+        } catch (IllegalArgumentException ex) {
+            log.warn("Wecom approval content not parsable. code={}, reason={}", code, ex.getMessage());
+            return null;
+        }
     }
 
     private void replaceApprovers(Long approvalId, List<Approver> approvers) {

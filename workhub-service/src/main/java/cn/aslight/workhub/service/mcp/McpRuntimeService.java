@@ -1190,9 +1190,10 @@ public class McpRuntimeService {
     private void registerIntakeTools(McpToolRegistry registry, McpResourceCatalog catalog) {
         registry.register("get_intake_detail",
                 "Read one requirement-management intake detail by intakeId, or by approvalCode (exactly one of them). "
-                        + "When approvalCode matches no intake and is a WeCom approval number, returns the summary of that approval "
-                        + "from the synced WeCom approval records instead, marked source=WECOM_APPROVAL; the form content and "
-                        + "attachments are only available after the approval is imported.",
+                        + "When approvalCode matches no intake and is a WeCom approval number, returns that approval from the "
+                        + "synced WeCom approval records instead, marked source=WECOM_APPROVAL: the summary plus, once the "
+                        + "content has been synced (contentSynced=true), department, form fields, approval opinions, process "
+                        + "comments and attachment file names. Attachment files are only available after the approval is imported.",
                 typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").build(),
                 ToolAnnotations.readOnly(false), this::intakeDetail);
         if (attachmentReader != null) {
@@ -1214,8 +1215,9 @@ public class McpRuntimeService {
         }
         registry.register("search_intakes",
                 "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary. "
-                        + "When nothing matches and approvalCode is a WeCom approval number, returns the summary of that approval from "
-                        + "the synced WeCom approval records instead, marked source=WECOM_APPROVAL.",
+                        + "When nothing matches and approvalCode is a WeCom approval number, returns that approval from "
+                        + "the synced WeCom approval records instead (summary, plus form content when contentSynced=true), "
+                        + "marked source=WECOM_APPROVAL.",
                 typedSchema().optionalText("approvalCode").optionalText("requirementName").optionalText("keyword")
                         .optionalInteger("limit", 1, 50).build(),
                 ToolAnnotations.readOnly(false),
@@ -1223,8 +1225,8 @@ public class McpRuntimeService {
         registry.register("get_requirement_test_context",
                 "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, "
                         + "access endpoints, SERVER/DB and GitLab/knowledge context for testing. "
-                        + "When no intake matches an approvalCode that is a WeCom approval number, returns the summary of that approval "
-                        + "from the synced WeCom approval records with resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext "
+                        + "When no intake matches an approvalCode that is a WeCom approval number, returns that approval from "
+                        + "the synced WeCom approval records with resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext "
                         + "unless businessLine is passed.",
                 typedSchema().optionalInteger("intakeId", 1, null).optionalText("approvalCode").optionalText("requirementName")
                         .optionalText("keyword").optionalText("businessLine").optionalText("environmentCode")
@@ -1338,7 +1340,7 @@ public class McpRuntimeService {
         if (wecom.found() != null) {
             result.put("source", McpWecomApprovalFallback.SOURCE);
             result.put("items", List.of(wecom.found()));
-            result.put("note", McpWecomApprovalFallback.SUMMARY_NOTE);
+            result.put("note", wecom.note());
         } else {
             result.put("items", matches);
             result.put("note", McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
@@ -1346,7 +1348,7 @@ public class McpRuntimeService {
         return result;
     }
 
-    /** 需求清单零命中后查企微审批同步表的概要。未装配回退或编号不是企微单号时返回 null，调用方保持原结果。 */
+    /** 需求清单零命中后查企微审批同步表的概要与正文。未装配回退或编号不是企微单号时返回 null，调用方保持原结果。 */
     private McpWecomApprovalFallback.Outcome wecomLookup(String approvalCode, String tool) {
         return wecomApprovalFallback != null && McpWecomApprovalFallback.appliesTo(approvalCode)
                 ? wecomApprovalFallback.lookup(approvalCode, tool, currentCaller()) : null;
@@ -1373,9 +1375,9 @@ public class McpRuntimeService {
         if (wecom.found() == null) {
             throw new IllegalArgumentException(McpWecomApprovalFallback.NOT_IN_INTAKE_LIST + "；" + wecom.reason());
         }
-        Map<String, Object> summary = wecom.found();
-        summary.put("note", McpWecomApprovalFallback.DETAIL_NOTE);
-        return summary;
+        Map<String, Object> synced = wecom.found();
+        synced.put("note", wecom.note());
+        return synced;
     }
 
     /** 需求清单按审批编号精确匹配（忽略首尾空白与大小写）。零条返回 null；多条抛错，提示改用 intakeId。 */
@@ -1411,7 +1413,7 @@ public class McpRuntimeService {
                 McpWecomApprovalFallback.Outcome wecom = matches.isEmpty()
                         ? wecomLookup(approvalCode, "get_requirement_test_context") : null;
                 if (wecom != null && wecom.found() != null) {
-                    return wecomRequirementContext(args, catalog, wecom.found());
+                    return wecomRequirementContext(args, catalog, wecom.found(), wecom.note());
                 }
                 Map<String, Object> unresolved = new LinkedHashMap<>();
                 unresolved.put("resolutionStatus", matches.isEmpty() ? "NOT_FOUND" : "AMBIGUOUS");
@@ -1448,7 +1450,7 @@ public class McpRuntimeService {
 
     /** 企微审批同步记录还没有业务线和分支：调用方没指定 businessLine 时没有测试上下文。 */
     private Map<String, Object> wecomRequirementContext(JsonNode args, McpResourceCatalog catalog,
-                                                         Map<String, Object> approval) {
+                                                         Map<String, Object> approval, String note) {
         String businessLine = optionalText(args, "businessLine");
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("resolutionStatus", "RESOLVED_WECOM_APPROVAL");
@@ -1458,7 +1460,7 @@ public class McpRuntimeService {
         context.put("testContext", businessLine == null ? null : buildBusinessLineTestContext(catalog, businessLine,
                 optionalText(args, "environmentCode"), requestedSystems(null, optionalText(args, "systemName"))));
         context.put("testingGuidance", testingGuidance());
-        context.put("note", McpWecomApprovalFallback.DETAIL_NOTE);
+        context.put("note", note);
         return context;
     }
 

@@ -10,6 +10,7 @@ import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomCallbackRequest;
@@ -152,11 +153,23 @@ class WecomApprovalServiceTest {
         // 审批状态不影响可读：审批中、已通过、已驳回、已撤销的单都给出概要
         for (int status : new int[]{1, 2, 3, 4}) {
             row.setStatus(status);
-            assertEquals(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请", 1710000099L, status, "同步提出人", false),
-                    service.lookup(CODE));
+            assertEquals(new WecomApproval.Synced(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请",
+                    1710000099L, status, "同步提出人", false), null), service.lookup(CODE),
+                    "存量行还没补读正文：content 为 null，不猜内容");
         }
+        // REQ-47e72fa4 v1.2：正文来自同步任务落库的 content_json，这里只解析 JSON
+        var content = new WecomApproval.Content("运维部", List.of(new IntakeStructuredField("需求描述", "重启服务")),
+                List.of("同意"), List.of(), List.of("日志.txt"));
+        row.setContentJson(WecomApprovalContent.toJson(content));
+        assertEquals(new WecomApproval.Synced(new WecomApproval.Summary(CODE, "OPERATIONS", "运维申请",
+                1710000099L, 4, "同步提出人", false), content), service.lookup(CODE));
         // 只读同步表：不调企微、不下载附件
         verifyNoInteractions(client);
+
+        // 同步表里的正文读不出来（被改过）：报错，不猜内容
+        row.setContentJson("{not json");
+        assertThrows(IllegalStateException.class, () -> service.lookup(CODE));
+        row.setContentJson(null);
 
         // 模板已停用：不提供
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn(null);

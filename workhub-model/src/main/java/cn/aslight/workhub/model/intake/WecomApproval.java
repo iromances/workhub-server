@@ -42,6 +42,18 @@ public final class WecomApproval {
                           int status, String applicant, boolean alreadyImported) {
     }
 
+    /**
+     * 企微审批单的正文（REQ-47e72fa4 v1.2），都是解析后的展示值：提单部门、表单字段、审批意见、流程备注、附件文件名。
+     * 同步表按这个结构保存 JSON；不含素材标识和附件文件内容。
+     */
+    public record Content(String department, List<IntakeStructuredField> fields, List<String> opinions,
+                          List<String> comments, List<String> attachments) {
+    }
+
+    /** 同步表里的一张单：概要加正文。正文还没同步到同步表时 content 为 null。 */
+    public record Synced(Summary summary, Content content) {
+    }
+
     /** 同步表里查出来的一行，id 用于翻页定位。组件顺序须与 Mapper 的列顺序一致。 */
     public record Stored(String approvalCode, String templateType, String templateName, long applyTime, int status,
                          String applicantName, boolean alreadyImported, long id) {
