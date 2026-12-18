@@ -38,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
  * 迭代工单四阶段可选自动化编排（REQ-2c66af44）：
@@ -186,20 +187,8 @@ public class IterationTicketAutomationService {
     /** 阶段 ② 可选项 1：执行提测 AI 审核（复用 intake.submit-test.review 场景）。 */
     public ReviewOutcome runSubmitTestAiReview(IterationTicketEntity ticket) {
         BusinessLineEntity line = businessLines.findByCode(ticket.getBusinessLineCode());
-        Map<String, Object> vars = new LinkedHashMap<>();
-        vars.put("requirementName", ticket.getTicketNo() + " " + ticket.getTitle());
-        vars.put("approvalTitle", ticket.getTitle());
-        vars.put("businessLine", line != null ? line.getBusinessLineName() : ticket.getBusinessLineCode());
-        vars.put("developmentStandard", "STANDARD");
-        vars.put("developmentBranchName", firstNonBlank(ticket.getBranchName(), "未填写"));
-        vars.put("requirementSummary", firstNonBlank(ticket.getProblemSummary(), ticket.getTitle()));
-        vars.put("workItemsJson", "[]");
-        vars.put("diffSummary", "仓库：" + firstNonBlank(ticket.getRepoName(), "未填写")
-                + "\n分支：" + firstNonBlank(ticket.getBranchName(), "未填写")
-                + "\nCommit：" + firstNonBlank(ticket.getCommitSha(), "未填写")
-                + "\nMR：" + firstNonBlank(ticket.getMrUrl(), "未填写")
-                + "\n开发说明：" + firstNonBlank(ticket.getDevSummary(), "未填写")
-                + "\n根因：" + firstNonBlank(ticket.getRootCause(), "未填写"));
+        Map<String, Object> vars = buildReviewVariables(ticket,
+                line != null ? line.getBusinessLineName() : ticket.getBusinessLineCode());
         AiGatewayRequest req = AiGatewayRequest.withVariables(
                 SUBMIT_TEST_REVIEW_USE_CASE, vars, null, List.of(), List.of(), REVIEW_OUTPUT_SCHEMA);
         AiGatewayResult result = aiGateway.executeStructured(req);
@@ -216,6 +205,36 @@ public class IterationTicketAutomationService {
         } catch (RuntimeException ex) {
             return new ReviewOutcome("FAILED", "AI 审核结果解析失败：" + ex.getMessage(), "[]");
         }
+    }
+
+    /**
+     * 提测审核模板（intake.submit-test.review）的占位必须全部给值，名字以场景白名单为准；缺任何一个，
+     * 网关都会以「AI 场景提示词变量缺失」拒掉整次审核（2026-12-17 真实实例走查时变量名写错而暴露）。
+     */
+    static Map<String, Object> buildReviewVariables(IterationTicketEntity ticket, String businessLineName) {
+        String branch = firstNonBlank(ticket.getBranchName(), "未设置研发分支");
+        Map<String, Object> vars = new LinkedHashMap<>();
+        vars.put("developmentBranch", branch);
+        vars.put("diffSummary", "（迭代工单暂未接入研发分支 diff 自动摘要，以下为工单登记的交付信息）\n"
+                + "仓库：" + firstNonBlank(ticket.getRepoName(), "未填写")
+                + "\n分支：" + branch
+                + "\nCommit：" + firstNonBlank(ticket.getCommitSha(), "未填写")
+                + "\nMR：" + firstNonBlank(ticket.getMrUrl(), "未填写"));
+        vars.put("verificationEvidence", "（迭代工单登记的问题与修复信息，代替测试验证证据）\n"
+                + "- 问题现象：" + firstNonBlank(ticket.getProblemSummary(), "未填写")
+                + "\n- 关键证据：" + firstNonBlank(ticket.getEvidenceSummary(), "未填写")
+                + "\n- 初步根因：" + firstNonBlank(ticket.getRootCause(), "未填写")
+                + "\n- 开发说明：" + firstNonBlank(ticket.getDevSummary(), "未填写"));
+        vars.put("intakeInfo", "- 工单号：" + ticket.getTicketNo()
+                + "\n- 标题：" + ticket.getTitle()
+                + "\n- 严重级别：" + ticket.getSeverity()
+                + "\n- 业务线：" + businessLineName
+                + "\n- 环境：" + ticket.getEnvironmentCode()
+                + "\n- 研发分支：" + branch);
+        vars.put("workItems", firstNonBlank(ticket.getFixSuggestion(), "未填写").lines()
+                .map(item -> "- " + item)
+                .collect(Collectors.joining("\n")));
+        return vars;
     }
 
     /** 阶段 ② 可选项 2：自动创建禅道测试单（复用 ZentaoClient）。 */
