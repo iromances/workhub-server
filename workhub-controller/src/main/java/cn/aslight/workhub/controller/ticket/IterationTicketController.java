@@ -77,6 +77,17 @@ public class IterationTicketController {
         return ApiResponse.success(service.transition(id, request, auth.getName()));
     }
 
+    /** REQ-8537152e：确认工单。确认不改变主状态，只记录确认时间与人，响应超时的升级到此为止。 */
+    @PostMapping("/{id}/acknowledge")
+    @PreAuthorize("hasAuthority('demand:ticket:operate')")
+    public ApiResponse<IterationTicketResponse> acknowledge(@PathVariable Long id,
+                                                            @RequestBody Map<String, Long> body,
+                                                            Authentication auth) {
+        Long version = body == null ? null : body.get("expectedVersion");
+        if (version == null) throw new IllegalArgumentException("版本号不能为空");
+        return ApiResponse.success(service.acknowledge(id, version, auth.getName()));
+    }
+
     @PostMapping("/{id}/submit-test/review")
     @PreAuthorize("hasAuthority('demand:ticket:operate')")
     public ApiResponse<IterationTicketResponse> submitTestReview(@PathVariable Long id,

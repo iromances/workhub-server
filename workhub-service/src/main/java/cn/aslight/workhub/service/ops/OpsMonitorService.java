@@ -133,6 +133,20 @@ public class OpsMonitorService {
         }
     }
 
+    /** REQ-8537152e：xxljob 的手动检查同样写翻转流水（MQ 本期不接）；延迟注入，未配置时按原样只落状态。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.signal.MonitorStatusService monitorStatus;
+
+    private void recordCheckResult(OpsMonitorEntity entity, String status, String message, boolean checkFailed) {
+        if (monitorStatus != null && !MQ.equals(entity.getMonitorType())) {
+            monitorStatus.recordResult(entity.getId(), entity.getMonitorType(), entity.getMonitorKey(),
+                    entity.getBusinessLineCode(), entity.getEnvironmentCode(), status, message, checkFailed);
+            return;
+        }
+        opsMonitorMapper.updateCheckResult(entity.getId(), status, message);
+    }
+
     @Transactional
     public OpsMonitorCheckResponse check(Long id) {
         schemaInitializer.ensureInitialized();
@@ -141,11 +155,11 @@ public class OpsMonitorService {
             OpsMonitorCheckResponse response = MQ.equals(entity.getMonitorType())
                     ? mqMonitorCollector.check(entity)
                     : xxlJobMonitorCollector.check(entity);
-            opsMonitorMapper.updateCheckResult(id, response.status(), truncate(response.message(), 1000));
+            recordCheckResult(entity, response.status(), truncate(response.message(), 1000), false);
             return response;
         } catch (Exception ex) {
             String message = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
-            opsMonitorMapper.updateCheckResult(id, "ERROR", truncate(message, 1000));
+            recordCheckResult(entity, "ERROR", truncate(message, 1000), true);
             return new OpsMonitorCheckResponse(
                     id,
                     entity.getMonitorType(),

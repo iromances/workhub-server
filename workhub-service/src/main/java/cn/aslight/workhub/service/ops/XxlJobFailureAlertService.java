@@ -20,6 +20,10 @@ public class XxlJobFailureAlertService {
     private final OpsMonitorMapper opsMonitorMapper;
     private final OpsMonitorSchemaInitializer schemaInitializer;
     private final XxlJobMonitorCollector xxlJobMonitorCollector;
+    /** REQ-8537152e：状态变化时写翻转流水；延迟注入，未配置时按原样只落状态。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.signal.MonitorStatusService monitorStatus;
 
     public XxlJobFailureAlertService(OpsMonitorMapper opsMonitorMapper,
                                      OpsMonitorSchemaInitializer schemaInitializer,
@@ -36,14 +40,24 @@ public class XxlJobFailureAlertService {
         for (OpsMonitorEntity monitor : monitors) {
             try {
                 XxlJobDashboardResponse dashboard = xxlJobMonitorCollector.collect(monitor);
-                opsMonitorMapper.updateCheckResult(monitor.getId(), dashboard.status(), dashboard.message());
+                recordResult(monitor, dashboard.status(), dashboard.message(), false);
                 failureCount += dashboard.failedJobs().size();
             } catch (Exception ex) {
                 String message = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
-                opsMonitorMapper.updateCheckResult(monitor.getId(), "ERROR", message);
+                recordResult(monitor, "ERROR", message, true);
                 log.warn("XXL-JOB failure alert scan failed. monitorId={}, message={}", monitor.getId(), message, ex);
             }
         }
         log.info("XXL-JOB failure alert scan finished. monitorCount={}, failureCandidateCount={}", monitors.size(), failureCount);
+    }
+
+    /** 落监测状态；配置了翻转流水服务时由它锁行、比较旧状态并写流水。 */
+    private void recordResult(OpsMonitorEntity monitor, String status, String message, boolean checkFailed) {
+        if (monitorStatus != null) {
+            monitorStatus.recordResult(monitor.getId(), monitor.getMonitorType(), monitor.getMonitorKey(),
+                    monitor.getBusinessLineCode(), monitor.getEnvironmentCode(), status, message, checkFailed);
+            return;
+        }
+        opsMonitorMapper.updateCheckResult(monitor.getId(), status, message);
     }
 }

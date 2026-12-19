@@ -78,7 +78,9 @@ public record IterationTicketResponse(
         /** 问题引入人线索与核实结果；没有线索或非巡检来源为 null。 */
         IterationTicketIntroducerResponse introducer,
         List<String> allowedActions,
-        List<LogItem> logs) {
+        List<LogItem> logs,
+        /** REQ-8537152e 闭环信息：确认、时限、升级与关闭时间；没有通报策略时各时间字段为空、升级级别为 0。 */
+        TicketSlaInfo sla) {
 
     public record LogItem(
             Long id,

@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentScheduleRequest;
+import cn.aslight.workhub.service.ops.patrol.PatrolReconcileService;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -25,7 +27,16 @@ import java.util.UUID;
 public class AgentScheduleDispatcher {
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolPlans patrolPlans;
+    /** REQ-8537152e：定时轮次记成巡检任务并附上应检清单与对账事实；延迟注入，未配置时不记。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private PatrolTaskService patrolTasks;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private PatrolReconcileService patrolReconcile;
     private static final Logger log = LoggerFactory.getLogger(AgentScheduleDispatcher.class);
+    /** 定时指令后面附带的应检清单与对账事实的上限，给指令本身留位置（使用者消息上限 12000）。 */
+    private static final int MAX_PATROL_TEXT = 4000;
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     private final AgentMapper mapper;
     private final AgentConversationService conversations;
@@ -66,8 +77,10 @@ public class AgentScheduleDispatcher {
         if (agent == null) return;
         try {
             String scheduledAt = agent.nextRunAt().atOffset(ZoneOffset.UTC).atZoneSameInstant(ZoneId.of(agent.zoneId())).format(STAMP);
-            conversations.startSystemTurn(agentId, cn.aslight.workhub.model.agent.AgentConversationEntity.SCHEDULE, null,
-                    "定时执行 " + scheduledAt, message(agent, scheduledAt), agent.ownerName());
+            String message = message(agent, scheduledAt);
+            var turn = conversations.startSystemTurn(agentId, cn.aslight.workhub.model.agent.AgentConversationEntity.SCHEDULE, null,
+                    "定时执行 " + scheduledAt, message + patrolText(agent, message.length()), agent.ownerName());
+            recordPatrolTask(agent, turn.run().id());
         } catch (RuntimeException ex) {
             // 发起失败（如归属人权限变化）：下次执行时间已推进，不在同一到期点反复重试；留审计供排查。
             log.warn("Agent scheduled turn was not enqueued. agentId={}, errorType={}, reason={}",
@@ -105,6 +118,41 @@ public class AgentScheduleDispatcher {
         }
         if (patrolPlans != null && patrolPlans.claim(agent, skipped || noInstruction, now)) return null;
         return skipped || noInstruction ? null : agent;
+    }
+
+    /** 测试里注入巡检任务与对账服务。 */
+    void wirePatrol(PatrolTaskService patrolTasks, PatrolReconcileService patrolReconcile) {
+        this.patrolTasks = patrolTasks;
+        this.patrolReconcile = patrolReconcile;
+    }
+
+    /**
+     * 定时轮次正文后面附带的应检清单与对账事实（REQ-8537152e）：员工授权范围里每条业务线的应检清单，加上它作为巡检负责人时
+     * 平台算好的对账结果。读取失败只记日志，不影响这次定时执行。
+     */
+    private String patrolText(AgentDefinitionEntity agent, int messageLength) {
+        if (patrolTasks == null) return "";
+        try {
+            String text = patrolTasks.checklistText(agent.configurationJson());
+            if (patrolReconcile != null) text += patrolReconcile.reconcileText(agent.id());
+            int room = Math.min(MAX_PATROL_TEXT, Math.max(0, 11900 - messageLength));
+            return text.length() <= room ? text : text.substring(0, room);
+        } catch (RuntimeException ex) {
+            log.warn("Patrol checklist was not appended to the scheduled turn. agentId={}, errorType={}, reason={}",
+                    agent.id(), ex.getClass().getSimpleName(), ex.getMessage());
+            return "";
+        }
+    }
+
+    /** 把这次定时执行记成巡检任务（授权范围里每条业务线一条）。记录失败只记日志，不影响已经发起的轮次。 */
+    private void recordPatrolTask(AgentDefinitionEntity agent, String runId) {
+        if (patrolTasks == null) return;
+        try {
+            patrolTasks.recordScheduled(agent, runId);
+        } catch (RuntimeException ex) {
+            log.warn("Patrol task was not recorded for the scheduled turn. agentId={}, runId={}, errorType={}, reason={}",
+                    agent.id(), runId, ex.getClass().getSimpleName(), ex.getMessage());
+        }
     }
 
     /** 定时执行的首条消息：指令在前；基线说明在后——有上次执行时间时只关注其后新增或变化的数据，首次执行注明无基线。 */

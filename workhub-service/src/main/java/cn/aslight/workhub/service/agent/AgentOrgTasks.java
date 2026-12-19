@@ -13,6 +13,7 @@ import cn.aslight.workhub.model.agent.AgentOrgTaskView;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.agent.AgentScope;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -64,6 +65,10 @@ public class AgentOrgTasks {
     private final ObjectMapper json;
     private final TransactionTemplate tx;
     private final Clock clock;
+    /** REQ-8537152e：上级派发的任务记成巡检任务并附上应检清单；延迟注入，未配置时不记。 */
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private PatrolTaskService patrolTasks;
 
     @Autowired
     public AgentOrgTasks(AgentMapper agents, AgentOrgTaskMapper tasks, AgentOrgRelationMapper relations,
@@ -128,9 +133,14 @@ public class AgentOrgTasks {
                 dueMinutes == null ? null : now.plusMinutes(dueMinutes), report, null, run.id(), hop,
                 AgentOrgTaskEntity.OPEN, null, null, null, null, run.requestedBy(), now, now);
         tasks.insert(entity);
+        String message = assignmentMessage(entity, superior, zone(subordinate));
+        String checklist = checklistFor(scope);
+        // 使用者消息上限 12000；任务内容本身很长时不附清单，免得派发因此失败
+        if (message.length() + checklist.length() <= 11900) message += checklist;
         var turn = conversations.startPatrolTurn(subordinate.id(), AgentConversationEntity.ORG_TASK, entity.id(),
-                "上级派发：" + heading, assignmentMessage(entity, superior, zone(subordinate)), run.requestedBy(), scope);
+                "上级派发：" + heading, message, run.requestedBy(), scope);
         bind(entity.id(), turn.conversationId(), turn.run().id());
+        recordPatrolTask(subordinate.id(), scope, turn.run().id(), entity.dueAt());
         audit(superior.id(), "ASSIGN_TASK", actor(run), Map.of("taskId", entity.id(), "subordinateAgentId", subordinate.id(),
                 "scope", scope.businessLineCode() + "/" + scope.environmentCode(), "hop", hop, "reportBack", report));
         Map<String, Object> result = new LinkedHashMap<>();
@@ -143,6 +153,34 @@ public class AgentOrgTasks {
         result.put("conversationId", turn.conversationId());
         result.put("note", report ? "任务已排队，下属完成后结果会作为汇报回到你的会话。" : "任务已排队，结果不会自动回报；需要时用 list_org_tasks 查询。");
         return result;
+    }
+
+    /** 测试里注入巡检任务服务。 */
+    void wirePatrol(PatrolTaskService patrolTasks) {
+        this.patrolTasks = patrolTasks;
+    }
+
+    /** 派发的这条业务线与环境必须检查的项（REQ-8537152e）。读不到不影响派发。 */
+    private String checklistFor(AgentScope scope) {
+        if (patrolTasks == null) return "";
+        try {
+            return patrolTasks.checklistText(scope.businessLineCode(), scope.environmentCode());
+        } catch (RuntimeException ex) {
+            log.warn("Patrol checklist was not appended to the assigned task. scope={}/{}, errorType={}, reason={}",
+                    scope.businessLineCode(), scope.environmentCode(), ex.getClass().getSimpleName(), ex.getMessage());
+            return "";
+        }
+    }
+
+    /** 把上级派发的任务记成巡检任务；截止时间沿用任务的截止。记录失败只记日志，不影响已经派出的任务。 */
+    private void recordPatrolTask(String subordinateAgentId, AgentScope scope, String runId, LocalDateTime dueAt) {
+        if (patrolTasks == null) return;
+        try {
+            patrolTasks.recordManual(subordinateAgentId, scope, runId, dueAt);
+        } catch (RuntimeException ex) {
+            log.warn("Patrol task was not recorded for the assigned task. runId={}, errorType={}, reason={}",
+                    runId, ex.getClass().getSimpleName(), ex.getMessage());
+        }
     }
 
     /** MCP 工具 report_to_superior：当前轮次的员工向直接上级汇报，并在同一事务里在上级新开一轮（不带范围）。 */
@@ -178,6 +216,34 @@ public class AgentOrgTasks {
         result.put("conversationId", turn.conversationId());
         result.put("note", "汇报已送达，上级会在新的会话里读到它。");
         return result;
+    }
+
+    /**
+     * REQ-8537152e：平台替下属向它的直接上级发一条巡检回报（下属轮次失败、P0 发现、超时与缺项、批次积压），并给上级新开一轮。
+     * 与自动回报同一套机制：写一条汇报任务，在上级的汇报会话里起一轮；发起人取上级的归属人。
+     * 上级已停用或它未结束的汇报到了上限时发不出，返回 null，由负责人按自己的定时对账兜底。
+     *
+     * @return 这一轮的轮次标识；没发出时返回 null
+     */
+    @Transactional
+    public String platformReport(String superiorAgentId, String subordinateAgentId, String relationId, String lineCode,
+                                 String title, String content) {
+        var superior = agents.findAgent(superiorAgentId);
+        var subordinate = agents.findAgent(subordinateAgentId);
+        if (superior == null || subordinate == null || !superior.enabled() || superior.ownerName() == null) return null;
+        if (tasks.countOpenReportsTo(superior.id()) >= MAX_OPEN_PER_RELATION) return null;
+        LocalDateTime now = now();
+        String heading = cut(title.strip(), TITLE_MAX);
+        var entity = new AgentOrgTaskEntity(UUID.randomUUID().toString(), AgentOrgTaskEntity.REPORT, relationId,
+                subordinate.id(), superior.id(), lineCode == null ? "" : lineCode, "", heading, cut(content.strip(), CONTENT_MAX), null, false,
+                null, null, 1, AgentOrgTaskEntity.OPEN, null, null, null, null, superior.ownerName(), now, now);
+        tasks.insert(entity);
+        var turn = conversations.startPatrolTurn(superior.id(), AgentConversationEntity.ORG_REPORT, entity.id(), heading,
+                entity.content(), superior.ownerName(), null);
+        bind(entity.id(), turn.conversationId(), turn.run().id());
+        audit(superior.id(), "PATROL_REPORT", "system", Map.of("taskId", entity.id(), "subordinateAgentId", subordinate.id(),
+                "line", String.valueOf(lineCode)));
+        return turn.run().id();
     }
 
     /** MCP 工具 list_org_tasks：当前员工发出与收到的组织任务。 */

@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.*;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import cn.aslight.workhub.service.ticket.IterationTicketAutomationService;
 import cn.aslight.workhub.service.ticket.IterationTicketService;
 import org.junit.jupiter.api.BeforeEach;
@@ -16,7 +17,7 @@ import static org.mockito.Mockito.*;
 
 /**
  * 轮次结束钩子（REQ-c051a911，REQ-2c66af44）：有正式报告的轮次先预警、再把巡检报告自动建成迭代工单（v2.2）；
- * TICKET_DEV 会话按交付核验推进工单至开发完成。
+ * TICKET_DEV 会话按交付核验推进工单至开发完成。REQ-8537152e：信号核实的批次收口之后，巡检任务按报告算缺项并收口。
  */
 class AgentTurnHooksTest {
     private static final LocalDateTime CREATED = LocalDateTime.of(2026, 12, 14, 8, 0);
@@ -125,6 +126,66 @@ class AgentTurnHooksTest {
         verify(orgTasks, times(3)).afterTurn("run-1");
         verify(notifier).notifyCompletion("run-1");
         verify(tickets).ingestReport("run-1");
+    }
+
+    @Test
+    void patrolTaskSettlementRunsAfterTheSignalBatchSettlement() {
+        // REQ-8537152e：信号核实的轮次先收口批次（事件结论、通报与建单），再由巡检任务按报告算缺项并落终态
+        turn("COMPLETED", AgentConversationEntity.SIGNAL);
+        when(reports.count("run-1")).thenReturn(1L);
+        var signalBatches = mock(cn.aslight.workhub.service.ops.signal.SignalBatchService.class);
+        var patrolTasks = mock(PatrolTaskService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "signalBatches", signalBatches);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "patrolTasks", patrolTasks);
+
+        hooks.afterTurn("run-1");
+
+        var order = inOrder(notifier, tickets, signalBatches, patrolTasks);
+        order.verify(notifier).notifyCompletion("run-1");
+        order.verify(tickets).ingestReport("run-1");
+        order.verify(signalBatches).afterTurn("run-1");
+        order.verify(patrolTasks).settle("run-1");
+    }
+
+    @Test
+    void patrolTaskSettlementCoversEveryTerminalTurnAndItsFailureIsSwallowed() {
+        // 定时、即时派发的轮次没有批次可收口；失败的轮次也要收口任务（记成失败与全部缺项）
+        turn("FAILED", AgentConversationEntity.SCHEDULE);
+        var patrolTasks = mock(PatrolTaskService.class);
+        doThrow(new IllegalStateException("任务表被锁")).doNothing().when(patrolTasks).settle("run-1");
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "patrolTasks", patrolTasks);
+
+        assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
+
+        verify(patrolTasks, times(2)).settle("run-1");
+        verifyNoInteractions(notifier, tickets, ticketAutomation);
+    }
+
+    @Test
+    void ticketRecheckTurnsWriteTheirConclusionBackAfterTicketIngest() {
+        // REQ-8537152e：工单复查的轮次结束后把结论回写；排在自动建单之后，已上线后仍未解决的这时已经建了新工单
+        turn("COMPLETED", AgentConversationEntity.TICKET_RECHECK);
+        when(reports.count("run-1")).thenReturn(1L);
+        var ticketRecheck = mock(cn.aslight.workhub.service.ticket.TicketRecheckService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "ticketRecheck", ticketRecheck);
+
+        hooks.afterTurn("run-1");
+
+        var order = inOrder(tickets, ticketRecheck);
+        order.verify(tickets).ingestReport("run-1");
+        order.verify(ticketRecheck).afterTurn("run-1");
+        verifyNoInteractions(ticketAutomation);
+
+        // 复查的轮次失败也要回写；回写失败重试后吞掉，不影响同一轮里的其他钩子
+        turn("FAILED", AgentConversationEntity.TICKET_RECHECK);
+        doThrow(new IllegalStateException("工单被锁")).doNothing().when(ticketRecheck).afterTurn("run-1");
+        assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
+        verify(ticketRecheck, times(3)).afterTurn("run-1");
+
+        // 其他来源的轮次不走这条回写
+        turn("COMPLETED", AgentConversationEntity.SCHEDULE);
+        hooks.afterTurn("run-1");
+        verify(ticketRecheck, times(3)).afterTurn("run-1");
     }
 
     private void turn(String status, String conversationSource) {

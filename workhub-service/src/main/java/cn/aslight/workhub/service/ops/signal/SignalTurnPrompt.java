@@ -1,0 +1,103 @@
+package cn.aslight.workhub.service.ops.signal;
+
+import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
+import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
+
+import java.util.List;
+
+/**
+ * 信号核实批次任务文本（REQ-8537152e，Design §2.8）。列出本批每个事件的指纹、服务、首末时间、次数、峰值、代表性原始日志、
+ * 上次的核实结论与关联工单，并对巡检员工提出要求：子代理并行核实、子代理只读、主会话汇总后提交一份正式报告、
+ * 每个事件一条发现且签名取事件指纹。正文不超过 {@value #MAX_CONTENT} 个字符（与发起会话的上限一致），超长时按事件数均摊。
+ */
+final class SignalTurnPrompt {
+    /** 与 AgentConversationService 的使用者消息正文上限一致。 */
+    static final int MAX_CONTENT = 12000;
+    private static final int MIN_EVENT_BUDGET = 320;
+    private static final int LOG_BUDGET = 520;
+
+    private SignalTurnPrompt() {
+    }
+
+    static String title(String businessLineCode, String environmentCode, long batchId) {
+        return "信号核实 " + businessLineCode + " " + environmentCode + " #" + batchId;
+    }
+
+    static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled) {
+        return build(batch, incidents, subagentsEnabled, "");
+    }
+
+    /**
+     * @param checklist 附在事件清单之后的应检清单（REQ-8537152e 阶段 3），先给它留出位置，剩下的再按事件数均摊
+     */
+    static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled, String checklist) {
+        String line = batch.getBusinessLineCode();
+        String environment = batch.getEnvironmentCode();
+        StringBuilder text = new StringBuilder();
+        text.append("【信号核实任务】业务线 ").append(line).append("，环境 ").append(environment).append("，批次 #").append(batch.getId())
+                .append("，共 ").append(incidents.size()).append(" 个事件。\n");
+        text.append("平台持续监控各业务线的错误日志与监测状态，按指纹把重复的信号归并成下面这些事件，并判断它们需要人来核实。")
+                .append("请你核实每个事件的真伪、影响范围、根因线索，并给出定级与处置建议。\n\n");
+        text.append("处理要求：\n");
+        if (subagentsEnabled) {
+            text.append("1. 把下面每个事件（同一服务的几个事件可以合成一组）分别交给一个子代理并行核实，你自己只负责分配与汇总。\n");
+        } else {
+            text.append("1. 本轮不使用子代理，由你自己逐个事件串行核实。\n");
+        }
+        text.append("2. 核实只读：只查日志、监测结果与代码，不修改工位里的任何文件（除报告文件外），避免并行时写同一个目录。\n");
+        text.append("3. 全部核实后，由你（主会话）按 .workhub/report-schema.json 提交一份正式报告：reportType=INSPECTION，")
+                .append("domain=SYSTEM_ALERT，每个事件恰好一条发现，key 用“e事件序号”，signature 原样照抄该事件的指纹（不要改写、不要截断）。\n");
+        text.append("4. 结论口径：问题真实且仍未解决 → disposition=OPEN 或 PARTIAL；确认已不再发生或已修复 → RESOLVED；")
+                .append("无法确认 → verificationStatus=UNVERIFIED 并说明缺什么。级别按影响定，核实不了的不要拔高。\n");
+        text.append("5. 平台会按报告里的发现逐条通报值班人并自动建单，签名相同的发现会合并到同一张工单；所以签名必须照抄。\n\n");
+        text.append("事件清单（时间均为 UTC）：\n");
+
+        int reserved = checklist == null ? 0 : Math.min(checklist.length(), MAX_CONTENT / 3);
+        int budget = Math.max(MIN_EVENT_BUDGET, (MAX_CONTENT - text.length() - reserved - 200) / Math.max(1, incidents.size()));
+        int ordinal = 0;
+        for (SignalIncidentEntity incident : incidents) {
+            ordinal++;
+            StringBuilder block = new StringBuilder();
+            block.append("\n### e").append(ordinal).append(' ');
+            if (SignalSupport.STATE.equals(incident.getSignalType())) {
+                block.append(incident.getMonitorType()).append(" ｜ 对象 ").append(incident.getObjectKey());
+            } else {
+                block.append("服务 ").append(incident.getServiceName());
+            }
+            block.append("\n- 指纹：").append(incident.getFingerprint()).append('\n');
+            block.append("- 首次 ").append(incident.getFirstSeenAt()).append(" ｜ 最近 ").append(incident.getLastSeenAt())
+                    .append(" ｜ 次数 ").append(incident.getSignalCount()).append(" ｜ 每分钟峰值 ").append(incident.getPeakPerMinute()).append('\n');
+            if (incident.getExceptionClass() != null) block.append("- 异常：").append(incident.getExceptionClass()).append('\n');
+            if (incident.getAppFrame() != null) block.append("- 应用帧：").append(incident.getAppFrame()).append('\n');
+            if (incident.getLoggerName() != null) block.append("- logger：").append(incident.getLoggerName()).append('\n');
+            if (incident.getMessageTemplate() != null) block.append("- 消息模板：").append(cut(incident.getMessageTemplate(), 300)).append('\n');
+            if (incident.getRepresentativeMessage() != null) {
+                block.append("- 代表性原始日志（截断）：").append(cut(oneLine(incident.getRepresentativeMessage()), LOG_BUDGET)).append('\n');
+            }
+            block.append("- 上次核实结论：");
+            if (incident.getVerificationResult() == null) {
+                block.append("尚未核实过");
+            } else {
+                block.append(incident.getVerificationResult()).append("（").append(incident.getVerifiedAt()).append("）");
+                if (incident.getVerificationSummary() != null) block.append(" ").append(cut(incident.getVerificationSummary(), 200));
+            }
+            block.append(incident.getRelatedTicketId() == null ? "" : " ｜ 关联工单 #" + incident.getRelatedTicketId());
+            block.append(" ｜ 已派发 ").append(incident.getDispatchCount()).append(" 次\n");
+            String rendered = block.toString();
+            if (rendered.length() > budget) rendered = rendered.substring(0, Math.max(budget - 40, MIN_EVENT_BUDGET)) + "…（已截断，详情见平台的事件页）\n";
+            text.append(rendered);
+        }
+        if (checklist != null && !checklist.isBlank()) text.append(checklist.strip()).append('\n');
+        text.append("\n请开始核实，完成后提交正式报告。");
+        return cut(text.toString(), MAX_CONTENT);
+    }
+
+    private static String oneLine(String value) {
+        return value.replaceAll("\\s+", " ").strip();
+    }
+
+    /** 截到 max 个字符以内：省略号也算在长度里。 */
+    private static String cut(String value, int max) {
+        return value.length() <= max ? value : value.substring(0, max - 1) + "…";
+    }
+}

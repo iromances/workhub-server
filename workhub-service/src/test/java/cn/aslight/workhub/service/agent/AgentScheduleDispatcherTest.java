@@ -11,11 +11,14 @@ import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.ops.patrol.PatrolReconcileService;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mybatis.spring.SqlSessionFactoryBean;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.aop.framework.ProxyFactory;
@@ -274,6 +277,88 @@ class AgentScheduleDispatcherTest {
         assertEquals(0, mapper.countRunsByAgent(disabled.id()));
         assertEquals(0, conversations.list(paused.id(), null, 1, 20, "owner").total());
         assertEquals(0, conversations.list(disabled.id(), null, 1, 20, "owner").total());
+    }
+
+    // ---- REQ-8537152e：定时轮次附应检清单与对账事实，并记成巡检任务 ----
+
+    @Test
+    void theScheduledTurnCarriesTheChecklistAndReconcileFactsAndRecordsTheTask() {
+        var agent = enabledAgent("owner");
+        schedule(agent, "0 */5 * * * *", "RUN_ONCE", "巡检", "owner");
+        dueAt(agent.id(), "2026-11-03 18:00:00", "2026-11-03 17:55:00");
+        PatrolTaskService patrolTasks = mock(PatrolTaskService.class);
+        PatrolReconcileService patrolReconcile = mock(PatrolReconcileService.class);
+        when(patrolTasks.checklistText(anyString())).thenReturn("\n\n应检清单：业务线 BL000012 在 TEST 必须检查下面这些项\n1. A 检查 A\n");
+        when(patrolReconcile.reconcileText(agent.id())).thenReturn("\n\n【巡检对账】平台按最近 24 小时算好的事实。\n- 业务线 BL000012/TEST：缺项 0 次\n");
+        dispatcher.wirePatrol(patrolTasks, patrolReconcile);
+
+        dispatcher.dispatchDue();
+
+        String content = firstUserMessage(agent);
+        assertTrue(content.startsWith("巡检\n\n本次为定时执行，计划时间 2026-11-04 02:00（Asia/Shanghai）。"), content);
+        int instructionEnd = content.indexOf("不改变本次结论。");
+        int checklistAt = content.indexOf("应检清单：业务线 BL000012");
+        int reconcileAt = content.indexOf("【巡检对账】");
+        assertTrue(instructionEnd > 0 && checklistAt > instructionEnd && reconcileAt > checklistAt, "指令在前，然后是应检清单与对账事实");
+        assertTrue(content.endsWith("缺项 0 次\n"));
+        var item = conversations.list(agent.id(), null, 1, 20, "owner").items().getFirst();
+        String runId = conversations.detail(agent.id(), item.id(), null, 20, "owner").messages().items().get(0).runId();
+        // 按员工授权范围里的每个业务线与环境各记一条，带上本次的轮次标识；nextRunAt 是本次计划时间、lastScheduledAt 是上次基线
+        var recorded = ArgumentCaptor.forClass(AgentDefinitionEntity.class);
+        verify(patrolTasks).recordScheduled(recorded.capture(), eq(runId));
+        assertEquals(LocalDateTime.parse("2026-11-03T18:00:00"), recorded.getValue().nextRunAt());
+        assertEquals(LocalDateTime.parse("2026-11-03T17:55:00"), recorded.getValue().lastScheduledAt());
+    }
+
+    @Test
+    void aFailingPatrolStepNeverBreaksTheScheduledTurn() {
+        var agent = enabledAgent("owner");
+        schedule(agent, "0 */5 * * * *", "RUN_ONCE", "巡检", "owner");
+        dueAt(agent.id(), "2026-11-03 18:00:00", null);
+        PatrolTaskService patrolTasks = mock(PatrolTaskService.class);
+        PatrolReconcileService patrolReconcile = mock(PatrolReconcileService.class);
+        when(patrolTasks.checklistText(anyString())).thenThrow(new IllegalStateException("任务表不可用"));
+        when(patrolReconcile.reconcileText(anyString())).thenThrow(new IllegalStateException("组织关系不可用"));
+        doThrow(new IllegalStateException("写不进去")).when(patrolTasks).recordScheduled(any(), anyString());
+        dispatcher.wirePatrol(patrolTasks, patrolReconcile);
+
+        dispatcher.dispatchDue();
+
+        assertEquals(1, conversations.list(agent.id(), null, 1, 20, "owner").total(), "轮次照常发起");
+        assertFalse(firstUserMessage(agent).contains("应检清单"), "读不到清单就不附");
+        assertEquals(0, auditCount("SCHEDULE_TURN_FAILED", agent.id()), "巡检记录失败不算定时执行失败");
+        assertEquals(NOW, mapper.findAgent(agent.id()).lastScheduledAt(), "这次执行照常算数");
+    }
+
+    @Test
+    void thePatrolTextGivesWayWhenTheInstructionItselfIsLong() {
+        var agent = enabledAgent("owner");
+        schedule(agent, "0 */5 * * * *", "RUN_ONCE", "巡检", "owner");
+        jdbc.update("UPDATE pm_agent_definition SET schedule_instruction=? WHERE id=?", "巡".repeat(10900), agent.id());
+        dueAt(agent.id(), "2026-11-03 18:00:00", null);
+        PatrolTaskService patrolTasks = mock(PatrolTaskService.class);
+        PatrolReconcileService patrolReconcile = mock(PatrolReconcileService.class);
+        when(patrolTasks.checklistText(anyString())).thenReturn("清".repeat(2400));
+        when(patrolReconcile.reconcileText(agent.id())).thenReturn("账".repeat(2000));
+        dispatcher.wirePatrol(patrolTasks, patrolReconcile);
+
+        dispatcher.dispatchDue();
+
+        String content = firstUserMessage(agent);
+        assertTrue(content.length() <= 12000, "不超过使用者消息上限，轮次不会因此发不出去");
+        assertTrue(content.contains("清清清"), "清单尽量保留");
+        assertFalse(content.contains("账账账"), "放不下的对账事实让位");
+    }
+
+    @Test
+    void withoutThePatrolServicesTheScheduledTurnIsUnchanged() {
+        var agent = enabledAgent("owner");
+        schedule(agent, "0 */5 * * * *", "RUN_ONCE", "巡检", "owner");
+        dueAt(agent.id(), "2026-11-03 18:00:00", "2026-11-03 17:55:00");
+
+        dispatcher.dispatchDue();
+
+        assertTrue(firstUserMessage(agent).endsWith("不改变本次结论。"));
     }
 
     private AgentDefinitionResponse enabledAgent(String user) {

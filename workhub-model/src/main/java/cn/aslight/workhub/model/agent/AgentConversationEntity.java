@@ -26,6 +26,12 @@ public record AgentConversationEntity(String id, String agentId, String title,
     /** REQ-2f35ccc2：上级派发给下属的任务会话、下属向上级的汇报会话，来源引用是组织任务标识。 */
     public static final String ORG_TASK = "ORG_TASK";
     public static final String ORG_REPORT = "ORG_REPORT";
+    /**
+     * REQ-8537152e：信号核实的值班会话，来源引用形如 SIGNAL:业务线:环境:班次:代次，同一班次的批次续接同一会话；
+     * TICKET_RECHECK 是工单进入待上线或已上线后的复查会话，来源引用是工单标识。
+     */
+    public static final String SIGNAL = "SIGNAL";
+    public static final String TICKET_RECHECK = "TICKET_RECHECK";
 
     /** 组织任务的会话：首条轮次按组织关系准入，不要求发起人是本员工的归属人。 */
     public static boolean orgSource(String source) { return ORG_TASK.equals(source) || ORG_REPORT.equals(source); }
@@ -50,6 +56,7 @@ public record AgentConversationEntity(String id, String agentId, String title,
     public static boolean isKnownSource(String source) {
         return COLLAB.equals(source) || USER.equals(source) || SCHEDULE.equals(source) || INTAKE_DEV.equals(source)
                 || ISSUE_FIX.equals(source) || TICKET_DEV.equals(source)
-                || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source) || orgSource(source);
+                || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source) || orgSource(source)
+                || SIGNAL.equals(source) || TICKET_RECHECK.equals(source);
     }
 }

@@ -25,6 +25,18 @@ public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    /** REQ-8537152e：信号核实批次的收口；延迟注入，未配置时跳过（对账另由归并任务兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.signal.SignalBatchService signalBatches;
+    /** REQ-8537152e：巡检任务按报告算缺项并收口；延迟注入，未配置时跳过（对账另由归并任务兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.patrol.PatrolTaskService patrolTasks;
+    /** REQ-8537152e：工单复查的结论回写；延迟注入，未配置时跳过（对账另由派发循环兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ticket.TicketRecheckService ticketRecheck;
     private static final Logger log = LoggerFactory.getLogger(AgentTurnHooks.class);
     private final AgentMapper mapper;
     private final AgentReportService reports;
@@ -54,6 +66,16 @@ public class AgentTurnHooks {
         var conversation = mapper.findConversation(run.conversationId());
         if (conversation != null && AgentConversationEntity.TICKET_DEV.equals(conversation.source())) {
             bestEffort("iteration ticket dev transition", runId, ticketAutomation::settleDevTurn);
+        }
+        // REQ-8537152e：信号核实的轮次完成后把报告结论写回事件；在预警与建单之后，这时工单已经存在
+        if (conversation != null && AgentConversationEntity.SIGNAL.equals(conversation.source()) && signalBatches != null) {
+            bestEffort("signal batch settlement", runId, signalBatches::afterTurn);
+        }
+        // REQ-8537152e：定时、即时派发、信号核实的轮次结束后，按报告对照应检清单算缺项并收口任务；没有任务的轮次什么都不做
+        if (patrolTasks != null) bestEffort("patrol task settlement", runId, patrolTasks::settle);
+        // REQ-8537152e：工单复查的轮次结束后把结论回写工单；在自动建单之后，已上线后仍未解决的这时已经建了新工单
+        if (conversation != null && AgentConversationEntity.TICKET_RECHECK.equals(conversation.source()) && ticketRecheck != null) {
+            bestEffort("ticket recheck settlement", runId, ticketRecheck::afterTurn);
         }
     }
 

@@ -269,6 +269,10 @@ public interface AgentMapper {
     @Select("SELECT " + CONVERSATION_COLUMNS + " FROM pm_agent_conversation WHERE agent_id=#{agentId} AND source=#{source} AND source_ref=#{sourceRef} ORDER BY created_at DESC LIMIT 1")
     AgentConversationEntity findConversationBySource(@Param("agentId") String agentId, @Param("source") String source, @Param("sourceRef") String sourceRef);
 
+    /** 某来源下关联对象以 prefix 开头的最近一个会话（REQ-8537152e 的值班会话按班次换新，关联对象前缀相同）。 */
+    @Select("SELECT " + CONVERSATION_COLUMNS + " FROM pm_agent_conversation WHERE agent_id=#{agentId} AND source=#{source} AND source_ref LIKE CONCAT(#{prefix}, '%') ORDER BY created_at DESC LIMIT 1")
+    AgentConversationEntity findLatestConversationBySourcePrefix(@Param("agentId") String agentId, @Param("source") String source, @Param("prefix") String prefix);
+
     /** 会话列表行：含进行中的轮次（数量与运行 ID）与最近一条消息，供列表摘要合成。 */
     @Select("""
             SELECT c.id, c.agent_id, c.title, c.created_by, c.created_at, c.updated_at, c.source,

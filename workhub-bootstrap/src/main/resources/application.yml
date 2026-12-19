@@ -73,6 +73,12 @@ workhub:
     playbook-path: "${WORKHUB_PLAYBOOK_PATH:}"
   desktop:
     open-folder-enabled: false
+  # 后台任务的调度开关。enabled 为 false 时本实例不按计划触发任何任务（手动触发不受影响）；
+  # only 非空时只调度列出的任务码，其余任务只登记不调度。同一个库上起第二个实例做联调时用它避免任务重复执行。
+  jobs:
+    scheduling:
+      enabled: ${WORKHUB_JOBS_SCHEDULING_ENABLED:true}
+      only: ${WORKHUB_JOBS_SCHEDULING_ONLY:}
   ops:
     elk-alert:
       enabled: false
@@ -98,6 +104,51 @@ workhub:
     due-soon-hours: 24
     dedupe-minutes: 60
     cron: "0 */30 * * * *"
+  # 数字员工巡检团队问题发现与通报闭环（REQ-8537152e），默认全部关闭，关闭时各链路行为与现状一致
+  patrol:
+    notify-routing:
+      enabled: false
+    ticket-sla:
+      enabled: false
+    signal:
+      enabled: false
+      # 信号核实轮次是否允许开子代理；放开前先小范围实测
+      subagent-enabled: false
+      # 单个服务 10 分钟内新出现的指纹数超过它就降级归并（T-00 回放的峰值是 74）
+      cardinality-limit: 200
+      # 归并任务单次最多处理的信号行数
+      scan-max-rows: 20000
+      defaults:
+        # 以下初值来自对最近 7 天真实信号的离线回放，每条业务线可在信号配置里覆盖
+        new-window-hours: 24
+        spike-window-minutes: 10
+        spike-threshold: 50
+        recurrent-quiet-days: 7
+        chronic-days: 7
+        chronic-stable-ratio: 200
+        stop-minutes: 30
+        batch-window-seconds: 60
+        batch-size: 10
+        line-slots: 1
+        redispatch-minutes: 60
+        shift-hours: 24
+        shift-max-batches: 20
+        backlog-threshold: 50
+        fallback-minutes: 10
+        global-slots: 10
+        max-dispatch-per-incident: 3
+        hard-signal-types: XXL_JOB
+    # 巡检任务（REQ-8537152e）：定时与即时派发没有给截止时间时，计划时间之后这么多分钟内要交报告
+    task:
+      due-minutes: 60
+    # 负责人对账（REQ-8537152e）：非紧急的例外（超时、缺项超过时限、事件积压）在一个窗口里至多回报一次
+    reconcile:
+      window-hours: 24
+    recheck:
+      enabled: false
+    sla:
+      platform-owner: admin
+      default-suppress-hours: 24
   ai:
     master-key: ""
     codex-cli:
