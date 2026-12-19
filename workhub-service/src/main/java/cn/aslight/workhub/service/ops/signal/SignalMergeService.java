@@ -637,9 +637,10 @@ public class SignalMergeService {
         entity.setCategory(SignalSupport.CATEGORY_UNKNOWN);
         entity.setDegraded(degraded);
         if (parts != null) {
-            entity.setExceptionClass(parts.fromStack() ? parts.rootCause() : null);
-            entity.setAppFrame(parts.appFrame());
-            entity.setLoggerName(parts.logger());
+            // 三个字段按列宽截断：一个超长的值写不进列就会让整轮归并回滚，所有业务线的信号一起停住
+            entity.setExceptionClass(SignalSupport.abbreviate(parts.fromStack() ? parts.rootCause() : null, 255));
+            entity.setAppFrame(SignalSupport.abbreviate(parts.appFrame(), 500));
+            entity.setLoggerName(SignalSupport.abbreviate(parts.logger(), 255));
             entity.setMessageTemplate(degraded ? null : parts.messageTemplate());
         }
         entity.setRepresentativeMessage(row == null || row.getMessage() == null ? null : SignalSupport.abbreviate(row.getMessage(), 2000));

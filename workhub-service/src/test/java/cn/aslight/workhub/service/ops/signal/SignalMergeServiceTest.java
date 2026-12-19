@@ -292,6 +292,22 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void overlongExceptionClassAndFrameParsedFromTheStackAreCutToTheColumnWidths() {
+        // 与 window_counts 超长是同一类故障：从堆栈里解析出来的超长类名写不进列，整轮归并回滚，所有业务线的信号一起停住
+        String exception = "com.demo." + "x".repeat(300) + "Exception";
+        String frameOwner = "com.demo." + "y".repeat(600) + "Service";
+        String stack = exception + ": 订单 123 扣款失败\n\tat " + frameOwner + ".deduct(PayService.java:88)";
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", stack, null);
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(1, scan.rows());
+        SignalFingerprintEntity template = dictionaryMapper.findById(jdbc.queryForObject("SELECT id FROM ops_signal_fingerprint", Long.class));
+        assertEquals(exception.substring(0, 255), template.getExceptionClass(), "异常类 VARCHAR(255)");
+        assertEquals((frameOwner + ".deduct").substring(0, 500), template.getAppFrame(), "应用帧 VARCHAR(500)");
+    }
+
+    @Test
     void incidentStopsAfterThirtyQuietMinutesAndANewOneLinksToIt() {
         String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
         long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
