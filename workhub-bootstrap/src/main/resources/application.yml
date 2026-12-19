@@ -138,6 +138,12 @@ workhub:
         global-slots: 10
         max-dispatch-per-incident: 3
         hard-signal-types: XXL_JOB
+    # 巡检任务（REQ-8537152e）：定时与即时派发没有给截止时间时，计划时间之后这么多分钟内要交报告
+    task:
+      due-minutes: 60
+    # 负责人对账（REQ-8537152e）：非紧急的例外（超时、缺项超过时限、事件积压）在一个窗口里至多回报一次
+    reconcile:
+      window-hours: 24
     recheck:
       enabled: false
     sla:

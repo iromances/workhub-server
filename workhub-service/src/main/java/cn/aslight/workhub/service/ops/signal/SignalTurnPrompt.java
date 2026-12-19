@@ -24,6 +24,13 @@ final class SignalTurnPrompt {
     }
 
     static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled) {
+        return build(batch, incidents, subagentsEnabled, "");
+    }
+
+    /**
+     * @param checklist 附在事件清单之后的应检清单（REQ-8537152e 阶段 3），先给它留出位置，剩下的再按事件数均摊
+     */
+    static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled, String checklist) {
         String line = batch.getBusinessLineCode();
         String environment = batch.getEnvironmentCode();
         StringBuilder text = new StringBuilder();
@@ -45,7 +52,8 @@ final class SignalTurnPrompt {
         text.append("5. 平台会按报告里的发现逐条通报值班人并自动建单，签名相同的发现会合并到同一张工单；所以签名必须照抄。\n\n");
         text.append("事件清单（时间均为 UTC）：\n");
 
-        int budget = Math.max(MIN_EVENT_BUDGET, (MAX_CONTENT - text.length() - 200) / Math.max(1, incidents.size()));
+        int reserved = checklist == null ? 0 : Math.min(checklist.length(), MAX_CONTENT / 3);
+        int budget = Math.max(MIN_EVENT_BUDGET, (MAX_CONTENT - text.length() - reserved - 200) / Math.max(1, incidents.size()));
         int ordinal = 0;
         for (SignalIncidentEntity incident : incidents) {
             ordinal++;
@@ -79,6 +87,7 @@ final class SignalTurnPrompt {
             if (rendered.length() > budget) rendered = rendered.substring(0, Math.max(budget - 40, MIN_EVENT_BUDGET)) + "…（已截断，详情见平台的事件页）\n";
             text.append(rendered);
         }
+        if (checklist != null && !checklist.isBlank()) text.append(checklist.strip()).append('\n');
         text.append("\n请开始核实，完成后提交正式报告。");
         return cut(text.toString(), MAX_CONTENT);
     }

@@ -12,8 +12,10 @@ import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.agent.AgentSubordinateRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.junit.jupiter.api.function.Executable;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
 import java.util.Map;
@@ -27,6 +29,13 @@ import static cn.aslight.workhub.model.agent.AgentOrgTaskEntity.OPEN;
 import static cn.aslight.workhub.model.agent.AgentOrgTaskEntity.REPORT;
 import static cn.aslight.workhub.model.agent.AgentOrgTaskEntity.SUCCEEDED;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * 组织任务（REQ-2f35ccc2）：派发与汇报两个写工具、汇报会话只读、数量与层级上限、按关系准入、
@@ -111,6 +120,37 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
 
     private String auditActor(String action) {
         return jdbc.queryForObject("SELECT actor FROM pm_agent_audit WHERE object_type='AGENT' AND action=?", String.class, action);
+    }
+
+    // ---- REQ-8537152e：上级派发的任务附应检清单，并记成巡检任务 ----
+
+    @Test
+    void anAssignmentCarriesTheChecklistAndIsRecordedAsAPatrolTask() {
+        PatrolTaskService patrolTasks = mock(PatrolTaskService.class);
+        when(patrolTasks.checklistText("BL000012", "PROD")).thenReturn("\n\n应检清单：业务线 BL000012 在 PROD 必须检查下面这些项\n1. A 检查 A\n");
+        ReflectionTestUtils.setField(orgTasks, "patrolTasks", patrolTasks);
+
+        var result = orgTasks.assignForChatTurn(worker.id(), "BL000012", "PROD", "复查昨夜对账差异", "复查对账差异", 30, null);
+
+        var task = task(result.get("taskId").toString());
+        String message = messageTexts(task.conversationId()).get(0);
+        assertTrue(message.indexOf("应检清单：业务线 BL000012 在 PROD") > message.indexOf("完成后在本会话给出结果。结果会自动回报给上级。"),
+                "清单在派发说明之后");
+        // 巡检任务：范围就是所指的一个业务线与环境，截止沿用任务的截止
+        verify(patrolTasks).recordManual(eq(worker.id()), eq(prod), eq(task.runId()), eq(utc().plusMinutes(30)));
+    }
+
+    @Test
+    void aFailingPatrolRecordNeverBreaksTheAssignment() {
+        PatrolTaskService patrolTasks = mock(PatrolTaskService.class);
+        when(patrolTasks.checklistText(anyString(), anyString())).thenThrow(new IllegalStateException("任务表不可用"));
+        doThrow(new IllegalStateException("写不进去")).when(patrolTasks).recordManual(any(), any(), any(), any());
+        ReflectionTestUtils.setField(orgTasks, "patrolTasks", patrolTasks);
+
+        String taskId = assign(worker, prod, "复查昨夜对账差异", null, 30, null);
+
+        assertEquals(OPEN, task(taskId).status(), "任务照常派出");
+        assertFalse(messageTexts(task(taskId).conversationId()).get(0).contains("应检清单"), "读不到清单就不附");
     }
 
     // ---- 派发 ----

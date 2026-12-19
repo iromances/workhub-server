@@ -23,6 +23,8 @@ public class PatrolTaskEntity {
     private LocalDateTime createdAt;
     private LocalDateTime startedAt;
     private LocalDateTime endedAt;
+    /** P0、轮次失败这类例外已即时回报给巡检负责人的时间；每个任务只回报一次。 */
+    private LocalDateTime exceptionReportedAt;
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
@@ -62,4 +64,6 @@ public class PatrolTaskEntity {
     public void setStartedAt(LocalDateTime startedAt) { this.startedAt = startedAt; }
     public LocalDateTime getEndedAt() { return endedAt; }
     public void setEndedAt(LocalDateTime endedAt) { this.endedAt = endedAt; }
+    public LocalDateTime getExceptionReportedAt() { return exceptionReportedAt; }
+    public void setExceptionReportedAt(LocalDateTime exceptionReportedAt) { this.exceptionReportedAt = exceptionReportedAt; }
 }

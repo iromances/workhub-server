@@ -160,7 +160,8 @@ public class SignalBatchService {
     }
 
     /**
-     * 批次收口：写回每个事件的核实结论，决定是否重派，批次与巡检任务记录落到终态；失败的批次按直通开关兜底通报。
+     * 批次收口：写回每个事件的核实结论，决定是否重派，批次落到终态；失败的批次把巡检任务一并落失败并按直通开关兜底通报，
+     * 有报告的批次把任务留给紧随其后的任务收口（按报告算缺项）。
      *
      * @param completed 轮次是否正常完成
      * @param failureReason 没有正常完成时的原因
@@ -215,8 +216,12 @@ public class SignalBatchService {
                 if (!again && !SignalSupport.RESULT_RESOLVED.equals(result) && ticket == null) giveUp(batch, incident, now);
             }
             batches.finish(batchId, status, now, runId, reportId, summary, reason);
+            // 巡检任务：失败的批次（起轮次失败或轮次异常结束）在这里直接落失败，没有报告也就没有缺项可算；
+            // 有报告的留给紧随其后的任务收口，按报告算出缺项后在同一事务里落已报告，对账读不到中间状态
             PatrolTaskEntity task = tasks.findByBatchId(batchId);
-            if (task != null) tasks.updateStatus(task.getId(), status, runId, reportId, null, now, null);
+            if (task != null && SignalSupport.BATCH_FAILED.equals(status)) {
+                tasks.updateStatus(task.getId(), status, runId, null, null, now, null);
+            }
             notifier.audit("SIGNAL_BATCH_FINISH", "SIGNAL_BATCH", String.valueOf(batchId),
                     Map.of("status", status, "reportId", String.valueOf(reportId), "incidents", batch.getIncidentCount(),
                             "redispatched", redispatched, "resolved", resolved, "reason", String.valueOf(reason)));

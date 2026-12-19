@@ -1,6 +1,8 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.MissingCheck;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
+import cn.aslight.workhub.service.ops.patrol.PatrolCheckJson;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchItemEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
@@ -8,6 +10,9 @@ import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import tools.jackson.databind.node.ObjectNode;
+
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -59,7 +64,10 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         reportCovering(members, "RESOLVED");
         when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
 
+        // 轮次结束钩子的顺序：先收口批次，再由巡检任务按报告算缺项并落终态
         batchService.afterTurn("run-1");
+        assertEquals(SignalSupport.BATCH_QUEUED, taskMapper.findByBatchId(batch.getId()).getStatus(), "批次收口不动有报告的任务");
+        patrolTasks.settle("run-1");
 
         SignalBatchEntity stored = batchMapper.findById(batch.getId());
         assertEquals(SignalSupport.BATCH_REPORTED, stored.getStatus(), "有正式报告的批次记为已出报告");
@@ -81,12 +89,50 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         assertEquals("e1", items.get(0).getFindingKey());
         assertEquals("e2", items.get(1).getFindingKey());
         PatrolTaskEntity task = taskMapper.findByBatchId(batch.getId());
-        assertEquals(SignalSupport.BATCH_REPORTED, task.getStatus());
+        assertEquals(SignalSupport.BATCH_REPORTED, task.getStatus(), "任务收口后记为已出报告");
         assertNotNull(task.getEndedAt());
+        assertNull(task.getMissingJson(), "报告没有提应检清单，而这条线没有配应检项：没有缺项");
         verify(audit).operation(eq("system"), anyString(), eq("SIGNAL_BATCH_FINISH"), eq("SIGNAL_BATCH"),
                 eq(String.valueOf(batch.getId())), any(), any(), any(), any(), any());
         verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains(FALLBACK_TITLE),
                 anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void theTaskRecordsWhichRequiredChecksTheReportDidNotCover() {
+        requiredCheck(LINE, ENV, "XXL_JOB_FAILED", true);
+        requiredCheck(LINE, ENV, "DISK_USAGE", true);
+        SignalBatchEntity batch = dispatchedBatch(1);
+        List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());
+        ObjectNode findings = (ObjectNode) reportCovering(members, "UNRESOLVED");
+        var checks = json.createArrayNode();
+        checks.addObject().put("key", "DISK_USAGE").put("outcome", "PASS");
+        findings.set("checks", checks);
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
+
+        batchService.afterTurn("run-1");
+        patrolTasks.settle("run-1");
+        LocalDateTime endedAt = taskMapper.findByBatchId(batch.getId()).getEndedAt();
+        patrolTasks.settle("run-1");
+
+        PatrolTaskEntity task = taskMapper.findByBatchId(batch.getId());
+        assertEquals(SignalSupport.BATCH_REPORTED, task.getStatus());
+        assertEquals(endedAt, task.getEndedAt(), "重复收口不改写结束时间");
+        assertEquals(List.of(new MissingCheck("XXL_JOB_FAILED", "检查 XXL_JOB_FAILED", "MISSING")),
+                PatrolCheckJson.missing(task.getMissingJson(), json), "报告的 checks 里没有的项记为缺项");
+    }
+
+    @Test
+    void aFailedBatchLeavesItsTaskFailedWithoutWaitingForTheTurnHook() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        when(agentMapper.findRun("run-1")).thenReturn(failedRun("run-1", "通道不可用"));
+
+        batchService.afterTurn("run-1");
+
+        PatrolTaskEntity task = taskMapper.findByBatchId(batch.getId());
+        assertEquals(SignalSupport.BATCH_FAILED, task.getStatus(), "失败的批次不等任务收口，直接落失败");
+        assertNotNull(task.getEndedAt());
+        assertEquals("run-1", task.getRunId());
     }
 
     @Test

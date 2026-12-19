@@ -9,6 +9,7 @@ import cn.aslight.workhub.dao.ops.signal.SignalMergeRuleMapper;
 import cn.aslight.workhub.dao.ops.signal.PatrolTaskMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalRowMapper;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.PatrolTaskResponse;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchItemEntity;
@@ -17,6 +18,7 @@ import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.model.ops.signal.SignalRowEntity;
+import cn.aslight.workhub.service.ops.patrol.PatrolCheckJson;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,6 +26,8 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -199,11 +203,24 @@ public class SignalQueryService {
         return toResponse(entity);
     }
 
-    public SignalModels.Page<PatrolTaskEntity> tasks(String triggerType, String line, String environment, String status, int page, int pageSize) {
+    /** 巡检任务：定时、即时派发、信号三类；应检清单快照与缺项解析成数组。 */
+    public SignalModels.Page<PatrolTaskResponse> tasks(String triggerType, String line, String environment, String status, int page, int pageSize) {
         int size = size(pageSize);
         int offset = Math.max(page - 1, 0) * size;
-        return new SignalModels.Page<>(tasks.count(triggerType, line, environment, status, null),
-                tasks.list(triggerType, line, environment, status, null, size, offset));
+        List<PatrolTaskEntity> entities = tasks.list(triggerType, line, environment, status, null, size, offset);
+        Map<String, String> names = new HashMap<>();
+        for (PatrolTaskEntity entity : entities) {
+            if (entity.getAgentId() == null || names.containsKey(entity.getAgentId())) continue;
+            var agent = agents.findAgent(entity.getAgentId());
+            names.put(entity.getAgentId(), agent == null ? null : agent.name());
+        }
+        List<PatrolTaskResponse> items = new ArrayList<>();
+        for (PatrolTaskEntity entity : entities) {
+            items.add(PatrolTaskResponse.of(entity, names.get(entity.getAgentId()),
+                    PatrolCheckJson.requiredChecks(entity.getRequiredChecksJson(), json),
+                    PatrolCheckJson.missing(entity.getMissingJson(), json)));
+        }
+        return new SignalModels.Page<>(tasks.count(triggerType, line, environment, status, null), items);
     }
 
     // ---- 指纹字典 ----

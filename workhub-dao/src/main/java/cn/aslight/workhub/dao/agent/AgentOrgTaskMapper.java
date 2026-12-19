@@ -80,6 +80,10 @@ public interface AgentOrgTaskMapper {
     @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE to_agent_id=#{agentId} AND kind='REPORT' AND status='OPEN'")
     long countOpenReportsTo(@Param("agentId") String agentId);
 
+    /** REQ-8537152e：某个时间之后发给这位负责人的、标题带指定前缀的回报条数，用来限制每个对账窗口只唤起一次。 */
+    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE to_agent_id=#{agentId} AND kind='REPORT' AND title LIKE CONCAT(#{prefix}, '%') AND created_at>=#{from}")
+    long countReportsToSince(@Param("agentId") String agentId, @Param("prefix") String prefix, @Param("from") LocalDateTime from);
+
     @Delete("DELETE FROM pm_agent_org_task WHERE conversation_id=#{conversationId}")
     int deleteByConversation(@Param("conversationId") String conversationId);
 

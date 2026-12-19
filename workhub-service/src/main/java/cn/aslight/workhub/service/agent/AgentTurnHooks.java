@@ -29,6 +29,10 @@ public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private cn.aslight.workhub.service.ops.signal.SignalBatchService signalBatches;
+    /** REQ-8537152e：巡检任务按报告算缺项并收口；延迟注入，未配置时跳过（对账另由归并任务兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.patrol.PatrolTaskService patrolTasks;
     private static final Logger log = LoggerFactory.getLogger(AgentTurnHooks.class);
     private final AgentMapper mapper;
     private final AgentReportService reports;
@@ -63,6 +67,8 @@ public class AgentTurnHooks {
         if (conversation != null && AgentConversationEntity.SIGNAL.equals(conversation.source()) && signalBatches != null) {
             bestEffort("signal batch settlement", runId, signalBatches::afterTurn);
         }
+        // REQ-8537152e：定时、即时派发、信号核实的轮次结束后，按报告对照应检清单算缺项并收口任务；没有任务的轮次什么都不做
+        if (patrolTasks != null) bestEffort("patrol task settlement", runId, patrolTasks::settle);
     }
 
     private interface Attempt { void run(String runId); }

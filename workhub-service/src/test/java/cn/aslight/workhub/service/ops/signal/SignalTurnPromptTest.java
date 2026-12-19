@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.ops.signal;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
+import cn.aslight.workhub.service.ops.patrol.PatrolReconcileService;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -12,6 +14,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -19,6 +22,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -184,9 +190,36 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void theChecklistIsKeptWholeAndEveryIncidentStaysListed() {
+        // 应检清单按最大长度（2400）算，每个事件的原始日志也很长：清单完整保留，事件明细各自截断
+        StringBuilder checklist = new StringBuilder("\n\n应检清单：业务线 X 在 PROD 必须检查下面这些项\n");
+        for (int index = 1; ; index++) {
+            String line = index + ". CHECK_" + index + " 检查第 " + index + " 项；证据：截图执行器日志与监控曲线\n";
+            if (checklist.length() + line.length() > 2390) break;
+            checklist.append(line);
+        }
+        checklist.append("平台会按这份清单逐项核对缺项。");
+        List<SignalIncidentEntity> incidents = new ArrayList<>();
+        for (int index = 0; index < 10; index++) {
+            SignalIncidentEntity incident = logIncident(index + 1, "UNRESOLVED", "上次结论很长".repeat(60), null, 0);
+            incident.setRepresentativeMessage("日志很长".repeat(2000));
+            incidents.add(incident);
+        }
+
+        String prompt = SignalTurnPrompt.build(batch(5), incidents, true, checklist.toString());
+
+        assertTrue(checklist.length() > 2000, "清单确实很长");
+        assertTrue(prompt.contains(checklist.toString().strip()), "应检清单完整保留，不截断");
+        for (int index = 1; index <= 10; index++) assertTrue(prompt.contains("### e" + index + " "), "第 " + index + " 个事件仍在");
+        assertTrue(prompt.contains("已截断"), "放不下的是事件明细");
+        assertTrue(prompt.trim().endsWith("请开始核实，完成后提交正式报告。"));
+        assertTrue(prompt.length() <= SignalTurnPrompt.MAX_CONTENT);
+    }
+
+    @Test
     void theMonitorRoundReturnsDisabledWhileTheSwitchIsOff() {
         SignalMonitorRunner runner = new SignalMonitorRunner(new ClosedLoopSwitches(true, true, false, false, "platform-owner", 24),
-                merge, dispatch, batchService, notifier);
+                merge, dispatch, batchService, notifier, patrolTasks, patrolReconcile);
         distinctSignal(0, "订单 1 扣款失败");
 
         assertEquals("disabled", runner.runOnce());
@@ -199,7 +232,7 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     void theMonitorRoundMergesDispatchesAndReconciles() {
         wireTurnStarter();
         distinctSignal(0, "订单 1 扣款失败");
-        SignalMonitorRunner runner = new SignalMonitorRunner(switches, merge, dispatch, batchService, notifier);
+        SignalMonitorRunner runner = new SignalMonitorRunner(switches, merge, dispatch, batchService, notifier, patrolTasks, patrolReconcile);
 
         assertEquals("rows=1, transitions=0, incidents=1, batches=0", runner.runOnce(), "攒批窗口没到，先不派人");
         clock.advance(61);
@@ -211,10 +244,46 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void theMonitorRoundReportsPatrolExceptionsToTheSuperiorWithoutBlockingTheScan() {
+        wireTurnStarter();
+        when(agentMapper.findAgent("boss-1")).thenReturn(staff("boss-1", "巡检负责人", "[]"));
+        when(relationMapper.listSuperiors("agent-1")).thenReturn(List.of(relation("rel-1", "boss-1", "agent-1", "")));
+        when(orgTaskService.platformReport(anyString(), anyString(), anyString(), anyString(), anyString(), anyString()))
+                .thenReturn("report-run");
+        pendingIncidents(1);
+        clock.advance(61);
+        SignalMonitorRunner runner = new SignalMonitorRunner(switches, merge, dispatch, batchService, notifier, patrolTasks, patrolReconcile);
+
+        assertEquals("rows=0, transitions=0, incidents=0, batches=1", runner.runOnce(), "任务还没结束，没有例外可报");
+        when(agentMapper.findRun("run-1")).thenReturn(failedRun("run-1", "员工通道不可用"));
+        assertEquals("rows=0, transitions=0, incidents=0, batches=0, patrolReports=1", runner.runOnce(), "轮次失败即时回报给巡检负责人");
+
+        verify(orgTaskService).platformReport(eq("boss-1"), eq("agent-1"), eq("rel-1"), eq(LINE), startsWith("[巡检例外] 下属轮次失败：巡检员工甲"),
+                contains("没有正常结束。\n原因：员工通道不可用"));
+        assertNotNull(taskMapper.findByBatchId(1L).getExceptionReportedAt(), "回报过的任务不再回报");
+        assertEquals("rows=0, transitions=0, incidents=0, batches=0", runner.runOnce());
+        verify(coordinator, atLeastOnce()).drain();
+        verify(audit, never()).operation(anyString(), anyString(), eq("PATROL_RECONCILE_FAILED"), any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void aPatrolReconcileFailureDoesNotFailTheMonitorRound() {
+        distinctSignal(0, "订单 1 扣款失败");
+        PatrolTaskService broken = mock(PatrolTaskService.class);
+        when(broken.reconcile()).thenThrow(new IllegalStateException("任务表不可用"));
+        SignalMonitorRunner runner = new SignalMonitorRunner(switches, merge, dispatch, batchService, notifier, broken, patrolReconcile);
+
+        assertEquals("rows=1, transitions=0, incidents=1, batches=0", runner.runOnce(), "巡检对账出错不挡信号扫描，水位照常前进");
+
+        verify(audit).operation(eq("system"), anyString(), eq("PATROL_RECONCILE_FAILED"), eq("PATROL_TASK"), eq("OPS_SIGNAL_MERGE"),
+                isNull(), isNull(), eq("FAILURE"), contains("任务表不可用"), isNull());
+    }
+
+    @Test
     void aFailingRoundIsAuditedAndRethrownSoTheNextOneRetries() {
         distinctSignal(0, "订单 1 扣款失败");
         jdbc.execute("ALTER TABLE ops_signal_incident ADD CONSTRAINT reject_all CHECK (signal_count < 1)");
-        SignalMonitorRunner runner = new SignalMonitorRunner(switches, merge, dispatch, batchService, notifier);
+        SignalMonitorRunner runner = new SignalMonitorRunner(switches, merge, dispatch, batchService, notifier, patrolTasks, patrolReconcile);
 
         assertThrows(RuntimeException.class, runner::runOnce);
 

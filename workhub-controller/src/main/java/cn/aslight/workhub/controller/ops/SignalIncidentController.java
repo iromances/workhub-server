@@ -4,7 +4,7 @@ import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.common.api.PageResponse;
 import cn.aslight.workhub.dao.ops.signal.MonitorStatusTransitionMapper;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
-import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
+import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.PatrolTaskResponse;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
@@ -90,7 +90,7 @@ public class SignalIncidentController {
 
     @GetMapping("/tasks")
     @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
-    public ApiResponse<PageResponse<PatrolTaskEntity>> tasks(@RequestParam(required = false) String triggerType,
+    public ApiResponse<PageResponse<PatrolTaskResponse>> tasks(@RequestParam(required = false) String triggerType,
                                                               @RequestParam(required = false) String businessLineCode,
                                                               @RequestParam(required = false) String environmentCode,
                                                               @RequestParam(required = false) String status,

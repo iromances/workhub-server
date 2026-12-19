@@ -2,9 +2,11 @@ package cn.aslight.workhub.service.ops.signal;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentOrgRelationMapper;
+import cn.aslight.workhub.dao.agent.AgentOrgTaskMapper;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.dao.ops.OpsMonitorMapper;
 import cn.aslight.workhub.dao.ops.signal.MonitorStatusTransitionMapper;
+import cn.aslight.workhub.dao.ops.signal.PatrolRequiredCheckMapper;
 import cn.aslight.workhub.dao.ops.signal.PatrolTaskMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalBatchMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalConfigMapper;
@@ -20,14 +22,17 @@ import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.integration.wecom.WecomRobotMessageSender;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentOrgRelationEntity;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.ops.PatrolConfigOptions;
+import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import cn.aslight.workhub.service.agent.AgentConversationService;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
+import cn.aslight.workhub.service.agent.AgentOrgTasks;
 import cn.aslight.workhub.service.agent.AgentReportService;
 import cn.aslight.workhub.service.notification.NotificationService;
 import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
@@ -36,6 +41,8 @@ import cn.aslight.workhub.service.ops.PatrolAlertRouting;
 import cn.aslight.workhub.service.ops.PatrolClosedLoopSchema;
 import cn.aslight.workhub.service.ops.PatrolClosedLoopTestBase;
 import cn.aslight.workhub.service.ops.PatrolNoticeSender;
+import cn.aslight.workhub.service.ops.patrol.PatrolReconcileService;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import cn.aslight.workhub.model.system.UserOptionResponse;
 import org.apache.ibatis.session.Configuration;
@@ -68,7 +75,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-8537152e 阶段 2 的测试基座：H2 上建信号表、监测配置表并执行阶段 1 与阶段 2 的真实迁移，用生产 Mapper；
+ * REQ-8537152e 阶段 2、3 的测试基座：H2 上建信号表、监测配置表并执行阶段 1、2、3 的真实迁移，用生产 Mapper；
  * 数字员工侧（员工、组织关系、报告、会话）与发送、审计用 mock。不连接业务数据库、不调用 AI。
  * 当前时间 2026-12-19T02:00Z；信号行的 created_at 是库端本地时间，这里统一用同一时刻的本地时间写。
  */
@@ -89,11 +96,13 @@ public abstract class PatrolSignalTestBase {
     protected SignalConfigMapper configMapper;
     protected SignalCursorMapper cursorMapper;
     protected PatrolTaskMapper taskMapper;
+    protected PatrolRequiredCheckMapper requiredCheckMapper;
     protected SignalSourceMapper sourceMapper;
     protected OpsMonitorMapper monitorMapper;
     protected IterationTicketMapper ticketMapper;
     protected AgentMapper agentMapper;
     protected AgentOrgRelationMapper relationMapper;
+    protected AgentOrgTaskMapper orgTaskMapper;
     protected AgentReportMapper reportMapper;
     protected AgentReportService reportService;
     protected AgentConversationService conversations;
@@ -113,6 +122,9 @@ public abstract class PatrolSignalTestBase {
     protected SignalNotifier notifier;
     protected SignalMergeService merge;
     protected SignalBatchService batchService;
+    protected PatrolTaskService patrolTasks;
+    protected AgentOrgTasks orgTaskService;
+    protected PatrolReconcileService patrolReconcile;
     protected SignalDispatchService dispatch;
     protected SignalQueryService queries;
     protected AgentDefinitionEntity agent;
@@ -136,14 +148,15 @@ public abstract class PatrolSignalTestBase {
                       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id))
                     """);
             for (String sql : stage2Statements()) statement.execute(sql);
+            for (String sql : stage3Statements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         for (Class<?> mapper : List.of(SignalSourceMapper.class, MonitorStatusTransitionMapper.class, SignalFingerprintMapper.class,
                 SignalMergeRuleMapper.class, SignalIncidentMapper.class, SignalBatchMapper.class, SignalConfigMapper.class,
-                SignalCursorMapper.class, PatrolTaskMapper.class, SignalRowMapper.class, OpsMonitorMapper.class,
-                IterationTicketMapper.class, IterationTicketLogMapper.class)) {
+                SignalCursorMapper.class, PatrolTaskMapper.class, PatrolRequiredCheckMapper.class, SignalRowMapper.class,
+                OpsMonitorMapper.class, IterationTicketMapper.class, IterationTicketLogMapper.class)) {
             configuration.addMapper(mapper);
         }
         var factory = new SqlSessionFactoryBean();
@@ -159,6 +172,7 @@ public abstract class PatrolSignalTestBase {
         configMapper = sessions.getMapper(SignalConfigMapper.class);
         cursorMapper = sessions.getMapper(SignalCursorMapper.class);
         taskMapper = sessions.getMapper(PatrolTaskMapper.class);
+        requiredCheckMapper = sessions.getMapper(PatrolRequiredCheckMapper.class);
         sourceMapper = sessions.getMapper(SignalSourceMapper.class);
         monitorMapper = sessions.getMapper(OpsMonitorMapper.class);
         ticketMapper = sessions.getMapper(IterationTicketMapper.class);
@@ -166,6 +180,7 @@ public abstract class PatrolSignalTestBase {
 
         agentMapper = mock(AgentMapper.class);
         relationMapper = mock(AgentOrgRelationMapper.class);
+        orgTaskMapper = mock(AgentOrgTaskMapper.class);
         reportMapper = mock(AgentReportMapper.class);
         reportService = mock(AgentReportService.class);
         conversations = mock(AgentConversationService.class);
@@ -189,8 +204,14 @@ public abstract class PatrolSignalTestBase {
                 sources, configs, defaults, notifier, manager, json, clock);
         batchService = new SignalBatchService(batchMapper, incidentMapper, dictionaryMapper, taskMapper, agentMapper, reportMapper, reportService,
                 ticketMapper, configs, defaults, notifier, manager, clock);
+        patrolTasks = new PatrolTaskService(taskMapper, requiredCheckMapper, reportService, reportMapper, agentMapper, json, manager, clock);
+        // 回报给负责人的入口（AgentOrgTasks）用 mock：发不出发出的断言都落在它上面
+        orgTaskService = mock(AgentOrgTasks.class);
+        patrolReconcile = new PatrolReconcileService(agentMapper, relationMapper, orgTaskMapper, taskMapper, requiredCheckMapper,
+                reportService, incidentMapper, batchMapper, ticketMapper, configs, defaults, json, clock);
+        patrolReconcile.wire(orgTaskService, coordinator);
         dispatch = new SignalDispatchService(incidentMapper, batchMapper, taskMapper, configs, defaults, agentMapper, relationMapper, notifier,
-                batchService, manager, clock);
+                batchService, patrolTasks, manager, clock);
         queries = new SignalQueryService(incidentMapper, batchMapper, dictionaryMapper, ruleMapper, rowMapper, taskMapper, agentMapper,
                 reportMapper, audit, json);
     }
@@ -269,6 +290,45 @@ public abstract class PatrolSignalTestBase {
         return configMapper.find(line, environment);
     }
 
+    /** 一条应检项：code 是检查项编号，标题统一为“检查 编号”。 */
+    protected PatrolRequiredCheckEntity requiredCheck(String line, String environment, String code, boolean enabled) {
+        return requiredCheck(line, environment, code, enabled, null, null);
+    }
+
+    protected PatrolRequiredCheckEntity requiredCheck(String line, String environment, String code, boolean enabled, String params,
+                                                      String evidence) {
+        PatrolRequiredCheckEntity entity = new PatrolRequiredCheckEntity();
+        entity.setBusinessLineCode(line);
+        entity.setEnvironmentCode(environment);
+        entity.setCheckCode(code);
+        entity.setCategory("LOG");
+        entity.setTitle("检查 " + code);
+        entity.setParamsJson(params);
+        entity.setEvidenceRequirement(evidence);
+        entity.setDefaultSeverity("P1");
+        entity.setEnabled(enabled);
+        entity.setSortOrder(0);
+        entity.setOrigin("MANUAL");
+        entity.setCreatedBy("tester");
+        entity.setCreatedAt(nowUtc());
+        entity.setUpdatedAt(nowUtc());
+        requiredCheckMapper.insert(entity);
+        return entity;
+    }
+
+    /** 一条组织关系（lineCode 为空串表示不限业务线）。 */
+    protected static AgentOrgRelationEntity relation(String id, String superior, String subordinate, String line) {
+        return new AgentOrgRelationEntity(id, superior, subordinate, line, "巡检", "admin",
+                LocalDateTime.of(2026, 12, 1, 0, 0), LocalDateTime.of(2026, 12, 1, 0, 0));
+    }
+
+    /** 一名数字员工（不带定时）。 */
+    protected static AgentDefinitionEntity staff(String id, String name, String scopesJson) {
+        return new AgentDefinitionEntity(id, name, "{\"name\":\"" + name + "\",\"description\":\"巡检\",\"providerConfigId\":1,"
+                + "\"scopes\":" + scopesJson + ",\"maxSteps\":60,\"maxRunSeconds\":1800,\"maxConcurrentRuns\":1}", true,
+                "owner-" + id, 1, LocalDateTime.of(2026, 12, 1, 0, 0), LocalDateTime.of(2026, 12, 1, 0, 0));
+    }
+
     /** 一张带签名的工单。 */
     protected IterationTicketEntity ticket(String line, String signature, String status) {
         IterationTicketEntity entity = new IterationTicketEntity();
@@ -329,6 +389,19 @@ public abstract class PatrolSignalTestBase {
     static List<String> stage2Statements() throws Exception {
         List<String> statements = new ArrayList<>();
         for (String statement : stage2Sql().replaceAll("(?m)^\\s*--.*$", "").split(";")) {
+            if (!statement.isBlank()) statements.add(statement.strip());
+        }
+        return statements;
+    }
+
+    /** 阶段 3 迁移：应检清单表、巡检任务的例外回报列与两个索引。 */
+    static List<String> stage3Statements() throws Exception {
+        List<String> statements = new ArrayList<>();
+        Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_130000__patrol_stage3.sql");
+        if (!Files.isRegularFile(path)) {
+            path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_130000__patrol_stage3.sql");
+        }
+        for (String statement : Files.readString(path).replace("\r\n", "\n").replaceAll("(?m)^\s*--.*$", "").split(";")) {
             if (!statement.isBlank()) statements.add(statement.strip());
         }
         return statements;

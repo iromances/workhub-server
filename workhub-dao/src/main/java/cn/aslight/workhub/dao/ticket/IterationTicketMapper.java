@@ -286,6 +286,10 @@ public interface IterationTicketMapper {
     // REQ-8537152e 闭环。升级级别与升级时间只由看门狗维护，不走带版本号的整行更新，
     // 避免页面拿着旧版本实体流转时把刚升级的级别冲回去。
 
+    /** REQ-8537152e：某业务线某环境下未关闭的工单数，供巡检负责人的对账视图用。 */
+    @Select("SELECT COUNT(*) FROM pm_iteration_ticket WHERE business_line_code = #{line} AND environment_code = #{environment} AND status NOT IN ('RELEASED', 'CLOSED')")
+    long countOpenByScope(@Param("line") String line, @Param("environment") String environment);
+
     /** 升级看门狗的候选工单：未上线、未关闭、未到最高升级级别，且响应或解决已到期。 */
     @Select("""
             <script>

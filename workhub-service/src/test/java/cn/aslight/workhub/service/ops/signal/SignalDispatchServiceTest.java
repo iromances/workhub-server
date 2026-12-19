@@ -338,11 +338,48 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void theTaskSnapshotsTheRequiredChecksAndTheTurnCarriesTheChecklist() {
+        requiredCheck(LINE, ENV, "XXL_JOB_FAILED", true, "{\"job\":\"settle\"}", "截图执行器日志");
+        requiredCheck(LINE, ENV, "DISK_USAGE", true);
+        requiredCheck(LINE, ENV, "RETIRED", false);
+        pendingIncidents(1);
+        clock.advance(61);
+
+        assertEquals(1, dispatch.dispatch().batches());
+
+        PatrolTaskEntity task = taskMapper.findByBatchId(unfinishedBatch().getId());
+        assertTrue(task.getRequiredChecksJson().contains("\"XXL_JOB_FAILED\"") && task.getRequiredChecksJson().contains("\"DISK_USAGE\""));
+        assertFalse(task.getRequiredChecksJson().contains("RETIRED"), "停用的项不进快照");
+        assertEquals(nowUtc().plusMinutes(45), task.getDueAt(), "员工单轮最长 30 分钟，再加一刻钟余量");
+        assertNull(task.getExceptionReportedAt());
+        String[] turn = lastTurn();
+        assertTrue(turn[2].contains("应检清单：业务线 " + LINE + " 在 " + ENV + " 必须检查下面这些项"), "核实任务后面附应检清单");
+        assertTrue(turn[2].contains("XXL_JOB_FAILED 检查 XXL_JOB_FAILED；参数：{\"job\":\"settle\"}；证据：截图执行器日志"));
+        assertTrue(turn[2].contains("2. DISK_USAGE 检查 DISK_USAGE"));
+        assertFalse(turn[2].contains("RETIRED"));
+        assertTrue(turn[2].trim().endsWith("请开始核实，完成后提交正式报告。"), "清单在结语之前，不挤掉结语");
+        assertTrue(turn[2].length() <= SignalTurnPrompt.MAX_CONTENT);
+    }
+
+    @Test
+    void theDueTimeFollowsTheRunLimitOfTheInspectionAgent() {
+        when(agentMapper.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "巡检员工甲",
+                agent.configurationJson().replace("\"maxRunSeconds\":1800", "\"maxRunSeconds\":7200"), true, "owner-a", 1, T0, T0));
+        pendingIncidents(1);
+        clock.advance(61);
+
+        dispatch.dispatch();
+
+        // 单轮最长 120 分钟，再留一刻钟余量：免得正常的长轮次刚做完就被判成超时
+        assertEquals(nowUtc().plusMinutes(135), taskMapper.findByBatchId(unfinishedBatch().getId()).getDueAt());
+    }
+
+    @Test
     void withoutTheConversationServiceTheBatchFailsAtOnce() {
         List<SignalIncidentEntity> pending = pendingIncidents(1);
         clock.advance(61);
         SignalDispatchService bare = new SignalDispatchService(incidentMapper, batchMapper, taskMapper, configs, defaults, agentMapper,
-                relationMapper, notifier, batchService, manager, clock);
+                relationMapper, notifier, batchService, patrolTasks, manager, clock);
 
         bare.dispatch();
 

@@ -3,6 +3,10 @@ package cn.aslight.workhub.controller.ops;
 import cn.aslight.workhub.common.exception.GlobalExceptionHandler;
 import cn.aslight.workhub.dao.ops.signal.MonitorStatusTransitionMapper;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
+import cn.aslight.workhub.model.ops.signal.PatrolCheckModels;
+import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.MissingCheck;
+import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.PatrolTaskResponse;
+import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.RequiredCheck;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
@@ -146,10 +150,19 @@ class SignalIncidentControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.sourceRef").value("SIGNAL:BL000012:PROD:1:1"));
 
-        when(service.tasks(eq("SIGNAL"), isNull(), isNull(), eq("QUEUED"), eq(1), eq(20))).thenReturn(new SignalModels.Page<>(0, List.of()));
-        mockMvc.perform(get("/api/ops/signal-incidents/tasks").param("triggerType", "SIGNAL").param("status", "QUEUED"))
+        // 巡检任务：应检清单快照与缺项是解析好的数组，不再是 JSON 字符串
+        PatrolTaskResponse task = new PatrolTaskResponse(3L, "PT20261219-0003", "SCHEDULE", "BL000012", "PROD", null, T0.minusHours(1), T0,
+                List.of(new RequiredCheck("A", "检查 A", "P1")), T0.plusHours(1), "agent-1", "巡检员工甲", null, "REPORTED",
+                List.of(new MissingCheck("A", "检查 A", "MISSING")), "run-1", "report-1", T0, T0, T0.plusMinutes(5), null);
+        when(service.tasks(eq("SCHEDULE"), isNull(), isNull(), eq("REPORTED"), eq(1), eq(20))).thenReturn(new SignalModels.Page<>(1, List.of(task)));
+        mockMvc.perform(get("/api/ops/signal-incidents/tasks").param("triggerType", "SCHEDULE").param("status", "REPORTED"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.total").value(0));
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.items[0].taskNo").value("PT20261219-0003"))
+                .andExpect(jsonPath("$.data.items[0].agentName").value("巡检员工甲"))
+                .andExpect(jsonPath("$.data.items[0].requiredChecks[0].code").value("A"))
+                .andExpect(jsonPath("$.data.items[0].missing[0].reason").value("MISSING"))
+                .andExpect(jsonPath("$.data.items[0].exceptionReportedAt").doesNotExist());
 
         SignalFingerprintEntity dict = new SignalFingerprintEntity();
         dict.setId(9L);

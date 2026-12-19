@@ -16,6 +16,7 @@ import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.service.agent.AgentConversationService;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
 import cn.aslight.workhub.service.ops.PatrolAlertRouting;
+import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -53,7 +54,8 @@ import java.util.Map;
 public class SignalDispatchService {
     private static final Logger log = LoggerFactory.getLogger(SignalDispatchService.class);
     static final String SOURCE_REF_PREFIX = "SIGNAL:";
-    private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyyMMdd");
+    /** 信号核实任务的交报告时限（分钟），员工单轮最长执行时间更长时以它为准。 */
+    private static final int SIGNAL_DUE_MINUTES = 30;
 
     private final SignalIncidentMapper incidents;
     private final SignalBatchMapper batches;
@@ -64,6 +66,7 @@ public class SignalDispatchService {
     private final AgentOrgRelationMapper relations;
     private final SignalNotifier notifier;
     private final SignalBatchService batchService;
+    private final PatrolTaskService patrolTasks;
     private final TransactionTemplate tx;
     private final Clock clock;
 
@@ -79,14 +82,15 @@ public class SignalDispatchService {
     public SignalDispatchService(SignalIncidentMapper incidents, SignalBatchMapper batches, PatrolTaskMapper tasks,
                                  SignalConfigService configs, SignalDefaults defaults, AgentMapper agents,
                                  AgentOrgRelationMapper relations, SignalNotifier notifier, SignalBatchService batchService,
-                                 PlatformTransactionManager transactionManager) {
-        this(incidents, batches, tasks, configs, defaults, agents, relations, notifier, batchService, transactionManager, Clock.systemUTC());
+                                 PatrolTaskService patrolTasks, PlatformTransactionManager transactionManager) {
+        this(incidents, batches, tasks, configs, defaults, agents, relations, notifier, batchService, patrolTasks,
+                transactionManager, Clock.systemUTC());
     }
 
     SignalDispatchService(SignalIncidentMapper incidents, SignalBatchMapper batches, PatrolTaskMapper tasks,
                           SignalConfigService configs, SignalDefaults defaults, AgentMapper agents,
                           AgentOrgRelationMapper relations, SignalNotifier notifier, SignalBatchService batchService,
-                          PlatformTransactionManager transactionManager, Clock clock) {
+                          PatrolTaskService patrolTasks, PlatformTransactionManager transactionManager, Clock clock) {
         this.incidents = incidents;
         this.batches = batches;
         this.tasks = tasks;
@@ -96,6 +100,7 @@ public class SignalDispatchService {
         this.relations = relations;
         this.notifier = notifier;
         this.batchService = batchService;
+        this.patrolTasks = patrolTasks;
         this.tx = new TransactionTemplate(transactionManager);
         this.clock = clock;
     }
@@ -203,17 +208,9 @@ public class SignalDispatchService {
                 batches.insertItem(item);
                 incidents.markDispatched(incident.getId(), batch.getId(), now);
             }
-            PatrolTaskEntity task = new PatrolTaskEntity();
-            task.setTaskNo(nextTaskNo(now));
-            task.setTriggerType("SIGNAL");
-            task.setBusinessLineCode(line);
-            task.setEnvironmentCode(environment);
-            task.setDueAt(now.plusMinutes(30));
-            task.setAgentId(agentId);
-            task.setBatchId(batch.getId());
-            task.setStatus(SignalSupport.BATCH_QUEUED);
-            task.setCreatedAt(now);
-            tasks.insert(task);
+            // 巡检任务记录：带这条业务线的应检清单快照；报告提交后按快照逐项核对缺项
+            patrolTasks.create(PatrolTaskService.SIGNAL, line, environment, agentId, batch.getId(), null, null, null,
+                    patrolTasks.dueAfter(agents.findAgent(agentId), SIGNAL_DUE_MINUTES));
             notifier.audit("SIGNAL_BATCH_CREATE", "SIGNAL_BATCH", String.valueOf(batch.getId()), Map.of("line", line, "environment", environment,
                     "agentId", agentId, "incidentIds", chosen.stream().map(SignalIncidentEntity::getId).toList(), "sourceRef", duty.sourceRef()));
             return batch;
@@ -235,7 +232,7 @@ public class SignalDispatchService {
             if (agent == null) throw new IllegalStateException("巡检员工不存在");
             owner = agent.ownerName();
             title = SignalTurnPrompt.title(batch.getBusinessLineCode(), batch.getEnvironmentCode(), batch.getId());
-            content = SignalTurnPrompt.build(batch, members, defaults.subagentEnabled());
+            content = SignalTurnPrompt.build(batch, members, defaults.subagentEnabled(), checklist(batch));
         } catch (RuntimeException ex) {
             batchService.fail(batch.getId(), ex.getMessage());
             return;
@@ -248,6 +245,17 @@ public class SignalDispatchService {
         } catch (RuntimeException ex) {
             log.warn("Signal batch turn failed to start. batchId={}, reason={}", batch.getId(), ex.getMessage());
             batchService.fail(batch.getId(), "核实轮次未能创建：" + ex.getMessage());
+        }
+    }
+
+    /** 附在核实任务后面的应检清单：读不到不影响核实，按没有清单处理。 */
+    private String checklist(SignalBatchEntity batch) {
+        try {
+            return patrolTasks.checklistText(batch.getBusinessLineCode(), batch.getEnvironmentCode());
+        } catch (RuntimeException ex) {
+            log.warn("Patrol checklist was not appended. batchId={}, errorType={}, reason={}", batch.getId(),
+                    ex.getClass().getSimpleName(), ex.getMessage());
+            return "";
         }
     }
 
@@ -306,13 +314,6 @@ public class SignalDispatchService {
                 "SIGNAL_BACKLOG:" + line + ":" + environment + ":" + now.format(DateTimeFormatter.ofPattern("yyyyMMddHH")));
         notifier.audit("SIGNAL_BACKLOG_NOTIFY", "SIGNAL_CONFIG", line + ":" + environment,
                 Map.of("waitingIncidents", waiting, "sent", result.sent(), "inboxRecipients", result.inboxRecipients()));
-    }
-
-    private String nextTaskNo(LocalDateTime now) {
-        String prefix = "PT" + now.format(DAY);
-        String max = tasks.findMaxTaskNo(prefix + "-");
-        long next = max == null ? 1 : Long.parseLong(max.substring(prefix.length() + 1)) + 1;
-        return prefix + "-" + String.format("%04d", next);
     }
 
     private LocalDateTime now() {
