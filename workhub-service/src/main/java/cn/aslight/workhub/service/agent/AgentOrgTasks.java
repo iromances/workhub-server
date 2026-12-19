@@ -221,7 +221,8 @@ public class AgentOrgTasks {
     /**
      * REQ-8537152e：平台替下属向它的直接上级发一条巡检回报（下属轮次失败、P0 发现、超时与缺项、批次积压），并给上级新开一轮。
      * 与自动回报同一套机制：写一条汇报任务，在上级的汇报会话里起一轮；发起人取上级的归属人。
-     * 上级已停用或它未结束的汇报到了上限时发不出，返回 null，由负责人按自己的定时对账兜底。
+     * 上级已停用或没有归属人时发不出，返回 null，由负责人按自己的定时对账兜底。
+     * 上级未结束的汇报数不再设上限（REQ-09dc7a9d v1.1），每个对账窗口只唤起一次由调用方保证。
      *
      * @return 这一轮的轮次标识；没发出时返回 null
      */
@@ -231,7 +232,6 @@ public class AgentOrgTasks {
         var superior = agents.findAgent(superiorAgentId);
         var subordinate = agents.findAgent(subordinateAgentId);
         if (superior == null || subordinate == null || !superior.enabled() || superior.ownerName() == null) return null;
-        if (tasks.countOpenReportsTo(superior.id()) >= MAX_OPEN_PER_RELATION) return null;
         LocalDateTime now = now();
         String heading = cut(title.strip(), TITLE_MAX);
         var entity = new AgentOrgTaskEntity(UUID.randomUUID().toString(), AgentOrgTaskEntity.REPORT, relationId,

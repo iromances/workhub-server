@@ -36,7 +36,7 @@ import static org.mockito.Mockito.when;
 /**
  * 巡检负责人的对账与例外回报（REQ-8537152e，T-11，AC-14）：常规回报只落库，负责人按定时读到对账事实；
  * 轮次失败与 P0 即时回报、每个任务一次；超时与积压每个对账窗口每个负责人至多一次；
- * 没有上级、上级停用或汇报到了上限时不回报也不报错。组织关系：巡检负责人 boss-1 → 巡检员工甲 agent-1（BL000012/PROD）。
+ * 没有上级、上级停用或回报发不出时不回报也不报错。组织关系：巡检负责人 boss-1 → 巡检员工甲 agent-1（BL000012/PROD）。
  * 当前时间 2026-12-19T02:00Z。
  */
 class PatrolReconcileServiceTest extends PatrolSignalTestBase {
@@ -337,7 +337,7 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         when(orgTaskService.platformReport(any(), any(), any(), any(), any(), any())).thenReturn(null);
         PatrolTaskEntity second = failedTask("run-g");
 
-        assertEquals(new Exceptions(0, 0, 1), patrolReconcile.reportExceptions(), "上级未结束的汇报到了上限：发不出");
+        assertEquals(new Exceptions(0, 0, 1), patrolReconcile.reportExceptions(), "回报发不出（上级启用但没有归属人）：不记已回报");
         assertNotNull(taskMapper.findById(second.getId()).getExceptionCheckedAt());
         assertNull(taskMapper.findById(second.getId()).getExceptionReportedAt());
     }

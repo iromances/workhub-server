@@ -54,7 +54,7 @@ import java.util.Map;
 public class SignalDispatchService {
     private static final Logger log = LoggerFactory.getLogger(SignalDispatchService.class);
     static final String SOURCE_REF_PREFIX = "SIGNAL:";
-    /** 信号核实任务的交报告时限（分钟），员工单轮最长执行时间更长时以它为准。 */
+    /** 信号核实任务的交报告时限（分钟），固定值；员工已没有单轮最长执行时间（REQ-09dc7a9d），不再据此上抬。 */
     private static final int SIGNAL_DUE_MINUTES = 30;
 
     private final SignalIncidentMapper incidents;

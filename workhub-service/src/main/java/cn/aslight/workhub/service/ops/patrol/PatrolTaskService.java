@@ -179,7 +179,7 @@ public class PatrolTaskService {
         LocalDateTime now = now();
         LocalDateTime planned = agent.nextRunAt() == null ? now : agent.nextRunAt();
         // 交报告的时限从轮次实际开始算：补跑错过的到期点时不至于一开始就算超时
-        LocalDateTime due = planned.isAfter(now) ? planned.plusMinutes(dueMinutes(agent, dueMinutes)) : dueAfter(agent, dueMinutes);
+        LocalDateTime due = planned.isAfter(now) ? planned.plusMinutes(dueMinutes) : dueAfter(agent, dueMinutes);
         List<AgentScope> scopes = scopesOf(agent.configurationJson());
         if (scopes.isEmpty()) {
             create(SCHEDULE, "*", "*", agent.id(), null, runId, agent.lastScheduledAt(), agent.nextRunAt(), due);
@@ -191,22 +191,12 @@ public class PatrolTaskService {
         return scopes.size();
     }
 
-    /** 从现在起的截止时间：至少 fallbackMinutes，员工单轮最长执行时间更长时再留一刻钟余量。 */
+    /**
+     * 从现在起的截止时间。员工已没有单轮最长执行时间（REQ-09dc7a9d），时限只取配置的分钟数；
+     * 轮次跑得比时限长时由对账按「过了截止时间还没交报告」列出，不会打断轮次。
+     */
     public LocalDateTime dueAfter(AgentDefinitionEntity agent, int fallbackMinutes) {
-        return now().plusMinutes(dueMinutes(agent, fallbackMinutes));
-    }
-
-    /** 交报告的时限（分钟）：按员工单轮最长执行时间往上抬，免得正常的长轮次刚做完就被判成超时。 */
-    private long dueMinutes(AgentDefinitionEntity agent, long fallbackMinutes) {
-        int runSeconds = 0;
-        try {
-            if (agent != null && agent.configurationJson() != null && !agent.configurationJson().isBlank()) {
-                runSeconds = json.readValue(agent.configurationJson(), AgentConfiguration.class).maxRunSeconds();
-            }
-        } catch (RuntimeException ignored) {
-            // 配置读不出来按默认时限
-        }
-        return Math.max(fallbackMinutes, (runSeconds + 59) / 60 + 15);
+        return now().plusMinutes(fallbackMinutes > 0 ? fallbackMinutes : dueMinutes);
     }
 
     /** 即时派发（上级经组织关系派给下属的受范围轮次）：范围就是所指的一个业务线与环境。 */
