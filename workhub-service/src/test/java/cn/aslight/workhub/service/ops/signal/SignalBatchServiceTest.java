@@ -1,0 +1,327 @@
+package cn.aslight.workhub.service.ops.signal;
+
+import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
+import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
+import cn.aslight.workhub.model.ops.signal.SignalBatchItemEntity;
+import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
+import cn.aslight.workhub.model.ticket.IterationTicketEntity;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * 批次收口（REQ-8537152e，T-07、T-08）：轮次结束后把报告结论写回事件、重派与转人工、失败批次的兜底通报、
+ * 排队与运行中的批次不兜底。该线已启用并打开直通开关，值班人 oncall-a 是平台启用用户。
+ */
+class SignalBatchServiceTest extends PatrolSignalTestBase {
+    private static final String FALLBACK_TITLE = "信号核实需要人工处理";
+
+    @BeforeEach
+    void lineIsReady() {
+        enableLine(LINE, ENV, "agent-1", true);
+        wireTurnStarter();
+        deliverToOncall();
+        merge.ingest(); // 第一次运行只建立水位
+    }
+
+    /** 派出一批（攒批窗口已到），批次绑在 run-1 上。 */
+    private SignalBatchEntity dispatchedBatch(int incidents) {
+        pendingIncidents(incidents);
+        clock.advance(61);
+        assertEquals(1, dispatch.dispatch().batches());
+        return unfinishedBatch();
+    }
+
+    private void verifyFallback(String content, long batchId, int times) {
+        verify(notifications, times(times)).createSystemNotification(eq("oncall-a"), anyString(), contains(FALLBACK_TITLE),
+                contains(content), eq(LINE), eq(ENV), eq("BATCH_FALLBACK:" + batchId));
+    }
+
+    @Test
+    void resolvedFindingsStopTheIncidentsAndMarkTheFingerprintsVerified() {
+        SignalBatchEntity batch = dispatchedBatch(2);
+        List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());
+        reportCovering(members, "RESOLVED");
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
+
+        batchService.afterTurn("run-1");
+
+        SignalBatchEntity stored = batchMapper.findById(batch.getId());
+        assertEquals(SignalSupport.BATCH_REPORTED, stored.getStatus(), "有正式报告的批次记为已出报告");
+        assertNotNull(stored.getEndedAt());
+        assertTrue(stored.getResultSummary().contains("信号核实报告"));
+        assertNull(stored.getFailureReason());
+        for (SignalIncidentEntity member : members) {
+            SignalIncidentEntity incident = incidentMapper.findById(member.getId());
+            assertEquals(SignalSupport.STOPPED, incident.getStatus(), "报告判定已解决：事件停止");
+            assertFalse(incident.getPendingDispatch());
+            assertNull(incident.getNextDispatchAt());
+            assertNull(incident.getCurrentBatchId());
+            assertEquals(batch.getId(), incident.getLastBatchId());
+            assertEquals(SignalSupport.RESULT_RESOLVED, incident.getVerificationResult());
+            assertTrue(incident.getVerificationSummary().contains("发现 e"), "结论取报告里那条发现");
+            assertEquals(1, dictionaryMapper.find(LINE, ENV, SERVICE, incident.getFingerprint()).getVerifiedCount());
+        }
+        List<SignalBatchItemEntity> items = batchMapper.listItems(batch.getId());
+        assertEquals("e1", items.get(0).getFindingKey());
+        assertEquals("e2", items.get(1).getFindingKey());
+        PatrolTaskEntity task = taskMapper.findByBatchId(batch.getId());
+        assertEquals(SignalSupport.BATCH_REPORTED, task.getStatus());
+        assertNotNull(task.getEndedAt());
+        verify(audit).operation(eq("system"), anyString(), eq("SIGNAL_BATCH_FINISH"), eq("SIGNAL_BATCH"),
+                eq(String.valueOf(batch.getId())), any(), any(), any(), any(), any());
+        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains(FALLBACK_TITLE),
+                anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void unresolvedFindingsWithoutATicketLeaveTheIncidentWaitingForARedispatch() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        long incidentId = incidentMapper.listByBatch(batch.getId()).getFirst().getId();
+        reportCovering(incidentMapper.listByBatch(batch.getId()), "OPEN");
+
+        batchService.settle(batch.getId(), true, null);
+
+        SignalIncidentEntity incident = incidentMapper.findById(incidentId);
+        assertEquals(SignalSupport.BATCH_REPORTED, batchMapper.findById(batch.getId()).getStatus());
+        assertEquals(SignalSupport.RESULT_UNRESOLVED, incident.getVerificationResult());
+        assertTrue(incident.getPendingDispatch(), "仍未解决且没有工单：隔重派间隔再入批");
+        assertEquals(nowUtc().plusMinutes(60), incident.getNextDispatchAt());
+        assertEquals(SignalSupport.ACTIVE, incident.getStatus());
+        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("核实多次仍无结论"),
+                anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void aTicketForTheFingerprintTakesOverTheIncident() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        SignalIncidentEntity member = incidentMapper.listByBatch(batch.getId()).getFirst();
+        IterationTicketEntity ticket = ticket(LINE, member.getFingerprint(), "PENDING_DEV");
+        reportCovering(List.of(member), "OPEN");
+
+        batchService.settle(batch.getId(), true, null);
+
+        SignalIncidentEntity incident = incidentMapper.findById(member.getId());
+        assertFalse(incident.getPendingDispatch(), "已经建了工单：不再派，由工单接管");
+        assertNull(incident.getNextDispatchAt());
+        assertEquals(ticket.getId(), incident.getRelatedTicketId());
+        assertEquals(SignalSupport.RESULT_UNRESOLVED, incident.getVerificationResult());
+        assertEquals(SignalSupport.ACTIVE, incident.getStatus(), "仍在发生的事件保持活跃");
+    }
+
+    @Test
+    void anUncoveredIncidentIsRetriedTwiceThenHandedToAHuman() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        long incidentId = incidentMapper.listByBatch(batch.getId()).getFirst().getId();
+        var emptyReport = json.createObjectNode();
+        emptyReport.set("findings", json.createArrayNode());
+        when(reportService.count(anyString())).thenReturn(1L);
+        when(reportService.findings(anyString())).thenReturn(emptyReport);
+
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            batchService.settle(batch.getId(), true, null);
+            SignalIncidentEntity incident = incidentMapper.findById(incidentId);
+            assertEquals(attempt, incident.getDispatchCount());
+            assertEquals(SignalSupport.RESULT_UNVERIFIED, incident.getVerificationResult());
+            assertEquals("报告没有覆盖这个事件", incident.getVerificationSummary());
+            if (attempt < 3) {
+                assertTrue(incident.getPendingDispatch());
+                clock.advance(61 * 60);
+                assertEquals(1, dispatch.dispatch().batches(), "没有结论的事件再派一次");
+                batch = unfinishedBatch();
+            }
+        }
+
+        SignalIncidentEntity incident = incidentMapper.findById(incidentId);
+        assertFalse(incident.getPendingDispatch(), "派满 3 次仍没有结论：不再自动派");
+        assertNull(incident.getNextDispatchAt());
+        // P2 通报按策略发给业务线成员
+        verify(notifications, times(1)).createSystemNotification(eq("member-a"), anyString(), contains("核实多次仍无结论"),
+                contains("已派给巡检员工核实 3 次"), eq(LINE), eq(ENV), eq("SIGNAL_UNVERIFIED:" + incidentId));
+        clock.advance(24 * 3600);
+        assertEquals(0, dispatch.dispatch().batches());
+    }
+
+    @Test
+    void aFailedTurnFallsBackOncePerBatchAndTheIncidentsAreTriedAgainLater() {
+        SignalBatchEntity batch = dispatchedBatch(2);
+        List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());
+        when(agentMapper.findRun("run-1")).thenReturn(failedRun("run-1", "员工通道不可用"));
+
+        batchService.afterTurn("run-1");
+
+        SignalBatchEntity stored = batchMapper.findById(batch.getId());
+        assertEquals(SignalSupport.BATCH_FAILED, stored.getStatus());
+        assertEquals("员工通道不可用", stored.getFailureReason());
+        assertNotNull(stored.getEndedAt());
+        assertNotNull(stored.getFallbackNotifiedAt());
+        for (SignalIncidentEntity member : members) {
+            SignalIncidentEntity incident = incidentMapper.findById(member.getId());
+            assertTrue(incident.getPendingDispatch(), "执行失败的批次：事件隔重派间隔再入批");
+            assertEquals(nowUtc().plusMinutes(60), incident.getNextDispatchAt());
+            assertEquals(SignalSupport.RESULT_UNVERIFIED, incident.getVerificationResult());
+        }
+        assertEquals(SignalSupport.BATCH_FAILED, taskMapper.findByBatchId(batch.getId()).getStatus());
+        verifyFallback("员工通道不可用", batch.getId(), 1);
+        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), anyString(), contains(SERVICE), eq(LINE), eq(ENV),
+                eq("BATCH_FALLBACK:" + batch.getId()));
+
+        batchService.afterTurn("run-1");
+        batchService.reconcile();
+        verifyFallback("员工通道不可用", batch.getId(), 1);
+    }
+
+    @Test
+    void theFallbackIsNotSentWhileDirectNotifyIsOff() {
+        jdbc.update("UPDATE ops_patrol_signal_config SET direct_notify_enabled = 0 WHERE business_line_code = ? AND environment_code = ?", LINE, ENV);
+        SignalBatchEntity batch = dispatchedBatch(1);
+        when(agentMapper.findRun("run-1")).thenReturn(failedRun("run-1", "员工通道不可用"));
+
+        batchService.afterTurn("run-1");
+
+        assertEquals(SignalSupport.BATCH_FAILED, batchMapper.findById(batch.getId()).getStatus());
+        assertNull(batchMapper.findById(batch.getId()).getFallbackNotifiedAt());
+        verify(notifications, never()).createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void aRunningBatchIsNeverBackedUp() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "RUNNING"));
+
+        batchService.reconcile();
+
+        SignalBatchEntity running = batchMapper.findById(batch.getId());
+        assertEquals(SignalSupport.BATCH_RUNNING, running.getStatus());
+        assertNotNull(running.getStartedAt());
+        assertEquals(SignalSupport.BATCH_RUNNING, taskMapper.findByBatchId(batch.getId()).getStatus());
+        clock.advance(3 * 3600);
+        batchService.reconcile();
+        assertEquals(SignalSupport.BATCH_RUNNING, batchMapper.findById(batch.getId()).getStatus(), "一批多个事件本来就可能要分析很久");
+        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains(FALLBACK_TITLE),
+                anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void aQueuedBatchIsBackedUpAfterTenMinutesButKeepsWaiting() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "QUEUED"));
+
+        clock.advance(9 * 60);
+        batchService.reconcile();
+        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains(FALLBACK_TITLE),
+                anyString(), anyString(), anyString(), anyString());
+
+        clock.advance(90);
+        batchService.reconcile();
+        verifyFallback("仍未开始执行", batch.getId(), 1);
+        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), anyString(), contains(SERVICE), eq(LINE), eq(ENV),
+                eq("BATCH_FALLBACK:" + batch.getId()));
+        SignalBatchEntity stored = batchMapper.findById(batch.getId());
+        assertEquals(SignalSupport.BATCH_QUEUED, stored.getStatus(), "兜底只通报要点，批次本身继续等轮次");
+        assertNotNull(stored.getFallbackNotifiedAt());
+
+        batchService.reconcile();
+        verifyFallback("仍未开始执行", batch.getId(), 1);
+    }
+
+    @Test
+    void aBatchLeftBehindWithoutATurnIsFailedAfterTheLimit() {
+        pendingIncidents(1);
+        SignalIncidentEntity incident = incidentMapper.listPending(nowUtc().plusYears(1), 10).getFirst();
+        // 建了批次、事务已提交，但进程在起轮次之前退出
+        SignalBatchEntity batch = new SignalBatchEntity();
+        batch.setBusinessLineCode(LINE);
+        batch.setEnvironmentCode(ENV);
+        batch.setAgentId("agent-1");
+        batch.setSourceRef("SIGNAL:" + LINE + ":" + ENV + ":1:1");
+        batch.setIncidentCount(1);
+        batch.setStatus(SignalSupport.BATCH_QUEUED);
+        batch.setHasHardSignal(false);
+        batch.setCreatedAt(nowUtc());
+        batch.setUpdatedAt(nowUtc());
+        batchMapper.insert(batch);
+        SignalBatchItemEntity item = new SignalBatchItemEntity();
+        item.setBatchId(batch.getId());
+        item.setIncidentId(incident.getId());
+        item.setPosition(1);
+        batchMapper.insertItem(item);
+        incidentMapper.markDispatched(incident.getId(), batch.getId(), nowUtc());
+
+        clock.advance(10 * 60 - 1);
+        batchService.reconcile();
+        assertEquals(SignalSupport.BATCH_QUEUED, batchMapper.findById(batch.getId()).getStatus());
+
+        clock.advance(2);
+        batchService.reconcile();
+        SignalBatchEntity stored = batchMapper.findById(batch.getId());
+        assertEquals(SignalSupport.BATCH_FAILED, stored.getStatus());
+        assertEquals("批次创建后核实轮次未能启动", stored.getFailureReason());
+        SignalIncidentEntity waiting = incidentMapper.findById(incident.getId());
+        assertTrue(waiting.getPendingDispatch(), "事件回到待派，轮次恢复后重派");
+        clock.advance(61 * 60);
+        assertEquals(1, dispatch.dispatch().batches());
+    }
+
+    @Test
+    void aCompletedTurnWithoutAReportFailsTheBatch() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
+
+        batchService.afterTurn("run-1");
+
+        SignalBatchEntity stored = batchMapper.findById(batch.getId());
+        assertEquals(SignalSupport.BATCH_FAILED, stored.getStatus());
+        assertEquals("轮次结束但没有提交正式报告", stored.getFailureReason());
+        SignalIncidentEntity incident = incidentMapper.findById(incidentMapper.listByBatch(batch.getId()).getFirst().getId());
+        assertTrue(incident.getPendingDispatch());
+        assertEquals(SignalSupport.RESULT_UNVERIFIED, incident.getVerificationResult());
+    }
+
+    @Test
+    void aCancelledTurnIsSettledAsFailedByTheReconciliation() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "CANCELLED"));
+
+        batchService.reconcile();
+
+        assertEquals(SignalSupport.BATCH_FAILED, batchMapper.findById(batch.getId()).getStatus());
+        assertTrue(batchMapper.listUnfinished().isEmpty());
+    }
+
+    @Test
+    void settlingTwiceRecordsOnlyOneFinish() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        reportCovering(incidentMapper.listByBatch(batch.getId()), "RESOLVED");
+
+        batchService.settle(batch.getId(), true, null);
+        batchService.settle(batch.getId(), true, null);
+        batchService.afterTurn("run-1");
+
+        verify(audit, times(1)).operation(eq("system"), anyString(), eq("SIGNAL_BATCH_FINISH"), anyString(), anyString(),
+                any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void aTurnThatIsNotASignalBatchIsIgnored() {
+        batchService.afterTurn("run-other");
+
+        verify(audit, never()).operation(anyString(), anyString(), eq("SIGNAL_BATCH_FINISH"), anyString(), anyString(),
+                any(), any(), any(), any(), any());
+    }
+}

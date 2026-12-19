@@ -1,0 +1,159 @@
+package cn.aslight.workhub.service.ops.signal;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * REQ-8537152e 归并与分发共用的常量与小工具：状态与原因的取值、状态类信号的指纹、每日次数 JSON、时间格式。
+ * 约定：信号、翻转流水、事件、批次各表的时间都是 UTC；ops_system_alert_event 的 occurred_at、created_at 是采集时的本地时间。
+ */
+final class SignalSupport {
+    static final String LOG = "LOG";
+    static final String STATE = "STATE";
+
+    static final String ACTIVE = "ACTIVE";
+    static final String STOPPED = "STOPPED";
+    static final String CLOSED = "CLOSED";
+    static final String DISMISSED = "DISMISSED";
+
+    static final String REASON_NEW = "NEW";
+    static final String REASON_SPIKE = "SPIKE";
+    static final String REASON_RECURRENT = "RECURRENT";
+    static final String REASON_HARD_SIGNAL = "HARD_SIGNAL";
+    static final String REASON_STEADY = "STEADY";
+    static final String REASON_KNOWN = "KNOWN";
+    static final String REASON_NONE = "NONE";
+
+    static final String CATEGORY_UNKNOWN = "UNKNOWN";
+    static final String CATEGORY_NOISE = "NOISE";
+    static final String CATEGORY_KNOWN_ISSUE = "KNOWN_ISSUE";
+
+    static final String BATCH_QUEUED = "QUEUED";
+    static final String BATCH_RUNNING = "RUNNING";
+    static final String BATCH_REPORTED = "REPORTED";
+    static final String BATCH_FAILED = "FAILED";
+    static final String BATCH_CANCELLED = "CANCELLED";
+
+    static final String RESULT_RESOLVED = "RESOLVED";
+    static final String RESULT_UNRESOLVED = "UNRESOLVED";
+    static final String RESULT_UNVERIFIED = "UNVERIFIED";
+
+    static final String CURSOR_ROWS = "SIGNAL_ROW";
+    static final String CURSOR_TRANSITIONS = "MONITOR_TRANSITION";
+
+    /** 后台任务写审计时的操作人：现有调用方都是用户名，没有系统行为者的先例，这里统一定一个常量。 */
+    static final String SYSTEM_ACTOR = "system";
+
+    /** 每日次数保留的天数：慢性判定最多用到 30 天，超出部分丢弃，JSON 始终装得下 1000 个字符。 */
+    static final int DAY_COUNT_RETENTION = 31;
+    /** 每分钟次数保留的分钟数：激增窗口可配，留足 24 小时。 */
+    static final int MINUTE_COUNT_RETENTION = 1440;
+
+    private static final DateTimeFormatter MINUTE = DateTimeFormatter.ofPattern("yyyyMMddHHmm");
+    private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+
+    private SignalSupport() {
+    }
+
+    static LocalDateTime now() {
+        return LocalDateTime.now(ZoneOffset.UTC);
+    }
+
+    /** 分钟桶的键（库端本地时间）。 */
+    static String minuteKey(LocalDateTime localTime) {
+        return localTime.format(MINUTE);
+    }
+
+    /** 分钟桶键解析回时间；无法解析返回 null。 */
+    static LocalDateTime minuteOf(String key) {
+        return LocalDateTime.parse(key, MINUTE);
+    }
+
+    /** UTC 时间的日期键。 */
+    static String dayKey(LocalDateTime utcTime) {
+        return utcTime.format(DAY);
+    }
+
+    /** 状态类信号的指纹：监测类型加对象键，由采集端保证对象键稳定、不随部署变化。 */
+    static String stateFingerprint(String monitorType, String objectKey) {
+        return sha256("STATE\u0001" + monitorType + "\u0001" + objectKey);
+    }
+
+    static String sha256(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 不可用", ex);
+        }
+    }
+
+    /** 把一批新的计数并入 JSON 计数表，只保留最新一个键之前 retention 个分钟内的键。 */
+    static String mergeCounts(String json, Map<String, Long> additions, java.util.function.Function<String, LocalDateTime> keyTime, int retention) {
+        Map<String, Long> counts = parseCounts(json);
+        additions.forEach((key, value) -> counts.merge(key, value, Long::sum));
+        LocalDateTime newest = null;
+        for (String key : counts.keySet()) {
+            LocalDateTime time = keyTime.apply(key);
+            if (time != null && (newest == null || time.isAfter(newest))) newest = time;
+        }
+        if (newest != null) {
+            LocalDateTime cutoff = newest.minusMinutes(retention);
+            counts.keySet().removeIf(key -> {
+                LocalDateTime time = keyTime.apply(key);
+                return time != null && time.isBefore(cutoff);
+            });
+        }
+        return toJson(counts);
+    }
+
+    /** 简单的 JSON 对象读写：键都是数字串或日期串，值都是整数。 */
+    static Map<String, Long> parseCounts(String json) {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        if (json == null || json.isBlank()) return counts;
+        String body = json.strip();
+        if (body.startsWith("{")) body = body.substring(1);
+        if (body.endsWith("}")) body = body.substring(0, body.length() - 1);
+        for (String pair : body.split(",")) {
+            int colon = pair.indexOf(':');
+            if (colon <= 0) continue;
+            String key = pair.substring(0, colon).strip().replace("\"", "");
+            String value = pair.substring(colon + 1).strip();
+            if (key.isEmpty() || value.isEmpty()) continue;
+            try {
+                counts.put(key, Long.parseLong(value));
+            } catch (NumberFormatException ignored) {
+                // 坏掉的键直接丢掉，不让一行计数拖垮整轮归并
+            }
+        }
+        return counts;
+    }
+
+    static String toJson(Map<String, Long> counts) {
+        StringBuilder text = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, Long> entry : counts.entrySet()) {
+            if (!first) text.append(',');
+            first = false;
+            text.append('"').append(entry.getKey()).append("\":").append(entry.getValue());
+        }
+        return text.append('}').toString();
+    }
+
+    static String abbreviate(String value, int max) {
+        if (value == null) return null;
+        return value.length() <= max ? value : value.substring(0, max);
+    }
+
+    static String blankToNull(String value) {
+        if (value == null) return null;
+        String stripped = value.strip();
+        return stripped.isEmpty() ? null : stripped;
+    }
+}

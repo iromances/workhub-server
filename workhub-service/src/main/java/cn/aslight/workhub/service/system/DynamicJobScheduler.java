@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
 
@@ -41,6 +42,12 @@ public class DynamicJobScheduler {
 
     private final SysJobMapper sysJobMapper;
     private final List<WorkhubJob> jobs;
+    /** 本实例是否按计划触发任务；默认开启，配置 workhub.jobs.scheduling.enabled。 */
+    @Value("${workhub.jobs.scheduling.enabled:true}")
+    private boolean schedulingEnabled = true;
+    /** 只调度这些任务码（逗号分隔）；为空表示全部。配置 workhub.jobs.scheduling.only。 */
+    @Value("${workhub.jobs.scheduling.only:}")
+    private String schedulingOnlyCodes = "";
     private final ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
     private final Map<String, ThreadPoolTaskScheduler> dedicatedSchedulers = new HashMap<>();
     private final Map<String, JobState> states = new ConcurrentHashMap<>();
@@ -65,6 +72,9 @@ public class DynamicJobScheduler {
         for (WorkhubJob job : jobs) {
             SysJobConfigEntity config = ensureSeeded(job);
             schedule(job, config);
+        }
+        if (!schedulesEverything()) {
+            log.info("DynamicJobScheduler scheduling restricted: enabled={}, only={}", schedulingEnabled, schedulingOnlyCodes);
         }
         scheduler.scheduleWithFixedDelay(this::cleanupExpiredExecutions, CLEANUP_INTERVAL_MS);
         started = true;
@@ -214,6 +224,11 @@ public class DynamicJobScheduler {
             log.info("Job {} disabled, not scheduled", job.code());
             return;
         }
+        if (!schedules(job.code())) {
+            states.put(job.code(), new JobState(null, running));
+            log.info("Job {} not scheduled on this instance (scheduling restricted)", job.code());
+            return;
+        }
         Runnable task = () -> runScheduled(job, running);
         ScheduledFuture<?> future;
         try {
@@ -233,6 +248,22 @@ public class DynamicJobScheduler {
         }
         states.put(job.code(), new JobState(future, running));
         log.info("Job {} scheduled as {} {}", job.code(), config.getScheduleType(), config.getScheduleValue());
+    }
+
+    /** 本实例是否调度该任务：总开关打开，且没有白名单或在白名单里。手动触发不受影响。 */
+    private boolean schedules(String jobCode) {
+        if (!schedulingEnabled) return false;
+        List<String> only = onlyCodes();
+        return only.isEmpty() || only.contains(jobCode);
+    }
+
+    private boolean schedulesEverything() {
+        return schedulingEnabled && onlyCodes().isEmpty();
+    }
+
+    private List<String> onlyCodes() {
+        if (schedulingOnlyCodes == null || schedulingOnlyCodes.isBlank()) return List.of();
+        return java.util.Arrays.stream(schedulingOnlyCodes.split(",")).map(String::strip).filter(s -> !s.isEmpty()).toList();
     }
 
     private void runScheduled(WorkhubJob job, AtomicBoolean running) {

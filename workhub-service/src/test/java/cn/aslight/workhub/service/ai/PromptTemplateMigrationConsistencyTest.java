@@ -80,4 +80,21 @@ class PromptTemplateMigrationConsistencyTest {
         }
         assertTrue(template.lines().noneMatch(line -> line.contains("update_duty_schedule")));
     }
+
+    @Test
+    void chatContextGuideCoversThePlatformInitiatedVerificationTurns() {
+        // REQ-8537152e：平台自己起的信号核实与工单复查两类受范围轮次
+        String template = TestPromptTemplates.template(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
+        assertTrue(template.contains("【信号核实任务】") && template.contains("【工单复查任务】"));
+        assertTrue(template.contains("signature 原样照抄该事件的指纹"), "核实的签名必须照抄事件指纹，自动建单才能对上");
+        assertTrue(template.contains("key 用任务文本里该事件的序号"));
+        assertTrue(template.contains("RESOLVED") && template.contains("UNVERIFIED"));
+        assertTrue(template.contains("子代理只读、不单独提交报告，由你汇总后统一提交"));
+        assertTrue(template.contains("平台发起的核实任务时"), "平台发起的核实任务也要提交正式报告");
+        // 迁移只追加数据指南，不覆盖管理员维护的内容
+        String sql = TestPromptTemplates.migrationSql("V20261219_120000__patrol_signal_prompt.sql");
+        assertTrue(sql.contains("CONCAT(plain_value, CHAR(10), CHAR(10), '【信号事件核实】"));
+        assertTrue(sql.contains("AND plain_value NOT LIKE '%【信号事件核实】%'"), "重复执行不会追加两遍");
+        assertTrue(sql.contains("modify_by = 'flyway-patrol-signal'") && sql.contains("prompt_checksum <> SHA2(@tpl, 256)"));
+    }
 }

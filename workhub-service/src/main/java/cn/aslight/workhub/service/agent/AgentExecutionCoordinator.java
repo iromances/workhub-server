@@ -67,6 +67,14 @@ public class AgentExecutionCoordinator {
             try { store.recoverExpired(run); }
             catch (RuntimeException ex) { log.warn("Agent run recovery failed. runId={}, errorType={}", run, ex.getClass().getSimpleName()); }
         }
+        drain();
+    }
+
+    /**
+     * 只把已排队的轮次领出来执行，不做定时派发与对账。平台刚起完一轮（REQ-8537152e 的信号核实批次）时调用，
+     * 不必等下一次 tick；与 tick 并发调用是安全的，领取在派发锁下进行。
+     */
+    public void drain() {
         while (!closed.get()) {
             AgentRunEntity claimed = store.claim();
             if (claimed == null) break;

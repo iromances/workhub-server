@@ -74,6 +74,16 @@ public interface IterationTicketMapper {
                        @Param("sourceRunId") String sourceRunId,
                        @Param("sourceReportId") String sourceReportId);
 
+    /** 信号归并时已知问题又有新信号：只累加发现次数并刷新最近发现时间，不改来源轮次（REQ-8537152e）。 */
+    @Update("""
+            UPDATE pm_iteration_ticket
+               SET occurrence_count = occurrence_count + 1,
+                   last_seen_at = #{lastSeenAt},
+                   updated_at = #{lastSeenAt}
+             WHERE id = #{id}
+            """)
+    int bumpSignalOccurrence(@Param("id") Long id, @Param("lastSeenAt") java.time.LocalDateTime lastSeenAt);
+
     @Select("SELECT MAX(ticket_no) FROM pm_iteration_ticket WHERE ticket_no LIKE CONCAT(#{prefix}, '%')")
     String findMaxTicketNoByPrefix(@Param("prefix") String prefix);
 

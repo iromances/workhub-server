@@ -25,6 +25,10 @@ public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    /** REQ-8537152e：信号核实批次的收口；延迟注入，未配置时跳过（对账另由归并任务兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.signal.SignalBatchService signalBatches;
     private static final Logger log = LoggerFactory.getLogger(AgentTurnHooks.class);
     private final AgentMapper mapper;
     private final AgentReportService reports;
@@ -54,6 +58,10 @@ public class AgentTurnHooks {
         var conversation = mapper.findConversation(run.conversationId());
         if (conversation != null && AgentConversationEntity.TICKET_DEV.equals(conversation.source())) {
             bestEffort("iteration ticket dev transition", runId, ticketAutomation::settleDevTurn);
+        }
+        // REQ-8537152e：信号核实的轮次完成后把报告结论写回事件；在预警与建单之后，这时工单已经存在
+        if (conversation != null && AgentConversationEntity.SIGNAL.equals(conversation.source()) && signalBatches != null) {
+            bestEffort("signal batch settlement", runId, signalBatches::afterTurn);
         }
     }
 

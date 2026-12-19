@@ -282,6 +282,15 @@ public class AgentWorkbenchService {
                 && mapper.countRunsByConversation(conversationId) == 0) {
             orgTasks.validateDispatch(conversation, agent, scope, requestedBy);
         } else if (scope==null) access.requireAgent(actor, agent);
+        else if (platformSource(conversation)) {
+            // REQ-8537152e：信号核实与工单复查是平台自己起的受范围轮次，按发起人与员工的归属关系准入，
+            // 范围只有事件或工单所在的业务线与环境，必须是员工授权过的范围；不涉及跨业务线读取，不受协作平台受控轮次的限制。
+            access.requireAgent(actor, agent);
+            access.validateScopes(List.of(scope));
+            if (!configuration(agent.configurationJson()).allowsScope(scope)) {
+                throw new IllegalArgumentException("所选数字员工没有该业务线或环境的授权");
+            }
+        }
         else patrolEvidence.validateDispatch(conversation,agent,scope,requestedBy);
         if (triggerKey.length() > 128) throw new IllegalArgumentException("请求标识过长");
         var existing = mapper.findRunByKey(agentId, triggerKey);
@@ -312,6 +321,12 @@ public class AgentWorkbenchService {
         event(run.id(), "created", "QUEUED", Map.of("trigger", triggerKey, "agentVersion", agent.version(),
                 "conversationId", conversationId, "messageId", assistantMessageId, "requestedBy", actor.name()), actor.name());
         return run;
+    }
+
+    /** 平台自己起的受范围轮次：信号核实（REQ-8537152e）与工单复查。 */
+    private static boolean platformSource(AgentConversationEntity conversation) {
+        return conversation != null && (AgentConversationEntity.SIGNAL.equals(conversation.source())
+                || AgentConversationEntity.TICKET_RECHECK.equals(conversation.source()));
     }
 
     /** 按员工与触发键查找轮次（重发的幂等预检）。 */

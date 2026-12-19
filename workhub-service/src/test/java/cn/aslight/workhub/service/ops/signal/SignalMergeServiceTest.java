@@ -1,0 +1,316 @@
+package cn.aslight.workhub.service.ops.signal;
+
+import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
+import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
+import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Input;
+import cn.aslight.workhub.service.ops.signal.SignalFingerprint.MergeRule;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.time.LocalDateTime;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+
+/**
+ * 平台持续监控（REQ-8537152e）：水位、指纹写回、字典、事件归并与分流。当前时间 2026-12-19T02:00Z。
+ */
+class SignalMergeServiceTest extends PatrolSignalTestBase {
+    private static final String STACK = "java.lang.IllegalStateException: 订单 123 扣款失败\n\tat com.demo.pay.PayService.deduct(PayService.java:88)";
+    private static final String SERVICE = "demo-pay";
+
+    @BeforeEach
+    void baseline() {
+        // 第一次运行以当前最大 ID 为水位，历史行不回填
+        signal(LINE, SERVICE, "log", "历史行", null, null);
+        SignalMergeService.Scan first = merge.ingest();
+        assertEquals(0, first.rows());
+        assertEquals(0, count("ops_signal_incident"));
+        assertEquals(jdbc.queryForObject("SELECT MAX(id) FROM ops_system_alert_event", Long.class), cursorMapper.find(SignalSupport.CURSOR_ROWS));
+    }
+
+    private String fingerprint(String title, String message, String stack) {
+        List<MergeRule> rules = ruleMapper.listEnabled().stream().map(rule -> SignalMergeService.toMergeRule(rule, json)).toList();
+        return new SignalFingerprint(List.of()).of(new Input(SERVICE, ENV, null, stack, message, title), rules);
+    }
+
+    @Test
+    void newFingerprintCreatesOneIncidentMarksItPendingAndWritesTheFingerprintBack() {
+        enableLine(LINE, ENV, "agent-1", false);
+        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        String expected = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(1, scan.rows());
+        assertEquals(1, scan.created());
+        var row = rowMapper.findById(id);
+        assertEquals(expected, row.getFingerprint());
+        assertNotNull(row.getIncidentId());
+        SignalIncidentEntity incident = incidentMapper.findById(row.getIncidentId());
+        assertEquals(SignalSupport.ACTIVE, incident.getStatus());
+        assertEquals(SignalSupport.REASON_NEW, incident.getReason());
+        assertTrue(incident.getPendingDispatch());
+        assertEquals(1L, incident.getSignalCount());
+        assertEquals("java.lang.IllegalStateException", incident.getExceptionClass());
+        assertEquals("com.demo.pay.PayService.deduct", incident.getAppFrame());
+        assertEquals("订单 <N> 扣款失败", incident.getMessageTemplate());
+        SignalFingerprintEntity dict = dictionaryMapper.find(LINE, ENV, SERVICE, expected);
+        assertNotNull(dict);
+        assertEquals(SignalSupport.CATEGORY_UNKNOWN, dict.getCategory());
+        assertEquals(1L, dict.getTotalCount());
+        assertEquals(expected, incident.getFingerprint());
+        verify(audit).operation(eq("system"), anyString(), eq("SIGNAL_INCIDENT_CREATE"), eq("SIGNAL_INCIDENT"), anyString(), any(), any(), eq("SUCCESS"), any(), any());
+    }
+
+    @Test
+    void fiveThousandRowsOfOneFingerprintFormOneIncidentAndEnterOneBatch() {
+        enableLine(LINE, ENV, "agent-1", false);
+        LocalDateTime created = clock.instant().atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
+        List<Object[]> args = new java.util.ArrayList<>();
+        for (int index = 0; index < 5000; index++) {
+            args.add(new Object[]{LINE, ENV, SERVICE, STACK, created, "bulk-" + index, created});
+        }
+        jdbc.batchUpdate("""
+                INSERT INTO ops_system_alert_event(business_line_code, environment_code, service_name, log_level, event_category, title, message,
+                                                   error_type, stack_trace, occurred_at, source_type, source_event_id, created_at)
+                VALUES (?, ?, ?, 'ERROR', 'SYSTEM_ERROR', 'cn.demo.PayService', '订单 123 扣款失败', NULL, ?, ?, 'ELK', ?, ?)
+                """, args);
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(5000, scan.rows());
+        assertEquals(1, scan.created());
+        assertEquals(1, count("ops_signal_incident"), "同指纹的 5000 行只生成 1 个事件");
+        SignalIncidentEntity incident = incidentMapper.listPending(LocalDateTime.of(2026, 12, 19, 2, 0), 10).getFirst();
+        assertEquals(5000L, incident.getSignalCount());
+        assertEquals(5000, incident.getPeakPerMinute(), "同一分钟内入库 5000 行");
+        assertEquals(SignalSupport.REASON_SPIKE, incident.getReason(), "一分钟内远超激增阈值");
+        assertEquals(5000L, dictionaryMapper.find(LINE, ENV, SERVICE, incident.getFingerprint()).getTotalCount());
+        wireTurnStarter();
+        clock.advance(61);
+        assertEquals(1, dispatch.dispatch().batches());
+        assertEquals(1, count("ops_signal_batch"), "只进入 1 个批次");
+        assertEquals(1, batchMapper.listItems(batchMapper.list(null, null, null, 1, 0).getFirst().getId()).size());
+    }
+
+    @Test
+    void loggerParticipatesWhenThereIsNoStack() {
+        signal(LINE, SERVICE, "cn.demo.A", "耗时 3205ms", null, null);
+        signal(LINE, SERVICE, "cn.demo.A", "耗时 4180ms", null, null);
+        signal(LINE, SERVICE, "cn.demo.B", "耗时 4180ms", null, null);
+
+        merge.ingest();
+
+        assertEquals(2, count("ops_signal_incident"), "同一 logger 的不同数字归为一个，不同 logger 分开");
+        assertEquals(2, dictionaryMapper.count(LINE, ENV, null, null));
+    }
+
+    @Test
+    void lineWithoutEnabledConfigStillFingerprintsButIsNotMarkedForDispatch() {
+        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+
+        merge.ingest();
+
+        SignalIncidentEntity incident = incidentMapper.findById(rowMapper.findById(id).getIncidentId());
+        assertNotNull(incident);
+        assertEquals(SignalSupport.REASON_NEW, incident.getReason());
+        assertFalse(incident.getPendingDispatch(), "业务线没启用信号分发时不派人");
+    }
+
+    @Test
+    void noiseFingerprintIsDroppedAfterMarking() {
+        enableLine(LINE, ENV, "agent-1", false);
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        SignalIncidentEntity first = incidentMapper.list(LINE, ENV, null, null, null, null, 10, 0).getFirst();
+        queries.dismiss(first.getId(), "业务校验报错，不是故障", "ops");
+        assertEquals(SignalSupport.CATEGORY_NOISE, dictionaryMapper.find(LINE, ENV, SERVICE, first.getFingerprint()).getCategory());
+        assertEquals(SignalSupport.DISMISSED, incidentMapper.findById(first.getId()).getStatus());
+
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 999 扣款失败", STACK, null);
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 777 扣款失败", STACK, null);
+        merge.ingest();
+
+        assertEquals(1, count("ops_signal_incident"), "标噪声后同一指纹的新信号不再生成事件");
+        assertEquals(3L, dictionaryMapper.find(LINE, ENV, SERVICE, first.getFingerprint()).getTotalCount(), "字典照常累计");
+        verify(audit).operation(eq("ops"), anyString(), eq("DISMISS"), eq("SIGNAL_INCIDENT"), anyString(), any(), any(), eq("SUCCESS"), any(), any());
+    }
+
+    @Test
+    void knownIssueWithAnOpenTicketOnlyBumpsTheTicket() {
+        enableLine(LINE, ENV, "agent-1", false);
+        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+        ticket(LINE, fp, "DEVELOPING");
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 456 扣款失败", STACK, null);
+
+        merge.ingest();
+
+        SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
+        assertNotNull(incident);
+        assertEquals(SignalSupport.REASON_KNOWN, incident.getReason());
+        assertFalse(incident.getPendingDispatch(), "已有未关闭工单且未复发：只累加工单的发生次数，不派人");
+        assertNotNull(incident.getRelatedTicketId());
+        assertEquals(SignalSupport.CATEGORY_KNOWN_ISSUE, dictionaryMapper.find(LINE, ENV, SERVICE, fp).getCategory());
+        assertEquals(2L, jdbc.queryForObject("SELECT occurrence_count FROM pm_iteration_ticket WHERE signature = ?", Long.class, fp), "建单时的 1 次加上本次");
+    }
+
+    @Test
+    void chronicFingerprintSeenEveryDayIsNotDispatched() {
+        enableLine(LINE, ENV, "agent-1", false);
+        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        // 字典里已经有连续 7 天、数量稳定的记录，且这个指纹核实过
+        LocalDateTime now = LocalDateTime.of(2026, 12, 19, 2, 0);
+        StringBuilder days = new StringBuilder("{");
+        for (int offset = 7; offset >= 1; offset--) {
+            days.append(days.length() > 1 ? "," : "").append('"').append(now.minusDays(offset).toLocalDate()).append("\":100");
+        }
+        jdbc.update("UPDATE ops_signal_fingerprint SET first_seen_at = ?, recent_day_counts = ?, verified_count = 1 WHERE fingerprint = ?",
+                now.minusDays(8), days + "}", fp);
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+
+        merge.ingest();
+
+        SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals(SignalSupport.REASON_STEADY, incident.getReason(), "连续 7 天每天出现且数量不变：不派人");
+        assertFalse(incident.getPendingDispatch());
+    }
+
+    @Test
+    void verifiedFingerprintIsNoLongerNewEvenInsideTheWindow() {
+        enableLine(LINE, ENV, "agent-1", false);
+        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        jdbc.update("UPDATE ops_signal_fingerprint SET verified_count = 1 WHERE fingerprint = ?", fp);
+        jdbc.update("UPDATE ops_signal_incident SET status = 'STOPPED', active_key = id");
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+
+        merge.ingest();
+
+        SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals(SignalSupport.REASON_NONE, incident.getReason(), "核实过的指纹在 24 小时内再出现不算新问题");
+        assertFalse(incident.getPendingDispatch());
+        assertNotNull(incident.getPreviousIncidentId(), "新事件关联前序事件");
+    }
+
+    @Test
+    void recurrenceAfterQuietDaysIsDispatchedAgain() {
+        enableLine(LINE, ENV, "agent-1", false);
+        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        LocalDateTime now = LocalDateTime.of(2026, 12, 19, 2, 0);
+        jdbc.update("UPDATE ops_signal_fingerprint SET first_seen_at = ?, last_seen_at = ?, verified_count = 1 WHERE fingerprint = ?",
+                now.minusDays(30), now.minusDays(8), fp);
+        jdbc.update("UPDATE ops_signal_incident SET status = 'STOPPED', active_key = id");
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+
+        merge.ingest();
+
+        SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals(SignalSupport.REASON_RECURRENT, incident.getReason(), "已知指纹安静超过 7 天后再次出现算复发");
+        assertTrue(incident.getPendingDispatch());
+    }
+
+    @Test
+    void incidentStopsAfterThirtyQuietMinutesAndANewOneLinksToIt() {
+        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        long firstId = rowMapper.findById(id).getIncidentId();
+
+        clock.advance(29 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(firstId).getStatus());
+        clock.advance(2 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(firstId).getStatus(), "连续 30 分钟没有新信号即已停止");
+
+        long second = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        SignalIncidentEntity next = incidentMapper.findById(rowMapper.findById(second).getIncidentId());
+        assertEquals(firstId, next.getPreviousIncidentId(), "再次出现新建事件并关联前序事件");
+        assertEquals(firstId, incidentMapper.findById(firstId).getActiveKey(), "前序事件让出同范围同指纹的位置");
+    }
+
+    @Test
+    void seededSlowSqlRuleStripsTrailingParameters() {
+        assertTrue(ruleMapper.listEnabled().stream().anyMatch(rule -> "com.alibaba.druid.filter.stat.StatFilter".equals(rule.getMatchValue())));
+        signal(LINE, SERVICE, "com.alibaba.druid.filter.stat.StatFilter", "slow sql 1200 millis. select * from t where a = ?[\"CTCLYQJN\",1,2]", null, null);
+        signal(LINE, SERVICE, "com.alibaba.druid.filter.stat.StatFilter", "slow sql 3400 millis. select * from t where a = ?[\"CTCLYAWWPQM\",9]", null, null);
+
+        merge.ingest();
+
+        assertEquals(1, count("ops_signal_incident"), "慢 SQL 末尾的参数表不参与指纹");
+        assertEquals("slow sql <N> millis. select * from t where a = ?", incidentMapper.list(LINE, ENV, null, null, null, null, 1, 0).getFirst().getMessageTemplate());
+    }
+
+    @Test
+    void serviceWithManyNewFingerprintsDegradesAndNotifiesThePlatformOwner() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 19, 2, 0);
+        for (int index = 0; index < 201; index++) {
+            jdbc.update("""
+                    INSERT INTO ops_signal_fingerprint(business_line_code, environment_code, service_name, fingerprint, signal_type, category, degraded,
+                                                       first_seen_at, last_seen_at, total_count, seen_days, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'LOG', 'UNKNOWN', 0, ?, ?, 1, 1, ?, ?)
+                    """, LINE, ENV, SERVICE, "seed-" + index, now.minusMinutes(5), now.minusMinutes(5), now, now);
+        }
+        long first = signal(LINE, SERVICE, "cn.demo.BrandNew", "一个全新的错误 42", STACK, null);
+        signal(LINE, SERVICE, "cn.demo.BrandNew", "完全不同的另一句话 998", STACK, null);
+
+        merge.ingest();
+
+        var row = rowMapper.findById(first);
+        SignalFingerprintEntity dict = dictionaryMapper.find(LINE, ENV, SERVICE, row.getFingerprint());
+        assertTrue(dict.getDegraded(), "基数超限的服务，新指纹降级为只按异常与应用帧归并");
+        assertNull(dict.getMessageTemplate());
+        assertEquals(64, row.getFingerprint().length());
+        assertEquals(1, count("ops_signal_incident"), "降级后两条不同的消息并成一个事件");
+        assertEquals(2L, incidentMapper.findById(row.getIncidentId()).getSignalCount());
+        verify(notifications).createSystemNotification(eq("platform-owner"), anyString(), contains("指纹基数超限"), anyString(), any(), any(), contains("SIGNAL_CARDINALITY:" + SERVICE));
+    }
+
+    @Test
+    void failureLeavesTheCursorUntouchedAndTheNextScanProcessesEverything() {
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        Long before = cursorMapper.find(SignalSupport.CURSOR_ROWS);
+        jdbc.execute("ALTER TABLE ops_signal_incident ADD CONSTRAINT reject_all CHECK (signal_count < 1)");
+
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, merge::ingest);
+
+        assertEquals(before, cursorMapper.find(SignalSupport.CURSOR_ROWS), "归并失败时水位不前进");
+        assertEquals(0, count("ops_signal_incident"));
+        assertEquals(0, count("ops_signal_fingerprint"), "字典与事件一起回滚");
+        jdbc.execute("ALTER TABLE ops_signal_incident DROP CONSTRAINT reject_all");
+
+        assertEquals(1, merge.ingest().rows());
+        assertEquals(1, count("ops_signal_incident"));
+        assertEquals(0, merge.ingest().rows(), "重跑没有新行时不改变结果");
+        assertEquals(1, count("ops_signal_incident"));
+        assertEquals(1, count("ops_signal_fingerprint"));
+    }
+
+    @Test
+    void sourceThatIsDisabledIsSkipped() {
+        enableLine(LINE, ENV, "agent-1", false);
+        jdbc.update("UPDATE ops_signal_source SET enabled = 0 WHERE source_code = 'ELK'");
+        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+
+        assertEquals(1, merge.ingest().rows());
+
+        assertNull(rowMapper.findById(id).getFingerprint(), "来源停用后不算指纹，只让水位越过它");
+        assertEquals(0, count("ops_signal_incident"));
+    }
+}

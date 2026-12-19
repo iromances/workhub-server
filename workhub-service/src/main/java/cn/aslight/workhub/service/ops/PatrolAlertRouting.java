@@ -104,6 +104,23 @@ public class PatrolAlertRouting {
         return new Result(true, outcome.inboxRecipients(), outcome.wecom(), recipients.note());
     }
 
+    /**
+     * REQ-8537152e：平台直出的通报（硬信号、兜底、积压、状态恢复），不经巡检报告。按级别的通报策略取渠道与收件人；
+     * 该级别没有策略时只发站内信。去重完全交给调用方给的 dedupeKey。
+     */
+    public Result notice(String title, String content, String businessLineCode, String environmentCode, String severity, String dedupeKey) {
+        String env = OncallRosterService.normalizeEnvironment(environmentCode);
+        String level = normalizeSeverity(severity);
+        NotifyPolicyEntity policy = policies.resolve(businessLineCode, env, level);
+        List<String> channels = policy == null ? List.of("INBOX") : NotifyPolicyService.channels(policy);
+        Recipients recipients = resolveRecipients(businessLineCode, env, level);
+        PatrolNoticeSender.Outcome outcome = sender.send(title, content, recipients.names(), channels, businessLineCode, env,
+                abbreviate(dedupeKey, MAX_DEDUPE_KEY_LENGTH));
+        log.debug("Patrol notice sent. line={}, env={}, severity={}, inboxRecipients={}, wecom={}",
+                businessLineCode, env, level, outcome.inboxRecipients(), outcome.wecom());
+        return new Result(true, outcome.inboxRecipients(), outcome.wecom(), recipients.note());
+    }
+
     /** 巡检判定问题已解决：通报过且尚未标记恢复时，发一次恢复通知。@return 是否发出了恢复通知。 */
     public boolean recover(String runId, String agentName, String businessLineCode, String environmentCode, JsonNode finding) {
         String env = OncallRosterService.normalizeEnvironment(environmentCode);

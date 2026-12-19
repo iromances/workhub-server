@@ -184,7 +184,7 @@ public class OncallRosterService {
     }
 
     /** 环境编码统一大写；为空表示全部环境。 */
-    static String normalizeEnvironment(String environmentCode) {
+    public static String normalizeEnvironment(String environmentCode) {
         String trimmed = trimToNull(environmentCode);
         return trimmed == null ? ALL_ENVIRONMENTS : trimmed.toUpperCase(Locale.ROOT);
     }
