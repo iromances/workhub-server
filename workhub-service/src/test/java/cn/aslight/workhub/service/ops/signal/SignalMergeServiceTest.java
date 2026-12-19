@@ -271,6 +271,27 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void anIncidentWithSignalsInMoreThanFiftyFiveDifferentMinutesKeepsAccumulating() {
+        // 开发库上出过的故障：window_counts 原为 VARCHAR(1000)，一个事件持续出现超过约 55 个不同的分钟后累加写入超长，整轮归并回滚
+        enableLine(LINE, ENV, "agent-1", false);
+        LocalDateTime start = LocalDateTime.of(2026, 12, 19, 9, 0);
+        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+        for (int minute = 0; minute <= 120; minute++) {
+            signal(LINE, ENV, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null, "ELK", start.plusMinutes(minute));
+        }
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(121, scan.rows());
+        assertEquals(1, scan.created());
+        assertEquals(1, count("ops_signal_incident"), "同一个指纹的两小时仍然是一个事件");
+        SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals(121L, incident.getSignalCount());
+        assertEquals(121, SignalSupport.parseCounts(incident.getWindowCounts()).size(), "每一分钟一个桶");
+        assertTrue(incident.getWindowCounts().length() > 1000, "早就超过 1000 个字符：列必须是 TEXT");
+    }
+
+    @Test
     void incidentStopsAfterThirtyQuietMinutesAndANewOneLinksToIt() {
         String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
         long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);

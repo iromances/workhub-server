@@ -154,6 +154,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : stage3Statements()) statement.execute(sql);
             for (String sql : stage4Statements()) statement.execute(sql);
             for (String sql : exceptionCheckedStatements()) statement.execute(sql);
+            for (String sql : windowCountsStatements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -440,10 +441,19 @@ public abstract class PatrolSignalTestBase {
 
     /** 联调修正的迁移（阶段 3 之后）：巡检任务的「例外已检查」列，与「例外已回报」分开记。 */
     static List<String> exceptionCheckedStatements() throws Exception {
+        return migrationStatements("V20261219_150000__patrol_exception_checked.sql");
+    }
+
+    /** 缺陷修正的迁移：事件表的 window_counts 加宽为 TEXT，放得下一个保留周期的分钟桶。 */
+    static List<String> windowCountsStatements() throws Exception {
+        return migrationStatements("V20261220_010000__signal_incident_window_counts_text.sql");
+    }
+
+    private static List<String> migrationStatements(String file) throws Exception {
         List<String> statements = new ArrayList<>();
-        Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_150000__patrol_exception_checked.sql");
+        Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", file);
         if (!Files.isRegularFile(path)) {
-            path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_150000__patrol_exception_checked.sql");
+            path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", file);
         }
         for (String statement : Files.readString(path).replace("\r\n", "\n").replaceAll("(?m)^\s*--.*$", "").split(";")) {
             if (!statement.isBlank()) statements.add(statement.strip());
