@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.ticket;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.ticket.TicketDashboardOverview;
 import cn.aslight.workhub.model.ticket.TicketDashboardTrend;
+import org.springframework.beans.factory.annotation.Autowired;
+
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
@@ -29,6 +31,7 @@ public class TicketDashboardService {
     private final Clock clock;
     private final ZoneId zone;
 
+    @Autowired
     public TicketDashboardService(IterationTicketMapper tickets) {
         this(tickets, Clock.systemUTC(), ZoneId.systemDefault());
     }

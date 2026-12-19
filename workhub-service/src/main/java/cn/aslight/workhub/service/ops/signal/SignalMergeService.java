@@ -361,8 +361,11 @@ public class SignalMergeService {
                 incident.setPendingDispatch(true);
                 incident.setPendingSince(context.now);
             }
-        } else if (Boolean.TRUE.equals(incident.getPendingDispatch())) {
-            // 这轮判定不需要派人（慢性、已有工单、业务线没启用）：撤掉待派标记
+        } else if (Boolean.TRUE.equals(incident.getPendingDispatch())
+                && (incident.getNextDispatchAt() == null || ticket != null)) {
+            // 这轮判定不需要派人（慢性、已有工单、业务线没启用）：撤掉待派标记。
+            // 批次收口留下的重派等待带着重派时间，不在这里撤：核实过的未解决事件只要还在发生，每来一条新信号都会走到这里，
+            // 撤了它就再也不会被派人；已有工单的除外，那种由工单跟踪
             incidents.updatePending(incident.getId(), false, 0, null, context.now);
             incident.setPendingDispatch(false);
             incident.setPendingSince(null);

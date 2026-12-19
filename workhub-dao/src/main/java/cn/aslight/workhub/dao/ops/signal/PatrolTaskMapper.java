@@ -17,7 +17,7 @@ public interface PatrolTaskMapper {
     String COLUMNS = """
             id, task_no, trigger_type, business_line_code, environment_code, service_name, window_start, window_end,
             required_checks_json, due_at, agent_id, batch_id, status, missing_json, run_id, report_id, created_at, started_at,
-            ended_at, exception_reported_at
+            ended_at, exception_reported_at, exception_checked_at
             """;
 
     @Insert("""
@@ -73,11 +73,11 @@ public interface PatrolTaskMapper {
 
     /**
      * 还没做过例外检查的任务：失败、被取消、已交报告的，以及过了截止时间仍在排队或执行的。即时派发的任务有自己的回报，不在此列。
-     * 检查之后要么回报了、要么确认无需回报，都会写 exception_reported_at，所以每轮看到的只有新变化的任务。
+     * 检查做完都会写 exception_checked_at，所以每轮看到的只有新变化的任务。
      */
     @Select("SELECT " + COLUMNS + """
               FROM ops_patrol_task
-             WHERE exception_reported_at IS NULL
+             WHERE exception_checked_at IS NULL
                AND trigger_type <> 'MANUAL'
                AND (status IN ('FAILED', 'CANCELLED', 'REPORTED')
                     OR (status IN ('QUEUED', 'RUNNING') AND due_at IS NOT NULL AND due_at < #{now}))
@@ -90,9 +90,16 @@ public interface PatrolTaskMapper {
     @Update("UPDATE ops_patrol_task SET missing_json = #{missingJson} WHERE id = #{id}")
     int updateMissing(@Param("id") long id, @Param("missingJson") String missingJson);
 
-    /** 例外已回报给巡检负责人；已经回报过的不再改。 */
-    @Update("UPDATE ops_patrol_task SET exception_reported_at = #{now} WHERE id = #{id} AND exception_reported_at IS NULL")
+    /** 例外真的回报给了巡检负责人；回报了就算检查完了，已经回报过的不再改。 */
+    @Update("""
+            UPDATE ops_patrol_task SET exception_reported_at = #{now}, exception_checked_at = #{now}
+             WHERE id = #{id} AND exception_reported_at IS NULL
+            """)
     int markExceptionReported(@Param("id") long id, @Param("now") LocalDateTime now);
+
+    /** 例外的检查做完了但没有回报（无需回报，或者没有可用的负责人、汇报到了上限）；已经检查过的不再改。 */
+    @Update("UPDATE ops_patrol_task SET exception_checked_at = #{now} WHERE id = #{id} AND exception_checked_at IS NULL")
+    int markExceptionChecked(@Param("id") long id, @Param("now") LocalDateTime now);
 
     @Select("<script>SELECT " + COLUMNS + """
               FROM ops_patrol_task

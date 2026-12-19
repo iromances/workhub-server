@@ -51,8 +51,8 @@ public class NotifyPolicyController {
 
     @DeleteMapping("/{id}")
     @PreAuthorize("hasAuthority('ops:system-alert:delete') or hasAuthority('ops:system-alert:manage')")
-    public ApiResponse<Void> delete(@PathVariable Long id) {
-        service.delete(id);
+    public ApiResponse<Void> delete(@PathVariable Long id, Authentication auth) {
+        service.delete(id, auth.getName());
         return ApiResponse.success(null);
     }
 }

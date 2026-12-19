@@ -78,7 +78,7 @@ class OncallRosterControllerTest {
         mockMvc.perform(delete("/api/ops/oncall-roster/1").principal(new TestingAuthenticationToken("admin", null)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0));
-        verify(service).delete(1L);
+        verify(service).delete(1L, "admin");
     }
 
     @Test
@@ -118,7 +118,7 @@ class OncallRosterControllerTest {
 
     @Test
     void serviceErrorsBecomeBadRequest() throws Exception {
-        doThrow(new IllegalArgumentException("值班记录不存在: 9")).when(service).delete(9L);
+        doThrow(new IllegalArgumentException("值班记录不存在: 9")).when(service).delete(9L, "admin");
         mockMvc.perform(delete("/api/ops/oncall-roster/9").principal(new TestingAuthenticationToken("admin", null)))
                 .andExpect(status().isBadRequest());
     }
@@ -131,7 +131,7 @@ class OncallRosterControllerTest {
                 OncallRosterRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("update", "hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')",
                 Long.class, OncallRosterRequest.Update.class, org.springframework.security.core.Authentication.class);
-        assertPermission("delete", "hasAuthority('ops:system-alert:delete') or hasAuthority('ops:system-alert:manage')", Long.class);
+        assertPermission("delete", "hasAuthority('ops:system-alert:delete') or hasAuthority('ops:system-alert:manage')", Long.class, org.springframework.security.core.Authentication.class);
     }
 
     private static void assertPermission(String methodName, String expected, Class<?>... params) throws Exception {

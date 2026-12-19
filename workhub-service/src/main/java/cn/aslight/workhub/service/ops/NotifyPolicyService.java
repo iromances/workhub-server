@@ -6,6 +6,8 @@ import cn.aslight.workhub.model.ops.NotifyPolicyEntity;
 import cn.aslight.workhub.model.ops.NotifyPolicyRequest;
 import cn.aslight.workhub.model.ops.NotifyPolicyResponse;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
+import org.springframework.beans.factory.annotation.Autowired;
+
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -29,10 +31,16 @@ public class NotifyPolicyService {
     private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
     private static final Set<String> CHANNELS = Set.of("INBOX", "WECOM");
 
+    private static final String TARGET = "NOTIFY_POLICY";
+
     private final NotifyPolicyMapper policies;
     private final BusinessLineMapper businessLines;
     private final Clock clock;
+    /** 修改审计：每次增删改记修改人、时间、旧值与新值；单元测试里不接。 */
+    @Autowired(required = false)
+    private PatrolConfigAudit audit;
 
+    @Autowired
     public NotifyPolicyService(NotifyPolicyMapper policies, BusinessLineMapper businessLines) {
         this(policies, businessLines, Clock.systemUTC());
     }
@@ -75,13 +83,16 @@ public class NotifyPolicyService {
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
         policies.insert(entity);
-        return toResponse(requireEntity(entity.getId()), lineNames());
+        NotifyPolicyEntity saved = requireEntity(entity.getId());
+        record(operator, "CREATE", saved.getId(), null, saved);
+        return toResponse(saved, lineNames());
     }
 
     /** 业务线、环境、级别是唯一键，不可修改；只能改渠道与时限。 */
     @Transactional
     public NotifyPolicyResponse update(Long id, NotifyPolicyRequest request, String operator) {
         NotifyPolicyEntity entity = requireEntity(id);
+        String before = snapshot(entity);
         if (!entity.getBusinessLineCode().equals(trimToNull(request.businessLineCode()))
                 || !entity.getEnvironmentCode().equals(OncallRosterService.normalizeEnvironment(request.environmentCode()))
                 || !entity.getSeverity().equals(requireSeverity(request.severity()))) {
@@ -98,14 +109,26 @@ public class NotifyPolicyService {
         if (policies.update(entity) != 1) {
             throw new IllegalArgumentException("通报策略已被删除，请刷新后重试");
         }
-        return toResponse(requireEntity(id), lineNames());
+        NotifyPolicyEntity saved = requireEntity(id);
+        record(operator, "UPDATE", id, before, saved);
+        return toResponse(saved, lineNames());
     }
 
     @Transactional
-    public void delete(Long id) {
+    public void delete(Long id, String operator) {
+        NotifyPolicyEntity entity = requireEntity(id);
         if (policies.delete(id) != 1) {
             throw new IllegalArgumentException("通报策略不存在: " + id);
         }
+        record(operator, "DELETE", id, snapshot(entity), null);
+    }
+
+    private String snapshot(Object entity) {
+        return audit == null ? null : audit.snapshot(entity);
+    }
+
+    private void record(String operator, String action, Long id, Object before, Object after) {
+        if (audit != null) audit.record(operator, action, TARGET, id, snapshot(before), snapshot(after));
     }
 
     /** 先找该环境的策略，没有再找全部环境的策略；都没有返回 null。环境与级别大小写不敏感。 */

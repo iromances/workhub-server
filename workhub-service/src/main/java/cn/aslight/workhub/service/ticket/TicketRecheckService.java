@@ -550,9 +550,10 @@ public class TicketRecheckService {
         return value == null || value.isBlank();
     }
 
+    /** 截到 max 个字符以内：省略号也算在长度里，否则会多出一个字符，写不进对应宽度的列。 */
     private static String abbreviate(String value, int max) {
         if (value == null) return "";
-        return value.length() <= max ? value : value.substring(0, max) + "…";
+        return value.length() <= max ? value : value.substring(0, max - 1) + "…";
     }
 
     private LocalDateTime now() {

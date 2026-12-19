@@ -81,6 +81,10 @@ public class IterationTicketService {
     @Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private TicketRecheckService ticketRecheck;
+    /** 流转提交之后的收尾（起复查、起草应检项提议）交给它到后台线程执行；没有配置时在提交回调里就地执行。 */
+    @Autowired(required = false)
+    @org.springframework.beans.factory.annotation.Qualifier("workhubTaskExecutor")
+    private java.util.concurrent.Executor afterCommitExecutor;
 
     @Autowired
     public IterationTicketService(IterationTicketMapper tickets,
@@ -801,8 +805,12 @@ public class IterationTicketService {
         return detail(ticket.getId());
     }
 
-    /** 事务提交之后执行；没有事务（比如单测里直接调用）时就地执行。 */
-    private static void afterCommit(Runnable action) {
+    /**
+     * 事务提交之后执行；没有事务（比如单测里直接调用）时就地执行。
+     * 提交回调里原事务的资源还没释放：就地做的话，这里发起的数据库访问会挂在已经提交的事务上，要到连接归还时才真正提交，
+     * 紧接着被唤起的执行线程就读不到刚建的复查轮次。所以放到后台线程做，每一步各自提交。
+     */
+    private void afterCommit(Runnable action) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
             action.run();
             return;
@@ -810,7 +818,8 @@ public class IterationTicketService {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                action.run();
+                if (afterCommitExecutor == null) action.run();
+                else afterCommitExecutor.execute(action);
             }
         });
     }

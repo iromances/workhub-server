@@ -174,6 +174,7 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
                 eq("[巡检例外] 下属轮次失败：巡检员工甲"),
                 contains("没有正常结束。\n原因：通道不可用\n请判断是否需要重新派发或升级给人"));
         assertEquals(T0, taskMapper.findById(task.getId()).getExceptionReportedAt());
+        assertEquals(T0, taskMapper.findById(task.getId()).getExceptionCheckedAt(), "回报了也算检查完了");
         assertEquals(new Exceptions(0, 0, 0), patrolReconcile.reportExceptions(), "回报过的任务不再回报");
         verify(orgTaskService, times(1)).platformReport(any(), any(), any(), any(), any(), any());
         verify(coordinator).drain();
@@ -209,11 +210,30 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
 
         verify(orgTaskService).platformReport(eq("boss-1"), eq("agent-1"), eq("rel-1"), eq(LINE), eq("[巡检例外] P0 发现：支付网关全部超时"),
                 contains("平台已按通报策略通报值班人并自动建单。\n发现：支付网关全部超时\n签名：sig-1"));
-        // 检查过、无需回报的任务也打上标记：之后不再每轮重查它的报告
-        for (String runId : List.of("run-p0", "run-p1", "run-old")) {
-            assertNotNull(taskMapper.listByRun(runId).getFirst().getExceptionReportedAt(), runId);
+        // 检查过、无需回报的任务打的是「已检查」，不是「已回报」：之后不再每轮重查它的报告，页面上也不会显示成已回报
+        assertEquals(T0, taskMapper.listByRun("run-p0").getFirst().getExceptionReportedAt(), "有 P0 的任务回报了");
+        for (String runId : List.of("run-p1", "run-old")) {
+            PatrolTaskEntity task = taskMapper.listByRun(runId).getFirst();
+            assertNotNull(task.getExceptionCheckedAt(), runId);
+            assertNull(task.getExceptionReportedAt(), runId + " 没有可回报的例外");
         }
         assertEquals(0, taskMapper.listUnhandled(T0.plusYears(1), 500).size(), "没有待处理的任务");
+    }
+
+    @Test
+    void aCleanReportIsCheckedWithoutBeingMarkedReported() {
+        patrolTasks.recordScheduled(scheduled(LINE_SCOPE), "run-clean");
+        when(agentMapper.findRun("run-clean")).thenReturn(run("run-clean", "COMPLETED"));
+        when(reportService.findings("run-clean")).thenReturn(json.createObjectNode());
+        patrolTasks.settle("run-clean");
+
+        assertEquals(new Exceptions(0, 0, 0), patrolReconcile.reportExceptions());
+
+        verify(orgTaskService, never()).platformReport(any(), any(), any(), any(), any(), any());
+        PatrolTaskEntity task = taskMapper.listByRun("run-clean").getFirst();
+        assertNull(task.getExceptionReportedAt(), "正常交了报告、没有缺项：没有向负责人回报过");
+        assertEquals(nowUtc(), task.getExceptionCheckedAt(), "但检查过了，之后的轮次不再看它");
+        assertEquals(0, taskMapper.listUnhandled(T0.plusYears(1), 500).size());
     }
 
     private ObjectNode findings(String title, String severity, String disposition, String signature) {
@@ -244,6 +264,7 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
                 nowUtc().minusMinutes(1));
         assertEquals(new Exceptions(0, 0, 0), patrolReconcile.reportExceptions());
         assertNull(taskMapper.findById(second.getId()).getExceptionReportedAt(), "被窗口压下的留到下一轮再看");
+        assertNull(taskMapper.findById(second.getId()).getExceptionCheckedAt(), "也还没检查完");
 
         clock.advance(25 * 3600);
         assertEquals(new Exceptions(0, 1, 0), patrolReconcile.reportExceptions());
@@ -262,7 +283,7 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         patrolTasks.settle("run-done");
 
         assertEquals(new Exceptions(0, 0, 0), patrolReconcile.reportExceptions(), "刚交的报告有缺项但还没过截止时间：不算超时");
-        assertNull(taskMapper.findById(done.getId()).getExceptionReportedAt(), "也不打标：过了截止时间还没补上再汇总回报");
+        assertNull(taskMapper.findById(done.getId()).getExceptionCheckedAt(), "也不打标：过了截止时间还没补上再汇总回报");
         clock.advance(61 * 60);
         when(orgTaskMapper.countReportsToSince(eq("boss-1"), eq("[巡检对账]"), any())).thenReturn(0L);
 
@@ -298,7 +319,8 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         assertEquals(new Exceptions(0, 0, 1), patrolReconcile.reportExceptions());
 
         verify(orgTaskService, never()).platformReport(any(), any(), any(), any(), any(), any());
-        assertNotNull(taskMapper.findById(task.getId()).getExceptionReportedAt(), "没处可报的不再重试");
+        assertNotNull(taskMapper.findById(task.getId()).getExceptionCheckedAt(), "没处可报的不再重试");
+        assertNull(taskMapper.findById(task.getId()).getExceptionReportedAt(), "没有回报过，就不显示成已回报");
     }
 
     @Test
@@ -308,14 +330,16 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         PatrolTaskEntity first = failedTask("run-f");
 
         assertEquals(new Exceptions(0, 0, 1), patrolReconcile.reportExceptions(), "上级已停用：发不出");
-        assertNotNull(taskMapper.findById(first.getId()).getExceptionReportedAt());
+        assertNotNull(taskMapper.findById(first.getId()).getExceptionCheckedAt());
+        assertNull(taskMapper.findById(first.getId()).getExceptionReportedAt());
 
         when(agentMapper.findAgent("boss-1")).thenReturn(staff("boss-1", "巡检负责人", "[]"));
         when(orgTaskService.platformReport(any(), any(), any(), any(), any(), any())).thenReturn(null);
         PatrolTaskEntity second = failedTask("run-g");
 
         assertEquals(new Exceptions(0, 0, 1), patrolReconcile.reportExceptions(), "上级未结束的汇报到了上限：发不出");
-        assertNotNull(taskMapper.findById(second.getId()).getExceptionReportedAt());
+        assertNotNull(taskMapper.findById(second.getId()).getExceptionCheckedAt());
+        assertNull(taskMapper.findById(second.getId()).getExceptionReportedAt());
     }
 
     @Test

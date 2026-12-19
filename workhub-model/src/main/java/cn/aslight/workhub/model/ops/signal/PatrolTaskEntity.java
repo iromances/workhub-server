@@ -23,8 +23,10 @@ public class PatrolTaskEntity {
     private LocalDateTime createdAt;
     private LocalDateTime startedAt;
     private LocalDateTime endedAt;
-    /** P0、轮次失败这类例外已即时回报给巡检负责人的时间；每个任务只回报一次。 */
+    /** P0、轮次失败这类例外真的回报给巡检负责人的时间（即时回报或汇总回报）；每个任务只回报一次。 */
     private LocalDateTime exceptionReportedAt;
+    /** 例外的检查做完了的时间：回报了、确认无需回报，或者没有可用的负责人、汇报到了上限而发不出。之后的对账轮次不再看这个任务。 */
+    private LocalDateTime exceptionCheckedAt;
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
@@ -66,4 +68,6 @@ public class PatrolTaskEntity {
     public void setEndedAt(LocalDateTime endedAt) { this.endedAt = endedAt; }
     public LocalDateTime getExceptionReportedAt() { return exceptionReportedAt; }
     public void setExceptionReportedAt(LocalDateTime exceptionReportedAt) { this.exceptionReportedAt = exceptionReportedAt; }
+    public LocalDateTime getExceptionCheckedAt() { return exceptionCheckedAt; }
+    public void setExceptionCheckedAt(LocalDateTime exceptionCheckedAt) { this.exceptionCheckedAt = exceptionCheckedAt; }
 }

@@ -123,10 +123,10 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
     void deleteRemovesPolicy() {
         var created = service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of("INBOX"), 30, 240, null), "admin");
 
-        service.delete(created.id());
+        service.delete(created.id(), "admin");
 
         assertNull(service.resolve("BL000012", "PROD", "P1"));
-        assertThrows(IllegalArgumentException.class, () -> service.delete(created.id()));
+        assertThrows(IllegalArgumentException.class, () -> service.delete(created.id(), "admin"));
     }
 
     private static NotifyPolicyEntity policy(String channels) {

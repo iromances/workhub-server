@@ -77,7 +77,7 @@ class NotifyPolicyControllerTest {
 
         mockMvc.perform(delete("/api/ops/notify-policy/1").principal(new TestingAuthenticationToken("admin", null)))
                 .andExpect(status().isOk());
-        verify(service).delete(1L);
+        verify(service).delete(1L, "admin");
     }
 
     @Test
@@ -114,7 +114,7 @@ class NotifyPolicyControllerTest {
                 NotifyPolicyRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("update", "hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')",
                 Long.class, NotifyPolicyRequest.class, org.springframework.security.core.Authentication.class);
-        assertPermission("delete", "hasAuthority('ops:system-alert:delete') or hasAuthority('ops:system-alert:manage')", Long.class);
+        assertPermission("delete", "hasAuthority('ops:system-alert:delete') or hasAuthority('ops:system-alert:manage')", Long.class, org.springframework.security.core.Authentication.class);
     }
 
     private static void assertPermission(String methodName, String expected, Class<?>... params) throws Exception {

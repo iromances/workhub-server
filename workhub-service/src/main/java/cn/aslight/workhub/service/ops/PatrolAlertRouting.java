@@ -8,6 +8,8 @@ import cn.aslight.workhub.model.ops.PatrolAlertStateEntity;
 import cn.aslight.workhub.model.system.UserOptionResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
@@ -52,6 +54,7 @@ public class PatrolAlertRouting {
     private final UserMapper users;
     private final Clock clock;
 
+    @Autowired
     public PatrolAlertRouting(ClosedLoopSwitches switches, NotifyPolicyService policies, OncallRosterService roster,
                               PatrolAlertStateMapper states, PatrolNoticeSender sender, UserMapper users) {
         this(switches, policies, roster, states, sender, users, Clock.systemUTC());

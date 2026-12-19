@@ -138,10 +138,10 @@ class OncallRosterServiceTest extends PatrolClosedLoopTestBase {
     void deleteRemovesTheRowAndRejectsUnknownIds() {
         var created = service.create(new OncallRosterRequest("BL000012", "", "BACKUP", "bob", true, null), "admin");
 
-        service.delete(created.id());
+        service.delete(created.id(), "admin");
 
         assertEquals(0, service.list(null).size());
-        assertThrows(IllegalArgumentException.class, () -> service.delete(created.id()));
+        assertThrows(IllegalArgumentException.class, () -> service.delete(created.id(), "admin"));
         assertThrows(IllegalArgumentException.class, () -> service.update(999L, new OncallRosterRequest.Update(true, null), "admin"));
     }
 

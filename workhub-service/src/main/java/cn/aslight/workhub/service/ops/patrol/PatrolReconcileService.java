@@ -31,6 +31,8 @@ import cn.aslight.workhub.service.ops.signal.SignalDefaults;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
@@ -92,6 +94,7 @@ public class PatrolReconcileService {
     @Lazy
     private AgentExecutionCoordinator coordinator;
 
+    @Autowired
     public PatrolReconcileService(AgentMapper agents, AgentOrgRelationMapper relations, AgentOrgTaskMapper orgTasks,
                                   PatrolTaskMapper tasks, PatrolRequiredCheckMapper checks, AgentReportService reports,
                                   SignalIncidentMapper incidents, SignalBatchMapper batches, IterationTicketMapper tickets,
@@ -261,7 +264,8 @@ public class PatrolReconcileService {
     /**
      * 每轮调用，只看还没做过例外检查的任务。下属轮次失败与 P0 发现即时回报，每个任务一次；
      * 超时、缺项超过时限、批次积压攒成一条，每个负责人每个对账窗口至多一次；已交报告且没有缺项和 P0 的检查过就不再看。
-     * 负责人没有配置组织关系、已停用或汇报到了上限时不回报，也不报错。
+     * 只有真的发出回报才写 exception_reported_at；确认无需回报，或负责人没有配置组织关系、已停用、汇报到了上限而发不出的，
+     * 只写 exception_checked_at（页面上仍显示未回报），也不报错。
      */
     public Exceptions reportExceptions() {
         if (orgTaskService == null) return new Exceptions(0, 0, 0);
@@ -279,19 +283,20 @@ public class PatrolReconcileService {
                     if (target == null || orgTaskService.platformReport(target.superior().id(), task.getAgentId(), target.relation().id(),
                             task.getBusinessLineCode(), URGENT_TITLE + urgent.title(), urgent.content()) == null) {
                         unreported++;
+                        tasks.markExceptionChecked(task.getId(), now);
                     } else {
                         immediate++;
+                        tasks.markExceptionReported(task.getId(), now);
                     }
-                    tasks.markExceptionReported(task.getId(), now);
                 } else if (!isOverdue(task, now)) {
                     // 已交报告、没有 P0 也没有缺项：检查过了，不再看。有缺项但还没过截止时间的留到超时再汇总回报
                     if (!PatrolTaskService.REPORTED.equals(task.getStatus()) || missingOf(task) == null) {
-                        tasks.markExceptionReported(task.getId(), now);
+                        tasks.markExceptionChecked(task.getId(), now);
                     }
                 } else {
                     Target target = superiorOf(task.getAgentId(), task.getBusinessLineCode());
                     if (target == null) {
-                        tasks.markExceptionReported(task.getId(), now);
+                        tasks.markExceptionChecked(task.getId(), now);
                         unreported++;
                     } else {
                         overdueBySuperior.computeIfAbsent(target.superior().id(), key -> new ArrayList<>()).add(task);
@@ -320,16 +325,17 @@ public class PatrolReconcileService {
                 if (orgTaskService.platformReport(target.superior().id(), subordinateId, target.relation().id(), line,
                         DIGEST_TITLE + " 超时、缺项与积压", digestContent(stillDue, backlog)) != null) {
                     digests++;
+                    // 发出了或确定发不出的都不再重试；窗口内被压下的留到下一轮再看
+                    for (PatrolTaskEntity task : stillDue) tasks.markExceptionReported(task.getId(), now);
                 } else {
                     unreported += stillDue.size();
+                    for (PatrolTaskEntity task : stillDue) tasks.markExceptionChecked(task.getId(), now);
                 }
             } catch (RuntimeException ex) {
                 log.warn("Patrol digest report failed. superiorId={}, errorType={}, reason={}", superiorId,
                         ex.getClass().getSimpleName(), ex.getMessage());
                 continue;
             }
-            // 发出了或确定发不出的都不再重试；窗口内被压下的留到下一轮再看
-            for (PatrolTaskEntity task : stillDue) tasks.markExceptionReported(task.getId(), now);
         }
         if (immediate + digests > 0 && coordinator != null) coordinator.drain();
         return new Exceptions(immediate, digests, unreported);
@@ -471,8 +477,9 @@ public class PatrolReconcileService {
         return "*".equals(task.getBusinessLineCode()) ? "全部授权范围" : task.getBusinessLineCode() + "/" + task.getEnvironmentCode();
     }
 
+    /** 截到 max 个字符以内：省略号也算在长度里。 */
     private static String cut(String value, int max) {
-        return value == null || value.length() <= max ? String.valueOf(value) : value.substring(0, max) + "…";
+        return value == null || value.length() <= max ? String.valueOf(value) : value.substring(0, max - 1) + "…";
     }
 
     private LocalDateTime now() {

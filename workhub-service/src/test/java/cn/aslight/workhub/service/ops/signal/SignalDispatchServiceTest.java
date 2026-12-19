@@ -179,6 +179,29 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void anIncidentWaitingForARedispatchKeepsWaitingWhileItsSignalsKeepComing() {
+        List<SignalIncidentEntity> pending = pendingIncidents(1);
+        long incidentId = pending.getFirst().getId();
+        clock.advance(61);
+        assertEquals(1, dispatch.dispatch().batches());
+        reportCovering(incidentMapper.listByBatch(unfinishedBatch().getId()), "OPEN");
+        batchService.settle(unfinishedBatch().getId(), true, null);
+
+        // 重派间隔还没到，同一指纹又来了新信号：核实过的事件不再按「新指纹」判派人，但不能因此撤掉批次收口留下的重派
+        distinctSignal(0, "订单 100 扣款失败，还在发生");
+        merge.ingest();
+
+        SignalIncidentEntity stored = incidentMapper.findById(incidentId);
+        assertEquals(2, stored.getSignalCount(), "新信号照常累加到同一个事件");
+        assertTrue(stored.getPendingDispatch(), "还在发生的未解决事件，重派等待不能被新信号撤掉");
+        assertEquals(0, dispatch.dispatch().batches(), "重派间隔内仍然不派");
+
+        clock.advance(61 * 60);
+        assertEquals(1, dispatch.dispatch().batches(), "间隔到了照常重派");
+        assertEquals(2, incidentMapper.findById(incidentId).getDispatchCount());
+    }
+
+    @Test
     void consecutiveBatchesShareOneDutyConversationAndTheNextShiftOpensANewOne() {
         List<SignalIncidentEntity> pending = pendingIncidents(1);
         long incidentId = pending.getFirst().getId();

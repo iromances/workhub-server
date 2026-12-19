@@ -153,6 +153,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : stage2Statements()) statement.execute(sql);
             for (String sql : stage3Statements()) statement.execute(sql);
             for (String sql : stage4Statements()) statement.execute(sql);
+            for (String sql : exceptionCheckedStatements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -419,6 +420,19 @@ public abstract class PatrolSignalTestBase {
         Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_140000__patrol_stage4.sql");
         if (!Files.isRegularFile(path)) {
             path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_140000__patrol_stage4.sql");
+        }
+        for (String statement : Files.readString(path).replace("\r\n", "\n").replaceAll("(?m)^\s*--.*$", "").split(";")) {
+            if (!statement.isBlank()) statements.add(statement.strip());
+        }
+        return statements;
+    }
+
+    /** 联调修正的迁移（阶段 3 之后）：巡检任务的「例外已检查」列，与「例外已回报」分开记。 */
+    static List<String> exceptionCheckedStatements() throws Exception {
+        List<String> statements = new ArrayList<>();
+        Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_150000__patrol_exception_checked.sql");
+        if (!Files.isRegularFile(path)) {
+            path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_150000__patrol_exception_checked.sql");
         }
         for (String statement : Files.readString(path).replace("\r\n", "\n").replaceAll("(?m)^\s*--.*$", "").split(";")) {
             if (!statement.isBlank()) statements.add(statement.strip());

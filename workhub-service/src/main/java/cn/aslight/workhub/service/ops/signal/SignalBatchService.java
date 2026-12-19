@@ -21,6 +21,8 @@ import cn.aslight.workhub.service.ops.PatrolAlertRouting;
 import tools.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -67,6 +69,7 @@ public class SignalBatchService {
     private final TransactionTemplate tx;
     private final Clock clock;
 
+    @Autowired
     public SignalBatchService(SignalBatchMapper batches, SignalIncidentMapper incidents, SignalFingerprintMapper dictionary,
                               PatrolTaskMapper tasks, AgentMapper agents, AgentReportMapper reports, AgentReportService reportService,
                               IterationTicketMapper tickets, SignalConfigService configs, SignalDefaults defaults,

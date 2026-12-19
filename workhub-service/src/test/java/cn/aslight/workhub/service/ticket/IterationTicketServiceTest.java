@@ -331,6 +331,38 @@ class IterationTicketServiceTest {
     }
 
     @Test
+    void insideATransactionTheRecheckHookIsHandedToTheTaskExecutorAfterCommit() {
+        // 提交回调里原事务的资源还没释放：就地起复查的话，刚建的轮次要等连接归还才可见，执行线程读不到它
+        var recheck = mock(TicketRecheckService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "ticketRecheck", recheck);
+        List<Runnable> submitted = new java.util.ArrayList<>();
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "afterCommitExecutor",
+                (java.util.concurrent.Executor) submitted::add);
+        var created = service.createManual(new IterationTicketCreateRequest(
+                "ELK 采集任务滞留 RUNNING", "P1", "BL000000", "PROD",
+                "sys_job_execution_log 出现 3 条长期 RUNNING", "id=1537768", "异常未兜底写终态", "finally 写终态",
+                "dev1", "qa1", "pm1", "ops1", "workhub-server", "fix/elk-running", "workhub-server"), "admin");
+        var developing = service.transition(created.id(), tx(created.version(), "START_DEV"), "dev1");
+        var testing = service.transition(developing.id(), tx(developing.version(), "SUBMIT_TEST"), "dev1");
+        var accept = service.transition(testing.id(), tx(testing.version(), "TEST_PASS"), "qa1");
+
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.transition(accept.id(), tx(accept.version(), "ACCEPT_PASS"), "pm1");
+            verifyNoInteractions(recheck);
+            for (var hook : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                hook.afterCommit();
+            }
+            verifyNoInteractions(recheck);
+            assertEquals(1, submitted.size(), "提交回调只把动作交给后台线程，不在原事务的连接上就地执行");
+            submitted.getFirst().run();
+            verify(recheck).onTransitioned(created.id(), "PENDING_RELEASE");
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
     void optionalAutomationCanBeEnabledIndependentlyAtEveryStage() {
         var created = service.createManual(new IterationTicketCreateRequest(
                 "MCP 审批缺参报错", "P0", "BL000000", "PROD", "缺 businessLine", "日志片段", "参数预检漏掉", "补预检",

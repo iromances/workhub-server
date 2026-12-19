@@ -96,7 +96,8 @@ final class SignalTurnPrompt {
         return value.replaceAll("\\s+", " ").strip();
     }
 
+    /** 截到 max 个字符以内：省略号也算在长度里。 */
     private static String cut(String value, int max) {
-        return value.length() <= max ? value : value.substring(0, max) + "…";
+        return value.length() <= max ? value : value.substring(0, max - 1) + "…";
     }
 }

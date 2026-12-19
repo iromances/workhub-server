@@ -260,6 +260,34 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 - 用量上限：一轮运行里经工具创建的组织任务不超过 5 个；一条关系同时未结束的任务不超过 3 个（含等待上级消化的结果回报）、每个 UTC 自然日创建的不超过 20 个（含自动回报）；派发最多向下传 2 层；任务、汇报与结果各不超过 4000 字。汇报会话只读，链条到此为止。
 - 组织任务的轮次按关系准入，不要求发起人是目标员工的归属人（发起人仍须持 `agent:task:operate`），执行中持续复核任务与关系；关系解除或员工停用后，未结束的任务在下一次复核时按失败收尾。
 
+### 巡检信号核实与工单复查（REQ-8537152e，不新增工具）
+
+数字员工巡检团队问题发现与通报闭环没有新增 MCP 工具，也没有新增权限码。平台自己发起两类受范围约束的轮次，员工照常用 `workhub_task` 的现有工具核实，数据用 `run_readonly_query` 查工作台运行库。
+
+| 会话来源 | 谁发起 | 范围 | 任务文本 | 报告要求 |
+| --- | --- | --- | --- | --- |
+| `SIGNAL` | 平台归并任务，攒成一批事件后派给该业务线的巡检员工（值班会话，来源引用 `SIGNAL:业务线:环境:班次:代次`） | 一个业务线与环境 | 以「【信号核实任务】」开头，列出每个事件的指纹、服务、应用帧、消息模板、时间范围、次数与上一次核实结论，末尾附应检清单 | `reportType=INSPECTION`、`domain=SYSTEM_ALERT`，每个事件恰好一条发现，key 用事件序号，signature 原样照抄事件指纹；应检清单逐项写进 `checks` |
+| `TICKET_RECHECK` | 工单进入待上线或已上线时由平台发起（工单没填测试环境时，待上线的复查在业务线支持的另一个环境） | 原工单的业务线与环境 | 以「【工单复查任务】」开头，含工单号、复查签名、原发现与修复进展 | 恰好一条发现，key 用 `r1`，signature 照抄复查签名；已解决为 `disposition=RESOLVED` 且 `verificationStatus=VERIFIED` |
+
+- 子代理：只有 `SIGNAL` 轮次放开，由 `workhub.patrol.signal.subagent-enabled` 控制，默认关闭。子代理与主会话用同一个本轮令牌（地址参数 `turn`）调用工具，受同一套工具策略约束；任务文本要求子代理只读、由主会话统一提交报告。只有 ZCode 通道放开了子代理；Codex 通道没有放开，也没有验证过它有没有同等能力。
+- 平台按报告逐条处理：`SIGNAL` 报告里已核实且未解决的 P0–P2 发现通报值班人并自动建单，签名相同的发现并入同一张工单；`TICKET_RECHECK` 报告的结论回写工单的复查记录，未解决的通知责任人。
+- 员工能查到的巡检数据都在工作台运行库里，随迁移 `V20261219_100000` 到 `V20261219_140000` 新增：
+
+| 表 | 用途 | 常用查法 |
+| --- | --- | --- |
+| `ops_system_alert_event` | 原始日志。新增可空列 `fingerprint`、`incident_id`，历史行不回填 | 按业务线、环境、服务与时间范围查 |
+| `ops_signal_incident` | 事件：状态（`ACTIVE`、`STOPPED`、`CLOSED`、`DISMISSED`）、原因（`NEW`、`SPIKE`、`RECURRENT`、`HARD_SIGNAL`、`KNOWN`、`STEADY`）、次数、每分钟峰值、代表性日志、上一次核实结论、关联工单与批次 | 核实一个事件时看它的 `window_counts`、`representative_message` 与 `last_batch_id` |
+| `ops_signal_fingerprint` | 指纹字典：首次与最近出现、累计次数、每天的出现次数、归类（`UNKNOWN`、`NOISE`、`KNOWN_ISSUE`）、处置说明、关联工单 | 判断是新问题、复发还是慢性错误 |
+| `ops_monitor_status_transition` | 监测状态翻转流水（xxljob 任务执行失败等），`processed_at` 为空的是还没归并的 | 查某监测对象最近的翻转 |
+| `ops_signal_batch`、`ops_signal_batch_item` | 批次与批次里的事件；`report_id`、`result_summary` 是核实结果 | 查某个事件上一次被派到哪一批 |
+| `ops_patrol_task` | 每一次巡检任务（`SCHEDULE`、`SIGNAL`、`MANUAL`）：应检清单快照、缺项、截止时间、关联轮次与报告 | 负责人对账与补查时用 |
+| `ops_patrol_required_check` | 应检清单：业务线与环境下的必查项，来源 `MANUAL` 或工单回流提议 `INCIDENT`（提议停用，人确认后生效） | 写报告的 `checks` 前先看要查哪些项 |
+| `ops_ticket_recheck` | 工单的每一轮复查：触发点、状态（`QUEUED`、`RUNNING`、`RESOLVED`、`UNRESOLVED`、`FAILED`）、结论、关联轮次 | 复查前看这张工单之前查到哪一步 |
+| `pm_iteration_ticket` | 工单表新增闭环字段：确认人与时间、响应与解决到期时间、升级层级、关闭时间 | 复查时读原发现与修复进展 |
+
+- 提示词：`agent.chat.context` 升到 v5，补上信号核实与工单复查的报告规则；平台数据指南（`agent.runtime/dataGuide`）末尾追加「信号事件核实」一段，说明事件表、指纹字典与核实方法。两处都由迁移 `V20261219_120000` 改，只追加不覆盖管理员维护的内容。
+- 核实轮次里员工读不到代码仓库是环境问题：代码检索仍受 `workhub.mcp.repository-read-roots` 与实例白名单约束，与本需求无关。
+
 ## 工具注解
 
 `tools/list` 的每个工具都带四个注解，供客户端判断调用前是否需要向用户确认。注解只是提示，服务端的策略守卫与审计不依赖它。两代协议拿到的是同一份清单。
@@ -399,7 +427,8 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-47f4429c · 数字员工企微机器人巡检推送](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47f4429c-edfd-4572-86e9-cb98647c86d2-数字员工企微机器人巡检推送/proposal.md>)
 - [REQ-44953d44 · MCP客户端兼容与便捷接入](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-44953d44-aba5-4995-8b0f-a9c0af8e2089-MCP客户端兼容与便捷接入/proposal.md>)（两代协议、工具注解与参数类型、缓存、接入信息接口和接入页签；规格为本机草案，尚未入库）
 - [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权）。[v2 个人访问令牌自助管理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v2草案/tasks.md>) 已完成本地验证，待入库、发布。[v3.0 非生产环境放开登录凭据](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3草案/tasks.md>) 已合入 main，未发布。[v3.1 取消登录凭据的环境限制](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3.1草案/tasks.md>) 已合入 main，未发布。
-- [REQ-47e72fa4 · MCP读取需求增加企微审批回退](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47e72fa4-6e43-41c6-a7e6-a64bdfbcba1d-MCP读取需求增加企微审批回退/proposal.md>)（读需求三工具在需求清单未命中审批编号时回退查企微审批同步表，不调企微；v1.2 起同步任务把正文也落库，迁移 `V20261218_180000`；v1.3 起附件文件也入库，两个附件工具按 `approvalCode` 读取，迁移 `V20261218_193000`；规格为本机草案，尚未入库）
+- [REQ-47e72fa4 · MCP读取需求增加企微审批回退](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47e72fa4-6e43-41c6-a7e6-a64bdfbcba1d-MCP读取需求增加企微审批回退/proposal.md>)（读三工具在需求清单未命中审批编号时回退查企微审批同步表，不调企微；v1.2 起同步任务把正文也落库，迁移 `V20261218_180000`；v1.3 起附件文件也入库，两个附件工具按 `approvalCode` 读取，迁移 `V20261218_193000`；规格为本机草案，尚未入库）
+- [REQ-8537152e · 数字员工巡检团队问题发现与通报闭环](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-8537152e-f758-4e65-bdd9-d625715f4bd1-数字员工巡检团队问题发现与通报闭环/proposal.md>)（不新增工具；会话来源 `SIGNAL`、`TICKET_RECHECK`，信号核实轮次可开子代理，迁移 `V20261219_100000` 到 `V20261219_140000`；在功能分支上完成联调，未合入 `main`）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

@@ -10,6 +10,8 @@ import cn.aslight.workhub.model.ops.OncallRosterResponse;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.system.UserOptionResponse;
+import org.springframework.beans.factory.annotation.Autowired;
+
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,12 +34,18 @@ public class OncallRosterService {
     /** 表示“全部环境”的环境编码。 */
     public static final String ALL_ENVIRONMENTS = "";
 
+    private static final String TARGET = "ONCALL_ROSTER";
+
     private final OncallRosterMapper roster;
     private final BusinessLineMapper businessLines;
     private final UserMapper users;
     private final ClosedLoopSwitches switches;
     private final Clock clock;
+    /** 修改审计：每次增删改记修改人、时间、旧值与新值；单元测试里不接。 */
+    @Autowired(required = false)
+    private PatrolConfigAudit audit;
 
+    @Autowired
     public OncallRosterService(OncallRosterMapper roster, BusinessLineMapper businessLines, UserMapper users,
                                ClosedLoopSwitches switches) {
         this(roster, businessLines, users, switches, Clock.systemUTC());
@@ -97,27 +105,42 @@ public class OncallRosterService {
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
         roster.insert(entity);
-        return requireResponse(entity.getId());
+        OncallRosterEntity saved = requireEntity(entity.getId());
+        record(operator, "CREATE", saved.getId(), null, saved);
+        return toResponse(saved, lineNames(), displayNames());
     }
 
     /** 只改是否启用与备注。 */
     @Transactional
     public OncallRosterResponse update(Long id, OncallRosterRequest.Update request, String operator) {
         OncallRosterEntity entity = requireEntity(id);
+        String before = snapshot(entity);
         entity.setEnabled(Boolean.TRUE.equals(request.enabled()));
         entity.setRemark(trimToNull(request.remark()));
         entity.setUpdatedAt(now());
         if (roster.update(entity) != 1) {
             throw new IllegalArgumentException("值班记录已被删除，请刷新后重试");
         }
-        return requireResponse(id);
+        OncallRosterEntity saved = requireEntity(id);
+        record(operator, "UPDATE", id, before, saved);
+        return toResponse(saved, lineNames(), displayNames());
     }
 
     @Transactional
-    public void delete(Long id) {
+    public void delete(Long id, String operator) {
+        OncallRosterEntity entity = requireEntity(id);
         if (roster.delete(id) != 1) {
             throw new IllegalArgumentException("值班记录不存在: " + id);
         }
+        record(operator, "DELETE", id, snapshot(entity), null);
+    }
+
+    private String snapshot(Object entity) {
+        return audit == null ? null : audit.snapshot(entity);
+    }
+
+    private void record(String operator, String action, Long id, Object before, Object after) {
+        if (audit != null) audit.record(operator, action, TARGET, id, snapshot(before), snapshot(after));
     }
 
     /** 某业务线在某环境某角色下的启用值班人；该环境没有配置时退回全部环境的配置。返回的用户名已去重、保持先后。 */

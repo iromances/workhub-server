@@ -382,6 +382,23 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void aLongAnalysisIsCutToFitTheColumnSoTheRecheckStillSettles() throws Exception {
+        // 联调里巡检员工的分析写了近千字：标题加分析超过 1000 字，截断时又多带了一个省略号，写不进 varchar(1000)，整轮回写失败
+        TicketRecheckEntity recheck = startedRecheck(IterationTicketStateRules.RELEASED, IterationTicketStateRules.RELEASED);
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
+        ObjectNode report = findings(SIGNATURE, "RESOLVED", "VERIFIED");
+        ((ObjectNode) report.path("findings").get(0)).put("analysis", "核".repeat(1500));
+        when(reportService.findings("run-1")).thenReturn(report);
+
+        service.afterTurn("run-1");
+
+        TicketRecheckEntity stored = recheckMapper.findById(recheck.getId());
+        assertEquals(TicketRecheckService.RESOLVED, stored.getStatus());
+        assertTrue(stored.getSummary().length() <= 1000, "摘要不超过列宽");
+        assertNotNull(requiredCheckMapper.find(LINE, ENV, expectedCode(SIGNATURE)), "回写成功后照常起草提议");
+    }
+
+    @Test
     void anUnresolvedRecheckAfterReleaseDoesNotDraftAProposal() {
         TicketRecheckEntity recheck = startedRecheck(IterationTicketStateRules.RELEASED);
         when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
