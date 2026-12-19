@@ -24,6 +24,9 @@ public interface AgentOrgRelationMapper {
     @Select("SELECT " + COLUMNS + " FROM pm_agent_org_relation ORDER BY created_at, id")
     List<AgentOrgRelationEntity> listAll();
 
+    @Select("SELECT " + COLUMNS + " FROM pm_agent_org_relation WHERE line_code=#{line} ORDER BY created_at, id")
+    List<AgentOrgRelationEntity> listByLine(@Param("line") String line);
+
     @Select("SELECT " + COLUMNS + " FROM pm_agent_org_relation WHERE id=#{id}")
     AgentOrgRelationEntity find(@Param("id") String id);
 

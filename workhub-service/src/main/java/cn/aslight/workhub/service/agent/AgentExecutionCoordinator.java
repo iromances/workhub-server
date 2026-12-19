@@ -30,6 +30,10 @@ public class AgentExecutionCoordinator {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    /** REQ-8537152e：工单复查对账（轮次已结束而复查没有结论的记录）；延迟注入，未配置时跳过。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ticket.TicketRecheckService ticketRecheck;
     private static final Logger log = LoggerFactory.getLogger(AgentExecutionCoordinator.class);
     private final AgentMapper mapper;
     private final AgentRunStore store;
@@ -62,11 +66,23 @@ public class AgentExecutionCoordinator {
             try { orgTasks.reconcile(); }
             catch (RuntimeException ex) { log.warn("组织任务对账失败 {}", ex.getClass().getSimpleName()); }
         }
+        if (ticketRecheck != null) {
+            try { ticketRecheck.reconcile(); }
+            catch (RuntimeException ex) { log.warn("工单复查对账失败 {}", ex.getClass().getSimpleName()); }
+        }
         var now = LocalDateTime.now(ZoneOffset.UTC);
         for (String run : mapper.findExpiredRunIds(now)) {
             try { store.recoverExpired(run); }
             catch (RuntimeException ex) { log.warn("Agent run recovery failed. runId={}, errorType={}", run, ex.getClass().getSimpleName()); }
         }
+        drain();
+    }
+
+    /**
+     * 只把已排队的轮次领出来执行，不做定时派发与对账。平台刚起完一轮（REQ-8537152e 的信号核实批次）时调用，
+     * 不必等下一次 tick；与 tick 并发调用是安全的，领取在派发锁下进行。
+     */
+    public void drain() {
         while (!closed.get()) {
             AgentRunEntity claimed = store.claim();
             if (claimed == null) break;
@@ -98,6 +114,9 @@ public class AgentExecutionCoordinator {
             log.info("Agent worker lost ownership. runId={}", claim.id());
         } catch (RuntimeException ex) {
             Thread.interrupted();
+            // 先把原因记进日志：下面收尾若再失败，异常信息就只剩这一处
+            log.warn("Agent execution failed. runId={}, errorType={}, reason={}", claim.id(), ex.getClass().getSimpleName(),
+                    ex.getMessage());
             try {
                 var current = store.get(claim.id());
                 if (current.externalHandle() == null) {
@@ -106,7 +125,8 @@ public class AgentExecutionCoordinator {
                 }
                 // 有外部句柄时不推断调用已停止。心跳停止后，由恢复流程探测进程并收尾。
             } catch (RuntimeException failure) {
-                log.warn("Agent execution stopped with unresolved state. runId={}, errorType={}", claim.id(), failure.getClass().getSimpleName());
+                log.warn("Agent execution stopped with unresolved state. runId={}, errorType={}, reason={}", claim.id(),
+                        failure.getClass().getSimpleName(), failure.getMessage());
             }
         } finally {
             local.remove(claim.id(), execution);

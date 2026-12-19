@@ -25,7 +25,9 @@ public interface IterationTicketMapper {
             acceptance_result, acceptance_summary, accepted_at,
             auto_release_check_enabled, release_version, release_summary, released_at,
             release_check_agent_id, release_check_conversation_id,
-            closed_reason, created_by, version, created_at, updated_at
+            closed_reason, created_by, version, created_at, updated_at,
+            acknowledged_at, acknowledged_by, respond_due_at, resolve_due_at,
+            escalation_level, last_escalated_at, closed_at
             """;
 
     @Select("SELECT " + COLUMNS + " FROM pm_iteration_ticket WHERE id = #{id}")
@@ -71,6 +73,16 @@ public interface IterationTicketMapper {
                        @Param("lastSeenAt") java.time.LocalDateTime lastSeenAt,
                        @Param("sourceRunId") String sourceRunId,
                        @Param("sourceReportId") String sourceReportId);
+
+    /** 信号归并时已知问题又有新信号：只累加发现次数并刷新最近发现时间，不改来源轮次（REQ-8537152e）。 */
+    @Update("""
+            UPDATE pm_iteration_ticket
+               SET occurrence_count = occurrence_count + 1,
+                   last_seen_at = #{lastSeenAt},
+                   updated_at = #{lastSeenAt}
+             WHERE id = #{id}
+            """)
+    int bumpSignalOccurrence(@Param("id") Long id, @Param("lastSeenAt") java.time.LocalDateTime lastSeenAt);
 
     @Select("SELECT MAX(ticket_no) FROM pm_iteration_ticket WHERE ticket_no LIKE CONCAT(#{prefix}, '%')")
     String findMaxTicketNoByPrefix(@Param("prefix") String prefix);
@@ -207,7 +219,9 @@ public interface IterationTicketMapper {
               acceptance_result, acceptance_summary, accepted_at,
               auto_release_check_enabled, release_version, release_summary, released_at,
               release_check_agent_id, release_check_conversation_id,
-              closed_reason, created_by, version, created_at, updated_at
+              closed_reason, created_by, version, created_at, updated_at,
+              acknowledged_at, acknowledged_by, respond_due_at, resolve_due_at,
+              escalation_level, last_escalated_at, closed_at
             ) VALUES (
               #{ticketNo}, #{title}, #{severity}, #{status}, #{businessLineCode}, #{environmentCode}, #{systemName},
               #{sourceType}, #{sourceAgentId}, #{sourceAgentName}, #{sourceConversationId}, #{sourceRunId}, #{sourceReportId},
@@ -224,7 +238,9 @@ public interface IterationTicketMapper {
               #{acceptanceResult}, #{acceptanceSummary}, #{acceptedAt},
               #{autoReleaseCheckEnabled}, #{releaseVersion}, #{releaseSummary}, #{releasedAt},
               #{releaseCheckAgentId}, #{releaseCheckConversationId},
-              #{closedReason}, #{createdBy}, #{version}, #{createdAt}, #{updatedAt}
+              #{closedReason}, #{createdBy}, #{version}, #{createdAt}, #{updatedAt},
+              #{acknowledgedAt}, #{acknowledgedBy}, #{respondDueAt}, #{resolveDueAt},
+              #{escalationLevel}, #{lastEscalatedAt}, #{closedAt}
             )
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
@@ -260,8 +276,93 @@ public interface IterationTicketMapper {
               release_check_agent_id = #{releaseCheckAgentId},
               release_check_conversation_id = #{releaseCheckConversationId},
               closed_reason = #{closedReason},
+              acknowledged_at = #{acknowledgedAt}, acknowledged_by = #{acknowledgedBy},
+              respond_due_at = #{respondDueAt}, resolve_due_at = #{resolveDueAt}, closed_at = #{closedAt},
               version = version + 1, updated_at = #{updatedAt}
             WHERE id = #{id} AND version = #{version}
             """)
     int updateWithVersion(IterationTicketEntity entity);
+
+    // REQ-8537152e 闭环。升级级别与升级时间只由看门狗维护，不走带版本号的整行更新，
+    // 避免页面拿着旧版本实体流转时把刚升级的级别冲回去。
+
+    /** REQ-8537152e：某业务线某环境下未关闭的工单数，供巡检负责人的对账视图用。 */
+    @Select("SELECT COUNT(*) FROM pm_iteration_ticket WHERE business_line_code = #{line} AND environment_code = #{environment} AND status NOT IN ('RELEASED', 'CLOSED')")
+    long countOpenByScope(@Param("line") String line, @Param("environment") String environment);
+
+    /** 升级看门狗的候选工单：未上线、未关闭、未到最高升级级别，且响应或解决已到期。 */
+    @Select("""
+            <script>
+            SELECT id FROM pm_iteration_ticket
+             WHERE status NOT IN ('RELEASED', 'CLOSED')
+               AND escalation_level &lt; 2
+               AND ((acknowledged_at IS NULL AND respond_due_at IS NOT NULL AND respond_due_at &lt;= #{now})
+                    OR (resolve_due_at IS NOT NULL AND resolve_due_at &lt;= #{now}))
+             ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, resolve_due_at, id
+             LIMIT #{limit}
+            </script>
+            """)
+    List<Long> listEscalationCandidates(@Param("now") java.time.LocalDateTime now, @Param("limit") int limit);
+
+    /** 只在当前级别低于目标级别时生效，同一级别只升级一次。 */
+    @Update("""
+            UPDATE pm_iteration_ticket
+               SET escalation_level = #{level}, last_escalated_at = #{escalatedAt}, updated_at = #{escalatedAt}
+             WHERE id = #{id} AND escalation_level < #{level}
+            """)
+    int markEscalated(@Param("id") Long id, @Param("level") int level,
+                      @Param("escalatedAt") java.time.LocalDateTime escalatedAt);
+
+    /** 重新打开工单时清掉升级记录，到期时间随整行更新重算。 */
+    @Update("""
+            UPDATE pm_iteration_ticket
+               SET escalation_level = 0, last_escalated_at = NULL
+             WHERE id = #{id}
+            """)
+    int resetEscalation(@Param("id") Long id);
+
+    /** REQ-8537152e 驾驶舱：按级别统计当前未关闭的工单数，以及其中响应超时、解决超时的数量。 */
+    record SeveritySlaCount(String severity, long openCount, long respondOverdue, long resolveOverdue) { }
+
+    @Select("""
+            <script>
+            SELECT severity, COUNT(*) AS openCount,
+                   SUM(CASE WHEN acknowledged_at IS NULL AND respond_due_at IS NOT NULL AND respond_due_at &lt;= #{now}
+                             AND status NOT IN ('RELEASED', 'CLOSED') THEN 1 ELSE 0 END) AS respondOverdue,
+                   SUM(CASE WHEN resolve_due_at IS NOT NULL AND resolve_due_at &lt;= #{now}
+                             AND status NOT IN ('RELEASED', 'CLOSED') THEN 1 ELSE 0 END) AS resolveOverdue
+              FROM pm_iteration_ticket
+             WHERE status != 'CLOSED'
+              <if test="!includeReleased"> AND status != 'RELEASED'</if>
+              <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
+              <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
+              <if test="sourceType != null and sourceType != ''"> AND source_type = #{sourceType}</if>
+             GROUP BY severity
+            </script>
+            """)
+    List<SeveritySlaCount> countOpenBySeverity(@Param("now") java.time.LocalDateTime now,
+                                               @Param("includeReleased") boolean includeReleased,
+                                               @Param("businessLineCode") String businessLineCode,
+                                               @Param("environmentCode") String environmentCode,
+                                               @Param("sourceType") String sourceType);
+
+    /** REQ-8537152e 趋势：时间窗内创建过或关闭过的工单，只取画趋势需要的列。 */
+    record TrendRow(String severity, java.time.LocalDateTime createdAt, java.time.LocalDateTime closedAt) { }
+
+    @Select("""
+            <script>
+            SELECT severity, created_at, closed_at FROM pm_iteration_ticket
+             WHERE created_at &lt; #{until}
+               AND (closed_at IS NULL OR closed_at &gt;= #{since})
+              <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
+              <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
+              <if test="sourceType != null and sourceType != ''"> AND source_type = #{sourceType}</if>
+             ORDER BY id
+            </script>
+            """)
+    List<TrendRow> listForTrend(@Param("since") java.time.LocalDateTime since,
+                                @Param("until") java.time.LocalDateTime until,
+                                @Param("businessLineCode") String businessLineCode,
+                                @Param("environmentCode") String environmentCode,
+                                @Param("sourceType") String sourceType);
 }

@@ -32,7 +32,8 @@ public final class TestPromptTemplates {
             "V20261210_233000__agent_chat_only.sql",
             "V20261213_140000__mcp_open_authz_and_governance.sql",
             "V20261214_100000__iteration_tickets.sql",
-            "V20261217_200000__submit_test_review_structured_output.sql");
+            "V20261217_200000__submit_test_review_structured_output.sql",
+            "V20261219_120000__patrol_signal_prompt.sql");
     private static final Pattern TEMPLATE_BLOCK = Pattern.compile("SET @tpl := '([\\s\\S]*?)';");
     private static final Pattern USE_CASE_CODE = Pattern.compile("'((?:intake|agent)\\.[a-z0-9.-]+)'");
     // 风控模板在 INSERT ... SELECT 中直接写入。按显式列名取值，模板中的逗号不是字段分隔符。
@@ -100,6 +101,20 @@ public final class TestPromptTemplates {
                 throw new IllegalStateException("AI 场景配置不存在: " + useCaseCode);
             }
         };
+    }
+
+    /** 读取一份提示词迁移的原文（按 LF），供只做结构断言的测试使用。 */
+    static String migrationSql(String migrationFile) {
+        for (Path path : List.of(Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", migrationFile),
+                Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", migrationFile))) {
+            if (!Files.isRegularFile(path)) continue;
+            try {
+                return Files.readString(path).replace("\r\n", "\n");
+            } catch (IOException ex) {
+                throw new IllegalStateException("无法读取提示词迁移文件: " + path.toAbsolutePath(), ex);
+            }
+        }
+        throw new IllegalStateException("提示词迁移文件不存在: " + migrationFile);
     }
 
     static void readMcpTemplates(String sql, Map<String, String> result) {

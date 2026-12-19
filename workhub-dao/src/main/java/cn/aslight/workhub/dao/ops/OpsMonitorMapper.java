@@ -225,6 +225,10 @@ public interface OpsMonitorMapper {
                           @Param("status") String status,
                           @Param("message") String message);
 
+    /** 锁住监测行并读出最近一次状态，供状态翻转流水在同一事务里比较（REQ-8537152e）。 */
+    @Select("SELECT last_status FROM ops_monitor_config WHERE id = #{id} FOR UPDATE")
+    String lockLastStatus(@Param("id") Long id);
+
     @Delete("DELETE FROM ops_monitor_config WHERE id = #{id}")
     int deleteById(@Param("id") Long id);
 }

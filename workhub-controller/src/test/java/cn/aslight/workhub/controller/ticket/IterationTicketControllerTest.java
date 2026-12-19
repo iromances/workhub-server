@@ -31,7 +31,8 @@ class IterationTicketControllerTest {
     @BeforeEach
     void setUp() {
         service = mock(IterationTicketService.class);
-        mockMvc = MockMvcBuilders.standaloneSetup(new IterationTicketController(service)).build();
+        mockMvc = MockMvcBuilders.standaloneSetup(new IterationTicketController(service))
+                .setControllerAdvice(new cn.aslight.workhub.common.exception.GlobalExceptionHandler()).build();
     }
 
     @Test
@@ -81,6 +82,29 @@ class IterationTicketControllerTest {
     }
 
     @Test
+    void acknowledgeBindsVersionAndOperator() throws Exception {
+        when(service.acknowledge(eq(1L), eq(3L), eq("alice"))).thenReturn(sampleResponse(1L, "PENDING_DEV", "待开发"));
+
+        mockMvc.perform(post("/api/iteration-tickets/1/acknowledge")
+                        .principal(new TestingAuthenticationToken("alice", null))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedVersion":3}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.status").value("PENDING_DEV"))
+                .andExpect(jsonPath("$.data.sla").doesNotExist());
+
+        // 缺版本号：400
+        mockMvc.perform(post("/api/iteration-tickets/1/acknowledge")
+                        .principal(new TestingAuthenticationToken("alice", null))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     void controllerEndpointsDeclareDemandTicketPermissions() throws Exception {
         assertPermission("list", "hasAuthority('demand:ticket:view')",
                 String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class,
@@ -93,6 +117,8 @@ class IterationTicketControllerTest {
                 Long.class, IterationTicketUpdateRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("transition", "hasAuthority('demand:ticket:operate')",
                 Long.class, IterationTicketTransitionRequest.class, org.springframework.security.core.Authentication.class);
+        assertPermission("acknowledge", "hasAuthority('demand:ticket:operate')",
+                Long.class, Map.class, org.springframework.security.core.Authentication.class);
         assertPermission("submitTestReview", "hasAuthority('demand:ticket:operate')",
                 Long.class, Map.class, org.springframework.security.core.Authentication.class);
         assertPermission("triggerAiStage", "hasAuthority('demand:ticket:operate')",
@@ -119,6 +145,6 @@ class IterationTicketControllerTest {
                 2, now, new IterationTicketIntroducerResponse("scf-order", "OrderLimit.java", 88,
                         "89abcdef0123456789abcdef0123456789abcdef", "2026-11-28T17:42:10.000+08:00", "cairui", "cairui@xxt.com",
                         "202610190007 订单限额", "repository_blame 第 88 行", "VERIFIED", "cairui", "蔡锐"),
-                List.of("START_DEV", "CLOSE"), List.of());
+                List.of("START_DEV", "CLOSE"), List.of(), null);
     }
 }
