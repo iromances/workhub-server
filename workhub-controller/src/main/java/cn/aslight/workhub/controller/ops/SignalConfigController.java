@@ -16,7 +16,11 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
-/** 每条业务线的信号配置（REQ-8537152e）：是否启用、巡检员工、直通开关、判定与分发参数。修改写审计，下一次归并扫描生效。 */
+/**
+ * 信号配置（REQ-8537152e）：按业务线（或全部业务线）、环境（或全部环境）配置是否启用、巡检员工、直通开关、判定与分发参数。
+ * 读接口在系统预警的权限之外，另接受「Agent团队」下「信号配置」菜单的权限码（v1.4）；写接口仍用系统预警的权限码。
+ * 修改写审计，下一次归并扫描生效。
+ */
 @RestController
 @RequestMapping("/api/ops/signal-config")
 public class SignalConfigController {
@@ -27,13 +31,13 @@ public class SignalConfigController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-config:view')")
     public ApiResponse<List<SignalModels.SignalConfigResponse>> list() {
         return ApiResponse.success(service.list());
     }
 
     @GetMapping("/options")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:oncall:view') or hasAuthority('agent:notify-policy:view') or hasAuthority('agent:signal-incident:view') or hasAuthority('agent:signal-config:view')")
     public ApiResponse<SignalModels.SignalConfigOptions> options() {
         return ApiResponse.success(service.options());
     }

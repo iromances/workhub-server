@@ -25,7 +25,9 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-/** 通报策略控制器契约与权限注解（REQ-8537152e）：挂在系统预警的权限下，不新增权限码。 */
+/**
+ * 通报策略控制器契约与权限注解（REQ-8537152e）：写接口用系统预警的权限码；v1.4 起读接口另接受「Agent团队」下对应菜单的权限码。
+ */
 class NotifyPolicyControllerTest {
     private NotifyPolicyService service;
     private MockMvc mockMvc;
@@ -109,7 +111,8 @@ class NotifyPolicyControllerTest {
 
     @Test
     void endpointsDeclareSystemAlertPermissions() throws Exception {
-        assertPermission("list", "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')", String.class);
+        assertPermission("list", "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')"
+                + " or hasAuthority('agent:notify-policy:view')", String.class);
         assertPermission("create", "hasAuthority('ops:system-alert:create') or hasAuthority('ops:system-alert:manage')",
                 NotifyPolicyRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("update", "hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')",

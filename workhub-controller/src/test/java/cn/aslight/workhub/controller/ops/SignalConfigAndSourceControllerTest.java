@@ -27,10 +27,14 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-/** 信号配置与信号源登记的接口契约与权限注解（REQ-8537152e，T-05、T-06）。沿用系统预警的权限码。 */
+/**
+ * 信号配置与信号源登记的接口契约与权限注解（REQ-8537152e，T-05、T-06）。写接口沿用系统预警的权限码；
+ * v1.4 起读接口另接受「Agent团队」下「信号配置」菜单的权限码。
+ */
 class SignalConfigAndSourceControllerTest {
     private static final LocalDateTime T0 = LocalDateTime.of(2026, 12, 19, 2, 0);
-    private static final String VIEW = "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')";
+    private static final String VIEW = "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')"
+            + " or hasAuthority('agent:signal-config:view')";
 
     @Test
     void configEndpointsBindArgumentsAndListOptions() throws Exception {
@@ -93,7 +97,10 @@ class SignalConfigAndSourceControllerTest {
                 .andExpect(status().isBadRequest());
 
         assertPermission(SignalConfigController.class, "list", VIEW);
-        assertPermission(SignalConfigController.class, "options", VIEW);
+        // 信号事件页里的应检清单也用这份下拉，所以四个菜单的权限码都能读
+        assertPermission(SignalConfigController.class, "options", "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')"
+                + " or hasAuthority('agent:oncall:view') or hasAuthority('agent:notify-policy:view')"
+                + " or hasAuthority('agent:signal-incident:view') or hasAuthority('agent:signal-config:view')");
         assertPermission(SignalConfigController.class, "create", "hasAuthority('ops:system-alert:create') or hasAuthority('ops:system-alert:manage')",
                 SignalModels.SignalConfigRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission(SignalConfigController.class, "update", "hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')",

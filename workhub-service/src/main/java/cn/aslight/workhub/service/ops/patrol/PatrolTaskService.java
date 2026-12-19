@@ -97,7 +97,7 @@ public class PatrolTaskService {
     /** 这条业务线启用的检查项做成快照（JSON 数组），写进任务；没有启用的项时为空数组。 */
     public String snapshot(String line, String environment) {
         var array = json.createArrayNode();
-        for (PatrolRequiredCheckEntity check : checks.listEnabled(line, environment)) {
+        for (PatrolRequiredCheckEntity check : PatrolCheckService.resolveEnabled(checks, line, environment)) {
             var item = array.addObject();
             item.put("code", check.getCheckCode()).put("title", check.getTitle()).put("severity", check.getDefaultSeverity());
         }
@@ -112,7 +112,7 @@ public class PatrolTaskService {
     }
 
     public String checklistText(String line, String environment) {
-        List<PatrolRequiredCheckEntity> enabled = checks.listEnabled(line, environment);
+        List<PatrolRequiredCheckEntity> enabled = PatrolCheckService.resolveEnabled(checks, line, environment);
         if (enabled.isEmpty()) return "";
         StringBuilder text = new StringBuilder("\n\n应检清单：业务线 ").append(line).append(" 在 ").append(environment)
                 .append(" 必须检查下面这些项，逐项写进报告的 checks，key 用给定的编号。\n");
@@ -298,7 +298,7 @@ public class PatrolTaskService {
 
     private Set<String> enabledCodes(String line, String environment) {
         Set<String> codes = new HashSet<>();
-        for (PatrolRequiredCheckEntity check : checks.listEnabled(line, environment)) codes.add(check.getCheckCode());
+        for (PatrolRequiredCheckEntity check : PatrolCheckService.resolveEnabled(checks, line, environment)) codes.add(check.getCheckCode());
         return codes;
     }
 

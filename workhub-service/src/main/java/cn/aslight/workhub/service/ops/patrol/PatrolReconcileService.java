@@ -22,7 +22,6 @@ import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.RequiredCheck;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.TaskBrief;
 import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
-import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
 import cn.aslight.workhub.service.agent.AgentOrgTasks;
 import cn.aslight.workhub.service.agent.AgentReportService;
@@ -205,7 +204,7 @@ public class PatrolReconcileService {
         String environment = scope.environmentCode();
         List<PatrolTaskEntity> ofLine = own.stream()
                 .filter(task -> line.equals(task.getBusinessLineCode()) && environment.equals(task.getEnvironmentCode())).toList();
-        List<RequiredCheck> required = checks.listEnabled(line, environment).stream()
+        List<RequiredCheck> required = PatrolCheckService.resolveEnabled(checks, line, environment).stream()
                 .map(check -> new RequiredCheck(check.getCheckCode(), check.getTitle(), check.getDefaultSeverity())).toList();
         List<TaskBrief> missing = new ArrayList<>();
         List<TaskBrief> overdue = new ArrayList<>();
@@ -228,8 +227,8 @@ public class PatrolReconcileService {
     }
 
     private int backlogThreshold(String line, String environment) {
-        SignalConfigEntity config = configs.find(line, environment);
-        return config == null ? defaults.backlogThreshold() : configs.effective(config).backlogThreshold();
+        SignalConfigService.Resolved resolved = configs.resolve(line, environment);
+        return resolved == null ? defaults.backlogThreshold() : resolved.params().backlogThreshold();
     }
 
     /** 负责人名下的业务线与环境：下属授权范围里的，加上它窗口内任务里出现过的；关系限定业务线时只看那一条。 */

@@ -17,7 +17,10 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
-/** 信号源登记（REQ-8537152e）。平台已有采集器的来源（ELK、xxljob）编码固定；新来源按信号接入契约登记后经统一入口写入。 */
+/**
+ * 信号源登记（REQ-8537152e）。平台已有采集器的来源（ELK、xxljob）编码固定；新来源按信号接入契约登记后经统一入口写入。
+ * 读接口在系统预警的权限之外，另接受「Agent团队」下「信号配置」菜单的权限码（v1.4）；写接口仍用系统预警的权限码。
+ */
 @RestController
 @RequestMapping("/api/ops/signal-sources")
 public class SignalSourceController {
@@ -28,14 +31,14 @@ public class SignalSourceController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-config:view')")
     public ApiResponse<List<SignalSourceEntity>> list() {
         return ApiResponse.success(service.list());
     }
 
     /** 统一入口自启动以来的计数：每个来源的写入、被唯一键拒绝、校验不通过。 */
     @GetMapping("/stats")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-config:view')")
     public ApiResponse<List<SignalSourceService.Stats>> stats() {
         return ApiResponse.success(service.stats());
     }

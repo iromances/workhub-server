@@ -26,7 +26,9 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-/** 值班与责任表控制器契约与权限注解（REQ-8537152e）：挂在系统预警的权限下，不新增权限码。 */
+/**
+ * 值班与责任表控制器契约与权限注解（REQ-8537152e）：写接口用系统预警的权限码；v1.4 起读接口另接受「Agent团队」下对应菜单的权限码。
+ */
 class OncallRosterControllerTest {
     private OncallRosterService service;
     private MockMvc mockMvc;
@@ -123,10 +125,14 @@ class OncallRosterControllerTest {
                 .andExpect(status().isBadRequest());
     }
 
+    /** v1.4：读接口在系统预警的权限之外，另接受「Agent团队」下对应菜单的权限码；写接口仍只用系统预警的权限码。 */
     @Test
     void endpointsDeclareSystemAlertPermissions() throws Exception {
-        assertPermission("list", "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')", String.class);
-        assertPermission("options", "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')");
+        assertPermission("list", "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')"
+                + " or hasAuthority('agent:oncall:view')", String.class);
+        assertPermission("options", "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')"
+                + " or hasAuthority('agent:oncall:view') or hasAuthority('agent:notify-policy:view')"
+                + " or hasAuthority('agent:signal-incident:view') or hasAuthority('agent:signal-config:view')");
         assertPermission("create", "hasAuthority('ops:system-alert:create') or hasAuthority('ops:system-alert:manage')",
                 OncallRosterRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("update", "hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')",

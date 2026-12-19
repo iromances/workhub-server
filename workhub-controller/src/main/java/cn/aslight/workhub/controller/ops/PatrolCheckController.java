@@ -19,8 +19,9 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 应检清单（REQ-8537152e）：每条业务线在每个环境下必须检查的项目，以及从已关闭工单回流、等人确认的提议。
- * 权限沿用系统预警的权限码，不新增。
+ * 应检清单（REQ-8537152e）：每条业务线（或全部业务线）在每个环境（或全部环境）下必须检查的项目，
+ * 以及从已关闭工单回流、等人确认的提议。读接口在系统预警的权限之外，另接受「Agent团队」下「信号事件」菜单的权限码（v1.4）；
+ * 写接口仍用系统预警的权限码。
  */
 @RestController
 @RequestMapping("/api/ops/patrol-checks")
@@ -33,7 +34,7 @@ public class PatrolCheckController {
 
     /** pendingOnly 为真时只看回流的待确认提议。 */
     @GetMapping
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<List<PatrolRequiredCheckEntity>> list(@RequestParam(required = false) String businessLineCode,
                                                               @RequestParam(required = false) String environmentCode,
                                                               @RequestParam(required = false, defaultValue = "false") boolean pendingOnly) {

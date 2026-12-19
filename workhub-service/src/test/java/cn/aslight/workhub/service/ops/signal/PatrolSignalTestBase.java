@@ -234,10 +234,9 @@ public abstract class PatrolSignalTestBase {
         when(relationMapper.listByLine(anyString())).thenReturn(List.of());
         when(reportService.count(anyString())).thenReturn(0L);
         when(reportService.findings(anyString())).thenReturn(null);
-        when(roster.options()).thenReturn(new PatrolConfigOptions(
-                List.of(new PatrolConfigOptions.BusinessLineOption(LINE, "测试线一", List.of("PROD", "TEST")),
-                        new PatrolConfigOptions.BusinessLineOption(OTHER_LINE, "测试线二", List.of("PROD"))),
-                List.of(), 24));
+        when(roster.businessLines()).thenReturn(List.of(
+                new PatrolConfigOptions.BusinessLineOption(LINE, "测试线一", List.of("PROD", "TEST")),
+                new PatrolConfigOptions.BusinessLineOption(OTHER_LINE, "测试线二", List.of("PROD"))));
         when(roster.resolve(anyString(), anyString(), any())).thenReturn(List.of("oncall-a"));
         when(users.findActiveUsers()).thenReturn(List.of());
         when(users.findBusinessLineMembers(anyString())).thenReturn(List.of());
@@ -295,6 +294,18 @@ public abstract class PatrolSignalTestBase {
         entity.setUpdatedAt(LocalDateTime.of(2026, 12, 19, 2, 0));
         configMapper.insert(entity);
         return configMapper.find(line, environment);
+    }
+
+    /** 一条还没落库的配置行：时间已填好，由测试改字段后用 configMapper 插入。 */
+    protected static SignalConfigEntity configRow(String line, String environment) {
+        SignalConfigEntity entity = new SignalConfigEntity();
+        entity.setBusinessLineCode(line);
+        entity.setEnvironmentCode(environment);
+        entity.setEnabled(false);
+        entity.setDirectNotifyEnabled(false);
+        entity.setCreatedAt(LocalDateTime.of(2026, 12, 19, 2, 0));
+        entity.setUpdatedAt(LocalDateTime.of(2026, 12, 19, 2, 0));
+        return entity;
     }
 
     /** 一条应检项：code 是检查项编号，标题统一为“检查 编号”。 */

@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Input;
@@ -222,6 +223,32 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
         assertEquals(SignalSupport.REASON_RECURRENT, incident.getReason(), "已知指纹安静超过 7 天后再次出现算复发");
         assertTrue(incident.getPendingDispatch());
+    }
+
+    @Test
+    void stopMinutesOfAConfigForAllLinesApplyToEveryLineItCovers() {
+        // 两行都停用：这些范围不参与分发，事件保持活跃；停止时间照配置算
+        SignalConfigEntity own = configRow(LINE, ENV);
+        own.setEnabled(false);
+        configMapper.insert(own);
+        SignalConfigEntity shared = configRow("*", "");
+        shared.setEnabled(false);
+        shared.setStopMinutes(10);
+        configMapper.insert(shared);
+        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        long other = signal(OTHER_LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        long firstId = rowMapper.findById(id).getIncidentId();
+        long otherId = rowMapper.findById(other).getIncidentId();
+
+        clock.advance(9 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(firstId).getStatus());
+        clock.advance(2 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(firstId).getStatus(),
+                "业务线自己的行没填停止时间，沿用全部业务线那行的 10 分钟，不等全局默认的 30 分钟");
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(otherId).getStatus(), "别的业务线也被同一行配置覆盖到");
     }
 
     @Test

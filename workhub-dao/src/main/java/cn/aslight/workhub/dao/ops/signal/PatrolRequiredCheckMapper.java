@@ -37,6 +37,10 @@ public interface PatrolRequiredCheckMapper {
             """)
     List<PatrolRequiredCheckEntity> listEnabled(@Param("line") String line, @Param("environment") String environment);
 
+    /** 这个范围（业务线可为 {@code *}、环境可为空串）下配过的检查项数，含停用与待确认的。 */
+    @Select("SELECT COUNT(*) FROM ops_patrol_required_check WHERE business_line_code = #{line} AND environment_code = #{environment}")
+    long countByScope(@Param("line") String line, @Param("environment") String environment);
+
     @Select("<script>SELECT " + COLUMNS + """
               FROM ops_patrol_required_check
              <where>

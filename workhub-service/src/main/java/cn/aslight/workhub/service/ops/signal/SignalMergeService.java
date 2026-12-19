@@ -8,7 +8,6 @@ import cn.aslight.workhub.dao.ops.signal.SignalMergeRuleMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalRowMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
-import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
@@ -548,12 +547,19 @@ public class SignalMergeService {
 
     // ---- 事件停止与基数监控 ----
 
+    /**
+     * 连续一段时间没有新信号的活跃事件转为已停止：有信号配置的范围按配置里的停止时间（配置行可以是全部业务线或全部环境，
+     * 按 SignalConfigService 展开到具体范围），其余范围按全局默认。
+     */
     private void stopStale(LocalDateTime now) {
-        for (SignalConfigEntity config : configs.entities()) {
-            int minutes = configs.effective(config).stopMinutes();
-            incidents.stopStaleForLine(config.getBusinessLineCode(), config.getEnvironmentCode(), now.minusMinutes(minutes), now);
+        Map<String, SignalConfigService.Resolved> configured = configs.resolveConfigured();
+        int earliest = configured.values().stream().mapToInt(resolved -> resolved.params().stopMinutes()).min().orElse(defaults.stopMinutes());
+        for (SignalIncidentEntity incident : incidents.listStale(now.minusMinutes(Math.min(earliest, defaults.stopMinutes())))) {
+            SignalConfigService.Resolved resolved = configured.get(SignalConfigService.keyOf(incident.getBusinessLineCode(),
+                    incident.getEnvironmentCode()));
+            int minutes = resolved == null ? defaults.stopMinutes() : resolved.params().stopMinutes();
+            if (incident.getLastSeenAt().isBefore(now.minusMinutes(minutes))) incidents.stop(incident.getId(), now);
         }
-        incidents.stopStaleForUnconfiguredLines(now.minusMinutes(defaults.stopMinutes()), now);
     }
 
     /** 10 分钟内新出现的指纹数超过上限的服务；每个服务每小时只提示一次。 */

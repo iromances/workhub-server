@@ -37,7 +37,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /**
  * 信号事件、批次、指纹字典与归并特例的接口契约与权限注解（REQ-8537152e，T-09）。
- * 沿用系统预警的权限码，不新增权限码。
+ * 写接口沿用系统预警的权限码；v1.4 起读接口另接受「Agent团队」下「信号事件」菜单的权限码。
  */
 class SignalIncidentControllerTest {
     private static final LocalDateTime T0 = LocalDateTime.of(2026, 12, 19, 2, 0);
@@ -236,7 +236,8 @@ class SignalIncidentControllerTest {
                 .andExpect(status().isBadRequest());
         verify(service, never()).dismiss(anyLong(), any(), any());
 
-        String view = "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')";
+        String view = "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')"
+                + " or hasAuthority('agent:signal-incident:view')";
         assertPermission("incidents", view, String.class, String.class, String.class, String.class, String.class, String.class, int.class, int.class);
         assertPermission("incident", view, long.class);
         assertPermission("batches", view, String.class, String.class, String.class, int.class, int.class);

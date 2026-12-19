@@ -95,25 +95,15 @@ public interface SignalIncidentMapper {
     @Update("UPDATE ops_signal_incident SET status = 'STOPPED', updated_at = #{now} WHERE id = #{id} AND status = 'ACTIVE'")
     int stop(@Param("id") long id, @Param("now") LocalDateTime now);
 
-    /** 某业务线在指定环境下、连续一段时间没有新信号的活跃事件转为已停止。 */
-    @Update("""
-            UPDATE ops_signal_incident
-               SET status = 'STOPPED', updated_at = #{now}
-             WHERE business_line_code = #{line} AND environment_code = #{environment}
-               AND status = 'ACTIVE' AND last_seen_at < #{threshold} AND pending_dispatch = 0 AND current_batch_id IS NULL
-            """)
-    int stopStaleForLine(@Param("line") String line, @Param("environment") String environment,
-                         @Param("threshold") LocalDateTime threshold, @Param("now") LocalDateTime now);
-
-    /** 没有信号配置的业务线按全局默认的停止时间处理。 */
-    @Update("""
-            UPDATE ops_signal_incident i
-               SET status = 'STOPPED', updated_at = #{now}
+    /**
+     * 一段时间没有新信号、也不在批次里的活跃事件，是「转为已停止」的候选。各范围的停止时间不同（有信号配置的按配置，
+     * 其余按全局默认），由调用方逐个按自己的停止时间判断。
+     */
+    @Select("SELECT " + COLUMNS + """
+              FROM ops_signal_incident
              WHERE status = 'ACTIVE' AND last_seen_at < #{threshold} AND pending_dispatch = 0 AND current_batch_id IS NULL
-               AND NOT EXISTS (SELECT 1 FROM ops_patrol_signal_config c
-                                WHERE c.business_line_code = i.business_line_code AND c.environment_code = i.environment_code)
             """)
-    int stopStaleForUnconfiguredLines(@Param("threshold") LocalDateTime threshold, @Param("now") LocalDateTime now);
+    List<SignalIncidentEntity> listStale(@Param("threshold") LocalDateTime threshold);
 
     /** 进入批次：清掉待派标记，记下当前批次；同一事件不会再进入别的未结束批次。 */
     @Update("""

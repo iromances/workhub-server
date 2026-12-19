@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
@@ -211,5 +212,124 @@ class SignalConfigServiceTest extends PatrolSignalTestBase {
         configs.delete(99999L, "ops"); // 不存在的配置：静默忽略
         assertEquals("信号配置不存在: " + response.id(),
                 assertThrows(IllegalArgumentException.class, () -> configs.get(response.id())).getMessage());
+    }
+
+    // ---- v1.4：全部业务线、全部环境与四档回退 ----
+
+    @Test
+    void aConfigForAllLinesCoversEveryEnabledLineAndEnvironment() {
+        Req req = new Req();
+        req.line = "*";
+        req.environment = "";
+        req.batchSize = 5;
+
+        SignalModels.SignalConfigResponse response = configs.create(req.build(), "ops");
+
+        assertEquals("全部业务线", response.businessLineName());
+        assertEquals(List.of("BL000001:PROD", "BL000012:PROD", "BL000012:TEST"), List.copyOf(configs.resolveEnabled().keySet()),
+                "展开成每条启用的业务线 × 它支持的每个环境");
+        assertEquals(5, resolved(LINE, ENV).params().batchSize());
+        assertEquals(5, resolved(OTHER_LINE, ENV).params().batchSize());
+        assertEquals("agent-1", resolved(OTHER_LINE, ENV).agentId(), "全局配置里的员工保存时不按某一条业务线校验授权");
+        assertTrue(resolved(LINE, "TEST").enabled());
+    }
+
+    @Test
+    void aConfigForAllLinesWithAnEnvironmentCoversOnlyTheLinesThatSupportIt() {
+        Req req = new Req();
+        req.line = "*";
+        req.environment = "TEST";
+
+        configs.create(req.build(), "ops");
+
+        assertEquals(List.of("BL000012:TEST"), List.copyOf(configs.resolveEnabled().keySet()), "测试线二不支持 TEST，不在范围内");
+    }
+
+    @Test
+    void theConfigOfTheLineOverridesTheSharedOneFieldByFieldAndDecidesEnabledAndDirectNotify() {
+        assertNull(configs.resolve(LINE, ENV), "四档范围里都没有配置行");
+        Req shared = new Req();
+        shared.line = "*";
+        shared.environment = "";
+        shared.batchSize = 5;
+        shared.spikeThreshold = 10;
+        shared.directNotifyEnabled = true;
+        configs.create(shared.build(), "ops");
+        Req own = new Req();
+        own.spikeThreshold = 70;
+        own.enabled = false;
+        configs.create(own.build(), "ops");
+
+        SignalConfigService.Resolved prod = configs.resolve(LINE, ENV);
+        assertFalse(prod.enabled(), "启不启用取最具体的那一行");
+        assertFalse(prod.directNotifyEnabled(), "直不直通取最具体的那一行");
+        assertEquals(5, prod.params().batchSize(), "业务线留空的值沿用全部业务线的配置");
+        assertEquals(70, prod.params().spikeThreshold(), "业务线设置的值优先");
+        assertEquals("agent-1", prod.agentId(), "业务线没指定员工时沿用全部业务线配置里的");
+        assertEquals(defaults.stopMinutes(), prod.params().stopMinutes(), "几行都没设置的值取系统默认");
+        assertEquals("BL000099", configs.resolve("BL000099", ENV).businessLineCode(), "没配过的业务线被全部业务线那份覆盖到");
+
+        // 列表里具体到业务线+环境的那一行显示合并后的生效参数；带通配的行只显示自己设置的值与系统默认值
+        assertEquals(List.of("*:", LINE + ":PROD"), configs.list().stream()
+                .map(row -> row.businessLineCode() + ":" + row.environmentCode()).toList(), "全部业务线的配置行排在最前");
+        assertEquals(5, configs.list().get(1).effective().batchSize(), "业务线那行留空的批大小取自全部业务线那行");
+        assertEquals(70, configs.list().get(1).effective().spikeThreshold());
+        assertEquals(10, configs.list().get(0).effective().spikeThreshold(), "全部业务线那行显示它自己的值，不拿业务线那行的 70");
+        assertEquals(defaults.stopMinutes(), configs.list().get(0).effective().stopMinutes(), "它留空的值显示系统默认值");
+
+        SignalConfigService.Resolved test = configs.resolve(LINE, "TEST");
+        assertTrue(test.enabled());
+        assertTrue(test.directNotifyEnabled());
+        assertEquals(10, test.params().spikeThreshold(), "这个环境只被全部业务线的配置覆盖到");
+        assertEquals(List.of("BL000001:PROD", "BL000012:TEST"), List.copyOf(configs.resolveEnabled().keySet()),
+                "业务线自己的那一行是停用的：这个范围不进启用的表");
+        assertEquals(3, configs.resolveConfigured().size(), "判断有没有配置、用哪份参数时，停用的范围也在");
+    }
+
+    @Test
+    void aConfigForAllEnvironmentsOnlyNeedsTheEmployeeToServeTheLineSomewhere() {
+        Req req = new Req();
+        req.environment = ""; // agent-1 只有这条业务线 PROD 的授权
+
+        SignalModels.SignalConfigResponse response = configs.create(req.build(), "ops");
+
+        assertEquals("", response.environmentCode());
+        assertEquals(List.of("BL000012:PROD", "BL000012:TEST"), List.copyOf(configs.resolveEnabled().keySet()), "展开成这条业务线支持的每个环境");
+        assertEquals("agent-1", resolved(LINE, ENV).agentId());
+        assertEquals("agent-1", resolved(LINE, "TEST").agentId(), "保存时只要求员工服务这条业务线；派发时再按具体环境校验授权");
+
+        Req other = new Req();
+        other.line = OTHER_LINE;
+        other.environment = "";
+        assertEquals("巡检员工没有该业务线或环境的授权",
+                assertThrows(IllegalArgumentException.class, () -> configs.create(other.build(), "ops")).getMessage(),
+                "员工对这条业务线的任何环境都没有授权时仍然拒绝");
+    }
+
+    @Test
+    void aConfigForAllLinesIsUniquePerEnvironmentAndItsEmployeeIsNotCheckedAgainstOneLine() {
+        AgentDefinitionEntity outsider = staff("agent-2", "巡检员工乙",
+                "[{\"businessLineCode\":\"" + OTHER_LINE + "\",\"environmentCode\":\"PROD\"}]");
+        when(agentMapper.findAgent("agent-2")).thenReturn(outsider);
+        Req req = new Req();
+        req.line = "*";
+        req.agentId = "agent-2";
+        assertEquals("全部业务线", configs.create(req.build(), "ops").businessLineName(), "员工只有别的业务线的授权也能存：派发时逐个范围校验");
+
+        Req duplicate = new Req();
+        duplicate.line = "*";
+        assertEquals("全部业务线在该环境下已有信号配置",
+                assertThrows(IllegalArgumentException.class, () -> configs.create(duplicate.build(), "ops")).getMessage());
+        Req allEnvironments = new Req();
+        allEnvironments.line = "*";
+        allEnvironments.environment = "";
+        configs.create(allEnvironments.build(), "ops");
+
+        Req forLine = new Req();
+        forLine.agentId = "agent-2";
+        assertEquals("巡检员工没有该业务线或环境的授权",
+                assertThrows(IllegalArgumentException.class, () -> configs.create(forLine.build(), "ops")).getMessage(),
+                "具体业务线的配置照常校验授权");
+        assertEquals(2, configs.list().size());
     }
 }

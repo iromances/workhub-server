@@ -129,6 +129,41 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
         assertThrows(IllegalArgumentException.class, () -> service.delete(created.id(), "admin"));
     }
 
+    // ---- v1.4：全部业务线与四档回退 ----
+
+    @Test
+    void resolveTakesTheMostSpecificOfTheFourScopes() {
+        var everyLine = service.create(new NotifyPolicyRequest("*", null, "P1", List.of("INBOX"), 60, 480, 24), "admin");
+        var everyLineProd = service.create(new NotifyPolicyRequest("*", "PROD", "P1", List.of("WECOM"), 45, 360, 18), "admin");
+        var line = service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of("INBOX", "WECOM"), 30, 240, 12), "admin");
+        var lineTest = service.create(new NotifyPolicyRequest("BL000012", "TEST", "P1", List.of("INBOX"), 15, 120, 6), "admin");
+
+        assertEquals(lineTest.id(), service.resolve("BL000012", "TEST", "P1").getId(), "业务线+环境最具体");
+        assertEquals(line.id(), service.resolve("BL000012", "PROD", "P1").getId(), "业务线的全部环境优先于全部业务线的生产环境");
+        assertEquals(everyLineProd.id(), service.resolve("BL000013", "PROD", "P1").getId(), "别的业务线用全部业务线的生产环境");
+        assertEquals(everyLine.id(), service.resolve("BL000013", "TEST", "P1").getId());
+        assertEquals(line.id(), service.resolve("BL000012", null, "P1").getId(), "没有环境编码按全部环境找");
+        assertNull(service.resolve("BL000012", "PROD", "P0"), "级别不回退：没配的级别就是没有策略");
+        assertNull(service.resolve("BL000012", "PROD", null));
+    }
+
+    @Test
+    void allBusinessLinesIsAnAllowedScope() {
+        var created = service.create(new NotifyPolicyRequest(" * ", "prod", "p1", List.of("wecom"), 30, 240, null), "admin");
+
+        assertEquals("*", created.businessLineCode());
+        assertEquals("全部业务线", created.businessLineName());
+        assertEquals("PROD", created.environmentCode());
+        assertEquals("全部业务线在该环境下已配置P1的通报策略", assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("*", "PROD", "P1", List.of("INBOX"), 30, 240, null), "admin")).getMessage());
+        service.create(new NotifyPolicyRequest("*", "", "P1", List.of("INBOX"), 30, 240, null), "admin");
+        service.create(new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 30, 240, null), "admin");
+
+        assertEquals(3, service.list(null).size(), "全部业务线与具体业务线、全部环境与具体环境互不重复");
+        assertEquals(2, service.list("*").size());
+        assertEquals("全部业务线", service.list("*").getFirst().businessLineName());
+    }
+
     private static NotifyPolicyEntity policy(String channels) {
         var policy = new NotifyPolicyEntity();
         policy.setChannels(channels);

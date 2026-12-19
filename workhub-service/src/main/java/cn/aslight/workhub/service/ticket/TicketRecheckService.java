@@ -13,7 +13,6 @@ import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
-import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import cn.aslight.workhub.model.ticket.IterationTicketLogEntity;
 import cn.aslight.workhub.model.ticket.TicketRecheckEntity;
@@ -262,8 +261,8 @@ public class TicketRecheckService {
     private String resolveAgent(IterationTicketEntity ticket, String environment) {
         String line = ticket.getBusinessLineCode();
         for (String configEnvironment : new String[]{environment, ticket.getEnvironmentCode()}) {
-            SignalConfigEntity config = configs.find(line, configEnvironment);
-            if (config != null && available(config.getAgentId(), line, environment)) return config.getAgentId();
+            SignalConfigService.Resolved resolved = configs.resolve(line, configEnvironment);
+            if (resolved != null && available(resolved.agentId(), line, environment)) return resolved.agentId();
         }
         for (AgentOrgRelationEntity relation : relations.listByLine(line)) {
             if (available(relation.subordinateAgentId(), line, environment)) return relation.subordinateAgentId();
@@ -509,8 +508,8 @@ public class TicketRecheckService {
     /** 提议人：当初发现问题的员工（或这条线配置的巡检员工）的上级里第一个启用着的；没有时记平台。 */
     private String proposerOf(IterationTicketEntity ticket) {
         String line = ticket.getBusinessLineCode();
-        SignalConfigEntity config = configs.find(line, ticket.getEnvironmentCode());
-        String agentId = config != null && !isBlank(config.getAgentId()) ? config.getAgentId() : ticket.getSourceAgentId();
+        SignalConfigService.Resolved resolved = configs.resolve(line, ticket.getEnvironmentCode());
+        String agentId = resolved != null && !isBlank(resolved.agentId()) ? resolved.agentId() : ticket.getSourceAgentId();
         if (isBlank(agentId)) return "平台";
         for (AgentOrgRelationEntity relation : relations.listSuperiors(agentId)) {
             AgentDefinitionEntity superior = agents.findAgent(relation.superiorAgentId());

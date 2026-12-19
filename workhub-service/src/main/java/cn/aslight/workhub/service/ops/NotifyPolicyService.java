@@ -23,8 +23,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * REQ-8537152e 通报策略：按业务线、环境、级别配置渠道、响应与解决时限、静默小时数。
- * 查找时先找该环境的策略，没有再退回“全部环境”的策略；都没有时由调用方沿用员工现有的预警配置。
+ * REQ-8537152e 通报策略：按业务线（或「全部业务线」）、环境（或「全部环境」）、级别配置渠道、响应与解决时限、静默小时数。
+ * 查找时沿四档范围从具体到宽泛回退，见 {@link PatrolScopes}；都没有时由调用方沿用员工现有的预警配置。
  */
 @Service
 public class NotifyPolicyService {
@@ -60,19 +60,19 @@ public class NotifyPolicyService {
 
     @Transactional
     public NotifyPolicyResponse create(NotifyPolicyRequest request, String operator) {
-        BusinessLineEntity line = requireEnabledBusinessLine(request.businessLineCode());
+        String lineCode = requireScopeLine(request.businessLineCode());
         String severity = requireSeverity(request.severity());
         String environmentCode = OncallRosterService.normalizeEnvironment(request.environmentCode());
         String channels = requireChannels(request.channels());
         requireMinutes(request.respondMinutes(), "响应时限");
         requireMinutes(request.resolveMinutes(), "解决时限");
         requireHours(request.suppressHours());
-        if (policies.find(line.getBusinessLineCode(), environmentCode, severity) != null) {
-            throw new IllegalArgumentException("该业务线在该环境下已配置" + severity + "的通报策略");
+        if (policies.find(lineCode, environmentCode, severity) != null) {
+            throw new IllegalArgumentException(PatrolScopes.label(lineCode) + "在该环境下已配置" + severity + "的通报策略");
         }
         LocalDateTime now = now();
         NotifyPolicyEntity entity = new NotifyPolicyEntity();
-        entity.setBusinessLineCode(line.getBusinessLineCode());
+        entity.setBusinessLineCode(lineCode);
         entity.setEnvironmentCode(environmentCode);
         entity.setSeverity(severity);
         entity.setChannels(channels);
@@ -131,13 +131,18 @@ public class NotifyPolicyService {
         if (audit != null) audit.record(operator, action, TARGET, id, snapshot(before), snapshot(after));
     }
 
-    /** 先找该环境的策略，没有再找全部环境的策略；都没有返回 null。环境与级别大小写不敏感。 */
+    /**
+     * 某业务线在某环境下某个级别实际生效的策略：沿四档范围取第一条命中的（Design §8.1），都没有返回 null。
+     * 环境与级别大小写不敏感。
+     */
     public NotifyPolicyEntity resolve(String businessLineCode, String environmentCode, String severity) {
-        String env = OncallRosterService.normalizeEnvironment(environmentCode);
         String level = severity == null ? null : severity.trim().toUpperCase(Locale.ROOT);
-        NotifyPolicyEntity policy = policies.find(businessLineCode, env, level);
-        return policy == null && !OncallRosterService.ALL_ENVIRONMENTS.equals(env)
-                ? policies.find(businessLineCode, OncallRosterService.ALL_ENVIRONMENTS, level) : policy;
+        if (level == null) return null;
+        for (PatrolScopes.Scope scope : PatrolScopes.candidates(businessLineCode, environmentCode)) {
+            NotifyPolicyEntity policy = policies.find(scope.line(), scope.environment(), level);
+            if (policy != null) return policy;
+        }
+        return null;
     }
 
     /** 逗号分隔的渠道串转为列表；存量为空时至少按站内信处理。 */
@@ -156,10 +161,18 @@ public class NotifyPolicyService {
 
     private NotifyPolicyResponse toResponse(NotifyPolicyEntity entity, Map<String, String> lineNames) {
         return new NotifyPolicyResponse(entity.getId(), entity.getBusinessLineCode(),
-                lineNames.getOrDefault(entity.getBusinessLineCode(), entity.getBusinessLineCode()),
+                PatrolScopes.displayName(entity.getBusinessLineCode(), lineNames.get(entity.getBusinessLineCode())),
                 entity.getEnvironmentCode(), entity.getSeverity(), channels(entity),
                 entity.getRespondMinutes(), entity.getResolveMinutes(), entity.getSuppressHours(),
                 entity.getCreatedBy(), entity.getCreatedAt(), entity.getUpdatedAt());
+    }
+
+    /** 配置可以用的业务线编码：「全部业务线」，或一条存在且启用的业务线。 */
+    private String requireScopeLine(String code) {
+        String normalized = trimToNull(code);
+        if (normalized == null) throw new IllegalArgumentException("业务线编码不能为空");
+        if (PatrolScopes.isAllLine(normalized)) return normalized;
+        return requireEnabledBusinessLine(normalized).getBusinessLineCode();
     }
 
     private BusinessLineEntity requireEnabledBusinessLine(String code) {
