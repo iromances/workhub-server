@@ -161,11 +161,16 @@ public final class PermissionTestSchema {
 
     /** 按分号拆分语句，去掉 -- 行注释；脚本里的字符串不含分号与转义引号。 */
     public static List<String> statements() {
+        return statements(MIGRATION);
+    }
+
+    /** 读取指定的迁移脚本并拆分语句，之后迁移的验收用例沿用同一套拆分规则。 */
+    public static List<String> statements(String migration) {
         String sql;
         try {
-            sql = Files.readString(Path.of(MIGRATION), StandardCharsets.UTF_8);
+            sql = Files.readString(Path.of(migration), StandardCharsets.UTF_8);
         } catch (IOException e) {
-            throw new IllegalStateException("读取迁移脚本失败：" + MIGRATION, e);
+            throw new IllegalStateException("读取迁移脚本失败：" + migration, e);
         }
         List<String> statements = new ArrayList<>();
         StringBuilder current = new StringBuilder();
