@@ -103,7 +103,7 @@ class AgentMemoryServiceTest {
 
     private AgentDefinitionEntity agent(String id, String owner) {
         var entity = new AgentDefinitionEntity(id, "叉车运维员", json.writeValueAsString(
-                new AgentConfiguration("叉车运维员", "按职责回答", 1L, "model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)),
+                new AgentConfiguration("叉车运维员", "按职责回答", 1L, "model", List.of(new AgentScope("BL000012", "TEST")), 1)),
                 true, owner, 0, LocalDateTime.of(2026, 11, 28, 9, 0), LocalDateTime.of(2026, 11, 28, 9, 0));
         mapper.insertAgent(entity);
         return entity;

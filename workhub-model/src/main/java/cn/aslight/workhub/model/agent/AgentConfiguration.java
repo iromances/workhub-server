@@ -12,8 +12,6 @@ public record AgentConfiguration(
         @NotNull @Positive Long providerConfigId,
         @Size(max = 128) String model,
         @NotNull @Size(max = 100) List<@Valid AgentScope> scopes,
-        @Min(1) @Max(200) int maxSteps,
-        @Min(30) @Max(14400) int maxRunSeconds,
         /** 兼容历史配置，调度不再使用此字段限制并发。 */
         int maxConcurrentRuns,
         /** 巡检预警级别：报告含 ≥ 该级别才触发预警；存量缺省 P0。 */
@@ -33,7 +31,7 @@ public record AgentConfiguration(
 
     /** 兼容构造器：存量调用点不携带预警字段，归一化为默认 P0+站内信。 */
     public AgentConfiguration(String name, String description, Long providerConfigId, String model,
-                              List<AgentScope> scopes, int maxSteps, int maxRunSeconds, int maxConcurrentRuns) {
-        this(name, description, providerConfigId, model, scopes, maxSteps, maxRunSeconds, maxConcurrentRuns, null, null);
+                              List<AgentScope> scopes, int maxConcurrentRuns) {
+        this(name, description, providerConfigId, model, scopes, maxConcurrentRuns, null, null);
     }
 }

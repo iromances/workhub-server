@@ -65,7 +65,7 @@ class CollaborationMysqlTest {
                 Set.of("agent:view","agent:task:operate","agent:manage")));
         when(agents.findAgent(anyString())).thenAnswer(x->{
             String name=x.getArgument(0);
-            var config=new AgentConfiguration(name,"demo",1L,"demo",List.of(scope,other),2,60,1);
+            var config=new AgentConfiguration(name,"demo",1L,"demo",List.of(scope,other),1);
             return new AgentDefinitionEntity(name,name,cmd.encode(config),true,name+"-owner",1,utc(now),utc(now),
                     "CRON","0 0 * * * *","Asia/Shanghai","SKIP",true,utc(now.plusSeconds(3600)),"demo",null,1,null);
         });
@@ -446,7 +446,6 @@ class CollaborationMysqlTest {
             assertEquals(2,queries.artifacts(lead,remote.id()).size());
             System.out.println("C13 WorkHub item="+remote.id()+" RETURN V1="+original.sourceRef()+" ACCEPT V2="+corrected.sourceRef());
             for(int k=0;k<3;k++) System.out.println(peerLine(process));
-            db.db.update("update pm_collab_quota set max_runs=3,max_seconds=45 where team_id=?",team);
             var dropped=items.create(lead,new NewItem(id(),null,team,"REMOTE_CHECK",scope,request().window(),
                     "worker","reviewer","合成断线",List.of("A"),"NORMAL",request().dueAt()));
             var unconfirmed=assertThrows(Rejected.class,()->approvedRemote(registry,dropped.id(),"remote-attempts",
@@ -457,7 +456,6 @@ class CollaborationMysqlTest {
             var missing=peerLine(process).split(" ")[4];
             String attempt=dropped.attemptId();
             assertEquals("UNKNOWN",db.attempt(attempt,false).status());
-            assertEquals(45,db.count("select reserved_seconds from pm_collab_quota where team_id=?",team));
             long oldPid=process.pid();
             process.destroyForcibly().waitFor();
             config.put("port",Integer.toString(java.net.URI.create(endpoint).getPort()));
@@ -473,16 +471,7 @@ class CollaborationMysqlTest {
             assertEquals("CANCELED",registry.remote(lead,attempt,"cancel",
                     new PeerRegistry.Remote(id(),joined.version(),peer,missing,null,null)).status());
             assertEquals(1,db.count("select count(*) from pm_collab_remote_message where item_id=?",dropped.id()));
-            assertEquals(1,db.count("select count(*) from pm_collab_ledger where attempt_id=?",attempt));
-            System.out.println("C15 interrupted after durable reply, relinked "+missing+" canceled, one reservation, actual usage unknown");
-            var changes=new OrganizationChanges(cmd,acl);
-            var charge=changes.request(lead,new OrganizationChanges.Request(id(),1L,team,"USAGE","合成回执",null,null,null,7L,null,attempt,true,"receipt-319"));
-            var vote=new OrganizationChanges.Vote(id(),1L,db.value("select digest from pm_collab_change where id=?",charge.id()),"复核",true);
-            var beta=Subject.human("beta");
-            assertEquals(changes.vote(beta,charge.id(),vote),changes.vote(beta,charge.id(),vote));
-            assertEquals(7,db.count("select used_seconds from pm_collab_quota where team_id=?",team));
-            assertEquals(30,db.count("select reserved_seconds from pm_collab_quota where team_id=?",team));
-            System.out.println("C18 canceled remote manually settled once 7s, other unknown reservations remain 30s");
+            System.out.println("C15 interrupted after durable reply, relinked "+missing+" canceled, sent once");
             protocol.bindIntake("test-in",item,lead,acl);
             var endpointIn=new EvidenceEndpoint(protocol,List.of(
                     new EvidenceEndpoint.Identity("test-in",item,hash(config.get("in")),Instant.now().plusSeconds(60)),
@@ -595,7 +584,8 @@ class CollaborationMysqlTest {
     @Test void c18Changes() {
         var changes=new OrganizationChanges(cmd,acl);
         var beta=Subject.human("beta");
-        var request=new OrganizationChanges.Request(id(),1L,team,"QUOTA","合成调额","2026-12","NORMAL",3L,180L,null,null,null,null);
+        // REQ-09dc7a9d v1.1：额度调整与用量核销两类变更已删除，申请重放与表决改用组织时区验证
+        var request=new OrganizationChanges.Request(id(),1L,team,"ZONE","合成时区","Asia/Tokyo");
         var pending=changes.request(lead,request);
         assertEquals(pending,changes.request(lead,request));
         var digest=db.value("select digest from pm_collab_change where id=?",pending.id());
@@ -604,8 +594,11 @@ class CollaborationMysqlTest {
         assertThrows(Rejected.class,()->changes.vote(Subject.human("alpha"),pending.id(),vote));
         assertEquals("APPLIED",changes.vote(beta,pending.id(),vote).status());
         assertEquals("APPLIED",changes.vote(beta,pending.id(),vote).status());
-        assertEquals(3,db.count("select max_runs from pm_collab_quota where team_id=?",team));
-        var z=changes.request(lead,new OrganizationChanges.Request(id(),1L,team,"ZONE","时区",null,null,null,null,"America/New_York",null,null,null));
+        assertEquals("Asia/Tokyo",OrganizationChanges.zone(cmd,team,ZoneOffset.UTC).getId());
+        // 已删除的两类变更不能再申请
+        assertThrows(Rejected.class,()->changes.request(lead,new OrganizationChanges.Request(id(),1L,team,"QUOTA","合成调额",null)));
+        assertThrows(Rejected.class,()->changes.request(lead,new OrganizationChanges.Request(id(),1L,team,"USAGE","合成核销",null)));
+        var z=changes.request(lead,new OrganizationChanges.Request(id(),1L,team,"ZONE","时区","America/New_York"));
         var zv=new OrganizationChanges.Vote(id(),1L,db.value("select digest from pm_collab_change where id=?",z.id()),"确认",true);
         changes.vote(beta,z.id(),zv);
         assertEquals("America/New_York",OrganizationChanges.zone(cmd,team,ZoneOffset.UTC).getId());
@@ -618,37 +611,7 @@ class CollaborationMysqlTest {
         db.db.update("update pm_collab_grant_scope set revoked_at=? where team_id=? and subject_id='beta'",cmd.now(),team);
         assertThrows(Rejected.class,()->changes.vote(beta,expanded.id(),gv));
         assertFalse(acl.allowed(Subject.human("new-user"),team,scope,"VIEW"));
-        System.out.println("C17 C18 quota replay, zone, self/unauthorized and revoked grant approval blocked");
-    }
-
-    @Test void c18() throws Exception {
-        var ledger=new QuotaLedger(cmd,acl);
-        var zone=ZoneId.of("Asia/Shanghai");
-        var attempts=List.of(items.create(lead,request()).attemptId(),items.create(lead,request()).attemptId());
-        db.db.update("insert into pm_collab_quota(team_id,period_key,pool,max_runs,max_seconds) values(?,'2026-12','NORMAL',1,100)",team);
-        try(var pool=Executors.newFixedThreadPool(2)) {
-            var both=attempts.stream().map(a->pool.submit(()->{
-                try {ledger.reserve(a,zone,60); return a;}
-                catch (Rejected e) {assertEquals(429,e.status);return "";}
-            })).toList();
-            var winner=both.getFirst().get()+both.getLast().get();
-            assertTrue(attempts.contains(winner));
-            ledger.settle(winner,true,null,null);
-            assertEquals(60,db.count("select reserved_seconds from pm_collab_quota where team_id=?",team));
-            ledger.settle(winner,true,35L,null);
-            ledger.settle(winner,true,35L,null);
-            assertEquals(1,db.count("""
-                select count(*) from pm_collab_quota where team_id=? and used_runs=1 and used_seconds=35
-                and reserved_runs=0 and reserved_seconds=0 and max_seconds-used_seconds=65
-                """,team));
-            assertEquals(2,db.count("select count(*) from pm_collab_ledger where attempt_id=? and amount is null",winner));
-            var nextMonth=new CollaborationCommands(db,cmd.switches,json,new DataSourceTransactionManager(source),
-                    Clock.fixed(Instant.parse("2027-01-01T00:00:00Z"),ZoneOffset.UTC));
-            db.db.update("insert into pm_collab_quota(team_id,period_key,pool,max_runs,max_seconds) values(?,'2027-01','NORMAL',1,100)",team);
-            new QuotaLedger(nextMonth,acl).settle(winner,true,35L,null);
-            assertEquals(0,db.count("select used_runs from pm_collab_quota where team_id=? and period_key='2027-01'",team));
-            System.out.println("C18 winner="+winner+" used=35 available=65 reserved=0 price=unknown");
-        }
+        System.out.println("C17 C18 zone change replay, retired quota kinds rejected, self/unauthorized and revoked grant approval blocked");
     }
 
     @Test void c19() {
@@ -1116,7 +1079,6 @@ class CollaborationMysqlTest {
         if(db.count("select count(*) from pm_collab_policy where action_code='REMOTE' and team_id=?",team)==0) {
             assertThrows(Rejected.class,()->gov.publish(lead,new Governance.Rule(id(),0L,team,scope,"REMOTE",1,now.plusSeconds(3600))));
             gov.publish(lead,new Governance.Rule(id(),0L,team,scope,"REMOTE",2,now.plusSeconds(3600)));
-            db.db.update("insert into pm_collab_quota(team_id,period_key,pool,max_runs,max_seconds) values(?,'2026-12','NORMAL',2,30)",team);
         }
         var pending=registry.remote(lead,key,op,body);
         assertEquals("PENDING",pending.status());
@@ -1326,18 +1288,8 @@ class CollaborationMysqlTest {
         System.out.println("C16 C17 concurrent disable rejected queued creation, stale detail denied, separate governance actor restored v3");
     }
 
-    @Test void monthBoundaryAndAudit() {
-        var ledger=new QuotaLedger(cmd,acl);
-        var a=items.create(lead,request()).attemptId();
-        db.db.update("insert into pm_collab_quota(team_id,period_key,pool,max_runs,max_seconds) values(?,'2026-12','NORMAL',2,120),(?,'2027-01','NORMAL',2,120)",team,team);
-        ledger.reserve(a,ZoneOffset.UTC,60);
-        var future=new CollaborationCommands(db,cmd.switches,json,new DataSourceTransactionManager(source),
-                Clock.fixed(Instant.parse("2027-01-01T00:01:00Z"),ZoneOffset.UTC));
-        var later=new QuotaLedger(future,acl);
-        later.settle(a,true,42L,null);
-        later.settle(a,true,42L,null);
-        assertEquals(42,db.count("select used_seconds from pm_collab_quota where team_id=? and period_key='2026-12'",team));
-        assertEquals(0,db.count("select used_seconds from pm_collab_quota where team_id=? and period_key='2027-01'",team));
+    /** REQ-09dc7a9d v1.1：额度台账已删除，本用例只保留审计导出部分（不含其他团队、操作者与证据，撤权后不可导出）。 */
+    @Test void auditExportExcludesOtherTeamsAndIsRevocable() {
         String first=items.create(lead,request()).id();
         items.act(lead,first,"reviews",review(deliver(first,true),"ACCEPT"));
         var auditor="audit-"+id();
@@ -1348,12 +1300,12 @@ class CollaborationMysqlTest {
         String otherItem=items.create(lead,request()).id();
         items.act(lead,otherItem,"reviews",review(deliver(otherItem,true),"ACCEPT"));
         var report=new CollaborationAudit(cmd,acl);
-        String csv=report.csv(Subject.human(auditor),false);
+        String csv=report.csv(Subject.human(auditor));
         assertTrue(csv.contains(first));
         assertFalse(csv.contains(otherItem) || csv.contains(lead.user()) || csv.contains("需核实"));
         db.db.update("update pm_collab_grant_scope set revoked_at=? where subject_id=? and action_code='EXPORT'",cmd.now(),auditor);
-        assertThrows(Rejected.class,()->report.csv(Subject.human(auditor),false));
-        System.out.println("C18 C19 cross-month settlement 42/0, audit excludes other team, actor and evidence, export revoked");
+        assertThrows(Rejected.class,()->report.csv(Subject.human(auditor)));
+        System.out.println("C18 C19 audit excludes other team, actor and evidence, export revoked");
     }
 
 

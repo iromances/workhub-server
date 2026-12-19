@@ -11,7 +11,7 @@ import static cn.aslight.workhub.service.collaboration.CollaborationRules.*;
 public class CollaborationInbox {
     /** 只传达现有动作结果，不为同一次决策重复生成待办。 */
     private static final Set<String> INFORMATION=Set.of("DUE_CREATED","ATTEMPT_CHANGED","REVIEW_DECIDED",
-            "ASSIST_DECIDED","APPROVAL_DECIDED","APPROVED_INTENT","USAGE_SETTLED");
+            "ASSIST_DECIDED","APPROVAL_DECIDED","APPROVED_INTENT");
     private final CollaborationCommands cmd;
     private final CollaborationStore db;
     private final CollaborationAccess acl;

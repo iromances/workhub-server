@@ -164,7 +164,7 @@ class AgentOptionsServiceTest {
 
     private AgentDefinitionEntity agent(String id, String owner, Long providerId, String model) {
         var cfg = new AgentConfiguration("测试员工", "职责", providerId, model,
-                List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1);
+                List.of(new AgentScope("BL000012", "TEST")), 1);
         var now = LocalDateTime.ofInstant(base, ZoneOffset.UTC);
         return new AgentDefinitionEntity(id, "测试员工", json.writeValueAsString(cfg), true, owner, 0, now, now,
                 "MANUAL", null, "Asia/Shanghai", "SKIP", false, null, null, null, 0, null);

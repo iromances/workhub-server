@@ -162,12 +162,61 @@ class AgentWorkbenchServiceTest {
     void descriptionRoundTripsWithoutPositionOrLegacyInstructionKeys() {
         // REQ-e9ff9caf：岗位已删除、职责改为描述；保存后的配置 JSON 只含 description，不再含 position/instructions
         var created = service.create(new AgentSaveRequest(null,
-                new AgentConfiguration("描述员工", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model", List.of(), 20, 60, 1), null), "owner");
+                new AgentConfiguration("描述员工", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model", List.of(), 1), null), "owner");
         assertEquals("叉车业务线的运维数字员工，负责巡检并输出报告", created.configuration().description());
         String stored = jdbc.queryForObject("SELECT configuration_json FROM pm_agent_definition WHERE id = ?", String.class, created.id());
         assertTrue(stored.contains("\"description\""), stored);
         assertFalse(stored.contains("\"position\""), stored);
         assertFalse(stored.contains("\"instructions\""), stored);
+    }
+
+    /** REQ-09dc7a9d：行动上限与运行时长已从配置里删除；存量 JSON 与旧页面请求里的这两个键被忽略。 */
+    @Test
+    void configurationCarryingTheRemovedLimitsStillLoadsAndSaves() {
+        String legacy = """
+                {"expectedVersion":null,"alertWebhook":null,"configuration":{"name":"老员工","description":"按职责回答",
+                 "providerConfigId":1,"model":"first-model","scopes":[],
+                 "maxSteps":40,"maxRunSeconds":900,"maxConcurrentRuns":1,"alertLevel":"P1","alertChannels":["INBOX"]}}
+                """;
+        var request = json.readValue(legacy, AgentSaveRequest.class);
+        assertEquals("老员工", request.configuration().name());
+        assertEquals(1, request.configuration().maxConcurrentRuns());
+        assertEquals("P1", request.configuration().alertLevel());
+        var saved = service.create(request, "owner");
+        assertEquals("老员工", saved.configuration().name());
+        // 落库与回读的配置都不再带这两个键
+        String stored = jdbc.queryForObject("SELECT configuration_json FROM pm_agent_definition WHERE id = ?", String.class, saved.id());
+        assertFalse(stored.contains("maxSteps"), stored);
+        assertFalse(stored.contains("maxRunSeconds"), stored);
+        // 迁移执行前入队的轮次快照仍带旧键：新代码照常读取，其余字段与缺省归一化不变
+        var snapshot = json.readValue("""
+                {"name":"老员工","description":"按职责回答","providerConfigId":1,"model":"first-model","scopes":[],
+                 "maxSteps":7,"maxRunSeconds":60,"maxConcurrentRuns":1}
+                """, AgentConfiguration.class);
+        assertEquals("老员工", snapshot.name());
+        assertEquals("first-model", snapshot.model());
+        assertEquals("P0", snapshot.alertLevel());
+        assertEquals(List.of("INBOX"), snapshot.alertChannels());
+    }
+
+    /** REQ-09dc7a9d：步数与耗时只是执行记录，超过原上限（200 步、14400 秒）后照常发起调用与使用工具。 */
+    @Test
+    void stepsAndElapsedTimeAreRecordsNotLimits() {
+        var agent = enabledAgent();
+        var run = send(agent, "巡检", "长任务", "k1").run();
+        var claim = store.claim();
+        store.heartbeat(claim.id(), claim.ownerToken(), 86_400_000L);
+        jdbc.update("UPDATE pm_agent_run SET step_count = 200 WHERE id = ?", run.id());
+        assertDoesNotThrow(() -> store.requireActive(claim.id(), claim.ownerToken()));
+        assertDoesNotThrow(() -> store.toolContext(run.id()));
+        assertDoesNotThrow(() -> store.lockActiveContext(run.id(), claim.ownerToken()));
+        store.beginModel(claim.id(), claim.ownerToken(), Map.of("providerConfigId", 1));
+        assertEquals("step:201", json.readTree(store.get(run.id()).externalHandle()).path("key").asText());
+        store.endModel(claim.id(), claim.ownerToken(), 201, Map.of("succeeded", true));
+        store.beginNative(claim.id(), claim.ownerToken(), "cli:1", "HOST");
+        assertEquals("cli:1", json.readTree(store.get(run.id()).externalHandle()).path("key").asText());
+        assertEquals(202, store.get(run.id()).stepCount());
+        assertEquals(86_400_000L, store.get(run.id()).elapsedMillis());
     }
 
     @Test
@@ -553,14 +602,15 @@ class AgentWorkbenchServiceTest {
         assertNull(store.get(run.id()).toolToken());
     }
 
+    /** REQ-09dc7a9d：不再按时间收尾。进程还在或探测不到结论时，无论过多久都保持待确认；探测到进程已结束才收尾。 */
     @Test
-    void lostExecutorWithLiveProcessWaitsThenSettlesAfterTheRunBudget() {
+    void lostExecutorWithLiveProcessKeepsWaitingUntilTheProcessIsConfirmedGone() {
         var agent = enabledAgent();
         var run = send(agent, "巡检", "进程还在但执行器失联", "k1").run();
         var claim = store.claim();
         store.beginNative(claim.id(), claim.ownerToken(), "cli:1", "HOST");
         store.nativeStarted(claim.id(), claim.ownerToken(), "cli:1", 4242L, "2026-11-03T18:00:00Z");
-        when(processes.observe("HOST", 4242L, "2026-11-03T18:00:00Z")).thenReturn("RUNNING");
+        when(processes.observe("HOST", 4242L, "2026-11-03T18:00:00Z")).thenReturn("RUNNING", "LIVE_IDENTITY_UNAVAILABLE", "REMOTE_HOST");
         clock.advance(AgentRunStore.LEASE_SECONDS + 1);
         store.recoverExpired(run.id());
         // 进程仍在运行：保留持有者、租约、令牌与句柄，等下一轮再探测；期间工具调用被拒绝
@@ -571,18 +621,41 @@ class AgentWorkbenchServiceTest {
         assertNotNull(waiting.externalHandle());
         assertTrue(waiting.errorMessage().contains("待核实"), waiting.errorMessage());
         assertThrows(IllegalArgumentException.class, () -> store.toolContext(waiting.id()));
-        clock.advance(60);
+        // 旧实现在“运行时长 + 600 秒”后按无结果收尾；现在过了两天、后两次探测都拿不到结论，仍然待确认
+        clock.advance(86_400);
         store.recoverExpired(run.id());
         assertEquals("WAITING_RESOURCE", store.get(run.id()).status());
-        // 超过运行预算（60 秒）加宽限（600 秒）仍无结果：按无结果收尾，并如实记录没有取得进程树停止的确认
-        clock.advance(540);
+        clock.advance(86_400);
+        store.recoverExpired(run.id());
+        var stillWaiting = store.get(run.id());
+        assertEquals("WAITING_RESOURCE", stillWaiting.status());
+        assertNotNull(stillWaiting.externalHandle());
+        assertNull(store.event(run.id(), "cli:1:result"), "没有取得进程结束的确认，不能写回执");
+        // 探测到本机进程已不存在：按无结果收尾，并如实记录探测结果
+        when(processes.observe("HOST", 4242L, "2026-11-03T18:00:00Z")).thenReturn("PARENT_NOT_FOUND");
         store.recoverExpired(run.id());
         var settled = store.get(run.id());
         assertEquals("FAILED", settled.status());
-        assertTrue(settled.errorMessage().contains("超过运行预算"), settled.errorMessage());
+        assertTrue(settled.errorMessage().contains("进程已结束但没有取得回复"), settled.errorMessage());
         assertNull(settled.toolToken());
-        assertFalse(json.readTree(store.event(run.id(), "cli:1:result").payloadJson()).path("processTreeStopped").asBoolean());
-        assertEquals("TIME_SETTLED", json.readTree(store.event(run.id(), "cli:1:result").payloadJson()).path("processObservation").asText());
+        assertNull(settled.externalHandle());
+        var result = json.readTree(store.event(run.id(), "cli:1:result").payloadJson());
+        assertTrue(result.path("processTreeStopped").asBoolean());
+        assertEquals("PARENT_NOT_FOUND", result.path("processObservation").asText());
+    }
+
+    @Test
+    void lostExecutorWithoutRegisteredProcessNeverSettlesByTime() {
+        // 未登记进程号（启动与登记之间失联）：没有任何可探测的依据，只能保持待确认
+        var agent = enabledAgent();
+        var run = send(agent, "巡检", "启动后立刻失联", "k1").run();
+        var claim = store.claim();
+        store.beginNative(claim.id(), claim.ownerToken(), "cli:1", "HOST");
+        clock.advance(AgentRunStore.LEASE_SECONDS + 1 + 86_400);
+        store.recoverExpired(run.id());
+        assertEquals("WAITING_RESOURCE", store.get(run.id()).status());
+        verify(processes, never()).observe(any(), any(), any());
+        assertNull(store.event(run.id(), "cli:1:result"));
     }
 
     @Test
@@ -643,10 +716,10 @@ class AgentWorkbenchServiceTest {
     }
 
     private AgentConfiguration config(String name, String model) {
-        return new AgentConfiguration(name, "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, model, List.of(testScope), 20, 60, 1);
+        return new AgentConfiguration(name, "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, model, List.of(testScope), 1);
     }
 
-    /** 可拨动的时钟：验证“超时 + 宽限”“运行预算 + 宽限”这类按时间收尾的分支。 */
+    /** 可拨动的时钟：验证“超时 + 宽限”这类按时间收尾的分支，以及待确认状态不随时间改变。 */
     private static final class MutableClock extends Clock {
         private Instant at;
         MutableClock(Instant at) { this.at = at; }

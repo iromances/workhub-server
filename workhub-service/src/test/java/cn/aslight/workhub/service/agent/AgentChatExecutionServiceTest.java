@@ -198,7 +198,7 @@ class AgentChatExecutionServiceTest {
     private AgentDefinitionResponse enabledAgent(String user, String channelType) {
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员",
                 "按职责回答", 1L, channelType.equals("CLI") ? "fixture/glm-test" : null,
-                List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), user);
+                List.of(new AgentScope("BL000012", "TEST")), 1), null), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
 
@@ -522,6 +522,49 @@ class AgentChatExecutionServiceTest {
         assertNull(mapper.findConversation(conversation.id()).nativeSessionId());
     }
 
+    /** REQ-09dc7a9d：API 轮次单次模型调用的超时固定 300 秒，不再随已耗时缩短。 */
+    @Test
+    void apiTurnAlwaysRequestsTheFixedCallTimeout() throws Exception {
+        var agent = enabledAgent("owner", "API");
+        var run = chatRun(agent, "看下今早的账务差异", "k1", "owner");
+        // 已耗时 800 秒：旧实现会把单次调用超时压到“时长 − 已耗时”= 100 秒
+        jdbc.update("UPDATE pm_agent_run SET elapsed_millis=800000 WHERE id=?", run.id());
+        var gateway = mock(AiGatewayClient.class);
+        when(gateway.executeAgentApi(any())).thenReturn(AiGatewayResult.succeeded("API 回复", "configured", "configured-model", 10));
+        chatService = new AgentChatExecutionService(mapper, store, workspaces, memory, gateway, List.of(),
+                broadcaster, json, new cn.aslight.workhub.config.McpProperties(), "", "8080", "");
+        var claim = store.claim();
+        chatService.execute(claim.id(), claim.ownerToken());
+        assertEquals("COMPLETED", store.get(run.id()).status());
+        verify(gateway).executeAgentApi(argThat(in -> in.timeoutSeconds() == 300));
+        assertEquals(300, json.readTree(store.event(run.id(), "step:1:request").payloadJson()).path("timeoutSeconds").asInt());
+    }
+
+    /** REQ-09dc7a9d：CLI 轮次不再受 AI 接入“调用超时”约束；进程挂起超过该时长仍在执行，直到使用者停止。 */
+    @Test
+    void cliTurnIsNotCutByTheProviderCallTimeout() throws Exception {
+        useCliChannel();
+        providers.getEnabledById(1L).setCallTimeoutSeconds(1);
+        var agent = enabledAgent("owner", "CLI");
+        chatService = chatService(() -> "hang", phase -> workspaceRoot.resolve(agent.id()).resolve("transcript-" + phase + ".txt"));
+        var run = chatRun(agent, "长时间的问题", "k1", "owner");
+        var claim = store.claim();
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var running = pool.submit(() -> chatService.execute(claim.id(), claim.ownerToken()));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (System.nanoTime() < deadline && !String.valueOf(store.get(run.id()).externalHandle()).contains("\"pid\"")) Thread.sleep(20);
+            assertTrue(String.valueOf(store.get(run.id()).externalHandle()).contains("\"pid\""), "CLI 进程应已启动");
+            // 旧实现在接入的调用超时（1 秒）到点时抛“CLI 运行时间预算已耗尽”；现在过了两倍多仍在执行
+            Thread.sleep(2500);
+            assertFalse(running.isDone(), "超过接入的调用超时后轮次不应被终止");
+            assertEquals("RUNNING", store.get(run.id()).status());
+            workbench.cancel(run.agentId(), run.id(), store.get(run.id()).version(), "owner");
+            var stopped = assertThrows(ExecutionException.class, () -> running.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(AgentRunStore.StopRequested.class, stopped.getCause());
+            assertNull(store.get(run.id()).externalHandle(), "进程树确认停止后解除外部句柄");
+        }
+    }
+
     /** REQ-a94537c5：同会话排队发送时，前一轮回放不串入后续排队消息，且执行顺序严格按消息顺序。 */
     @Test
     void queuedTurnsExecuteInOrderWithoutLeakingFutureMessagesIntoReplay() throws Exception {
@@ -605,7 +648,7 @@ class AgentChatExecutionServiceTest {
     void chatTurnsAcceptOperatePermissionForOrdinaryOwners() {
         // 普通用户创建自己的员工并发起对话：requireRunAuthorization 的 CHAT 口径（agent:task:operate，不再要求 assign）
         var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "other");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "other");
         workbench.setEnabled(own.id(), own.version(), true, "other");
         var run = chatRun(own, "我的问题", "k1", "other");
         var claim = store.claim();
@@ -621,18 +664,18 @@ class AgentChatExecutionServiceTest {
     @Test
     void ownerCanNowUpdateEnableAndDeleteOwnAgent() {
         var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "other");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "other");
         // 归属人可启停、修改、删除自己的员工（原要求 agent:manage；停用级联取消等安全校验保留）
         var enabled = workbench.setEnabled(own.id(), own.version(), true, "other");
         var updated = workbench.update(enabled.id(), new AgentSaveRequest(enabled.version(),
-                new AgentConfiguration("改名后的员工", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "other");
+                new AgentConfiguration("改名后的员工", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "other");
         assertEquals("改名后的员工", updated.configuration().name());
         var disabled = workbench.setEnabled(updated.id(), updated.version(), false, "other");
         workbench.deleteAgent(disabled.id(), disabled.version(), "other");
         assertNull(mapper.findAgent(disabled.id()));
         // 无归属且无管理权的第三方仍被拒
         var owners = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("管理员员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "owner");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "owner");
         workbench.setEnabled(owners.id(), owners.version(), true, "owner");
         assertThrows(org.springframework.security.access.AccessDeniedException.class, () ->
                 workbench.setEnabled(owners.id(), owners.version(), false, "other"));

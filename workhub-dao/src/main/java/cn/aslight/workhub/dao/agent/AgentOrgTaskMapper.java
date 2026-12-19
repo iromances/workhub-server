@@ -68,18 +68,6 @@ public interface AgentOrgTaskMapper {
     @Update("UPDATE pm_agent_org_task SET reported=#{reported}, updated_at=#{updatedAt} WHERE id=#{id}")
     int markReported(@Param("id") String id, @Param("reported") String reported, @Param("updatedAt") LocalDateTime updatedAt);
 
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE origin_run_id=#{runId}")
-    long countByOriginRun(@Param("runId") String runId);
-
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE relation_id=#{relationId} AND status='OPEN'")
-    long countOpenByRelation(@Param("relationId") String relationId);
-
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE relation_id=#{relationId} AND created_at>=#{from}")
-    long countByRelationSince(@Param("relationId") String relationId, @Param("from") LocalDateTime from);
-
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE to_agent_id=#{agentId} AND kind='REPORT' AND status='OPEN'")
-    long countOpenReportsTo(@Param("agentId") String agentId);
-
     @Delete("DELETE FROM pm_agent_org_task WHERE conversation_id=#{conversationId}")
     int deleteByConversation(@Param("conversationId") String conversationId);
 

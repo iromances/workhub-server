@@ -303,7 +303,7 @@ public class AgentWorkbenchService {
         if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("数字员工待执行的对话轮次达到上限");
         var snapshot = new AgentConfiguration(configuration.name(), configuration.description(),
                 configuration.providerConfigId(), model,
-                scope==null?configuration.scopes():scopes, configuration.maxSteps(), configuration.maxRunSeconds(), configuration.maxConcurrentRuns(),
+                scope==null?configuration.scopes():scopes, configuration.maxConcurrentRuns(),
                 configuration.alertLevel(), configuration.alertChannels());
         var run = new AgentRunEntity(id(), agentId, triggerKey, actor.name(),
                 encode(snapshot), encode(new AgentRunSpec(objective, scopes, reasoningLevel)), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,

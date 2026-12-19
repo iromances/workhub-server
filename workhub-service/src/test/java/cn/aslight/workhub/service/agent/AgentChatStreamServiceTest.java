@@ -157,7 +157,7 @@ class AgentChatStreamServiceTest {
 
     private AgentDefinitionResponse enabledAgent(String user) {
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员",
-                "按职责回答", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1), null), user);
+                "按职责回答", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 1), null), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
 

@@ -44,11 +44,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * API 通道：普通轮次使用工位指引、记忆与回放。受控协作轮次仅使用本次授权材料。
  * 文本增量与工具活动经 {@link AgentRunEventBroadcaster} 推给 SSE；工具活动同时写 CHAT_ACTIVITY 运行事件（每轮上限 200 条）。
  * CLI 进程拿到带本轮工具令牌的 MCP 地址：报告、交付、监测、定时都由模型在对话里调用工具完成（AgentChatBridgeService 等）。
- * 收尾：成功走 {@link AgentRunStore#finishChat}；失败/取消/超时走 finish 对应状态。轮次结束后的预警与工单摄取在协调器的钩子里。
+ * 收尾：成功走 {@link AgentRunStore#finishChat}；失败、取消走 finish 对应状态。轮次结束后的预警与工单摄取在协调器的钩子里。
  */
 @Service
 public class AgentChatExecutionService {
     private static final Logger log = LoggerFactory.getLogger(AgentChatExecutionService.class);
+    /** API 轮次单次模型调用的传输超时，不是运行时长限制。 */
+    static final int API_CALL_TIMEOUT_SECONDS = 300;
     /** 回放对话预算：从新到旧取完整轮次，超出预算即止（Design §3 回放兜底）。 */
     static final int REPLAY_BUDGET_CHARS = 60_000;
     /** 每轮 CHAT_ACTIVITY 事件上限，超出丢弃（Design §3 SSE）。 */
@@ -154,7 +156,7 @@ public class AgentChatExecutionService {
             store.finish(runId, owner, "FAILED", null, "对话上下文超过上限，请开启新会话或精简历史");
             return;
         }
-        int timeout = Math.toIntExact(Math.max(1, Math.min(300, context.configuration().maxRunSeconds() - run.elapsedMillis() / 1000)));
+        int timeout = API_CALL_TIMEOUT_SECONDS;
         int step = store.beginModel(runId, owner, Map.of("providerConfigId", context.configuration().providerConfigId(),
                 "model", context.configuration().model(), "timeoutSeconds", timeout));
         var binding = json.readValue(run.providerBindingJson(), AgentProviderBinding.class);
@@ -181,7 +183,7 @@ public class AgentChatExecutionService {
         store.finishChat(runId, owner, answer.output(), null, null, null);
     }
 
-    /** CLI 通道：续接或回放重建；取消/超时/失败异常上抛，由协调器按既有口径 finish。 */
+    /** CLI 通道：续接或回放重建；取消/失败异常上抛，由协调器按既有口径 finish。 */
     private void cliTurn(AgentRunEntity run, String owner, AiProviderConfigEntity provider,
                          AgentConversationEntity conversation, String agentsMd, AgentToolContext context) {
         String runId = run.id();
@@ -265,9 +267,7 @@ public class AgentChatExecutionService {
                     ZCodeCliClient.readProtocol(observed.getInputStream(), launch.conversation(), progress -> { });
                 } catch (Exception ex) { readerFailure.set(ex); }
             });
-            long remaining = Math.max(1, context.configuration().maxRunSeconds() * 1000L - store.get(runId).elapsedMillis());
-            if (provider.getCallTimeoutSeconds() != null) remaining = Math.min(remaining, provider.getCallTimeoutSeconds() * 1000L);
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remaining);
+            // CLI 轮次不设截止时间：运行到进程自行结束或使用者停止（停止请求经心跳中断本线程，finally 停掉进程树）。
             while (process.isAlive()) {
                 process.descendants().forEach(child -> descendants.put(child.pid(), child));
                 store.requireActive(runId, owner);
@@ -275,7 +275,6 @@ public class AgentChatExecutionService {
                     if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
                     throw new IllegalStateException("CLI 协议执行失败：" + readerFailure.get().getMessage(), readerFailure.get());
                 }
-                if (System.nanoTime() >= deadline) throw new AgentRunStore.BudgetExceeded("CLI 运行时间预算已耗尽");
                 process.waitFor(200, TimeUnit.MILLISECONDS);
             }
             processConfirmedStopped = AgentCliProcessProbe.stopTree(process, descendants);

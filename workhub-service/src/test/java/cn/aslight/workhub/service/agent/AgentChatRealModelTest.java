@@ -207,7 +207,7 @@ class AgentChatRealModelTest {
     void realModelTwoTurnResumeMemoryAndFinishChat() throws Exception {
         String secret = "T11_E2E_" + UUID.randomUUID().toString().substring(0, 8);
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机对话员工",
-                "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "owner");
+                "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "owner");
         workbench.setEnabled(agent.id(), agent.version(), true, "owner");
         var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("真机续接验证"), "owner");
 
@@ -265,7 +265,7 @@ class AgentChatRealModelTest {
             mcp.setAccessToken("real-mcp-token");
             var service = chatService(mcp, "http://127.0.0.1:" + stub.port() + "/mcp");
             var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机工具员工",
-                    "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 20, 300, 1), null), "owner");
+                    "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "owner");
             workbench.setEnabled(agent.id(), agent.version(), true, "owner");
             var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("真机工具验证"), "owner");
             // 第一轮新建会话；第二轮续接同一原生会话（会话级 MCP 服务器不持久化，续接请求须重新带上）。

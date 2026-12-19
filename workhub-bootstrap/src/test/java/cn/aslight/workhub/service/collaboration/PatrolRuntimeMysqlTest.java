@@ -95,7 +95,7 @@ class PatrolRuntimeMysqlTest {
         provider.setApiProtocol("synthetic");
         when(providers.getEnabledById(1L)).thenReturn(provider);
         if(info!=null) for(var employee:List.of(worker,reviewer)) {
-            var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope,new AgentScope("B","SIM")),2,60,1,"P1",List.of("INBOX"));
+            var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope,new AgentScope("B","SIM")),1,"P1",List.of("INBOX"));
             mapper.insertAgent(new AgentDefinitionEntity(employee,employee,cmd.encode(cfg),true,
                     employee.equals(worker)?"synthetic-worker":"synthetic-review",1,cmd.now(),cmd.now()));
         }
@@ -140,11 +140,6 @@ class PatrolRuntimeMysqlTest {
         execution=new PatrolExecution(cmd,acl,mapper,turns,reports,new PatrolPlans(cmd,acl,items),evidence);
         execution.tools=new CollaborationTools(mapper,cmd,acl,teams,items,queries,null,new CollaborationInbox(cmd,acl),evidence);
         ReflectionTestUtils.setField(execution,"queries",queries);
-        if(cmd.switches.governance()) {
-            var ledger=new QuotaLedger(cmd,acl);
-            ReflectionTestUtils.setField(execution,"quota",ledger);
-            ReflectionTestUtils.setField(evidence,"quota",ledger);
-        }
         ReflectionTestUtils.setField(execution,"inbox",new CollaborationInbox(cmd,acl));
     }
 
@@ -536,7 +531,7 @@ class PatrolRuntimeMysqlTest {
             expected.put("repo2",new TicketEvidence.Delivery("repo2","demo","b".repeat(40),"mr-b",true));
             for(boolean dev:List.of(true,false)) {
                 String employee=id();
-                var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope),2,60,1);
+                var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope),1);
                 mapper.insertAgent(new AgentDefinitionEntity(employee,employee,cmd.encode(cfg),true,"synthetic-staff",1,cmd.now(),cmd.now()));
                 String key=child(handoff,parent,dev?"DEVELOPMENT":"TEST",employee,dev?List.of("repo1","repo2"):List.of("checks-1"));
                 if (!dev) transition(number,"SUBMIT_TEST",sha);
@@ -590,7 +585,7 @@ class PatrolRuntimeMysqlTest {
             assertEquals(actor.user(),db.item(parent,false).takenBy());
         }
         String agent=id();
-        var cfg=new AgentConfiguration(agent,"synthetic",1L,"synthetic",List.of(scope),2,60,1);
+        var cfg=new AgentConfiguration(agent,"synthetic",1L,"synthetic",List.of(scope),1);
         mapper.insertAgent(new AgentDefinitionEntity(agent,agent,cmd.encode(cfg),true,"synthetic-staff",1,cmd.now(),cmd.now()));
         var request=new IterationTicketAiTriggerRequest(ticketMapper.findById(number).getVersion(),"POST_RELEASE_CHECK",agent,null,null);
         assertThrows(IllegalArgumentException.class,()->cmd.transaction(()->tickets.triggerAiStage(number,request,actor.user())));
@@ -736,22 +731,15 @@ class PatrolRuntimeMysqlTest {
         System.out.println("C02 two dispatchers, before-commit rollback, after-link rollback, single original SCHEDULE "+completed.id());
     }
 
-    @Test void governedLedgerAndAudit() throws Exception {
-        String period=YearMonth.now(ZoneId.of("Asia/Shanghai")).toString();
-        db.db.update("insert into pm_collab_quota(team_id,period_key,pool,max_runs,max_seconds) values(?,?,'NORMAL',2,120)",team,period);
+    @Test void governedAuditAndSamples() throws Exception {
+        // REQ-09dc7a9d v1.1：团队额度已删除，治理开启时派发不需要预先配置额度，也没有预留与结算
         String key=items.create(actor,new NewItem(id(),null,team,"SPECIAL_INSPECTION",scope,new Window(start,end),
                 worker,reviewer,"合成核对",List.of("checks-1"),"NORMAL",end.plusSeconds(3600))).id();
         execution.tick();
-        assertEquals(60,db.count("select reserved_seconds from pm_collab_quota where team_id=?",team));
         cycle(false,report(true));
         cycle(true,cmd.encode(Map.of("decision","ACCEPT","reason","核对完整")));
-        assertEquals(2,db.count("select used_runs from pm_collab_quota where team_id=?",team));
-        assertEquals(0,db.count("select reserved_seconds from pm_collab_quota where team_id=?",team));
         var audit=new CollaborationAudit(cmd,acl);
-        assertFalse(audit.rows(actor,false,true).isEmpty());
-        assertEquals(4,audit.rows(actor,true,false).size());
-        assertEquals(2L,((Number)audit.quotas(actor,team).getFirst().get("used_runs")).longValue());
-        assertTrue(audit.quotas(Subject.human(id()),team).isEmpty());
+        assertFalse(audit.rows(actor,true).isEmpty());
         var month=YearMonth.now(ZoneId.of("Asia/Shanghai")).minusMonths(1);
         db.db.update("update pm_collab_review set created_at=? where item_id=?",month.atDay(10).atStartOfDay(),key);
         var samples=new QualitySamples(cmd,acl);
@@ -766,7 +754,7 @@ class PatrolRuntimeMysqlTest {
         for(var k:List.of("candidates","chosen","reviewed","effective")) assertEquals(1,((Number)impact.get(k)).intValue());
         assertTrue(samples.impact(Subject.human(id())).isEmpty());
         System.out.println("C19 effective=1/1 isolated impact, replay unchanged");
-        System.out.println("C18 C19 actual dispatch reserve=60, settled runs=2 reserved=0; audit and sample replay="+result.id());
+        System.out.println("C18 C19 actual dispatch needs no quota; audit and sample replay="+result.id());
     }
 
     @Test void governedRevocation() {
@@ -776,22 +764,17 @@ class PatrolRuntimeMysqlTest {
         String parent=teams.save(actor,null,new TeamInput(id(),null,id(),"INSPECTION",reviewer,actor.user(),
                 end.plusSeconds(172800),true,true,null,grants)).id();
         db.db.update("update pm_collab_team set parent_id=? where id=?",parent,team);
-        for(String t:List.of(parent,team))
-            db.db.update("insert into pm_collab_quota(team_id,period_key,pool,max_runs,max_seconds) values(?,?,'NORMAL',2,120)",
-                    t,YearMonth.now(ZoneId.of("Asia/Shanghai")).toString());
         var key=items.create(actor,new NewItem(id(),null,team,"SPECIAL_INSPECTION",scope,new Window(start,end),
                 worker,reviewer,"合成核对",List.of("checks-1"),"NORMAL",end.plusSeconds(3600))).id();
         execution.tick();
         var run=cmd.transaction(store::claim);
         assertEquals(worker,run.agentId());
-        assertEquals(120,db.count("select sum(reserved_seconds) from pm_collab_quota where team_id in (?,?)",parent,team));
         db.db.update("update pm_collab_team set enabled=false where id=?",parent);
         assertThrows(Rejected.class,()->execution.start(run));
         cmd.transaction(()->{store.finish(run.id(),run.ownerToken(),"FAILED",null,"组织撤权");return null;});
         evidence.finish(mapper.findRun(run.id()));
         assertEquals(0,reports.count(run.id()));
-        assertEquals(0,db.count("select sum(reserved_seconds+used_runs) from pm_collab_quota where team_id in (?,?)",parent,team));
         assertThrows(Rejected.class,()->acl.visible(actor,key,false));
-        System.out.println("C16 C18 parent and child reserved 60 each, revoked before start, both released "+key);
+        System.out.println("C16 C18 parent and child dispatch revoked before start "+key);
     }
 }

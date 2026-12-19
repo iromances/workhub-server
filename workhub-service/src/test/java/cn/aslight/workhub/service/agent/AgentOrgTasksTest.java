@@ -29,14 +29,13 @@ import static cn.aslight.workhub.model.agent.AgentOrgTaskEntity.SUCCEEDED;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * 组织任务（REQ-2f35ccc2）：派发与汇报两个写工具、汇报会话只读、数量与层级上限、按关系准入、
- * 结果落库与自动回报、对账和随会话/员工的级联删除。关系维护与指引段见 {@link AgentOrganizationServiceTest}。
+ * 组织任务（REQ-2f35ccc2）：派发与汇报两个写工具、汇报会话只读、按关系准入、
+ * 结果落库与自动回报、对账和随会话/员工的级联删除；数量与层级不设上限（REQ-09dc7a9d v1.1）。
+ * 关系维护与指引段见 {@link AgentOrganizationServiceTest}。
  */
 class AgentOrgTasksTest extends AgentOrgTestBase {
     private static final String NOT_SUBORDINATE = "该员工不是你的直接下属，或组织关系未覆盖这个业务线";
     private static final String NOT_SUPERIOR = "该员工不是你的直接上级，或本轮范围不在其负责的业务线内";
-    private static final String RELATION_CAP = "这条关系同时未结束的任务不能超过 3 个";
-    private static final String RUN_CAP = "本轮创建的组织任务不能超过 5 个";
     private AgentDefinitionResponse lead;
     private AgentDefinitionResponse worker;
     private AgentDefinitionResponse second;
@@ -323,46 +322,33 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
         jdbc.update("UPDATE pm_agent_definition SET enabled=1 WHERE id=?", lead.id());
     }
 
-    // ---- 上限 ----
+    // ---- 数量与层级（REQ-09dc7a9d v1.1 起不设上限）----
 
+    /** 单条关系未结束、单轮创建、上级未结束汇报原先分别限 3、5、3 个；现在第 4 个、第 6 个都照常创建。 */
     @Test
-    void capsOpenTasksPerRelationCreationsPerRunAndOpenReportsToASuperior() {
+    void openTasksCreationsPerRunAndOpenReportsToASuperiorAreNotCapped() {
         relate(worker, third, null);
-        var leadToThird = relationBetween(lead, third);
-        var leadToWorker = relationBetween(lead, worker);
-        var workerToThird = relationBetween(worker, third);
-        // 同一条关系同时未结束的任务不超过 3 个
-        for (int i = 1; i <= 3; i++) assign(third, test, "测试环境第 " + i + " 项复核", null, null, false);
-        assertEquals(RELATION_CAP, reason(() -> assign(third, test, "第四项复核", null, null, null)));
-        // 同一轮创建的派发与汇报合计不超过 5 个
-        String quiet = assign(worker, prod, "整理保费巡检记录", null, null, false);
-        String quiet2 = assign(worker, test, "汇总保费巡检周报", null, null, false);
-        assertEquals(RUN_CAP, reason(() -> assign(worker, prod, "本轮第六个任务", null, null, null)));
-        complete(quiet, "整理完成");
-        complete(quiet2, "汇总完成");
-        assertEquals(0, taskMapper.countOpenByRelation(leadToWorker.id()));
-        // 下属的一轮里：两次汇报加三次向下派发，第六个不论哪种都被拒
+        // 同一条关系同时未结束的任务：第 4 个照常创建
+        for (int i = 1; i <= 4; i++) {
+            assertEquals(OPEN, task(assign(third, test, "测试环境第 " + i + " 项复核", null, null, false)).status());
+        }
+        // 同一轮创建的派发与汇报合计：第 6、第 7 个照常创建
+        assign(worker, prod, "整理保费巡检记录", null, null, false);
+        assign(worker, test, "汇总保费巡检周报", null, null, false);
+        assertEquals(OPEN, task(assign(third, test, "本轮第六个任务", null, null, false)).status());
+        assertEquals(OPEN, task(assign(third, test, "本轮第七个任务", null, null, false)).status());
+        // 下属的一轮里：两次汇报加三次向下派发之后，第六个不论哪种都照常创建
         useToken(startTurn(worker, "alice"));
         report("第一次汇报");
         report("第二次汇报");
         for (int i = 1; i <= 3; i++) assign(third, test, "向下派发 " + i, null, null, false);
-        assertEquals(RUN_CAP, reason(() -> report("第六个：汇报")));
-        assertEquals(RUN_CAP, reason(() -> assign(third, test, "第六个：派发", null, null, false)));
-        // 上级未结束的汇报跨下属合计不超过 3 个
+        assertNotNull(report("第六个：汇报"));
+        assertEquals(OPEN, task(assign(third, test, "第六个：派发", null, null, false)).status());
+        // 上级未结束的汇报跨下属合计：连同上面三次，再送四次都照常送达
         useToken(startTurn(lead, "admin"));
         String scopedId = assign(second, other, "复查研发环境", null, null, false);
         useToken(activate(task(scopedId).runId()));
-        report("研发环境复查完成。");
-        assertEquals("上级未结束的汇报不能超过 3 个", reason(() -> report("再汇报一次")));
-        // 新的一轮重新计单轮创建数；单条关系的未结束数跨轮次约束，结束一个之后才能再派
-        useToken(startTurn(lead, "admin"));
-        assertEquals(RELATION_CAP, reason(() -> assign(third, test, "再派一个", null, null, false)));
-        assertEquals(3, taskMapper.countOpenByRelation(leadToThird.id()));
-        complete(taskByTitle("测试环境第 1 项复核").id(), "复核完成");
-        assertEquals(2, taskMapper.countOpenByRelation(leadToThird.id()));
-        assign(third, test, "结项后补派", null, null, false);
-        assertEquals(3, taskMapper.countOpenByRelation(leadToThird.id()));
-        assertEquals(3, taskMapper.countOpenByRelation(workerToThird.id()));
+        for (int i = 1; i <= 4; i++) assertNotNull(report("研发环境复查完成，第 " + i + " 次。"));
     }
 
     private AgentOrgRelationEntity relationBetween(AgentDefinitionResponse superior, AgentDefinitionResponse subordinate) {
@@ -374,37 +360,35 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
         return taskMapper.listByAgent(lead.id(), null, 50).stream().filter(task -> title.equals(task.title())).findFirst().orElseThrow();
     }
 
+    /** 单条关系每个 UTC 自然日原限 20 个（含汇报与自动回报）；现在今天已有 19 个时，第 20、21 个任务和当天的汇报都照常创建。 */
     @Test
-    void capsCreationsPerRelationPerUtcDayIncludingReports() {
+    void creationsPerRelationPerUtcDayAreNotCapped() {
         var relation = relationBetween(lead, worker);
         var now = utc();
         transaction.executeWithoutResult(status -> {
-            // 今天早些时候已创建 19 个并已结束的任务；昨天的不计入
             for (int i = 1; i <= 19; i++) {
                 taskMapper.insert(new AgentOrgTaskEntity("history-" + i, ASSIGN, relation.id(), lead.id(), worker.id(),
                         "BL000012", "PROD", "历史任务 " + i, "内容", null, false, null, null, 1, SUCCEEDED, "完成", "SENT",
                         null, null, "admin", now.minusMinutes(30 - i), now.minusMinutes(30 - i)));
             }
-            taskMapper.insert(new AgentOrgTaskEntity("yesterday", ASSIGN, relation.id(), lead.id(), worker.id(),
-                    "BL000012", "PROD", "昨天的任务", "内容", null, false, null, null, 1, SUCCEEDED, "完成", "SENT",
-                    null, null, "admin", now.minusDays(1), now.minusDays(1)));
         });
         String twentieth = assign(worker, test, "今天第二十个任务", null, null, null);
-        assertEquals("这条关系今天创建的任务不能超过 20 个", reason(() -> assign(worker, prod, "第二十一个", null, null, null)));
-        // 下属的汇报走同一条关系，同样计入
+        assertEquals(OPEN, task(assign(worker, prod, "第二十一个", null, null, null)).status());
+        // 下属的汇报走同一条关系，同样照常
         useToken(startTurn(worker, "alice"));
-        assertEquals("这条关系今天创建的任务不能超过 20 个", reason(() -> report("汇报")));
-        // 自动回报只在工具里受限：任务结束后照常回报，并计入这条关系当天的数量
+        assertNotNull(report("汇报"));
+        // 任务结束后照常自动回报
         assertEquals("SENT", complete(twentieth, "第二十个任务完成").reported());
         assertNotNull(reportBackOf(twentieth));
-        // 过了 UTC 自然日恢复
+        // 第二天继续
         clock.advance(43_200);
         useToken(startTurn(lead, "admin"));
         assertEquals(OPEN, task(assign(worker, prod, "第二天的任务", null, null, null)).status());
     }
 
+    /** 派发原最多向下传 2 层；现在沿关系链到第 3 层照常派发，层级如实记录，汇报仍回到最初发起人。 */
     @Test
-    void tasksTravelDownAtMostTwoLevelsWhileReportsStillGoUp() {
+    void tasksTravelDownTheRelationChainWhileReportsStillGoUp() {
         relate(worker, third, null);
         var firstId = assign(worker, prod, "复查对账差异", null, null, false);
         var firstRun = useToken(activate(task(firstId).runId()));
@@ -415,8 +399,11 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
         useToken(activate(task(secondId).runId()));
         var intern = agent("实习巡检员", "admin", List.of(test));
         relate(third, intern, null);
-        assertEquals("派发最多向下传 2 层", reason(() -> assign(intern, test, "再往下一层", null, null, null)));
-        // 第二层仍可以向上汇报：发起人是链条最初的人类发起人，层级为 1
+        // 测试巡检员在自己的任务轮次里再向下派发：第三层
+        var thirdId = assign(intern, test, "再往下一层", null, null, false);
+        assertEquals(3, task(thirdId).hop());
+        assertEquals("admin", mapper.findRun(task(thirdId).runId()).requestedBy());
+        // 中间层仍可以向上汇报：发起人是链条最初的人类发起人，层级为 1
         String reportId = report("测试环境复核完成。");
         assertEquals(1, task(reportId).hop());
         assertEquals("admin", task(reportId).requestedBy());

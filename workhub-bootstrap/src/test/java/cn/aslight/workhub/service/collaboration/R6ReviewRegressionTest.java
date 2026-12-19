@@ -347,7 +347,7 @@ class R6ReviewRegressionTest {
         handoff.items = t.items;
         var bridge = new TicketBridge(t.cmd, t.acl, handoff, t.mapper, t.ticketMapper, t.reports, t.declarations);
         String employee = id();
-        var cfg = new AgentConfiguration(employee, "synthetic", 1L, "synthetic", List.of(t.scope), 2, 60, 1);
+        var cfg = new AgentConfiguration(employee, "synthetic", 1L, "synthetic", List.of(t.scope), 1);
         t.mapper.insertAgent(new AgentDefinitionEntity(employee, employee, t.cmd.encode(cfg), true, "synthetic-staff",
                 1, t.cmd.now(), t.cmd.now()));
         String child = t.child(handoff, parent, "DEVELOPMENT", employee, List.of("repo1", "repo2"));
@@ -507,7 +507,6 @@ class R6ReviewRegressionTest {
             assertTrue(((List<?>)afterCancel.get("allowedActions")).contains("resolutions"));
             var resolve=new Action(id(),canceled.version(),"已收到真实取消回执",null,null,null,null,"CANCEL",null);
             assertEquals("CANCELED",t.items.act(t.lead,key,"resolutions",resolve).status());
-            assertEquals(1,t.db.count("select count(*) from pm_collab_ledger where attempt_id=? and entry_type='RESERVE'",attempt));
             assertEquals(1, t.db.count("select count(*) from pm_collab_remote_message where item_id=? and direction='OUT'", key));
         } finally {
             http.stop(0);

@@ -35,7 +35,7 @@ import java.util.*;
  * <ul>
  *   <li>任务、会话、首条消息与轮次在同一事务里创建，任务的终态由轮次的终态推出。</li>
  *   <li>组织任务的轮次按关系准入，不要求发起人是目标员工的归属人（与协作平台受控轮次的先例一致），执行中持续复核。</li>
- *   <li>汇报会话（来源 ORG_REPORT）只读，其中不能再派发或汇报；单轮、单条关系与层级都有上限，链条有界。</li>
+ *   <li>汇报会话（来源 ORG_REPORT）只读，其中不能再派发或汇报；派发数量不设上限，链条长度由组织关系定义的层级上限约束（REQ-09dc7a9d v1.1）。</li>
  * </ul>
  */
 @Service
@@ -45,14 +45,6 @@ public class AgentOrgTasks {
     static final String ASSIGN_TOOL = "assign_subordinate_task";
     static final String REPORT_TOOL = "report_to_superior";
     static final String LIST_TOOL = "list_org_tasks";
-    /** 一轮运行里经工具创建的组织任务上限。 */
-    static final int MAX_PER_RUN = 5;
-    /** 单条关系同时未结束的任务上限。 */
-    static final int MAX_OPEN_PER_RELATION = 3;
-    /** 单条关系每个 UTC 自然日创建的任务上限，含自动回报。 */
-    static final int MAX_PER_DAY = 20;
-    /** 派发最多向下传的层数；到这一层的任务仍可汇报。 */
-    static final int MAX_HOP = 2;
     static final int CONTENT_MAX = 4000;
     static final int TITLE_MAX = 100;
     static final int RESULT_MAX = 4000;
@@ -128,9 +120,7 @@ public class AgentOrgTasks {
         if (!unrestricted && configuration.scopes().stream().noneMatch(scope::equals)) {
             throw new IllegalArgumentException("业务线与环境不在该员工的授权范围内");
         }
-        requireQuota(relation, run.id());
         int hop = hopOf(run);
-        if (hop > MAX_HOP) throw new IllegalArgumentException("派发最多向下传 " + MAX_HOP + " 层");
         LocalDateTime now = now();
         boolean report = reportBack == null || reportBack;
         var entity = new AgentOrgTaskEntity(UUID.randomUUID().toString(), AgentOrgTaskEntity.ASSIGN, relation.id(),
@@ -171,10 +161,6 @@ public class AgentOrgTasks {
                 .filter(candidate -> superior.id().equals(candidate.superiorAgentId()))
                 .filter(candidate -> !candidate.limited() || insideLine(run, candidate.lineCode()))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("该员工不是你的直接上级，或本轮范围不在其负责的业务线内"));
-        requireQuota(relation, run.id());
-        if (tasks.countOpenReportsTo(superior.id()) >= MAX_OPEN_PER_RELATION) {
-            throw new IllegalArgumentException("上级未结束的汇报不能超过 " + MAX_OPEN_PER_RELATION + " 个");
-        }
         LocalDateTime now = now();
         var entity = new AgentOrgTaskEntity(UUID.randomUUID().toString(), AgentOrgTaskEntity.REPORT, relation.id(),
                 subordinate.id(), superior.id(), "", "", heading, text, null, false, null, run.id(), 1,
@@ -408,18 +394,6 @@ public class AgentOrgTasks {
 
     private boolean overdue(AgentOrgTaskEntity task) {
         return task.open() && task.dueAt() != null && task.dueAt().isBefore(now());
-    }
-
-    private void requireQuota(AgentOrgRelationEntity relation, String runId) {
-        if (tasks.countByOriginRun(runId) >= MAX_PER_RUN) {
-            throw new IllegalArgumentException("本轮创建的组织任务不能超过 " + MAX_PER_RUN + " 个");
-        }
-        if (tasks.countOpenByRelation(relation.id()) >= MAX_OPEN_PER_RELATION) {
-            throw new IllegalArgumentException("这条关系同时未结束的任务不能超过 " + MAX_OPEN_PER_RELATION + " 个");
-        }
-        if (tasks.countByRelationSince(relation.id(), now().toLocalDate().atStartOfDay()) >= MAX_PER_DAY) {
-            throw new IllegalArgumentException("这条关系今天创建的任务不能超过 " + MAX_PER_DAY + " 个");
-        }
     }
 
     /** 派发的层级：发起轮次所在会话来自上级派发时取其任务的层级加一，否则为 1。 */

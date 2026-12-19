@@ -70,26 +70,19 @@ public class GovernanceController {
         return ApiResponse.success(governance.decide(Subject.human(auth.getName()),id,in));
     }
 
-    @GetMapping("/quotas")
-    public ApiResponse<?> quotas(Authentication auth,@RequestParam String teamId,
-            @RequestParam(defaultValue="1") int page,@RequestParam(defaultValue="20") int size) {
-        return ApiResponse.success(PortalWindow.read(page,size,w->audit.quotas(Subject.human(auth.getName()),teamId,w)));
-    }
-
     @GetMapping("/quality")
     public ApiResponse<?> quality(Authentication auth,@RequestParam String teamId) {
         return ApiResponse.success(audit.quality(Subject.human(auth.getName()),teamId));
     }
 
-    @GetMapping("/{kind:audit|usage}")
-    public ResponseEntity<?> report(Authentication auth,@PathVariable String kind,@RequestParam(defaultValue="json") String format,
+    @GetMapping("/audit")
+    public ResponseEntity<?> report(Authentication auth,@RequestParam(defaultValue="json") String format,
             @RequestParam(defaultValue="1") int page,@RequestParam(defaultValue="20") int size) {
-        boolean usage=kind.equals("usage");
         var who=Subject.human(auth.getName());
         if (format.equals("csv")) return ResponseEntity.ok().header("Content-Type","text/csv; charset=utf-8")
-                .header("Content-Disposition","attachment; filename="+kind+".csv").body(audit.csv(who,usage));
+                .header("Content-Disposition","attachment; filename=audit.csv").body(audit.csv(who));
         if (!format.equals("json")) throw CollaborationRules.invalid("格式无效");
-        return ResponseEntity.ok(ApiResponse.success(audit.report(who,usage,false,page,size)));
+        return ResponseEntity.ok(ApiResponse.success(audit.report(who,false,page,size)));
     }
 
     @PostMapping("/samples/batches")

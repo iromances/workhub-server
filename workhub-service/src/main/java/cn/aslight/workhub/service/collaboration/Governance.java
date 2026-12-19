@@ -65,14 +65,13 @@ public class Governance {
         });
     }
 
-    /** 仅从未配置治理的独立试点可沿用原授权。停用开关不能抹去历史策略或额度。调用方已锁定团队。 */
+    /** 仅从未配置治理的独立试点可沿用原授权。停用开关不能抹去历史策略、治理变更或上级归属。调用方已锁定团队。 */
     void requirePilot(String team) {
         if (cmd.switches.governance() || db.count("""
                 select exists(select 1 from pm_collab_policy where team_id=?)
-                    or exists(select 1 from pm_collab_quota where team_id=?)
                     or exists(select 1 from pm_collab_change where team_id=?)
                     or exists(select 1 from pm_collab_team where id=? and parent_id is not null)
-                """,team,team,team,team)!=0) throw denied();
+                """,team,team,team)!=0) throw denied();
     }
 
     long assistPolicyVersion(Item item) {
