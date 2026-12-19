@@ -86,4 +86,43 @@ class AgentExecutionCoordinatorTest {
             verify(store, times(2)).claim();
         } finally { coordinator.close(); }
     }
+
+    /** REQ-09dc7a9d：运行时长限制已删除。心跳只在请求停止时中断，不再读取员工配置去比较累计耗时。 */
+    @Test
+    void heartbeatInterruptsOnlyWhenStopIsRequested() throws Exception {
+        var store = mock(AgentRunStore.class);
+        var run = mock(AgentRunEntity.class);
+        when(run.id()).thenReturn("run-1");
+        when(run.ownerToken()).thenReturn("owner-1");
+        when(store.claim()).thenReturn(run, (AgentRunEntity) null);
+        when(store.heartbeat(anyString(), anyString(), anyLong())).thenReturn(run);
+        var chat = mock(AgentChatExecutionService.class);
+        var stopped = new CountDownLatch(1);
+        var executing = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            executing.countDown();
+            try {
+                Thread.sleep(10_000);
+            } catch (InterruptedException ex) {
+                stopped.countDown();
+                Thread.currentThread().interrupt();
+            }
+            return null;
+        }).when(chat).execute("run-1", "owner-1");
+        var coordinator = new AgentExecutionCoordinator(mock(AgentMapper.class), store, mock(AgentScheduleDispatcher.class),
+                chat, mock(AgentTurnHooks.class));
+        try {
+            coordinator.tick();
+            assertTrue(executing.await(5, TimeUnit.SECONDS), "轮次应已开始执行");
+            // 未请求停止：续租后放行，不碰配置，执行线程不被中断
+            coordinator.heartbeat();
+            verify(store).heartbeat(eq("run-1"), eq("owner-1"), anyLong());
+            verify(store, never()).context(any());
+            assertFalse(stopped.await(300, TimeUnit.MILLISECONDS), "未请求停止时执行线程不应被中断");
+            // 请求停止：心跳中断执行线程
+            when(run.cancelRequested()).thenReturn(true);
+            coordinator.heartbeat();
+            assertTrue(stopped.await(5, TimeUnit.SECONDS), "请求停止后执行线程应被中断");
+        } finally { coordinator.close(); }
+    }
 }

@@ -406,7 +406,7 @@ class AgentChatBridgeServiceTest {
     }
 
     private AgentConfiguration configuration(String name) {
-        return new AgentConfiguration(name, "按职责执行", 1L, "model", List.of(new AgentScope(scope, "TEST")), 20, 60, 1);
+        return new AgentConfiguration(name, "按职责执行", 1L, "model", List.of(new AgentScope(scope, "TEST")), 1);
     }
 
     private void insertAgent(String id, String owner) {

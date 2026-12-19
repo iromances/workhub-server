@@ -33,8 +33,6 @@ public class AgentRunStore {
     private static final Set<String> ACTIVE = Set.of("RUNNING", "CANCELLING", "WAITING_RESOURCE");
     /** API 调用有超时上限：超过“超时 + 宽限”仍无回执，执行器已失联，调用不会再有结果。 */
     private static final long API_LOST_GRACE_SECONDS = 120;
-    /** 无法探测进程（未登记进程号或其他主机）时的兜底：超过运行预算加宽限仍无结果即收尾，避免轮次永久停在“已中断”。 */
-    private static final long CLI_LOST_GRACE_SECONDS = 600;
 
     private final AgentMapper mapper;
     private final ObjectMapper json;
@@ -107,7 +105,6 @@ public class AgentRunStore {
     @Transactional
     public AgentToolContext lockActiveContext(String runId, String owner) {
         var run = owned(mapper.lockRun(runId), owner, true);
-        requireBudget(run);
         access.requireRunAuthorization(context(run));
         requireProvider(run);
         return context(run);
@@ -128,7 +125,6 @@ public class AgentRunStore {
         if (run == null || !EXECUTING.contains(run.status())) {
             throw new IllegalArgumentException("当前对话轮次已结束，工具只能在轮次进行中使用");
         }
-        requireBudget(run);
         access.requireRunAuthorization(context(run));
         requireProvider(run);
         return context(run);
@@ -136,7 +132,6 @@ public class AgentRunStore {
 
     public void requireActive(String runId, String owner) {
         var run = owned(get(runId), owner, false);
-        requireBudget(run);
         access.requireRunAuthorization(context(run));
         requireProvider(run);
     }
@@ -159,11 +154,9 @@ public class AgentRunStore {
     @Transactional
     public int beginModel(String runId, String owner, Object providerMetadata) {
         var run = owned(mapper.lockRun(runId), owner, false);
-        requireBudget(run);
         access.requireRunAuthorization(context(run));
         requireNoExternal(run);
         requireProvider(run);
-        if (run.stepCount() >= context(run).configuration().maxSteps()) throw new BudgetExceeded("Agent 行动步数已达上限");
         changed(mapper.incrementStep(runId, owner, now()));
         int step = run.stepCount() + 1;
         String key = "step:" + step;
@@ -189,11 +182,9 @@ public class AgentRunStore {
     @Transactional
     public void beginNative(String runId, String owner, String attempt, String host) {
         var run = owned(mapper.lockRun(runId), owner, false);
-        requireBudget(run);
         requireNoExternal(run);
         access.requireRunAuthorization(context(run));
         requireProvider(run);
-        if (run.stepCount() >= context(run).configuration().maxSteps()) throw new BudgetExceeded("Agent 行动步数已达上限");
         changed(mapper.incrementStep(runId, owner, now()));
         changed(mapper.setExternalHandle(runId, owner, json.writeValueAsString(Map.of("kind", "CLI", "key", attempt, "host", host, "phase", "STARTING")), now()));
         append(runId, attempt + ":request", "CLI_REQUEST", Map.of("providerConfigId", context(run).configuration().providerConfigId(), "model", context(run).configuration().model()));
@@ -285,8 +276,8 @@ public class AgentRunStore {
     }
 
     /**
-     * 租约过期后的恢复（Design §3.7）：先看执行器是否已确定失联——CLI 进程在本机已不存在、API 调用超过超时宽限、
-     * 或超过运行预算加宽限仍无结果时，登记“已停止、无结果”并按失败（或已请求的取消）收尾；
+     * 租约过期后的恢复（Design §3.7）：先看执行器是否已确定失联——CLI 进程在本机已不存在，或 API 调用超过超时宽限时，
+     * 登记“已停止、无结果”并按失败（或已请求的取消）收尾；
      * 否则回到排队（无未决外部调用）或保持待确认（保留持有者、租约与未结束的外部句柄，下一轮再探测）。
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -317,18 +308,16 @@ public class AgentRunStore {
         if (unresolvedHandle(run) == null) return false;
         String reason;
         if ("CLI".equals(kind)) {
-            if (handle.hasNonNull("pid")) {
-                String observation = probe.observe(handle.path("host").asText(null), handle.path("pid").asLong(), handle.path("startedAt").asText(null));
-                if ("PARENT_NOT_FOUND".equals(observation) || "PID_REUSED".equals(observation)) {
-                    append(run.id(), key + ":result", "CLI_RESULT", Map.of("processTreeStopped", true, "started", true,
-                            "resultAvailable", false, "executorLost", true, "processObservation", observation));
-                    finishLost(run, "执行器失联，CLI 进程已结束但没有取得回复；过程记录保留");
-                    return true;
-                }
+            if (!handle.hasNonNull("pid")) return false;
+            String observation = probe.observe(handle.path("host").asText(null), handle.path("pid").asLong(), handle.path("startedAt").asText(null));
+            if (!"PARENT_NOT_FOUND".equals(observation) && !"PID_REUSED".equals(observation)) {
+                // 进程仍在本机运行，或取不到进程身份：不按时间推断，保持待确认，下一轮再探测。
+                return false;
             }
-            // 探测不到进程（未登记进程号或其他主机）：超过运行预算加宽限仍无结果即收尾。
-            if (!exceeded(run, key, context(run).configuration().maxRunSeconds() + CLI_LOST_GRACE_SECONDS)) return false;
-            reason = "执行器失联且超过运行预算仍无结果；已按无结果收尾";
+            append(run.id(), key + ":result", "CLI_RESULT", Map.of("processTreeStopped", true, "started", true,
+                    "resultAvailable", false, "executorLost", true, "processObservation", observation));
+            finishLost(run, "执行器失联，CLI 进程已结束但没有取得回复；过程记录保留");
+            return true;
         } else if ("API".equals(kind)) {
             var request = mapper.findEventByKey(run.id(), key + ":request");
             long timeout = request == null ? 300 : json.readTree(request.payloadJson()).path("timeoutSeconds").asLong(300);
@@ -342,7 +331,7 @@ public class AgentRunStore {
         return true;
     }
 
-    /** 调用意图登记至今是否已超过“预算 + 宽限”。 */
+    /** 调用意图登记至今是否已超过“超时 + 宽限”。 */
     private boolean exceeded(AgentRunEntity run, String key, long budgetSeconds) {
         var request = mapper.findEventByKey(run.id(), key + ":request");
         return request != null && Duration.between(request.createdAt(), now()).getSeconds() > budgetSeconds;
@@ -414,10 +403,6 @@ public class AgentRunStore {
         return run;
     }
 
-    private void requireBudget(AgentRunEntity run) {
-        if (run.elapsedMillis() >= context(run).configuration().maxRunSeconds() * 1000L) throw new BudgetExceeded("Agent 运行时间预算已耗尽");
-    }
-
     private static void requireNoExternal(AgentRunEntity run) {
         if (run.externalHandle() != null) throw new IllegalStateException("存在尚未确认结束的外部调用");
     }
@@ -444,5 +429,4 @@ public class AgentRunStore {
     private static void changed(int count) { if (count != 1) throw new LeaseLost("运行状态已改变"); }
     public static class LeaseLost extends IllegalStateException { public LeaseLost(String message) { super(message); } }
     public static class StopRequested extends IllegalStateException { public StopRequested(String message) { super(message); } }
-    public static class BudgetExceeded extends IllegalStateException { public BudgetExceeded(String message) { super(message); } }
 }

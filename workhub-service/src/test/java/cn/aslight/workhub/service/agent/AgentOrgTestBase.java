@@ -226,7 +226,7 @@ abstract class AgentOrgTestBase {
 
     /** 建立并启用一名员工；scopes 为空表示未限定授权范围。 */
     AgentDefinitionResponse agent(String name, String owner, List<AgentScope> scopes) {
-        var configuration = new AgentConfiguration(name, "负责" + name + "相关业务线巡检的数字员工", 1L, "model", scopes, 20, 60, 1);
+        var configuration = new AgentConfiguration(name, "负责" + name + "相关业务线巡检的数字员工", 1L, "model", scopes, 1);
         var created = workbench.create(new AgentSaveRequest(null, configuration, null), owner);
         return workbench.setEnabled(created.id(), created.version(), true, owner);
     }
@@ -235,7 +235,7 @@ abstract class AgentOrgTestBase {
     AgentDefinitionResponse rescope(AgentDefinitionResponse agent, List<AgentScope> scopes, String user) {
         var current = workbench.detail(agent.id(), user).configuration();
         var configuration = new AgentConfiguration(current.name(), current.description(), current.providerConfigId(), current.model(),
-                scopes, current.maxSteps(), current.maxRunSeconds(), current.maxConcurrentRuns(), current.alertLevel(), current.alertChannels());
+                scopes, current.maxConcurrentRuns(), current.alertLevel(), current.alertChannels());
         return workbench.update(agent.id(), new AgentSaveRequest(agent.version(), configuration, null), user);
     }
 

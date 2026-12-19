@@ -19,8 +19,7 @@ public final class OrganizationChanges {
     }
 
     public record Request(String requestKey,Long expectedVersion,String teamId,String kind,String reason,
-                          String period,String pool,Long runs,Long seconds,String zoneId,String attemptId,
-                          Boolean started,String receipt) implements Command {}
+                          String zoneId) implements Command {}
     public record Vote(String requestKey,Long expectedVersion,String digest,String reason,boolean approve) implements Command {}
     private record Change(String id,String teamId,long teamVersion,String kind,String applicant,String body,
                           String digest,String status,LocalDateTime expiresAt,long version) {}
@@ -55,7 +54,6 @@ public final class OrganizationChanges {
 
     private String fingerprint(String team,String kind,String body) {
         var basis=switch(kind) {
-            case "QUOTA" -> db.db.queryForList("select period_key,pool,max_runs,max_seconds from pm_collab_quota where team_id=? order by period_key,pool",team);
             case "ZONE" -> db.db.queryForList("select zone_id,version from pm_collab_calendar where team_id=?",team);
             default -> List.of();
         };
@@ -69,13 +67,8 @@ public final class OrganizationChanges {
         var digest=fingerprint(team,kind,json);
         String before=switch(kind) {
             case "ZONE" -> zone(cmd,team,ZoneId.of("Asia/Shanghai")).getId();
-            case "QUOTA" -> {
-                var q=(Request)body;
-                var value=db.value("select concat(max_runs,' 次 / ',max_seconds,' 秒') from pm_collab_quota where team_id=? and period_key=? and pool=?",team,q.period,q.pool);
-                yield value==null?"未设置":value;
-            }
             case "GRANTS" -> "授权版本 "+t.version()+" · 负责人 "+t.leaderAgentId()+" · 接管人 "+t.takeoverUser();
-            default -> "未知用量，额度冻结";
+            default -> throw denied();
         };
         db.db.update("""
                 insert into pm_collab_change(id,team_id,team_version,kind,applicant,body,digest,status,expires_at,version,before_summary)
@@ -98,19 +91,6 @@ public final class OrganizationChanges {
         text(in.reason,500);
         switch(text(in.kind,24)) {
             case "ZONE" -> require(in.zoneId!=null && ZoneId.getAvailableZoneIds().contains(in.zoneId),"无效时区");
-            case "QUOTA" -> require(in.period!=null && in.period.matches("[1-9][0-9]{3}-(0[1-9]|1[012])")
-                    && in.pool!=null && Set.of("NORMAL","GUARANTEED").contains(in.pool) && in.runs!=null && in.runs>=0 &&
-                    in.seconds!=null && in.seconds>=0,"核对周期及额度");
-            case "USAGE" -> {
-                text(in.receipt,128);
-                var a=db.attempt(text(in.attemptId,36),true);
-                if(a==null || !in.teamId.equals(db.item(a.itemId(),false).teamId()) || !"REMOTE".equals(a.purpose())) throw hidden();
-                require(a.terminal() && in.started!=null && in.seconds!=null && in.seconds>=0 &&
-                        (in.started || in.seconds==0 && "REJECTED".equals(a.status())),"须先取得终态，未启动须有拒绝回执");
-                if(db.count("select count(*) from pm_collab_ledger where attempt_id=? and entry_type='RESERVE'",a.id())==0 ||
-                   db.count("select count(*) from pm_collab_ledger where attempt_id=? and entry_type<>'RESERVE'",a.id())>0)
-                    throw conflict("无待核销预留");
-            }
             default -> throw denied();
         }
     }
@@ -127,15 +107,6 @@ public final class OrganizationChanges {
             case "ZONE" -> db.db.update("""
                     insert into pm_collab_calendar values(?,?,1) on duplicate key update zone_id=?,version=version+1
                     """,row.teamId,in.zoneId,in.zoneId);
-            case "QUOTA" -> {
-                db.db.update("insert ignore into pm_collab_quota(team_id,period_key,pool,max_runs,max_seconds) values(?,?,?,0,0)",
-                        row.teamId,in.period,in.pool);
-                changed(db.db.update("""
-                        update pm_collab_quota set max_runs=?,max_seconds=? where team_id=? and period_key=? and pool=?
-                        and used_runs+reserved_runs<=? and used_seconds+reserved_seconds<=?
-                        """,in.runs,in.seconds,row.teamId,in.period,in.pool,in.runs,in.seconds));
-            }
-            case "USAGE" -> new QuotaLedger(cmd,acl).settle(in.attemptId,in.started,in.seconds,null);
             default -> throw denied();
         }
     }

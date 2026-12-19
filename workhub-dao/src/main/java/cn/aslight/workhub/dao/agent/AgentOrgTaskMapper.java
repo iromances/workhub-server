@@ -68,18 +68,6 @@ public interface AgentOrgTaskMapper {
     @Update("UPDATE pm_agent_org_task SET reported=#{reported}, updated_at=#{updatedAt} WHERE id=#{id}")
     int markReported(@Param("id") String id, @Param("reported") String reported, @Param("updatedAt") LocalDateTime updatedAt);
 
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE origin_run_id=#{runId}")
-    long countByOriginRun(@Param("runId") String runId);
-
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE relation_id=#{relationId} AND status='OPEN'")
-    long countOpenByRelation(@Param("relationId") String relationId);
-
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE relation_id=#{relationId} AND created_at>=#{from}")
-    long countByRelationSince(@Param("relationId") String relationId, @Param("from") LocalDateTime from);
-
-    @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE to_agent_id=#{agentId} AND kind='REPORT' AND status='OPEN'")
-    long countOpenReportsTo(@Param("agentId") String agentId);
-
     /** REQ-8537152e：某个时间之后发给这位负责人的、标题带指定前缀的回报条数，用来限制每个对账窗口只唤起一次。 */
     @Select("SELECT COUNT(*) FROM pm_agent_org_task WHERE to_agent_id=#{agentId} AND kind='REPORT' AND title LIKE CONCAT(#{prefix}, '%') AND created_at>=#{from}")
     long countReportsToSince(@Param("agentId") String agentId, @Param("prefix") String prefix, @Param("from") LocalDateTime from);

@@ -12,8 +12,6 @@ import cn.aslight.workhub.model.agent.AgentRunEntity;
 
 @Service
 public class PatrolEvidence {
-    @org.springframework.beans.factory.annotation.Autowired
-    private QuotaLedger quota;
     private final CollaborationCommands cmd;
     private final CollaborationStore db;
     private final CollaborationAccess acl;
@@ -138,11 +136,6 @@ public class PatrolEvidence {
             if (status==null) return true;
             var now = cmd.now();
             changed(db.db.update("update pm_collab_attempt set status=?,finished_at=?,updated_at=? where id=?",status,now,now,a.id()));
-            if (quota!=null && db.count("select count(*) from pm_collab_ledger where attempt_id=? and entry_type='RESERVE'",a.id())>0) {
-                boolean started = a.startedAt()!=null;
-                Long seconds = started && run.elapsedMillis()<=0 ? null : Long.valueOf(started ? Math.ceilDiv(run.elapsedMillis(),1000L) : 0);
-                quota.settle(a.id(),started,seconds,null);
-            }
             boolean delivered = status.equals("SUCCEEDED");
             if (review) {
                 if (!i.closed() && !delivered && "PENDING".equals(i.reviewState()) && Objects.equals(i.activeArtifactId(),a.artifactId()))

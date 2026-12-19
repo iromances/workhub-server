@@ -248,7 +248,6 @@ public class PeerRegistry {
                     var pending=new Governance(cmd,acl).gate(who,row,"REMOTE",in.peerId,
                             Arrays.asList(op,a.id(),in.taskId,in.input,peer.cardHash,peer.version),2);
                     if (pending!=null) return pending;
-                    if(first && cmd.switches.governance()) new QuotaLedger(cmd,acl).reserve(a.id(),ZoneId.of("Asia/Shanghai"),15);
                 }
                 if(first) {
                     if(!"QUEUED".equals(a.status()) || !acl.allowed(who,row.teamId(),row.scope(),"ASSIGN")) throw denied();

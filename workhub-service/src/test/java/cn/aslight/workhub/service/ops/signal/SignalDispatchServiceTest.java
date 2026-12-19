@@ -373,7 +373,7 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
         PatrolTaskEntity task = taskMapper.findByBatchId(unfinishedBatch().getId());
         assertTrue(task.getRequiredChecksJson().contains("\"XXL_JOB_FAILED\"") && task.getRequiredChecksJson().contains("\"DISK_USAGE\""));
         assertFalse(task.getRequiredChecksJson().contains("RETIRED"), "停用的项不进快照");
-        assertEquals(nowUtc().plusMinutes(45), task.getDueAt(), "员工单轮最长 30 分钟，再加一刻钟余量");
+        assertEquals(nowUtc().plusMinutes(30), task.getDueAt(), "信号核实任务固定 30 分钟内交报告");
         assertNull(task.getExceptionReportedAt());
         String[] turn = lastTurn();
         assertTrue(turn[2].contains("应检清单：业务线 " + LINE + " 在 " + ENV + " 必须检查下面这些项"), "核实任务后面附应检清单");
@@ -385,7 +385,8 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void theDueTimeFollowsTheRunLimitOfTheInspectionAgent() {
+    void aLegacyRunLimitNoLongerLiftsTheDueTimeOfTheInspectionTask() {
+        // 员工已没有单轮最长执行时间（REQ-09dc7a9d）：存量配置里残留的 maxRunSeconds 不再抬时限
         when(agentMapper.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "巡检员工甲",
                 agent.configurationJson().replace("\"maxRunSeconds\":1800", "\"maxRunSeconds\":7200"), true, "owner-a", 1, T0, T0));
         pendingIncidents(1);
@@ -393,8 +394,7 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
 
         dispatch.dispatch();
 
-        // 单轮最长 120 分钟，再留一刻钟余量：免得正常的长轮次刚做完就被判成超时
-        assertEquals(nowUtc().plusMinutes(135), taskMapper.findByBatchId(unfinishedBatch().getId()).getDueAt());
+        assertEquals(nowUtc().plusMinutes(30), taskMapper.findByBatchId(unfinishedBatch().getId()).getDueAt());
     }
 
     @Test

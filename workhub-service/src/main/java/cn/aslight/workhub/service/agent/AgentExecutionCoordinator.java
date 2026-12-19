@@ -133,12 +133,12 @@ public class AgentExecutionCoordinator {
         }
     }
 
-    /** 续租并按取消/超时中断执行线程；只看仍在执行中的轮次（包级可见便于单测）。 */
+    /** 续租并按取消请求中断执行线程；只看仍在执行中的轮次（包级可见便于单测）。 */
     void heartbeat() {
         for (var execution : local.values()) {
             try {
                 var run = store.heartbeat(execution.claim.id(), execution.claim.ownerToken(), execution.elapsed());
-                if (run.cancelRequested() || execution.elapsed() >= store.context(run).configuration().maxRunSeconds() * 1000L) execution.interrupt();
+                if (run.cancelRequested()) execution.interrupt();
             } catch (RuntimeException ex) {
                 // 数据库或租约不可用时立即停止本机继续行动，不能自发续租或转交另一个模型。
                 execution.interrupt();

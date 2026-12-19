@@ -404,7 +404,7 @@ class AgentConversationServiceTest {
         var enabledLine = lines.findByCode("BL000012");
         when(lines.findAll(null)).thenReturn(List.of(enabledLine));
         jdbc.update("UPDATE pm_agent_definition SET configuration_json=? WHERE id=?",
-                json.writeValueAsString(new AgentConfiguration("不限范围", "职责", 1L, null, List.of(), 20, 60, 1)), agent.id());
+                json.writeValueAsString(new AgentConfiguration("不限范围", "职责", 1L, null, List.of(), 1)), agent.id());
         jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='done' WHERE id=?", run.id());
         var second = service.send(agent.id(), conversation.id(), send("第二轮", "k2"), "owner");
         var secondSpecification = json.readValue(mapper.findRun(second.run().id()).specificationJson(), AgentRunSpec.class);
@@ -564,7 +564,7 @@ class AgentConversationServiceTest {
     }
 
     private AgentConfiguration config(String name) {
-        return new AgentConfiguration(name, "按职责执行", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1);
+        return new AgentConfiguration(name, "按职责执行", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 1);
     }
 
     private AgentMessageSendRequest send(String content, String requestKey) {

@@ -25,8 +25,6 @@ public class PatrolExecution {
     private PatrolQueries queries;
     @org.springframework.beans.factory.annotation.Value("${workhub.collaboration.retention-days:0}")
     private int retentionDays;
-    @org.springframework.beans.factory.annotation.Autowired
-    private QuotaLedger quota;
     private static final org.slf4j.Logger log = LoggerFactory.getLogger(PatrolExecution.class);
     private final CollaborationCommands cmd;
     private final CollaborationStore db;
@@ -133,9 +131,8 @@ public class PatrolExecution {
         if (!"QUEUED".equals(db.attempt(a.id(),true).status())) return;
         var config = cmd.json.readValue(agent.configurationJson(),AgentConfiguration.class);
         if (!config.scopes().contains(i.scope())) throw denied();
-        if (cmd.switches.governance()) {
-            quota.reserve(a.id(),ZoneId.of(agent.zoneId()),config.maxRunSeconds());
-        } else new Governance(cmd,acl).requirePilot(i.teamId());
+        // REQ-09dc7a9d v1.1：团队额度已删除，治理开启时派发不再预留额度；治理关闭时仍只放行从未受管的独立试点。
+        if (!cmd.switches.governance()) new Governance(cmd,acl).requirePilot(i.teamId());
         boolean scheduled = !"REVIEW".equals(a.purpose()) && i.dueId()!=null && a.sequenceNo()==1;
         var objective = cmd.encode(fields("scope",i.scope(),"from",i.windowFrom(),"to",i.windowTo(),
                 "requiredChecks",cmd.strings(i.checksJson()),"objective",scheduled?agent.scheduleInstruction():i.objective(),
@@ -164,9 +161,6 @@ public class PatrolExecution {
         return cmd.transaction(()->{
             var i = verify(a);
             if (!cmd.switches.governance()) new Governance(cmd,acl).requirePilot(i.teamId());
-            if (cmd.switches.governance() && db.count(
-                    "select count(*) from pm_collab_ledger where attempt_id=? and entry_type='RESERVE'",a.id())==0)
-                throw denied();
             if (!cmd.json.readValue(run.specificationJson(),AgentRunSpec.class).scopes().equals(List.of(i.scope()))) throw denied();
             changed(db.db.update("""
                 update pm_collab_attempt set status='RUNNING',started_at=?,updated_at=? where id=? and status='ENQUEUED'

@@ -20,7 +20,7 @@ import java.util.UUID;
 /**
  * 数字员工会话与消息（REQ-5e0a9e11）：增删查、发送、重发，以及并发和幂等校验。
  * 员工消息的状态由关联轮次合成（REPLYING/COMPLETED/FAILED/STOPPED/INTERRUPTED），消息表不单独保存状态；
- * 轮次入队经 {@link AgentWorkbenchService#enqueueTurn}，复用排队、租约、心跳、取消与预算。
+ * 轮次入队经 {@link AgentWorkbenchService#enqueueTurn}，复用排队、租约、心跳与取消。
  * 系统发起的工作（REQ-c051a911：定时、需求 AI 开发、问题修复）由 {@link #startSystemTurn} 建会话并写入第一条使用者消息。
  */
 @Service

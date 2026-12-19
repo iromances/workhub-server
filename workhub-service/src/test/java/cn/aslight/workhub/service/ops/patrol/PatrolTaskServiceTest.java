@@ -125,8 +125,9 @@ class PatrolTaskServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void theDueTimeFollowsTheRunLimitAndAnUnrestrictedAgentGetsOneTask() {
+    void anUnrestrictedAgentGetsOneTaskAndALegacyRunLimitNoLongerLiftsTheDueTime() {
         AgentDefinitionEntity base = scheduled("agent-3", "[]", T0.minusHours(1), null);
+        // 员工已没有单轮最长执行时间（REQ-09dc7a9d）：存量配置里残留的 maxRunSeconds 不再抬时限
         AgentDefinitionEntity longRuns = new AgentDefinitionEntity(base.id(), base.name(),
                 base.configurationJson().replace("\"maxRunSeconds\":1800", "\"maxRunSeconds\":7200"), true, "owner-agent-3", 1,
                 base.createdAt(), base.updatedAt(), "CRON", "0 0 * * * ?", "Asia/Shanghai", "RUN_ONCE", true, null,
@@ -139,8 +140,7 @@ class PatrolTaskServiceTest extends PatrolSignalTestBase {
         assertEquals("*", task.getEnvironmentCode());
         assertNull(task.getWindowEnd(), "没有计划时间");
         assertEquals(T0.minusHours(1), task.getWindowStart());
-        // 单轮最长 120 分钟，再留一刻钟余量：免得正常的长轮次刚做完就被判成超时
-        assertEquals(T0.plusMinutes(135), task.getDueAt());
+        assertEquals(T0.plusMinutes(60), task.getDueAt(), "时限只取配置的 60 分钟");
     }
 
     @Test

@@ -50,7 +50,7 @@ class AgentWorkspaceServiceTest {
                 guide, access, json, root.toString());
         agent = new AgentDefinitionEntity("agent-1", "叉车运维员", json.writeValueAsString(
                 new AgentConfiguration("叉车运维员", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model",
-                        List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1)),
+                        List.of(new AgentScope("BL000012", "TEST")), 1)),
                 true, "owner", 0, LocalDateTime.of(2026, 11, 28, 9, 0), LocalDateTime.of(2026, 11, 28, 9, 0));
     }
 
@@ -80,7 +80,7 @@ class AgentWorkspaceServiceTest {
         assertFalse(rendered.contains("${"), "渲染后不允许残留占位");
         // 未限定范围的员工：范围摘要回落为“全部启用业务线”口径（平台数据指南按全部启用范围取数）
         var unrestricted = new AgentDefinitionEntity(agent.id(), agent.name(), json.writeValueAsString(
-                new AgentConfiguration("不限范围", "不限范围的巡检数字员工", 1L, null, List.of(), 20, 60, 1)),
+                new AgentConfiguration("不限范围", "不限范围的巡检数字员工", 1L, null, List.of(), 1)),
                 true, "owner", 0, agent.createdAt(), agent.updatedAt());
         String unrestrictedRendered = service.renderAgentsMd(unrestricted);
         assertTrue(unrestrictedRendered.contains("未限定（全部启用业务线及其环境）"), unrestrictedRendered);
@@ -120,11 +120,11 @@ class AgentWorkspaceServiceTest {
         var prodB = new AgentScope("B", "PROD");
         var testB = new AgentScope("B", "TEST");
         var current = new AgentConfiguration("员工", "按职责回答", 1L, "model",
-                List.of(testA, prodA, prodB, new AgentScope("C", "TEST")), 20, 60, 1);
+                List.of(testA, prodA, prodB, new AgentScope("C", "TEST")), 1);
         var updated = new AgentDefinitionEntity(agent.id(), current.name(), json.writeValueAsString(current),
                 true, "owner", 1, agent.createdAt(), agent.updatedAt());
         var queued = new AgentConfiguration("员工", "按职责回答", 1L, "model",
-                List.of(testA, prodA, prodB, testB), 20, 60, 1);
+                List.of(testA, prodA, prodB, testB), 1);
         var context = new AgentToolContext("run", updated.id(), "owner", queued, new AgentRunSpec("查询", queued.scopes()));
         when(monitors.listConfigs("A", false)).thenReturn(List.of(scenario(1L, testA), scenario(2L, prodA)));
         when(monitors.listConfigs("B", false)).thenReturn(List.of(scenario(3L, prodB), scenario(4L, testB)));

@@ -363,7 +363,7 @@ class AgentScheduleDispatcherTest {
 
     private AgentDefinitionResponse enabledAgent(String user) {
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("巡检助手", "按职责巡检并输出报告", 1L, "first-model",
-                List.of(new AgentScope("BL000012", "TEST")), 20, 60, 1), null), user);
+                List.of(new AgentScope("BL000012", "TEST")), 1), null), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, user);
     }
 
