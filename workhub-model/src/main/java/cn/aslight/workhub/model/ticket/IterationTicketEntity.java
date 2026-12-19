@@ -79,6 +79,14 @@ public class IterationTicketEntity {
     private String releaseCheckConversationId;
 
     private String closedReason;
+    /** REQ-8537152e 闭环：确认时间与人、响应与解决到期时间（来自通报策略）、升级级别（0 未升级，1 响应超时，2 解决超时）与时间、关闭时间。 */
+    private LocalDateTime acknowledgedAt;
+    private String acknowledgedBy;
+    private LocalDateTime respondDueAt;
+    private LocalDateTime resolveDueAt;
+    private int escalationLevel;
+    private LocalDateTime lastEscalatedAt;
+    private LocalDateTime closedAt;
     private String createdBy;
     private long version;
     private LocalDateTime createdAt;
@@ -218,6 +226,20 @@ public class IterationTicketEntity {
 
     public String getClosedReason() { return closedReason; }
     public void setClosedReason(String closedReason) { this.closedReason = closedReason; }
+    public LocalDateTime getAcknowledgedAt() { return acknowledgedAt; }
+    public void setAcknowledgedAt(LocalDateTime acknowledgedAt) { this.acknowledgedAt = acknowledgedAt; }
+    public String getAcknowledgedBy() { return acknowledgedBy; }
+    public void setAcknowledgedBy(String acknowledgedBy) { this.acknowledgedBy = acknowledgedBy; }
+    public LocalDateTime getRespondDueAt() { return respondDueAt; }
+    public void setRespondDueAt(LocalDateTime respondDueAt) { this.respondDueAt = respondDueAt; }
+    public LocalDateTime getResolveDueAt() { return resolveDueAt; }
+    public void setResolveDueAt(LocalDateTime resolveDueAt) { this.resolveDueAt = resolveDueAt; }
+    public int getEscalationLevel() { return escalationLevel; }
+    public void setEscalationLevel(int escalationLevel) { this.escalationLevel = escalationLevel; }
+    public LocalDateTime getLastEscalatedAt() { return lastEscalatedAt; }
+    public void setLastEscalatedAt(LocalDateTime lastEscalatedAt) { this.lastEscalatedAt = lastEscalatedAt; }
+    public LocalDateTime getClosedAt() { return closedAt; }
+    public void setClosedAt(LocalDateTime closedAt) { this.closedAt = closedAt; }
     public String getCreatedBy() { return createdBy; }
     public void setCreatedBy(String createdBy) { this.createdBy = createdBy; }
     public long getVersion() { return version; }

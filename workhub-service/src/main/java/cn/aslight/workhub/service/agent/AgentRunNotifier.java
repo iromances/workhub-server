@@ -29,11 +29,15 @@ import java.util.UUID;
  * 轮次完成且报告含未解决、已核实、级别不低于员工预警级别的发现时，按预警方式分发——
  * INBOX 站内信（本轮授权范围各业务线成员，每轮至多一次，dedupe=轮次 ID）与 WECOM 企微机器人
  * （员工级预警地址，AES 密文存储、发送前解密）。渠道间独立成败；通知失败仅记日志与审计，不影响轮次结果。
+ * REQ-8537152e：通报路由开关开启且发现所在业务线配了该级别的通报策略时，这条发现改按策略发给值班人，
+ * 不受员工预警级别与预警渠道限制，静默期内不重复通报，判定已解决的发现发恢复通知；其余发现仍按员工配置处理。
  */
 @Service
 public class AgentRunNotifier {
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private cn.aslight.workhub.service.ops.PatrolAlertRouting patrolRouting;
     private static final Logger log = LoggerFactory.getLogger(AgentRunNotifier.class);
     private static final String MARKER = "report:notified";
     private final AgentMapper mapper;
@@ -87,17 +91,30 @@ public class AgentRunNotifier {
             return true;
         }
         var config = json.readValue(agent.configurationJson(), AgentConfiguration.class);
+        var scopes = json.readValue(run.specificationJson(), AgentRunSpec.class).scopes();
+        // 业务线与环境取本轮授权范围的首项，与巡检自动建单的口径一致。
+        boolean routing = patrolRouting != null && patrolRouting.enabled() && !scopes.isEmpty();
+        String scopeLine = scopes.isEmpty() ? null : scopes.getFirst().businessLineCode();
+        String scopeEnvironment = scopes.isEmpty() ? null : scopes.getFirst().environmentCode();
         var hits = new ArrayList<JsonNode>();
+        var routed = new ArrayList<JsonNode>();
+        var recovered = new ArrayList<JsonNode>();
         for (var finding : report.path("findings")) {
-            if (alerting(finding, config.alertLevel()) && (patrolEvidence == null || patrolEvidence.permits(runId, finding.path("key").asText(), "ALERT"))) hits.add(finding);
+            boolean resolved = "RESOLVED".equals(finding.path("disposition").asText());
+            boolean verified = "VERIFIED".equals(finding.path("verificationStatus").asText());
+            if (routing && resolved && verified) recovered.add(finding);
+            if (resolved || !verified) continue;
+            if (patrolEvidence != null && !patrolEvidence.permits(runId, finding.path("key").asText(), "ALERT")) continue;
+            if (routing && patrolRouting.covers(scopeLine, scopeEnvironment, finding.path("severity").asText())) routed.add(finding);
+            else if (levelHit(finding.path("severity").asText(), config.alertLevel())) hits.add(finding);
         }
+        if (routing) routeQuietly(runId, agent, config.name(), scopeLine, scopeEnvironment, routed, recovered);
         if (hits.isEmpty()) {
             mark(runId);
             return true;
         }
         String title = "[数字员工报告] " + config.name() + "·" + abbreviate(report.path("title").asText(""), 30);
         String content = content(hits);
-        var scopes = json.readValue(run.specificationJson(), AgentRunSpec.class).scopes();
         if (config.alertChannels().contains("INBOX")) {
             int count=sendInbox(runId, scopes, title, content);
             if (patrolEvidence!=null) for (var hit:hits)
@@ -110,6 +127,48 @@ public class AgentRunNotifier {
         }
         mark(runId);
         return true;
+    }
+
+    /** REQ-8537152e：有通报策略的发现按策略路由；已核实且判定已解决的发现发恢复通知。路由出错只记日志与审计，不影响其余通知。 */
+    private void routeQuietly(String runId, AgentDefinitionEntity agent, String agentName, String businessLineCode,
+                              String environmentCode, List<JsonNode> routed, List<JsonNode> recovered) {
+        for (var finding : routed) {
+            String key = finding.path("key").asText();
+            try {
+                cn.aslight.workhub.service.ops.PatrolAlertRouting.Result result =
+                        patrolRouting.alert(runId, agentName, businessLineCode, environmentCode, finding, webhookUrl(agent));
+                if (!result.sent()) continue;
+                Map<String, Object> audit = new java.util.LinkedHashMap<>();
+                audit.put("routed", true);
+                audit.put("inboxRecipients", result.inboxRecipients());
+                audit.put("wecom", result.wecom());
+                audit.put("title", finding.path("title").asText(""));
+                if (result.note() != null) audit.put("recipientsNote", result.note());
+                auditQuietly(runId, "NOTIFIED", audit);
+                if (patrolEvidence == null) continue;
+                if (result.inboxRecipients() > 0) patrolEvidence.receipt(runId, key, "INBOX", "SENT", null);
+                patrolEvidence.receipt(runId, key, "WECOM", result.wecom(), null);
+            } catch (RuntimeException ex) {
+                String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                log.warn("Patrol alert routing failed. runId={}, key={}, reason={}", runId, key, reason);
+                auditQuietly(runId, "PATROL_ROUTE_FAILED", Map.of("key", key, "reason", abbreviate(reason, 500)));
+            }
+        }
+        for (var finding : recovered) {
+            try {
+                patrolRouting.recover(runId, agentName, businessLineCode, environmentCode, finding);
+            } catch (RuntimeException ex) {
+                log.warn("Patrol recovery notice failed. runId={}, reason={}", runId, ex.getMessage());
+            }
+        }
+    }
+
+    /** 员工级预警企微机器人地址（发送前解密）；未配置返回 null，调用方改用系统级机器人。 */
+    private String webhookUrl(AgentDefinitionEntity agent) {
+        String stored = agent.alertWebhook();
+        if (stored == null) return null;
+        return stored.startsWith(AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX)
+                ? crypto.decrypt(stored.substring(AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX.length())) : stored;
     }
 
     /** 达到预警条件的发现：未解决、已核实，且级别不低于员工的预警级别。 */
@@ -169,8 +228,7 @@ public class AgentRunNotifier {
             auditQuietly(runId, "WEBHOOK_SKIPPED", Map.of("reason", "员工未配置预警企微机器人地址"));
             return "SKIPPED";
         }
-        String webhookUrl = stored.startsWith(AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX)
-                ? crypto.decrypt(stored.substring(AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX.length())) : stored;
+        String webhookUrl = webhookUrl(agent);
         String text = "## " + title + "\n" + content;
         try {
             WecomRobotSendResult outcome = wecom.sendTo(webhookUrl, text);

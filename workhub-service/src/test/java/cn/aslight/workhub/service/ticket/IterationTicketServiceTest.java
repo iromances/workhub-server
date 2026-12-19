@@ -154,6 +154,13 @@ class IterationTicketServiceTest {
                   release_check_agent_id VARCHAR(36),
                   release_check_conversation_id VARCHAR(36),
                   closed_reason VARCHAR(500),
+                  acknowledged_at TIMESTAMP,
+                  acknowledged_by VARCHAR(64),
+                  respond_due_at TIMESTAMP,
+                  resolve_due_at TIMESTAMP,
+                  escalation_level INT NOT NULL DEFAULT 0,
+                  last_escalated_at TIMESTAMP,
+                  closed_at TIMESTAMP,
                   created_by VARCHAR(64) NOT NULL,
                   version BIGINT NOT NULL DEFAULT 0,
                   created_at TIMESTAMP NOT NULL,
@@ -779,6 +786,155 @@ class IterationTicketServiceTest {
         entity.setSystemName(name);
         entity.setEnabled(true);
         return entity;
+    }
+
+    // ---------- REQ-8537152e 工单闭环 ----------
+
+    @Test
+    void slaFieldsStayEmptyWhileTheClosedLoopIsNotWired() {
+        var t = service.createManual(new IterationTicketCreateRequest(
+                "闭环未启用", "P1", "BL000000", "PROD", "描述", null, null, null,
+                "dev1", null, null, null, null, null, null), "admin");
+
+        assertNull(t.sla().respondDueAt());
+        assertNull(t.sla().resolveDueAt());
+        assertNull(t.sla().acknowledgedAt());
+        assertNull(t.sla().acknowledgedBy());
+        assertEquals(0, t.sla().escalationLevel());
+        assertNull(t.sla().closedAt());
+    }
+
+    @Test
+    void acknowledgeRecordsWhoAndWhenWithoutChangingTheStage() {
+        var t = service.createManual(new IterationTicketCreateRequest(
+                "确认工单", "P1", "BL000000", "PROD", "描述", null, null, null,
+                "dev1", null, null, null, null, null, null), "admin");
+
+        var acknowledged = service.acknowledge(t.id(), t.version(), "alice");
+
+        assertEquals("PENDING_DEV", acknowledged.status(), "确认不是状态流转");
+        assertEquals(LocalDateTime.of(2026, 12, 14, 2, 0), acknowledged.sla().acknowledgedAt());
+        assertEquals("alice", acknowledged.sla().acknowledgedBy());
+        assertEquals(t.version() + 1, acknowledged.version());
+        assertEquals("ACKNOWLEDGE", acknowledged.logs().getFirst().actionType(), "轨迹按时间倒序，最新一条在最前");
+        assertEquals("alice", acknowledged.logs().getFirst().operatorUserName());
+
+        // 重复确认：不换确认人、不加版本、不写轨迹
+        var again = service.acknowledge(t.id(), acknowledged.version(), "bob");
+        assertEquals("alice", again.sla().acknowledgedBy());
+        assertEquals(acknowledged.version(), again.version());
+        assertEquals(1, again.logs().stream().filter(item -> "ACKNOWLEDGE".equals(item.actionType())).count());
+
+        assertThrows(IllegalStateException.class, () -> service.acknowledge(t.id(), t.version(), "bob"), "版本已变化");
+        assertThrows(IllegalArgumentException.class, () -> service.acknowledge(999L, 0, "bob"));
+    }
+
+    @Test
+    void closingRecordsTheTimeAndReopeningClearsItWithTheAcknowledgement() {
+        var t = service.createManual(new IterationTicketCreateRequest(
+                "关闭与重开", "P1", "BL000000", "PROD", "描述", null, null, null,
+                "dev1", null, null, null, null, null, null), "admin");
+        var acknowledged = service.acknowledge(t.id(), t.version(), "alice");
+
+        var closed = service.transition(t.id(), txWithNote(acknowledged.version(), "CLOSE", "重复问题取消"), "admin");
+
+        assertEquals(LocalDateTime.of(2026, 12, 14, 2, 0), closed.sla().closedAt());
+        assertEquals("alice", closed.sla().acknowledgedBy(), "关闭不清确认记录");
+        // 已关闭的工单再点确认：直接返回，不记录
+        var noop = service.acknowledge(t.id(), closed.version(), "bob");
+        assertEquals("alice", noop.sla().acknowledgedBy());
+
+        var reopened = service.transition(t.id(), tx(closed.version(), "REOPEN"), "admin");
+
+        assertEquals("PENDING_DEV", reopened.status());
+        assertNull(reopened.sla().closedAt(), "重新打开后关闭时间清空");
+        assertNull(reopened.sla().acknowledgedAt(), "重新打开后需要重新确认");
+        assertNull(reopened.sla().acknowledgedBy());
+    }
+
+    @Test
+    void dueTimesAreAppliedOnCreateAndReopenAndReopenDropsTheEscalation() {
+        var sla = mock(TicketSlaService.class);
+        LocalDateTime base = LocalDateTime.of(2026, 12, 14, 2, 0);
+        doAnswer(invocation -> {
+            IterationTicketEntity entity = invocation.getArgument(0);
+            LocalDateTime from = invocation.getArgument(1);
+            entity.setRespondDueAt(from.plusMinutes(30));
+            entity.setResolveDueAt(from.plusMinutes(240));
+            return null;
+        }).when(sla).applyDueTimes(any(), any());
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "slaService", sla);
+
+        var t = service.createManual(new IterationTicketCreateRequest(
+                "按策略计时", "P1", "BL000000", "PROD", "描述", null, null, null,
+                "dev1", null, null, null, null, null, null), "admin");
+
+        assertEquals(base.plusMinutes(30), t.sla().respondDueAt(), "建单时写入到期时间");
+        assertEquals(base.plusMinutes(240), t.sla().resolveDueAt());
+        // 指派研发负责人的提醒：站内信之外按策略补企微
+        verify(sla).sendTicketWecom(any(), eq("[迭代工单] " + t.ticketNo() + " 指派研发负责人"),
+                eq("您被指派为该迭代工单的研发负责人，请及时跟进。"));
+        clearInvocations(sla);
+
+        var dev = service.transition(t.id(), tx(t.version(), "START_DEV"), "admin");
+        verify(sla).sendTicketWecom(any(), eq("[迭代工单] " + t.ticketNo() + " 状态更新为「开发中」"),
+                eq("admin 执行了 START_DEV，工单当前进入「开发中」。"));
+
+        jdbc.update("UPDATE pm_iteration_ticket SET escalation_level = 2, last_escalated_at = ? WHERE id = ?", base, t.id());
+        var closed = service.transition(t.id(), txWithNote(dev.version(), "CLOSE", "先关掉"), "admin");
+        var reopened = service.transition(t.id(), tx(closed.version(), "REOPEN"), "admin");
+
+        assertEquals(0, reopened.sla().escalationLevel(), "重新打开后升级记录清零");
+        assertNull(reopened.sla().lastEscalatedAt());
+        assertEquals(base.plusMinutes(30), reopened.sla().respondDueAt(), "重新打开时按当前时间重算");
+        // 建单那一次在上面 clearInvocations 时已清掉，这里数的是重新打开那一次
+        verify(sla, times(1)).applyDueTimes(any(), eq(base));
+    }
+
+    @Test
+    void changingSeverityOrEnvironmentInEditRecalculatesDueTimes() {
+        var sla = mock(TicketSlaService.class);
+        LocalDateTime base = LocalDateTime.of(2026, 12, 14, 2, 0);
+        doAnswer(invocation -> {
+            IterationTicketEntity entity = invocation.getArgument(0);
+            LocalDateTime from = invocation.getArgument(1);
+            entity.setRespondDueAt(from.plusMinutes(15));
+            return null;
+        }).when(sla).applyDueTimes(any(), any());
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "slaService", sla);
+        var t = service.createManual(new IterationTicketCreateRequest(
+                "改级别", "P2", "BL000000", "PROD", "描述", null, null, null,
+                "dev1", null, null, null, null, null, null), "admin");
+
+        // 只改标题：到期时间不动
+        var titled = service.update(t.id(), infoUpdate(t.version(), null, null, "只改标题"), "admin");
+        assertEquals(base.plusMinutes(15), titled.sla().respondDueAt());
+        verify(sla, times(1)).applyDueTimes(any(), any());
+
+        // 改级别或环境：按新级别的策略从修改时刻起重算
+        var escalated = service.update(t.id(), infoUpdate(titled.version(), "P0", "TEST", null), "admin");
+        assertEquals("P0", escalated.severity());
+        assertEquals("TEST", escalated.environmentCode());
+        assertEquals(base.plusMinutes(15), escalated.sla().respondDueAt());
+        verify(sla, times(2)).applyDueTimes(any(), eq(base));
+    }
+
+    @Test
+    void slaServiceFailureWhileNotifyingDoesNotBreakTheTransition() {
+        var sla = mock(TicketSlaService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "slaService", sla);
+        doThrow(new IllegalStateException("企微不可用")).when(sla).sendTicketWecom(any(), any(), any());
+        var t = service.createManual(new IterationTicketCreateRequest(
+                "企微失败", "P1", "BL000000", "PROD", "描述", null, null, null,
+                "dev1", null, null, null, null, null, null), "admin");
+
+        assertDoesNotThrow(() -> service.transition(t.id(), tx(t.version(), "START_DEV"), "admin"));
+    }
+
+    /** 编辑信息：只带级别、环境与标题，其余不动。 */
+    private static IterationTicketUpdateRequest infoUpdate(long version, String severity, String environmentCode, String title) {
+        return new IterationTicketUpdateRequest(
+                version, title, severity, environmentCode, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 
     private static IterationTicketTransitionRequest tx(long version, String action) {

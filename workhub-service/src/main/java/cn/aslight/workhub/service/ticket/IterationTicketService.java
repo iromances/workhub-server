@@ -50,6 +50,8 @@ public class IterationTicketService {
     private cn.aslight.workhub.service.collaboration.TicketBaselineGuard baselineGuard;
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private TicketSlaService slaService;
     private static final Logger log = LoggerFactory.getLogger(IterationTicketService.class);
     private static final DateTimeFormatter NO_DATE = DateTimeFormatter.BASIC_ISO_DATE;
     private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
@@ -535,6 +537,8 @@ public class IterationTicketService {
         if (IterationTicketStateRules.isTerminal(ticket.getStatus())) {
             throw new IllegalArgumentException("已上线工单为终态，不允许修改");
         }
+        String previousSeverity = ticket.getSeverity();
+        String previousEnvironment = ticket.getEnvironmentCode();
         if (req.title() != null) ticket.setTitle(requireTitle(req.title()));
         if (req.severity() != null) ticket.setSeverity(normalizeSeverity(req.severity(), ticket.getSeverity()));
         if (req.environmentCode() != null && !req.environmentCode().isBlank()) {
@@ -561,6 +565,10 @@ public class IterationTicketService {
         if (req.releaseSummary() != null) ticket.setReleaseSummary(trimToNull(req.releaseSummary()));
 
         LocalDateTime now = now();
+        // REQ-8537152e：级别或环境变了，时限按新级别、新环境的策略从修改时刻起重算
+        if (!previousSeverity.equals(ticket.getSeverity()) || !previousEnvironment.equals(ticket.getEnvironmentCode())) {
+            applyDueTimes(ticket, now);
+        }
         ticket.setUpdatedAt(now);
         persistUpdated(ticket);
         recordLog(ticket.getId(), "UPDATE", ticket.getStatus(), ticket.getStatus(), operator, "更新工单信息", now);
@@ -744,11 +752,16 @@ public class IterationTicketService {
             case IterationTicketStateRules.ACTION_CLOSE -> {
                 String reason = requireNote(req.note(), "关闭工单必须填写关闭原因");
                 ticket.setClosedReason(reason);
+                ticket.setClosedAt(now);
                 logAction = "CLOSE";
                 logNote.append("终止关闭：").append(reason);
             }
             case IterationTicketStateRules.ACTION_REOPEN -> {
                 ticket.setClosedReason(null);
+                ticket.setClosedAt(null);
+                ticket.setAcknowledgedAt(null);
+                ticket.setAcknowledgedBy(null);
+                applyDueTimes(ticket, now);
                 logAction = "REOPEN";
                 logNote.append("重新打开工单");
             }
@@ -761,8 +774,29 @@ public class IterationTicketService {
         ticket.setStatus(nextStatus);
         ticket.setUpdatedAt(now);
         persistUpdated(ticket);
+        if (IterationTicketStateRules.ACTION_REOPEN.equals(action)) tickets.resetEscalation(ticket.getId());
         recordLog(ticket.getId(), logAction, fromStatus, nextStatus, operator, logNote.toString(), now);
         notifyStageTransition(ticket, action, nextStatus, operator);
+        return detail(ticket.getId());
+    }
+
+    /**
+     * REQ-8537152e：值班人或责任人确认工单。确认不改变主状态，只记录确认时间与人、停止响应超时的升级；
+     * 重复确认或工单已关闭时直接返回当前详情。
+     */
+    @Transactional
+    public IterationTicketResponse acknowledge(Long id, long expectedVersion, String operator) {
+        IterationTicketEntity ticket = requireLockedTicket(id, expectedVersion);
+        if (ticket.getAcknowledgedAt() != null || IterationTicketStateRules.CLOSED.equals(ticket.getStatus())) {
+            return detail(ticket.getId());
+        }
+        LocalDateTime now = now();
+        ticket.setAcknowledgedAt(now);
+        ticket.setAcknowledgedBy(operator);
+        ticket.setUpdatedAt(now);
+        persistUpdated(ticket);
+        recordLog(ticket.getId(), TicketSlaService.ACTION_ACKNOWLEDGE, ticket.getStatus(), ticket.getStatus(), operator,
+                "确认工单", now);
         return detail(ticket.getId());
     }
 
@@ -825,7 +859,14 @@ public class IterationTicketService {
         return detail(ticket.getId());
     }
 
+    /** REQ-8537152e：按通报策略写响应与解决到期时间；建单、改级别或环境、重新打开时调用，没有策略时保持为空。 */
+    private void applyDueTimes(IterationTicketEntity ticket, LocalDateTime from) {
+        if (slaService != null) slaService.applyDueTimes(ticket, from);
+    }
+
     private void insertWithGeneratedTicketNo(IterationTicketEntity entity) {
+        // 三个建单入口共用这里：建单时按通报策略写到期时间
+        if (entity.getCreatedAt() != null) applyDueTimes(entity, entity.getCreatedAt());
         String prefix = "TK-" + LocalDate.now(clock).format(NO_DATE) + "-";
         for (int attempt = 0; attempt < 5; attempt++) {
             String maxNo = tickets.findMaxTicketNoByPrefix(prefix);
@@ -969,6 +1010,15 @@ public class IterationTicketService {
                     "ITERATION_TICKET:" + ticket.getId() + ":" + ticket.getStatus() + ":" + ticket.getVersion());
         } catch (RuntimeException ex) {
             log.warn("Failed to notify ticket assignee. ticketId={}, recipient={}, reason={}", ticket.getId(), recipient, ex.getMessage());
+            return;
+        }
+        // REQ-8537152e：通报策略含企微时，同一条提醒补发到企微机器人；失败只记日志。
+        if (slaService != null) {
+            try {
+                slaService.sendTicketWecom(ticket, "[迭代工单] " + ticket.getTicketNo() + " " + titleSuffix, content);
+            } catch (RuntimeException ex) {
+                log.warn("Failed to send ticket wecom notice. ticketId={}, reason={}", ticket.getId(), ex.getMessage());
+            }
         }
     }
 
@@ -1005,7 +1055,9 @@ public class IterationTicketService {
                 e.getReleaseCheckAgentId(), e.getReleaseCheckConversationId(),
                 e.getClosedReason(), e.getCreatedBy(), e.getVersion(), e.getCreatedAt(), e.getUpdatedAt(),
                 e.getOccurrenceCount(), e.getLastSeenAt(), toIntroducer(e.getIntroducerJson()),
-                IterationTicketStateRules.allowedActions(e.getStatus()), logItems);
+                IterationTicketStateRules.allowedActions(e.getStatus()), logItems,
+                new TicketSlaInfo(e.getAcknowledgedAt(), e.getAcknowledgedBy(), e.getRespondDueAt(), e.getResolveDueAt(),
+                        e.getEscalationLevel(), e.getLastEscalatedAt(), e.getClosedAt()));
     }
 
     private IterationTicketIntroducerResponse toIntroducer(String stored) {

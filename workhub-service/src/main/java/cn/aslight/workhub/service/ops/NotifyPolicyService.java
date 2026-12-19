@@ -1,0 +1,195 @@
+package cn.aslight.workhub.service.ops;
+
+import cn.aslight.workhub.dao.ops.NotifyPolicyMapper;
+import cn.aslight.workhub.dao.project.BusinessLineMapper;
+import cn.aslight.workhub.model.ops.NotifyPolicyEntity;
+import cn.aslight.workhub.model.ops.NotifyPolicyRequest;
+import cn.aslight.workhub.model.ops.NotifyPolicyResponse;
+import cn.aslight.workhub.model.project.BusinessLineEntity;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+/**
+ * REQ-8537152e 通报策略：按业务线、环境、级别配置渠道、响应与解决时限、静默小时数。
+ * 查找时先找该环境的策略，没有再退回“全部环境”的策略；都没有时由调用方沿用员工现有的预警配置。
+ */
+@Service
+public class NotifyPolicyService {
+    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
+    private static final Set<String> CHANNELS = Set.of("INBOX", "WECOM");
+
+    private final NotifyPolicyMapper policies;
+    private final BusinessLineMapper businessLines;
+    private final Clock clock;
+
+    public NotifyPolicyService(NotifyPolicyMapper policies, BusinessLineMapper businessLines) {
+        this(policies, businessLines, Clock.systemUTC());
+    }
+
+    NotifyPolicyService(NotifyPolicyMapper policies, BusinessLineMapper businessLines, Clock clock) {
+        this.policies = policies;
+        this.businessLines = businessLines;
+        this.clock = clock;
+    }
+
+    public List<NotifyPolicyResponse> list(String businessLineCode) {
+        Map<String, String> lineNames = lineNames();
+        return policies.list(businessLineCode == null ? null : businessLineCode.trim()).stream()
+                .map(entity -> toResponse(entity, lineNames))
+                .toList();
+    }
+
+    @Transactional
+    public NotifyPolicyResponse create(NotifyPolicyRequest request, String operator) {
+        BusinessLineEntity line = requireEnabledBusinessLine(request.businessLineCode());
+        String severity = requireSeverity(request.severity());
+        String environmentCode = OncallRosterService.normalizeEnvironment(request.environmentCode());
+        String channels = requireChannels(request.channels());
+        requireMinutes(request.respondMinutes(), "响应时限");
+        requireMinutes(request.resolveMinutes(), "解决时限");
+        requireHours(request.suppressHours());
+        if (policies.find(line.getBusinessLineCode(), environmentCode, severity) != null) {
+            throw new IllegalArgumentException("该业务线在该环境下已配置" + severity + "的通报策略");
+        }
+        LocalDateTime now = now();
+        NotifyPolicyEntity entity = new NotifyPolicyEntity();
+        entity.setBusinessLineCode(line.getBusinessLineCode());
+        entity.setEnvironmentCode(environmentCode);
+        entity.setSeverity(severity);
+        entity.setChannels(channels);
+        entity.setRespondMinutes(request.respondMinutes());
+        entity.setResolveMinutes(request.resolveMinutes());
+        entity.setSuppressHours(request.suppressHours());
+        entity.setCreatedBy(operator);
+        entity.setCreatedAt(now);
+        entity.setUpdatedAt(now);
+        policies.insert(entity);
+        return toResponse(requireEntity(entity.getId()), lineNames());
+    }
+
+    /** 业务线、环境、级别是唯一键，不可修改；只能改渠道与时限。 */
+    @Transactional
+    public NotifyPolicyResponse update(Long id, NotifyPolicyRequest request, String operator) {
+        NotifyPolicyEntity entity = requireEntity(id);
+        if (!entity.getBusinessLineCode().equals(trimToNull(request.businessLineCode()))
+                || !entity.getEnvironmentCode().equals(OncallRosterService.normalizeEnvironment(request.environmentCode()))
+                || !entity.getSeverity().equals(requireSeverity(request.severity()))) {
+            throw new IllegalArgumentException("业务线、环境与级别不可修改，请删除后重新新增");
+        }
+        requireMinutes(request.respondMinutes(), "响应时限");
+        requireMinutes(request.resolveMinutes(), "解决时限");
+        requireHours(request.suppressHours());
+        entity.setChannels(requireChannels(request.channels()));
+        entity.setRespondMinutes(request.respondMinutes());
+        entity.setResolveMinutes(request.resolveMinutes());
+        entity.setSuppressHours(request.suppressHours());
+        entity.setUpdatedAt(now());
+        if (policies.update(entity) != 1) {
+            throw new IllegalArgumentException("通报策略已被删除，请刷新后重试");
+        }
+        return toResponse(requireEntity(id), lineNames());
+    }
+
+    @Transactional
+    public void delete(Long id) {
+        if (policies.delete(id) != 1) {
+            throw new IllegalArgumentException("通报策略不存在: " + id);
+        }
+    }
+
+    /** 先找该环境的策略，没有再找全部环境的策略；都没有返回 null。环境与级别大小写不敏感。 */
+    public NotifyPolicyEntity resolve(String businessLineCode, String environmentCode, String severity) {
+        String env = OncallRosterService.normalizeEnvironment(environmentCode);
+        String level = severity == null ? null : severity.trim().toUpperCase(Locale.ROOT);
+        NotifyPolicyEntity policy = policies.find(businessLineCode, env, level);
+        return policy == null && !OncallRosterService.ALL_ENVIRONMENTS.equals(env)
+                ? policies.find(businessLineCode, OncallRosterService.ALL_ENVIRONMENTS, level) : policy;
+    }
+
+    /** 逗号分隔的渠道串转为列表；存量为空时至少按站内信处理。 */
+    public static List<String> channels(NotifyPolicyEntity entity) {
+        List<String> parsed = Arrays.stream(entity.getChannels().split(","))
+                .map(String::trim).map(channel -> channel.toUpperCase(Locale.ROOT))
+                .filter(channel -> !channel.isEmpty()).distinct().toList();
+        return parsed.isEmpty() ? List.of("INBOX") : parsed;
+    }
+
+    private NotifyPolicyEntity requireEntity(Long id) {
+        NotifyPolicyEntity entity = policies.findById(id);
+        if (entity == null) throw new IllegalArgumentException("通报策略不存在: " + id);
+        return entity;
+    }
+
+    private NotifyPolicyResponse toResponse(NotifyPolicyEntity entity, Map<String, String> lineNames) {
+        return new NotifyPolicyResponse(entity.getId(), entity.getBusinessLineCode(),
+                lineNames.getOrDefault(entity.getBusinessLineCode(), entity.getBusinessLineCode()),
+                entity.getEnvironmentCode(), entity.getSeverity(), channels(entity),
+                entity.getRespondMinutes(), entity.getResolveMinutes(), entity.getSuppressHours(),
+                entity.getCreatedBy(), entity.getCreatedAt(), entity.getUpdatedAt());
+    }
+
+    private BusinessLineEntity requireEnabledBusinessLine(String code) {
+        String normalized = trimToNull(code);
+        if (normalized == null) throw new IllegalArgumentException("业务线编码不能为空");
+        BusinessLineEntity entity = businessLines.findByCode(normalized);
+        if (entity == null || !Boolean.TRUE.equals(entity.getEnabled())) {
+            throw new IllegalArgumentException("业务线不存在或未启用: " + normalized);
+        }
+        return entity;
+    }
+
+    private static String requireSeverity(String severity) {
+        String normalized = severity == null ? "" : severity.trim().toUpperCase(Locale.ROOT);
+        if (!SEVERITIES.contains(normalized)) throw new IllegalArgumentException("级别只能是 P0、P1、P2");
+        return normalized;
+    }
+
+    private static String requireChannels(List<String> requested) {
+        if (requested == null || requested.isEmpty()) throw new IllegalArgumentException("通报渠道不能为空");
+        Set<String> accepted = new LinkedHashSet<>();
+        for (String channel : requested) {
+            String normalized = channel == null ? "" : channel.trim().toUpperCase(Locale.ROOT);
+            if (!CHANNELS.contains(normalized)) throw new IllegalArgumentException("不支持的通报渠道: " + channel);
+            accepted.add(normalized);
+        }
+        return String.join(",", accepted);
+    }
+
+    private static void requireMinutes(Integer minutes, String label) {
+        if (minutes != null && (minutes < 1 || minutes > 44640)) {
+            throw new IllegalArgumentException(label + "必须在 1 到 44640 分钟之间");
+        }
+    }
+
+    private static void requireHours(Integer hours) {
+        if (hours != null && (hours < 1 || hours > 2160)) {
+            throw new IllegalArgumentException("静默小时数必须在 1 到 2160 之间");
+        }
+    }
+
+    private Map<String, String> lineNames() {
+        return businessLines.findAll(null).stream()
+                .collect(Collectors.toMap(BusinessLineEntity::getBusinessLineCode, BusinessLineEntity::getBusinessLineName, (a, b) -> a));
+    }
+
+    private LocalDateTime now() {
+        return LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+}

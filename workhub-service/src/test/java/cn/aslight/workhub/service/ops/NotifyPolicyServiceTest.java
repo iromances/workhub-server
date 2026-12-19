@@ -1,0 +1,145 @@
+package cn.aslight.workhub.service.ops;
+
+import cn.aslight.workhub.dao.project.BusinessLineMapper;
+import cn.aslight.workhub.model.ops.NotifyPolicyEntity;
+import cn.aslight.workhub.model.ops.NotifyPolicyRequest;
+import cn.aslight.workhub.model.project.BusinessLineEntity;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/** 通报策略（REQ-8537152e）：业务线 BL000012 启用、BL000099 停用。 */
+class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
+    private final Map<String, BusinessLineEntity> linesByName = new LinkedHashMap<>();
+    private NotifyPolicyService service;
+
+    @BeforeEach
+    void setUpPolicy() {
+        linesByName.put("BL000012", line("BL000012", true, "测试业务线"));
+        linesByName.put("BL000099", line("BL000099", false, "停用业务线"));
+        var lines = mock(BusinessLineMapper.class);
+        when(lines.findByCode(anyString())).thenAnswer(invocation -> linesByName.get(invocation.getArgument(0)));
+        when(lines.findAll(nullable(String.class))).thenAnswer(invocation -> List.copyOf(linesByName.values()));
+        service = new NotifyPolicyService(policyMapper, lines, clock);
+    }
+
+    @Test
+    void createNormalizesInputAndResolvesWithEnvironmentFallback() {
+        var created = service.create(new NotifyPolicyRequest("BL000012", "prod", "p1", List.of("wecom", "inbox"), 30, 240, 12), "admin");
+
+        assertEquals("PROD", created.environmentCode());
+        assertEquals("P1", created.severity());
+        assertEquals(List.of("WECOM", "INBOX"), created.channels(), "渠道去重并保持先后");
+        assertEquals(30, created.respondMinutes());
+        assertEquals(240, created.resolveMinutes());
+        assertEquals(12, created.suppressHours());
+        assertEquals("测试业务线", created.businessLineName());
+        assertEquals("admin", created.createdBy());
+
+        assertEquals(created.id(), service.resolve("BL000012", "PROD", "P1").getId());
+        assertEquals(created.id(), service.resolve("BL000012", "prod", "p1").getId(), "环境与级别大小写不敏感");
+        assertNull(service.resolve("BL000012", "TEST", "P1"), "生产环境的策略不覆盖测试环境");
+        assertNull(service.resolve("BL000012", "PROD", "P2"), "没有配置的级别没有策略");
+
+        var all = service.create(new NotifyPolicyRequest("BL000012", null, "P0", List.of("INBOX"), null, null, null), "admin");
+        assertEquals(OncallRosterService.ALL_ENVIRONMENTS, all.environmentCode());
+        assertEquals(all.id(), service.resolve("BL000012", "TEST", "P0").getId(), "该环境没有时退回全部环境的策略");
+        assertEquals(created.id(), service.resolve("BL000012", "PROD", "P1").getId(), "同级别下具体环境优先于全部环境");
+    }
+
+    @Test
+    void createRejectsInvalidScopeChannelsAndLimits() {
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000013", "", "P1", List.of("INBOX"), 30, 240, null), "admin"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000099", "", "P1", List.of("INBOX"), 30, 240, null), "admin"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest(" ", "", "P1", List.of("INBOX"), 30, 240, null), "admin"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000012", "", "P3", List.of("INBOX"), 30, 240, null), "admin"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of(), 30, 240, null), "admin"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of("INBOX", "SMS"), 30, 240, null), "admin"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of("INBOX"), 0, 240, null), "admin"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of("INBOX"), 30, 44641, null), "admin"));
+        assertEquals(0, service.list(null).size());
+    }
+
+    @Test
+    void duplicateScopeSeverityIsRejectedPerEnvironment() {
+        service.create(new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 30, 240, null), "admin");
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("WECOM"), 60, 480, null), "admin"));
+        service.create(new NotifyPolicyRequest("BL000012", "PROD", "P0", List.of("INBOX"), 30, 240, null), "admin");
+        service.create(new NotifyPolicyRequest("BL000012", "TEST", "P1", List.of("INBOX"), 30, 240, null), "admin");
+        assertEquals(3, service.list(null).size());
+    }
+
+    @Test
+    void updateKeepsScopeAndOnlyChangesChannelsAndLimits() {
+        var created = service.create(new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 30, 240, null), "admin");
+
+        var updated = service.update(created.id(),
+                new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX", "WECOM"), 15, 480, 6), "operator");
+
+        assertEquals(created.id(), updated.id());
+        assertEquals(List.of("INBOX", "WECOM"), updated.channels());
+        assertEquals(15, updated.respondMinutes());
+        assertEquals(480, updated.resolveMinutes());
+        assertEquals(6, updated.suppressHours());
+        assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new NotifyPolicyRequest("BL000012", "TEST", "P1", List.of("INBOX"), 15, 480, 6), "operator"));
+        assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new NotifyPolicyRequest("BL000012", "PROD", "P2", List.of("INBOX"), 15, 480, 6), "operator"));
+        assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 15, 480, 99999), "operator"));
+        assertThrows(IllegalArgumentException.class, () -> service.update(999L,
+                new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 15, 480, 6), "operator"));
+    }
+
+    @Test
+    void channelsParsingKeepsOrderAndFallsBackToInbox() {
+        assertEquals(List.of("INBOX", "WECOM"), NotifyPolicyService.channels(policy("INBOX,WECOM")));
+        assertEquals(List.of("WECOM"), NotifyPolicyService.channels(policy(" wecom , , WECOM ")));
+        assertEquals(List.of("INBOX"), NotifyPolicyService.channels(policy(" ")));
+        assertEquals(List.of("INBOX"), NotifyPolicyService.channels(policy("")));
+    }
+
+    @Test
+    void deleteRemovesPolicy() {
+        var created = service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of("INBOX"), 30, 240, null), "admin");
+
+        service.delete(created.id());
+
+        assertNull(service.resolve("BL000012", "PROD", "P1"));
+        assertThrows(IllegalArgumentException.class, () -> service.delete(created.id()));
+    }
+
+    private static NotifyPolicyEntity policy(String channels) {
+        var policy = new NotifyPolicyEntity();
+        policy.setChannels(channels);
+        return policy;
+    }
+
+    private static BusinessLineEntity line(String code, boolean enabled, String name) {
+        var line = new BusinessLineEntity();
+        line.setBusinessLineCode(code);
+        line.setBusinessLineName(name);
+        line.setEnabled(enabled);
+        return line;
+    }
+}

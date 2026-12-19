@@ -98,6 +98,19 @@ workhub:
     due-soon-hours: 24
     dedupe-minutes: 60
     cron: "0 */30 * * * *"
+  # 数字员工巡检团队问题发现与通报闭环（REQ-8537152e），默认全部关闭，关闭时各链路行为与现状一致
+  patrol:
+    notify-routing:
+      enabled: false
+    ticket-sla:
+      enabled: false
+    signal:
+      enabled: false
+    recheck:
+      enabled: false
+    sla:
+      platform-owner: admin
+      default-suppress-hours: 24
   ai:
     master-key: ""
     codex-cli:
