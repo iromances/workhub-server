@@ -107,8 +107,17 @@ public class PatrolCheckService {
         record(operator, "DELETE", entity, entity);
     }
 
-    /** 回流提议（T-12 调用）：一律停用，等人确认。 */
-    PatrolRequiredCheckEntity propose(String line, String environment, String code, String category, String title, String params,
+    /** 某条业务线在某环境下已有的检查项（含停用与待确认的），没有返回 null。 */
+    public PatrolRequiredCheckEntity find(String businessLineCode, String environmentCode, String checkCode) {
+        return checks.find(businessLineCode, environmentCode, checkCode);
+    }
+
+    /**
+     * 基线回流（T-12）：把已关闭工单的签名起草成一条应检项的提议。一律停用，人在页面上确认后才计入应检清单。
+     *
+     * @return 新建的提议；这个业务线与环境里已有同一编号的检查项时返回已有的那条
+     */
+    public PatrolRequiredCheckEntity propose(String line, String environment, String code, String category, String title, String params,
                                        String evidence, String severity, Long ticketId, String proposedBy) {
         PatrolRequiredCheckEntity entity = new PatrolRequiredCheckEntity();
         entity.setBusinessLineCode(line);
@@ -128,7 +137,14 @@ public class PatrolCheckService {
         entity.setUpdatedBy(proposedBy);
         entity.setCreatedAt(now());
         entity.setUpdatedAt(now());
-        checks.insert(entity);
+        try {
+            checks.insert(entity);
+        } catch (org.springframework.dao.DuplicateKeyException ex) {
+            // 同一签名先后关了两张工单、或人已经手工建了同一编号的检查项：用已有的那条
+            PatrolRequiredCheckEntity existing = checks.find(line, environment, code);
+            if (existing != null) return existing;
+            throw ex;
+        }
         return entity;
     }
 

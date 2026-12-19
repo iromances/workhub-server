@@ -19,6 +19,7 @@ import cn.aslight.workhub.dao.ops.signal.SignalSourceMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
+import cn.aslight.workhub.dao.ticket.TicketRecheckMapper;
 import cn.aslight.workhub.integration.wecom.WecomRobotMessageSender;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
@@ -75,7 +76,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-8537152e 阶段 2、3 的测试基座：H2 上建信号表、监测配置表并执行阶段 1、2、3 的真实迁移，用生产 Mapper；
+ * REQ-8537152e 阶段 2、3、4 的测试基座：H2 上建信号表、监测配置表并执行阶段 1 到 4 的真实迁移，用生产 Mapper；
  * 数字员工侧（员工、组织关系、报告、会话）与发送、审计用 mock。不连接业务数据库、不调用 AI。
  * 当前时间 2026-12-19T02:00Z；信号行的 created_at 是库端本地时间，这里统一用同一时刻的本地时间写。
  */
@@ -97,6 +98,8 @@ public abstract class PatrolSignalTestBase {
     protected SignalCursorMapper cursorMapper;
     protected PatrolTaskMapper taskMapper;
     protected PatrolRequiredCheckMapper requiredCheckMapper;
+    protected TicketRecheckMapper recheckMapper;
+    protected IterationTicketLogMapper ticketLogMapper;
     protected SignalSourceMapper sourceMapper;
     protected OpsMonitorMapper monitorMapper;
     protected IterationTicketMapper ticketMapper;
@@ -149,6 +152,7 @@ public abstract class PatrolSignalTestBase {
                     """);
             for (String sql : stage2Statements()) statement.execute(sql);
             for (String sql : stage3Statements()) statement.execute(sql);
+            for (String sql : stage4Statements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -156,7 +160,7 @@ public abstract class PatrolSignalTestBase {
         for (Class<?> mapper : List.of(SignalSourceMapper.class, MonitorStatusTransitionMapper.class, SignalFingerprintMapper.class,
                 SignalMergeRuleMapper.class, SignalIncidentMapper.class, SignalBatchMapper.class, SignalConfigMapper.class,
                 SignalCursorMapper.class, PatrolTaskMapper.class, PatrolRequiredCheckMapper.class, SignalRowMapper.class,
-                OpsMonitorMapper.class, IterationTicketMapper.class, IterationTicketLogMapper.class)) {
+                OpsMonitorMapper.class, IterationTicketMapper.class, IterationTicketLogMapper.class, TicketRecheckMapper.class)) {
             configuration.addMapper(mapper);
         }
         var factory = new SqlSessionFactoryBean();
@@ -173,6 +177,8 @@ public abstract class PatrolSignalTestBase {
         cursorMapper = sessions.getMapper(SignalCursorMapper.class);
         taskMapper = sessions.getMapper(PatrolTaskMapper.class);
         requiredCheckMapper = sessions.getMapper(PatrolRequiredCheckMapper.class);
+        recheckMapper = sessions.getMapper(TicketRecheckMapper.class);
+        ticketLogMapper = sessions.getMapper(IterationTicketLogMapper.class);
         sourceMapper = sessions.getMapper(SignalSourceMapper.class);
         monitorMapper = sessions.getMapper(OpsMonitorMapper.class);
         ticketMapper = sessions.getMapper(IterationTicketMapper.class);
@@ -400,6 +406,19 @@ public abstract class PatrolSignalTestBase {
         Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_130000__patrol_stage3.sql");
         if (!Files.isRegularFile(path)) {
             path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_130000__patrol_stage3.sql");
+        }
+        for (String statement : Files.readString(path).replace("\r\n", "\n").replaceAll("(?m)^\s*--.*$", "").split(";")) {
+            if (!statement.isBlank()) statements.add(statement.strip());
+        }
+        return statements;
+    }
+
+    /** 阶段 4 迁移：工单复查的记录表。 */
+    static List<String> stage4Statements() throws Exception {
+        List<String> statements = new ArrayList<>();
+        Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_140000__patrol_stage4.sql");
+        if (!Files.isRegularFile(path)) {
+            path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_140000__patrol_stage4.sql");
         }
         for (String statement : Files.readString(path).replace("\r\n", "\n").replaceAll("(?m)^\s*--.*$", "").split(";")) {
             if (!statement.isBlank()) statements.add(statement.strip());

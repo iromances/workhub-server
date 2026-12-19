@@ -161,6 +161,33 @@ class AgentTurnHooksTest {
         verifyNoInteractions(notifier, tickets, ticketAutomation);
     }
 
+    @Test
+    void ticketRecheckTurnsWriteTheirConclusionBackAfterTicketIngest() {
+        // REQ-8537152e：工单复查的轮次结束后把结论回写；排在自动建单之后，已上线后仍未解决的这时已经建了新工单
+        turn("COMPLETED", AgentConversationEntity.TICKET_RECHECK);
+        when(reports.count("run-1")).thenReturn(1L);
+        var ticketRecheck = mock(cn.aslight.workhub.service.ticket.TicketRecheckService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "ticketRecheck", ticketRecheck);
+
+        hooks.afterTurn("run-1");
+
+        var order = inOrder(tickets, ticketRecheck);
+        order.verify(tickets).ingestReport("run-1");
+        order.verify(ticketRecheck).afterTurn("run-1");
+        verifyNoInteractions(ticketAutomation);
+
+        // 复查的轮次失败也要回写；回写失败重试后吞掉，不影响同一轮里的其他钩子
+        turn("FAILED", AgentConversationEntity.TICKET_RECHECK);
+        doThrow(new IllegalStateException("工单被锁")).doNothing().when(ticketRecheck).afterTurn("run-1");
+        assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
+        verify(ticketRecheck, times(3)).afterTurn("run-1");
+
+        // 其他来源的轮次不走这条回写
+        turn("COMPLETED", AgentConversationEntity.SCHEDULE);
+        hooks.afterTurn("run-1");
+        verify(ticketRecheck, times(3)).afterTurn("run-1");
+    }
+
     private void turn(String status, String conversationSource) {
         var spec = new ObjectMapper().writeValueAsString(new AgentRunSpec("巡检", List.of(new AgentScope("BL000001", "PROD"))));
         when(mapper.findRun("run-1")).thenReturn(new AgentRunEntity("run-1", "agent-1", "trigger", "admin", "{}", spec, "{}",

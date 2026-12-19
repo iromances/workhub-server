@@ -30,6 +30,10 @@ public class AgentExecutionCoordinator {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    /** REQ-8537152e：工单复查对账（轮次已结束而复查没有结论的记录）；延迟注入，未配置时跳过。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ticket.TicketRecheckService ticketRecheck;
     private static final Logger log = LoggerFactory.getLogger(AgentExecutionCoordinator.class);
     private final AgentMapper mapper;
     private final AgentRunStore store;
@@ -61,6 +65,10 @@ public class AgentExecutionCoordinator {
         if (orgTasks != null) {
             try { orgTasks.reconcile(); }
             catch (RuntimeException ex) { log.warn("组织任务对账失败 {}", ex.getClass().getSimpleName()); }
+        }
+        if (ticketRecheck != null) {
+            try { ticketRecheck.reconcile(); }
+            catch (RuntimeException ex) { log.warn("工单复查对账失败 {}", ex.getClass().getSimpleName()); }
         }
         var now = LocalDateTime.now(ZoneOffset.UTC);
         for (String run : mapper.findExpiredRunIds(now)) {

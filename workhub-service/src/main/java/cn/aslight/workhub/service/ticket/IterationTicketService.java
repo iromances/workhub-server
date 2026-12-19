@@ -27,6 +27,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -74,6 +76,11 @@ public class IterationTicketService {
     private final NotificationService notifications;
     private final ObjectMapper json;
     private final Clock clock;
+
+    /** REQ-8537152e：工单复查与基线回流；延迟注入，未配置时跳过。 */
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private TicketRecheckService ticketRecheck;
 
     @Autowired
     public IterationTicketService(IterationTicketMapper tickets,
@@ -777,7 +784,35 @@ public class IterationTicketService {
         if (IterationTicketStateRules.ACTION_REOPEN.equals(action)) tickets.resetEscalation(ticket.getId());
         recordLog(ticket.getId(), logAction, fromStatus, nextStatus, operator, logNote.toString(), now);
         notifyStageTransition(ticket, action, nextStatus, operator);
+        // REQ-8537152e：进入待上线、已上线起复查，关闭后起草应检项的提议。等流转提交之后再做，起不来也不影响这次流转
+        if (ticketRecheck != null && (TicketRecheckService.isTrigger(nextStatus) || IterationTicketStateRules.CLOSED.equals(nextStatus))) {
+            Long ticketId = ticket.getId();
+            String status = nextStatus;
+            afterCommit(() -> {
+                try {
+                    ticketRecheck.onTransitioned(ticketId, status);
+                } catch (RuntimeException ex) {
+                    // 流转已经提交：复查或回流出任何错都不能让这次流转看起来失败了
+                    log.warn("Ticket recheck was not triggered after the transition. ticketId={}, status={}, reason={}",
+                            ticketId, status, ex.getMessage());
+                }
+            });
+        }
         return detail(ticket.getId());
+    }
+
+    /** 事务提交之后执行；没有事务（比如单测里直接调用）时就地执行。 */
+    private static void afterCommit(Runnable action) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            action.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                action.run();
+            }
+        });
     }
 
     /**

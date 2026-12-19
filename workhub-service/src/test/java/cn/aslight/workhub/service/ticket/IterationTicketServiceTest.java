@@ -297,6 +297,40 @@ class IterationTicketServiceTest {
     }
 
     @Test
+    void enteringPendingReleaseOrReleasedRaisesARecheckAndClosingRaisesABackflowProposal() {
+        // REQ-8537152e：流转提交之后才触发，触发出错也不影响这次流转
+        var recheck = mock(TicketRecheckService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "ticketRecheck", recheck);
+        var created = service.createManual(new IterationTicketCreateRequest(
+                "ELK 采集任务滞留 RUNNING", "P1", "BL000000", "PROD",
+                "sys_job_execution_log 出现 3 条长期 RUNNING", "id=1537768", "异常未兜底写终态", "finally 写终态",
+                "dev1", "qa1", "pm1", "ops1", "workhub-server", "fix/elk-running", "workhub-server"), "admin");
+        var developing = service.transition(created.id(), tx(created.version(), "START_DEV"), "dev1");
+        var testing = service.transition(created.id(), tx(developing.version(), "SUBMIT_TEST"), "dev1");
+        var accept = service.transition(created.id(), tx(testing.version(), "TEST_PASS"), "qa1");
+        verifyNoInteractions(recheck);
+
+        var release = service.transition(accept.id(), tx(accept.version(), "ACCEPT_PASS"), "pm1");
+        assertEquals(IterationTicketStateRules.PENDING_RELEASE, release.status());
+
+        org.mockito.Mockito.doThrow(new IllegalStateException("任务表不可用")).when(recheck).onTransitioned(any(), anyString());
+        var done = service.transition(release.id(), tx(release.version(), "RELEASE_DONE"), "ops1");
+        assertEquals(IterationTicketStateRules.RELEASED, done.status(), "复查触发出错不影响流转");
+
+        var order = inOrder(recheck);
+        order.verify(recheck).onTransitioned(created.id(), "PENDING_RELEASE");
+        order.verify(recheck).onTransitioned(created.id(), "RELEASED");
+        verify(recheck, times(2)).onTransitioned(any(), anyString());
+
+        // 人关闭工单：起草应检项的提议
+        var closedTicket = service.createManual(new IterationTicketCreateRequest(
+                "另一张工单", "P2", "BL000000", "PROD", "现象", "证据", "根因", "建议",
+                "dev1", "qa1", "pm1", "ops1", "workhub-server", "fix/other", "workhub-server"), "admin");
+        service.transition(closedTicket.id(), txWithNote(closedTicket.version(), "CLOSE", "确认不是问题"), "pm1");
+        verify(recheck).onTransitioned(closedTicket.id(), "CLOSED");
+    }
+
+    @Test
     void optionalAutomationCanBeEnabledIndependentlyAtEveryStage() {
         var created = service.createManual(new IterationTicketCreateRequest(
                 "MCP 审批缺参报错", "P0", "BL000000", "PROD", "缺 businessLine", "日志片段", "参数预检漏掉", "补预检",
