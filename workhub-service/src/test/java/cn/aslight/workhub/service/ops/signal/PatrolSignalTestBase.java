@@ -208,7 +208,7 @@ public abstract class PatrolSignalTestBase {
         monitorStatus = new MonitorStatusService(monitorMapper, transitionMapper);
         routingAndNotifier();
         merge = new SignalMergeService(rowMapper, transitionMapper, dictionaryMapper, ruleMapper, incidentMapper, cursorMapper, ticketMapper,
-                sources, configs, defaults, notifier, manager, json, clock);
+                sources, configs, defaults, notifier, relationMapper, manager, json, clock);
         batchService = new SignalBatchService(batchMapper, incidentMapper, dictionaryMapper, taskMapper, agentMapper, reportMapper, reportService,
                 ticketMapper, configs, defaults, notifier, manager, clock);
         patrolTasks = new PatrolTaskService(taskMapper, requiredCheckMapper, reportService, reportMapper, agentMapper, json, manager, clock);

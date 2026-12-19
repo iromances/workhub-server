@@ -225,6 +225,25 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         assertTrue(incident.getPendingDispatch());
     }
 
+    /** 启用了但没有能接收批次的巡检员工（比如全部业务线共用一份配置，这条线还没有自己的巡检员工）：照常记事件，不进入待派。 */
+    @Test
+    void anEnabledLineWithoutAnAvailableEmployeeRecordsIncidentsWithoutQueuingThem() {
+        enableLine(LINE, ENV, "agent-gone", false); // 配置指定的员工不存在，组织关系里也没有负责这条线的下属
+        distinctSignal(0, "订单 1 扣款失败");
+        distinctSignal(1, "订单 2 扣款失败");
+
+        merge.ingest();
+
+        List<SignalIncidentEntity> incidents = incidentMapper.list(LINE, ENV, null, null, null, null, 10, 0);
+        assertEquals(2, incidents.size());
+        for (SignalIncidentEntity incident : incidents) {
+            assertEquals(SignalSupport.ACTIVE, incident.getStatus());
+            assertEquals(SignalSupport.REASON_NEW, incident.getReason(), "判定不受影响");
+            assertFalse(incident.getPendingDispatch(), "没有可用的巡检员工：不进入待派");
+            assertNull(incident.getPendingSince());
+        }
+    }
+
     @Test
     void stopMinutesOfAConfigForAllLinesApplyToEveryLineItCovers() {
         // 两行都停用：这些范围不参与分发，事件保持活跃；停止时间照配置算

@@ -80,6 +80,18 @@ public interface SignalIncidentMapper {
     @Update("UPDATE ops_signal_incident SET reason = #{reason}, updated_at = #{now} WHERE id = #{id}")
     int updateReason(@Param("id") long id, @Param("reason") String reason, @Param("now") LocalDateTime now);
 
+    /**
+     * 这个范围里等着派发的事件退回普通的活跃事件：没有能接收批次的巡检员工时用，以后再来新信号会重新判断。
+     * 重派等待的时间不动。返回退回的行数。
+     */
+    @Update("""
+            UPDATE ops_signal_incident
+               SET pending_dispatch = 0, pending_since = NULL, updated_at = #{now}
+             WHERE business_line_code = #{line} AND environment_code = #{environment}
+               AND pending_dispatch = 1 AND current_batch_id IS NULL
+            """)
+    int withdrawPending(@Param("line") String line, @Param("environment") String environment, @Param("now") LocalDateTime now);
+
     /** 置为待派时记下开始等待的时间（攒批窗口从这里起算）；取消待派时清空。 */
     @Update("""
             UPDATE ops_signal_incident
