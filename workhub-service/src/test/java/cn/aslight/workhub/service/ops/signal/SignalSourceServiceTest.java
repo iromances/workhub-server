@@ -36,7 +36,7 @@ class SignalSourceServiceTest extends PatrolSignalTestBase {
     void theBuiltInSourcesAreSeededWithTheAgreedSwitches() {
         List<SignalSourceEntity> all = sources.list();
 
-        assertEquals(6, all.size());
+        assertEquals(7, all.size());
         assertTrue(source("ELK").getEnabled());
         assertEquals("LOG", source("ELK").getSignalType());
         assertEquals("SCHEDULED", source("ELK").getCollectMode());
@@ -45,8 +45,38 @@ class SignalSourceServiceTest extends PatrolSignalTestBase {
         for (String deferred : List.of("MQ", "SENTRY", "SERVER", "SERVICE")) {
             assertFalse(source(deferred).getEnabled(), deferred + " 本期不接，登记后停用");
         }
+        assertFalse(source("ELK_SLOW_SQL").getEnabled(), "慢 SQL 默认不参与巡检（v1.9）");
+        assertEquals("LOG", source("ELK_SLOW_SQL").getSignalType());
         assertEquals(Set.of("ELK"), sources.enabledLogCodes());
         assertEquals(Set.of("XXL_JOB"), sources.enabledStateCodes());
+    }
+
+    @Test
+    void slowSqlIsABuiltInSourceThatStaysOffUntilItIsSwitchedOn() {
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> sources.delete("ELK_SLOW_SQL", "ops")).getMessage().contains("不能删除"));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> sources.create("ELK_SLOW_SQL", request("慢 SQL", "LOG", "SCHEDULED", 60, true), "ops")).getMessage().contains("已存在"));
+
+        SignalSourceEntity enabled = sources.update("ELK_SLOW_SQL", request("慢 SQL", "LOG", "SCHEDULED", 60, true), "ops");
+
+        assertTrue(enabled.getEnabled());
+        assertEquals(Set.of("ELK", "ELK_SLOW_SQL"), sources.enabledLogCodes(), "打开后慢 SQL 参与归并");
+        verify(audit).operation(eq("ops"), eq("ops:system-alert:manage"), eq("UPDATE"), eq("SIGNAL_SOURCE"), eq("ELK_SLOW_SQL"),
+                anyString(), anyString(), eq("SUCCESS"), isNull(), isNull());
+
+        sources.update("ELK_SLOW_SQL", request("慢 SQL", "LOG", "SCHEDULED", 60, false), "ops");
+        assertEquals(Set.of("ELK"), sources.enabledLogCodes(), "再关掉就又不参与");
+    }
+
+    @Test
+    void theSlowSqlSourceSeedCanBeAppliedAgainWithoutTouchingTheSwitch() throws Exception {
+        sources.update("ELK_SLOW_SQL", request("慢 SQL", "LOG", "SCHEDULED", 60, true), "ops");
+        long before = jdbc.queryForObject("SELECT COUNT(*) FROM ops_signal_source", Long.class);
+
+        for (String sql : slowSqlSourceStatements()) jdbc.execute(sql);
+
+        assertEquals(before, jdbc.queryForObject("SELECT COUNT(*) FROM ops_signal_source", Long.class), "迁移重复执行不重复登记");
+        assertTrue(source("ELK_SLOW_SQL").getEnabled(), "重复执行不改管理员已经打开的开关");
     }
 
     @Test
@@ -82,7 +112,7 @@ class SignalSourceServiceTest extends PatrolSignalTestBase {
         assertThrows(IllegalArgumentException.class, () -> sources.delete("SENTRY_WEB", "ops"), "启用中的来源要先停用");
         sources.update("SENTRY_WEB", request("Sentry 网页端", "STATE", "SCHEDULED", 120, false), "admin");
         sources.delete("SENTRY_WEB", "ops");
-        assertEquals(6, sources.list().size());
+        assertEquals(7, sources.list().size());
         verify(audit).operation(eq("ops"), eq("ops:system-alert:manage"), eq("DELETE"), eq("SIGNAL_SOURCE"), eq("SENTRY_WEB"),
                 anyString(), isNull(), eq("SUCCESS"), isNull(), isNull());
         verify(audit, never()).operation(anyString(), anyString(), eq("CREATE"), eq("SIGNAL_SOURCE"), eq("NOPE"),
