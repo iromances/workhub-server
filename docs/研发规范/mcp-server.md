@@ -123,6 +123,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | --- | --- | --- | --- |
 | `list_mcp_targets` | 无 | 无 | 业务线、环境、数据库/服务器目标、知识库与 GitLab 摘要 |
 | `get_business_line_context` | businessLine | includeRepositories | 业务线的 GitLab 组、代码工作区根、知识库路径、访问地址（含已配置的登录凭据）与可见数据库/服务器目标。传 true 时按权限查询 GitLab 并返回 `projectPaths` |
+| `get_troubleshooting_context` | businessLine、environmentCode | intakeId | 一次返回某业务线在某环境的排查坐标：业务线、访问地址、GitLab 与知识库、数据库和服务器目标、各仓库的读取分支与已核验的远端提交（失败或超时的仓库带 `error`，其余照常）、启用的 ELK 日志范围与服务清单；传 intakeId 时附需求上下文。仓库段需要仓库读取授权，否则 `repositories.available=false`；需求段只对获授 `get_requirement_test_context` 的调用方返回 |
 | `list_repository_files` | path、员工代码上下文 | maxDepth、maxEntries | 逐次核验远端分支，列出该版本的目录 |
 | `search_repository_text` | path、keyword、员工代码上下文 | maxMatches | 检索该版本文本，返回相对路径和行号 |
 | `read_repository_text_file` | path、员工代码上下文 | maxBytes | 读取该版本的 UTF-8 文件 |
@@ -133,6 +134,8 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | `list_workhub_documents` | 无 | prefix、offset、limit | 分页列出数据库登记的工作台资料，相对路径相对于 BL000000-工作台/ |
 | `read_workhub_document` | path | offset、maxBytes | 读取指定归档，自动校验和恢复缓存；返回 SHA-256，完整 UTF-8 文件返回文本，二进制和分片返回 Base64 |
 | `run_readonly_query` | targetKey、profileKey、sql | 无 | 守卫的只读 SQL，边界见下文 |
+| `describe_business_schema` | businessLine、environmentCode | targetKey、profileKey、schema、keyword、tables、offset、limit | 数据字典：表清单（库名、表名、类型、注释、估算行数、列数），传 tables 时返回这些表的列与已声明的外键；只执行服务端固定的元数据语句，不接受调用方 SQL，结果缓存 24 小时 |
+| `search_business_logs` | businessLine、environmentCode | serviceNames、levels、from、to、phrase、traceId、requestId、limit、view、errorType、sampleLimit | 按业务线和环境实时检索受控 ELK 日志，默认按时间倒序返回原始日志；`view=clustered` 返回总命中数、“服务加级别”的精确条数和按消息模板归并的类，条数口径见 `countKind`；`errorType`、`sampleLimit` 只在聚类视图下可用 |
 | `get_service_status` | targetKey、profileKey、service | 无 | 服务白名单内服务的状态 |
 | `read_service_logs` | targetKey、profileKey | service、logPath、lines | 按服务名（服务白名单）或按路径（目录白名单）尾读日志 |
 | `search_service_logs` | targetKey、profileKey、logPath、keyword | maxMatches | 固定字符串检索，支持 ZIP 流式读取 |
@@ -174,6 +177,14 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 - 连续分析同一仓库时将上次的 `revision.commitSha` 作为 `expectedSha` 回传。遇到 `REVISION_CHANGED` 时按照新提交重读相关文件。首次独立读取省略该参数。不能用它请求历史版本。
 - 旧客户端仅传服务器代码绝对路径会收到 `CONTEXT_REQUIRED`，应刷新工具清单并补齐上下文。内部绑定目录、已授权的规范和业务线文档沿用原有路径。禁止路径穿越、符号链接及 Git 元数据访问。
 - `BRANCH_UNRESOLVED` 表示分支依据不足或策略有变，`BRANCH_NOT_FOUND` 表示远端缺少该分支。遇到 `REMOTE_UNAVAILABLE` 或 `SYNC_FAILED` 应核查连接、权限或磁盘后重试。任何失败都不返回旧代码。审批回查会复核权限和版本，审批记录仅保存读取结果摘要，不保存源码。
+
+## 业务线排查的一次调用入口
+
+REQ-a365eca5。三个入口都是为了减少往返：一次调用拿到原来要分几步拼出来的信息。都不改变现有工具的入参、返回和默认行为。
+
+- `get_troubleshooting_context`：目录过滤、业务线匹配和共用信息与 `get_business_line_context` 走同一段代码，业务线范围和环境限制一致；环境须是调用方可见目录里已启用的环境；仓库段还要求环境在该业务线配置的支持范围里，否则报错并列出支持的环境。仓库段沿用仓库读取的判定：最多 8 个仓库同时解析，整体最多等待 20 秒，到上限时已完成的仓库照常返回，没完成的标 `TIMEOUT`；只查远端提交，不做本地快照。所有仓库因同一个原因没解析出分支时（测试环境不指定需求时常见），仓库段 `available=false`，`reason` 写这一次原因并注明涉及几个仓库，`items` 只列 `projectPath`；有仓库解析成功或原因不全相同时仍 `available=true`，失败逐个写在各项的 `error` 里。外部调用的结果仍经过外部脱敏，其中两类字段原样放行：各仓库的 `commitSha`、`deploymentSha`；访问地址里的登录凭据，且只在调用方同时获授对应工具时放行（业务线的看 `get_business_line_context`，需求段的看 `get_requirement_test_context`）。新工具不扩大登录凭据的可见范围。存在多个启用的日志范围或一个都没有时，`logScopeNote` 说明 `search_business_logs` 会拒绝查询。
+- `describe_business_schema`：目标只从调用方可见的目录里选，参数校验先于目标选择，服务里再核一遍目标属于所传的业务线与环境。连接方式与 `run_readonly_query` 相同（只读 profile、同一连接缓存、堡垒机隧道）。三条元数据语句的文本由服务端固定，条件按参数绑定，语句仍经过只读校验并沿用 profile 的查询超时。两层缓存在进程内、跨服务实例共享，24 小时过期，每层最多 20 项，缓存键带连接位置。不限定库名时跳过 `information_schema`、`mysql`、`performance_schema`、`sys`。表清单超过 5,000 张且没有关键词时报错；传了关键词时在库里过滤并按关键词单独缓存。响应按估算超过 200,000 字符时报错，不静默截断。每次调用写一条 MCP 审计（`tool=describe_business_schema`、目标、profile、状态、耗时、`cached`），不记元数据内容。
+- `search_business_logs` 的 `view=clustered`：恒为两次请求（计数聚合、样本），不开 PIT，不产生查询回执。样本数不少于总命中数时 `countKind=EXACT`，各类条数是精确值；否则 `SAMPLE`，各类条数只是样本内的条数，`coverage` 给出样本覆盖比例；聚合被拒绝时没有总数，`note` 写明原因。调用方应核对响应里的 `view` 字段：回滚到没有这个功能的版本时，`view` 会被忽略并返回原始视图。
 
 ## 需求读取与企微审批回退
 
@@ -355,8 +366,11 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 | `read_server_file` | targetKey、profileKey、path；可选 lines/maxBytes | 行数取 profile、最大 2000；字节默认/最大 262144；返回 content、sizeBytes、truncated、dataMasked |
 | `read_service_logs`（logPath） | 原有日志参数 | 同一目录白名单；默认行数和超时取 profile；按验证过的描述符尾读 |
 | `search_service_logs` | 原有日志参数 | 固定字符串检索；同一目录白名单；ZIP 按描述符流式读取，条目最多 1000、单行最多 262144 字节，不解压写盘 |
+| `run_readonly_query` | targetKey、profileKey、sql | 只读语句，`SELECT`、`WITH` 未带 LIMIT 时自动追加；行数、超时、字节上限由 profile 决定；返回 columns、rows、truncatedByBytes、truncatedByRows、dataMasked，两个截断标记为 true 时结果不完整 |
 
 可选数值参数声明为 `integer`，传数字或整数字符串都可以；非法、零或负数拒绝，超出上限收敛。目录截断或文件 truncated=true 时不能认定已读取全部内容。明文检索无匹配保留退出码 1 与空输出。
+
+`run_readonly_query` 的行数上限靠两层保证：没有 LIMIT 的查询补到上限，驱动的行数上限也按上限设。两层都会直接丢掉多出来的行，所以实际向上限多取一行，只为判断后面还有没有数据：取满上限且还有下一行时 `truncatedByRows` 为 `true`，多出的一行不返回，自动追加的 `LIMIT` 因此比上限多 1。按字节截断时 `truncatedByBytes` 为 `true`，此时不会同时报行数截断。
 
 所有路径必须在已授权目录内。固定 Python 3 读取程序按目录描述符逐级 O_NOFOLLOW 打开，日志文件也不能通过软链接越界；软链接仅可在目录中展示元数据。拒绝特殊文件、常见敏感凭据目录、私钥和密钥库；文本接口只支持 UTF-8，拒绝二进制和控制字符。内容中的常见密码、token、认证信息及跨行敏感值脱敏，未知自定义格式仍需依赖最小目录授权。
 

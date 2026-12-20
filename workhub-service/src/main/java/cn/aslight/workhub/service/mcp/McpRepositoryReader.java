@@ -133,7 +133,25 @@ public class McpRepositoryReader {
     record Revision(String projectPath, String branch, String branchSource, String commitSha,
                     String checkedAt, String syncedAt, String syncAction, String deploymentSha, Boolean matchesDeployment) {}
 
-    private static boolean isProduction(McpResourceCatalog catalog, BusinessLineEntity line, String env) {
+    /** REQ-a365eca5：某业务线在某环境是否按生产分支读取，判定规则与仓库读取相同，供排查上下文复用。 */
+    boolean productionRead(McpResourceCatalog catalog, String businessLineCode, String environmentCode) {
+        return isProduction(catalog, activeLine(lines.findAll(null), businessLineCode), environmentCode);
+    }
+
+    /** REQ-a365eca5：业务线配置的支持环境，没有配置时为空。排查上下文用它把“这个环境不能读代码”的原因说清楚。 */
+    java.util.Optional<String> supportedEnvironments(String businessLineCode) {
+        try {
+            return lines.findAll(null).stream()
+                    .filter(line -> businessLineCode.equalsIgnoreCase(line.getBusinessLineCode()))
+                    .map(BusinessLineEntity::getSupportedEnvironments)
+                    .filter(value -> value != null && !value.isBlank())
+                    .findFirst();
+        } catch (RuntimeException ex) {
+            return java.util.Optional.empty();
+        }
+    }
+
+    static boolean isProduction(McpResourceCatalog catalog, BusinessLineEntity line, String env) {
         var environments = catalog.environments().stream().filter(item -> env.equalsIgnoreCase(item.code())).toList();
         if (environments.stream().anyMatch(item -> !item.enabled())) throw denied();
         String supported = line.getSupportedEnvironments();

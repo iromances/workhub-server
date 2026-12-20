@@ -56,7 +56,9 @@ public class McpToolRegistry {
         registry.register("get_knowledge_context", "Get project knowledge-base location and path conventions for a business line.",
                 registry.objectSchema("businessLine"), ToolAnnotations.readOnly(false),
                 args -> registry.knowledgeContext(catalog, registry.requireText(args, "businessLine")));
-        registry.register("run_readonly_query", "Run a guarded read-only SQL query.",
+        registry.register("run_readonly_query", "Run a guarded read-only SQL query. Row count, result bytes and timeout are limited "
+                        + "by the profile; truncatedByRows or truncatedByBytes true in the result means it is incomplete, so narrow "
+                        + "the query or page through it instead of treating it as the whole result.",
                 registry.objectSchema("targetKey", "profileKey", "sql"), ToolAnnotations.readOnly(true),
                 args -> databaseService.runReadonlyQuery(
                         registry.requireText(args, "targetKey"),

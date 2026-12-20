@@ -239,6 +239,174 @@ public class ElasticsearchSystemAlertClient implements SystemAlertLogSource {
         }
     }
 
+    /** 聚类视图取不到精确总数（REQ-a365eca5）：聚合请求被拒绝时抛出，调用方退回只用样本并如实标注。 */
+    public static final class LogCountUnavailableException extends IllegalStateException {
+        LogCountUnavailableException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** 每个“服务加级别”的精确条数。 */
+    public record ServiceLevelCount(String service, String level, long count) {
+    }
+
+    /** 精确总数与分组条数；servicesTruncated 表示服务种类超过了桶上限，分组条数不完整。 */
+    public record LogCountSummary(long totalHits, List<ServiceLevelCount> byServiceLevel, boolean servicesTruncated) {
+    }
+
+    /** 聚类视图取回的样本；truncated 表示命中数多于取回的条数。 */
+    public record LogSamples(List<ElkSystemAlertLog> items, boolean truncated) {
+    }
+
+    private static final int CLUSTER_SERVICE_BUCKETS = 50;
+    private static final int CLUSTER_LEVEL_BUCKETS = 4;
+    static final int CLUSTER_SAMPLE_MAX = 1000;
+
+    /** 聚类视图第一步：精确总数和每个“服务加级别”的条数，不取日志内容。 */
+    public LogCountSummary countLogs(String indexPattern, List<String> serviceNames, String environmentCode,
+                                     List<String> levels, Instant fromInclusive, Instant toInclusive,
+                                     String phrase, String traceId, String requestId, String errorType) {
+        ElkAlertRuntimeConfig config = configService.current(null, indexPattern);
+        validateConfiguration(config);
+        requireField(config.traceIdSourceField(), traceId, "Trace ID");
+        requireField(config.requestIdSourceField(), requestId, "请求ID");
+        requireField(config.errorTypeSourceField(), errorType, "异常类型");
+        HttpClient httpClient = clientFor(config);
+        try {
+            ObjectNode body = objectMapper.createObjectNode();
+            body.put("size", 0);
+            body.put("track_total_hits", true);
+            body.set("query", logQuery(config, serviceNames, environmentCode, levels, fromInclusive, toInclusive,
+                    phrase, traceId, requestId, errorType));
+            ObjectNode services = body.putObject("aggs").putObject("services");
+            services.putObject("terms").put("field", config.serviceQueryField()).put("size", CLUSTER_SERVICE_BUCKETS);
+            services.putObject("aggs").putObject("levels").putObject("terms")
+                    .put("field", config.levelQueryField()).put("size", CLUSTER_LEVEL_BUCKETS);
+            JsonNode response = send(httpClient, searchRequest(config, body), "统计日志条数");
+            requireCompleteSearch(response);
+            JsonNode total = response.path("hits").path("total");
+            if (!"eq".equals(total.path("relation").asText())) throw new IllegalStateException("ELK日志总数不精确");
+            List<ServiceLevelCount> counts = new java.util.ArrayList<>();
+            JsonNode buckets = response.path("aggregations").path("services");
+            for (JsonNode service : buckets.path("buckets")) {
+                for (JsonNode level : service.path("levels").path("buckets")) {
+                    counts.add(new ServiceLevelCount(trim(text(service, "key")), trim(text(level, "key")),
+                            count(level.path("doc_count"))));
+                }
+            }
+            return new LogCountSummary(count(total.path("value")), List.copyOf(counts),
+                    buckets.path("sum_other_doc_count").asLong(0) > 0);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("ELK查询被中断", ex);
+        } catch (RequestFailure ex) {
+            // 多数情况是字段不能聚合（HTTP 400）；总数因此拿不到，由调用方退回只用样本。
+            throw new LogCountUnavailableException("ELK日志条数聚合被拒绝：" + ex.getMessage(), ex);
+        } catch (IllegalArgumentException | IllegalStateException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("ELK连接或响应异常", ex);
+        }
+    }
+
+    /** 聚类视图第二步：按时间倒序一次取回归并所需的样本，最多 {@value #CLUSTER_SAMPLE_MAX} 条，不翻页也不开 PIT。 */
+    public LogSamples fetchLogSamples(String indexPattern, List<String> serviceNames, String environmentCode,
+                                      List<String> levels, Instant fromInclusive, Instant toInclusive,
+                                      String phrase, String traceId, String requestId, String errorType, int size) {
+        ElkAlertRuntimeConfig config = configService.current(null, indexPattern);
+        validateConfiguration(config);
+        requireField(config.traceIdSourceField(), traceId, "Trace ID");
+        requireField(config.requestIdSourceField(), requestId, "请求ID");
+        requireField(config.errorTypeSourceField(), errorType, "异常类型");
+        HttpClient httpClient = clientFor(config);
+        int limit = Math.max(1, Math.min(size, CLUSTER_SAMPLE_MAX));
+        try {
+            ObjectNode body = objectMapper.createObjectNode();
+            body.put("size", limit);
+            body.put("track_total_hits", false);
+            body.set("query", logQuery(config, serviceNames, environmentCode, levels, fromInclusive, toInclusive,
+                    phrase, traceId, requestId, errorType));
+            var includes = new java.util.LinkedHashSet<String>();
+            for (String field : new String[]{config.serviceSourceField(), config.levelSourceField(),
+                    config.loggerSourceField(), config.messageSourceField(), "message", config.errorTypeSourceField(),
+                    config.stackTraceSourceField(), config.traceIdSourceField(), "traceId", config.requestIdSourceField(),
+                    "request.id", "requestId", config.timestampField()}) {
+                if (field != null && !field.isBlank()) includes.add(field);
+            }
+            body.putObject("_source").set("includes", objectMapper.valueToTree(List.copyOf(includes)));
+            ObjectNode timestampSort = body.putArray("sort").addObject().putObject(config.timestampField());
+            timestampSort.put("order", "desc");
+            timestampSort.put("format", "strict_date_optional_time_nanos");
+            timestampSort.put("numeric_type", "date_nanos");
+            JsonNode response = send(httpClient, searchRequest(config, body), "读取日志样本");
+            requireCompleteSearch(response);
+            JsonNode hits = response.path("hits").path("hits");
+            if (!hits.isArray() || hits.size() > limit) throw new IllegalStateException("ELK日志样本数量异常");
+            var events = new java.util.ArrayList<ElkSystemAlertLog>();
+            var seen = new java.util.HashSet<String>();
+            for (JsonNode hit : hits) {
+                ElkSystemAlertLog event = toEvent(config, hit);
+                if (!seen.add(event.sourceEventId())) throw new IllegalStateException("ELK日志样本重复");
+                if (event.occurredAt().isBefore(fromInclusive) || event.occurredAt().isAfter(toInclusive))
+                    throw new IllegalStateException("ELK日志样本超出查询时间范围");
+                events.add(event);
+            }
+            return new LogSamples(List.copyOf(events), hits.size() == limit);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("ELK查询被中断", ex);
+        } catch (IllegalArgumentException | IllegalStateException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("ELK连接或响应异常", ex);
+        }
+    }
+
+    private static void requireField(String field, String value, String label) {
+        if (value != null && (field == null || field.isBlank())) {
+            throw new IllegalArgumentException("当前ELK配置未提供" + label + "字段");
+        }
+    }
+
+    /** 聚类视图的请求。索引模式必须放在路径里，与 {@link #openPit} 相同；放到全库上会把别的业务线的日志也数进来。 */
+    private HttpRequest searchRequest(ElkAlertRuntimeConfig config, ObjectNode body) throws Exception {
+        return request(config, endpoint(config, "/" + config.indexPattern() + "/_search?allow_partial_search_results=false"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body))).build();
+    }
+
+    /** 聚类视图两次请求共用的过滤条件：口径与 {@link #searchLogsPage} 相同，另支持按异常类型等值过滤。 */
+    private ObjectNode logQuery(ElkAlertRuntimeConfig config, List<String> serviceNames, String environmentCode,
+                                List<String> levels, Instant fromInclusive, Instant toInclusive,
+                                String phrase, String traceId, String requestId, String errorType) {
+        ObjectNode bool = objectMapper.createObjectNode();
+        ArrayNode filters = bool.putArray("filter");
+        if (serviceNames != null && serviceNames.size() == 1) {
+            filters.add(term(config.serviceQueryField(), serviceNames.getFirst()));
+        } else if (serviceNames != null && !serviceNames.isEmpty()) {
+            filters.add(terms(config.serviceQueryField(), serviceNames));
+        }
+        if (config.environmentQueryField() != null && trim(environmentCode) != null) {
+            filters.add(term(config.environmentQueryField(), environmentCode));
+        }
+        if (levels.size() == 1) {
+            filters.add(term(config.levelQueryField(), levels.getFirst()));
+        } else {
+            filters.add(terms(config.levelQueryField(), levels));
+        }
+        ObjectNode range = filters.addObject().putObject("range").putObject(config.timestampField());
+        range.put("gte", fromInclusive.toString());
+        range.put("lte", toInclusive.toString());
+        if (traceId != null) filters.add(term(config.traceIdSourceField(), traceId));
+        if (requestId != null) filters.add(term(config.requestIdSourceField(), requestId));
+        if (errorType != null) filters.add(term(config.errorTypeSourceField(), errorType));
+        if (phrase != null) {
+            bool.putArray("must").addObject().putObject("match_phrase").put(config.messageSourceField(), phrase);
+        }
+        // 对外是完整的 query：过滤条件必须包在 bool 里。少了这一层，日志库会报“[filter] query malformed”。
+        return objectMapper.createObjectNode().set("bool", bool);
+    }
+
     private String openPit(ElkAlertRuntimeConfig config, HttpClient httpClient) throws Exception {
         // _pit 不带 allow_partial_search_results：ES 7.16 及以下对该端点拒绝未知参数（HTTP 400），
         // 查询完整性由每次 _search 的 requireCompleteSearch（分片全部成功）保证。
@@ -525,12 +693,25 @@ public class ElasticsearchSystemAlertClient implements SystemAlertLogSource {
             throw new IllegalStateException("ELK认证或授权失败");
         }
         if (status < 200 || status >= 300) {
-            throw new RequestFailure(status, operation + "失败，HTTP " + status);
+            throw new RequestFailure(status, operation + "失败，HTTP " + status + errorReason(response.body()));
         }
         try {
             return objectMapper.readTree(response.body());
         } catch (Exception ex) {
             throw new IllegalStateException("ELK响应不是有效JSON", ex);
+        }
+    }
+
+    /** 把日志库返回的错误原因带在报错里并截断。只有一个状态码时定位不了问题（联调时取样本被拒，原因就在这里）。 */
+    private String errorReason(String body) {
+        try {
+            JsonNode error = objectMapper.readTree(body).path("error");
+            JsonNode reason = error.path("root_cause").path(0).path("reason");
+            if (!reason.isTextual() || reason.asText().isBlank()) reason = error.path("reason");
+            String text = reason.isTextual() ? reason.asText().replaceAll("\\s+", " ").trim() : "";
+            return text.isEmpty() ? "" : "：" + (text.length() > 300 ? text.substring(0, 300) + "…" : text);
+        } catch (Exception ex) {
+            return "";
         }
     }
 

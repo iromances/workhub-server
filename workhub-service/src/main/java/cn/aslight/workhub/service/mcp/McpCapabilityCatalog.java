@@ -24,6 +24,8 @@ public class McpCapabilityCatalog {
     public static final String APPROVAL_RESULT_TOOL = "get_mcp_approval_result";
     public static final String INTAKE_ATTACHMENT_TOOL = "get_intake_attachment";
     public static final String INTAKE_ATTACHMENT_DOWNLOAD_TOOL = "download_intake_attachment";
+    public static final String TROUBLESHOOTING_CONTEXT_TOOL = "get_troubleshooting_context";
+    public static final String BUSINESS_SCHEMA_TOOL = "describe_business_schema";
 
     static boolean isIntakeAttachmentTool(String name) {
         return INTAKE_ATTACHMENT_TOOL.equals(name) || INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name);
@@ -42,6 +44,7 @@ public class McpCapabilityCatalog {
         register(map, "list_mcp_targets", McpCapabilityGroup.DISCOVERY, "发现目标与业务线目录", false, false, "LOW");
         register(map, "get_business_line_context", McpCapabilityGroup.DISCOVERY, "获取业务线上下文", false, false, "LOW");
         register(map, "get_knowledge_context", McpCapabilityGroup.DISCOVERY, "获取知识库路径上下文", false, false, "LOW");
+        register(map, TROUBLESHOOTING_CONTEXT_TOOL, McpCapabilityGroup.DISCOVERY, "获取业务线排查上下文", false, false, "LOW");
         register(map, "read_workhub_guide", McpCapabilityGroup.DISCOVERY, "读取 WorkHub 规范指引", false, false, "LOW");
         register(map, APPROVAL_RESULT_TOOL, McpCapabilityGroup.DISCOVERY, "查询人工二次授权结果", false, false, "LOW");
 
@@ -51,6 +54,7 @@ public class McpCapabilityCatalog {
 
         // 数据库只读
         register(map, "run_readonly_query", McpCapabilityGroup.DATABASE_READ, "执行受控只读 SQL 查询", false, false, "MEDIUM");
+        register(map, BUSINESS_SCHEMA_TOOL, McpCapabilityGroup.DATABASE_READ, "查询业务库表结构", false, false, "LOW");
 
         // 服务器运维只读
         register(map, "get_service_status", McpCapabilityGroup.SERVER_OPS_READ, "查询服务状态", false, false, "LOW");

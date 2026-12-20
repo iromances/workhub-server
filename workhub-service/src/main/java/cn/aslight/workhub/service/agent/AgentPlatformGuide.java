@@ -20,6 +20,7 @@ public class AgentPlatformGuide {
     public static final String CONFIG_GROUP = "agent.runtime";
     public static final String CONFIG_KEY = "dataGuide";
     private static final String FALLBACK = "（未配置平台数据指南：可用 list_mcp_targets 与 get_business_line_context 发现数据库目标与上下文；"
+            + "排查某条业务线先用 get_troubleshooting_context 一次取得仓库、目标与日志范围，查库前用 describe_business_schema 取表结构；"
             + "结论必须说明数据来源受限，不得虚构查询。）";
 
     private final SysConfigService configs;

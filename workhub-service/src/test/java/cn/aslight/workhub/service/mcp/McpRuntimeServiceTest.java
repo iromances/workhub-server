@@ -8,12 +8,15 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
+import cn.aslight.workhub.model.mcp.McpGovernanceConfigEntity;
+import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
 import cn.aslight.workhub.model.intake.IntakeSummaryResponse;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
+import cn.aslight.workhub.model.ops.BusinessLogClusterResponse;
 import cn.aslight.workhub.model.ops.BusinessLogSearchResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
@@ -148,6 +151,666 @@ class McpRuntimeServiceTest {
         assertEquals(6, result.path("nextOffset").asInt());
         assertEquals("案", new String(java.util.Base64.getDecoder().decode(result.path("content").asText()),
                 java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    // ---- REQ-a365eca5 日志聚类视图 ----
+
+    private McpRuntimeService logRuntime(BusinessLogSearchService logSearchService) {
+        McpResourceService resourceService = resourceService(new McpCatalogResponse(
+                List.of(Map.of(
+                        "code", "BL000001",
+                        "name", "保费分期",
+                        "gitlabGroupName", "scf",
+                        "involvedSystems", List.of("scf-payment"),
+                        "globalSystems", List.of(),
+                        "enabled", true
+                )),
+                List.of(Map.of("code", "prod", "name", "生产环境", "production", true, "enabled", true)),
+                List.of(), List.of(), Map.of(), Map.of()));
+        return new McpRuntimeService(
+                resourceService, new FakeIntakeService(), new FakeGitlabRepositoryService(), null, logSearchService);
+    }
+
+    private JsonNode logToolSchema(McpRuntimeService runtimeService) throws Exception {
+        JsonNode list = runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
+                """));
+        for (JsonNode tool : list.at("/result/tools")) {
+            if ("search_business_logs".equals(tool.path("name").asText())) {
+                return tool.path("inputSchema");
+            }
+        }
+        throw new IllegalStateException("tools/list 里没有 search_business_logs");
+    }
+
+    @Test
+    void handle_clusteredViewIsDispatchedWithItsOwnArgumentsAndStaysOptional() throws Exception {
+        BusinessLogSearchService logSearchService = mock(BusinessLogSearchService.class);
+        when(logSearchService.searchClustered(any())).thenReturn(new BusinessLogClusterResponse(
+                "BL000001", "prod", List.of("scf-payment"), List.of("ERROR"),
+                Instant.parse("2026-08-22T23:50:00Z"), Instant.parse("2026-08-23T00:00:00Z"),
+                true, "clustered", 120L, "SAMPLE", 300, 1.0, List.of(), List.of(), 0, false, null));
+        McpRuntimeService runtimeService = logRuntime(logSearchService);
+
+        JsonNode response = runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_business_logs","arguments":{
+                  "businessLine":"保费分期","environmentCode":"prod","levels":"ERROR",
+                  "from":"2026-08-22T23:50:00Z","to":"2026-08-23T00:00:00Z",
+                  "view":"clustered","errorType":"PayException","sampleLimit":"500"
+                }}}
+                """));
+
+        assertFalse(response.at("/result/isError").asBoolean(), response.toString());
+        JsonNode result = objectMapper.readTree(response.at("/result/content/0/text").asText());
+        assertEquals("clustered", result.path("view").asText());
+        assertEquals("SAMPLE", result.path("countKind").asText());
+        assertEquals(120L, result.path("totalHits").asLong());
+        assertEquals(300, result.path("sampleSize").asInt());
+        verify(logSearchService).searchClustered(argThat(request ->
+                "clustered".equals(request.view())
+                        && "PayException".equals(request.errorType())
+                        && request.sampleLimit() == 500
+                        && request.limit() == 50));
+        verify(logSearchService, never()).search(any());
+
+        JsonNode schema = logToolSchema(runtimeService);
+        JsonNode properties = schema.path("properties");
+        for (String name : List.of("businessLine", "environmentCode", "serviceNames", "levels", "from", "to",
+                "phrase", "traceId", "requestId", "limit", "view", "errorType", "sampleLimit")) {
+            assertTrue(properties.has(name), "缺少参数 " + name + "：" + schema);
+        }
+        assertEquals(2, schema.path("required").size(), "必填项不应因聚类视图增加：" + schema.path("required"));
+    }
+
+    @Test
+    void handle_withoutViewTheRawSearchIsUsedAndClusterArgumentsStayEmpty() throws Exception {
+        BusinessLogSearchService logSearchService = mock(BusinessLogSearchService.class);
+        McpRuntimeService runtimeService = logRuntime(logSearchService);
+
+        runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_business_logs","arguments":{
+                  "businessLine":"保费分期","environmentCode":"prod","view":"raw"
+                }}}
+                """));
+        runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_business_logs","arguments":{
+                  "businessLine":"保费分期","environmentCode":"prod"
+                }}}
+                """));
+
+        verify(logSearchService, never()).searchClustered(any());
+        verify(logSearchService).search(argThat(request ->
+                "raw".equals(request.view()) && request.errorType() == null && request.sampleLimit() == null));
+        verify(logSearchService).search(argThat(request ->
+                request.view() == null && request.errorType() == null && request.sampleLimit() == null));
+    }
+
+    @Test
+    void handle_sampleLimitOutOfRangeIsRejectedBeforeAnyQuery() throws Exception {
+        BusinessLogSearchService logSearchService = mock(BusinessLogSearchService.class);
+        McpRuntimeService runtimeService = logRuntime(logSearchService);
+
+        JsonNode tooLarge = runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_business_logs","arguments":{
+                  "businessLine":"保费分期","environmentCode":"prod","view":"clustered","sampleLimit":"5000"
+                }}}
+                """));
+        JsonNode notANumber = runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_business_logs","arguments":{
+                  "businessLine":"保费分期","environmentCode":"prod","view":"clustered","sampleLimit":"many"
+                }}}
+                """));
+
+        assertTrue(tooLarge.at("/result/isError").asBoolean(), tooLarge.toString());
+        assertTrue(tooLarge.at("/result/content/0/text").asText().contains("sampleLimit"), tooLarge.toString());
+        assertTrue(notANumber.at("/result/isError").asBoolean(), notANumber.toString());
+        verifyNoInteractions(logSearchService);
+    }
+
+    // ---- REQ-a365eca5 外部审计的结果体积与分段耗时 ----
+
+    @Test
+    void externalAuditRecordsResultBytesAndStageTimingsForAllowedDeniedAndFailedCalls() throws Exception {
+        BusinessLogSearchService logSearchService = mock(BusinessLogSearchService.class);
+        when(logSearchService.search(any())).thenReturn(new BusinessLogSearchResponse(
+                "BL000001", "prod", List.of("scf-payment-*"), List.of("scf-payment"), List.of("ERROR"),
+                Instant.parse("2026-08-22T23:50:00Z"), Instant.parse("2026-08-23T00:00:00Z"),
+                1, 0, false, true, List.of()));
+        var runtime = logRuntime(logSearchService);
+        var audit = mock(McpAuditLogger.class);
+        runtime.setGatewayAuditLogger(audit);
+        var authz = mock(McpAuthorizationService.class);
+        runtime.setMcpAuthorizationService(authz);
+        var risk = mock(McpRiskGovernanceService.class);
+        runtime.setMcpRiskGovernanceService(risk);
+        when(authz.authorizeToolCall(any(), eq("search_business_logs"), any(), any()))
+                .thenReturn(new McpAuthorizationService.AuthorizedScope("BUSINESS_LOGS_READ", "BL000001", "prod"));
+        when(risk.evaluate(any(), any(), any(), any(), any(), any()))
+                .thenReturn(McpRiskGovernanceService.RiskEvaluation.allow());
+        String arguments = "{\"businessLine\":\"保费分期\",\"environmentCode\":\"prod\"}";
+        var security = SecurityContextHolder.getContext();
+        SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+        try {
+            var auth = UsernamePasswordAuthenticationToken.authenticated("reader", null, List.of());
+            auth.setDetails(new McpCallerContext(McpCallerContext.CallerType.EXTERNAL_PAT, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                    42L, "reader", "Reader", List.of(), List.of(), "client", "Client", null));
+            SecurityContextHolder.getContext().setAuthentication(auth);
+
+            JsonNode allowed = callTool(runtime, "search_business_logs", arguments);
+            String rendered = allowed.at("/result/content/0/text").asText();
+            assertFalse(allowed.at("/result/isError").asBoolean(), rendered);
+
+            // 风控拒绝：工具没有执行，量不到执行阶段。
+            when(risk.evaluate(any(), any(), any(), any(), any(), any())).thenReturn(new McpRiskGovernanceService.RiskEvaluation(
+                    "DENY", "POLICY", "HIGH", "超出该业务线的授权范围", null, "R-1"));
+            assertTrue(errorTextOf(callTool(runtime, "search_business_logs", arguments)).contains("超出该业务线"));
+
+            // 授权通过但参数校验失败：同样没有结果体积。
+            when(risk.evaluate(any(), any(), any(), any(), any(), any()))
+                    .thenReturn(McpRiskGovernanceService.RiskEvaluation.allow());
+            assertTrue(errorTextOf(callTool(runtime, "search_business_logs", "{\"environmentCode\":\"prod\"}"))
+                    .contains("businessLine"));
+
+            var captor = org.mockito.ArgumentCaptor.forClass(Map.class);
+            verify(audit, org.mockito.Mockito.times(3)).record(captor.capture());
+            List<Map> rows = captor.getAllValues();
+
+            Map allowedRow = rows.get(0);
+            assertEquals("search_business_logs", allowedRow.get("tool"));
+            assertEquals("EXTERNAL_PAT", allowedRow.get("callerType"));
+            assertEquals("ALLOWED", allowedRow.get("decision"));
+            assertEquals("SUCCEEDED", allowedRow.get("status"));
+            assertEquals("BL000001", allowedRow.get("targetKey"));
+            assertEquals((long) rendered.getBytes(java.nio.charset.StandardCharsets.UTF_8).length, allowedRow.get("resultBytes"));
+            long allowedStages = 0;
+            for (String stage : List.of("authorizeMs", "riskMs", "executeMs", "renderMs")) {
+                assertTrue(allowedRow.get(stage) instanceof Long ms && ms >= 0, stage + "=" + allowedRow.get(stage));
+                allowedStages += (Long) allowedRow.get(stage);
+            }
+            assertTrue((Long) allowedRow.get("durationMillis") >= allowedStages, allowedRow.toString());
+
+            Map deniedRow = rows.get(1);
+            assertEquals("DENIED", deniedRow.get("decision"));
+            assertEquals("FAILED", deniedRow.get("status"));
+            assertEquals("HIGH", deniedRow.get("riskLevel"));
+            assertEquals(0L, deniedRow.get("resultBytes"));
+            assertEquals(0L, deniedRow.get("executeMs"));
+            assertEquals("超出该业务线的授权范围", deniedRow.get("error"));
+
+            Map failedRow = rows.get(2);
+            assertEquals("ERROR", failedRow.get("decision"));
+            assertEquals("FAILED", failedRow.get("status"));
+            assertEquals(0L, failedRow.get("resultBytes"));
+            assertTrue(failedRow.containsKey("renderMs"));
+        } finally {
+            SecurityContextHolder.setContext(security);
+        }
+    }
+
+    // ---- REQ-a365eca5 排查上下文工具 ----
+
+    private static final String TROUBLESHOOTING = McpCapabilityCatalog.TROUBLESHOOTING_CONTEXT_TOOL;
+    /** 含 "b13812345678c"：中间 11 位数字两边都是字母，外部脱敏会把它当成手机号。 */
+    private static final String SHA_WITH_PHONE_LIKE_RUN = "a1f3c9d2e4" + "b1381234567" + "8cdef0ab12" + "90abcdef12";
+
+    private McpResourceService coordinateCatalog() {
+        return resourceService(new McpCatalogResponse(
+                List.of(Map.of(
+                        "code", "BL000006",
+                        "name", "物流平台",
+                        "gitlabGroupName", "wuliu",
+                        "involvedSystems", List.of("wuliu-tms"),
+                        "globalSystems", List.of(),
+                        "enabled", true
+                ), Map.of(
+                        "code", "BL000007",
+                        "name", "汇浦",
+                        "gitlabGroupName", "ca-assets",
+                        "involvedSystems", List.of("assets-saps"),
+                        "globalSystems", List.of(),
+                        "enabled", true
+                )),
+                List.of(Map.of("code", "prod", "name", "生产环境", "production", true, "enabled", true),
+                        Map.of("code", "test", "name", "测试环境", "production", false, "enabled", true),
+                        Map.of("code", "uat", "name", "预发环境", "production", false, "enabled", false)),
+                List.of(databaseTarget("wuliu-db-test", "BL000006", "test", "wuliu-tms"),
+                        databaseTarget("assets-db-test", "BL000007", "test", "assets-saps")),
+                List.of(serverTarget("wuliu-server-test", "BL000006", "test", "wuliu-tms")),
+                Map.of("projectVaultPath", "/mnt/workhub/project-knowledge", "projectDocumentPath", "/workspace/workhub-server/docs"),
+                Map.of("webApiUrl", "http://gitlab.example.com", "sshHost", "git@gitlab.example.com", "accessTokenConfigured", true)
+        ));
+    }
+
+    private static Map<String, Object> repositoriesSection(boolean available, String reason, String sha) {
+        Map<String, Object> section = new java.util.LinkedHashMap<>();
+        section.put("available", available);
+        if (reason != null) {
+            section.put("reason", reason);
+        }
+        List<Map<String, Object>> items = new java.util.ArrayList<>();
+        if (sha != null) {
+            Map<String, Object> item = new java.util.LinkedHashMap<>();
+            item.put("projectPath", "wuliu/tms");
+            item.put("branch", "main");
+            item.put("branchSource", "PRODUCTION_DEFAULT");
+            item.put("commitSha", sha);
+            item.put("checkedAt", "2026-12-20T08:00:00Z");
+            item.put("deploymentSha", sha);
+            item.put("matchesDeployment", true);
+            items.add(item);
+        }
+        section.put("items", items);
+        return section;
+    }
+
+    private static List<String> fieldNames(JsonNode node) {
+        List<String> names = new java.util.ArrayList<>();
+        node.fieldNames().forEachRemaining(names::add);
+        return names;
+    }
+
+    @Test
+    void troubleshootingContext_isListedOnlyWhenWiredAsAReadOnlyDiscoveryTool() throws Exception {
+        McpRuntimeService bare = new McpRuntimeService(coordinateCatalog(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        assertFalse(bare.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+                .at("/result/tools").toString().contains(TROUBLESHOOTING));
+
+        McpRuntimeService wired = new McpRuntimeService(coordinateCatalog(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        wired.setTroubleshootingContextService(mock(TroubleshootingContextService.class));
+        JsonNode tools = wired.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
+
+        JsonNode tool = toolNamed(tools, TROUBLESHOOTING);
+        assertEquals(List.of("businessLine", "environmentCode"), objectMapper.convertValue(tool.path("inputSchema").path("required"),
+                objectMapper.getTypeFactory().constructCollectionType(List.class, String.class)));
+        assertTrue(tool.at("/inputSchema/properties").has("intakeId"), tool.toString());
+        assertEquals("integer", tool.at("/inputSchema/properties/intakeId/type").asText());
+        assertTrue(tool.at("/annotations/readOnlyHint").asBoolean());
+        assertFalse(tool.at("/annotations/destructiveHint").asBoolean());
+        var metadata = new McpCapabilityCatalog().resolveOrDefault(TROUBLESHOOTING);
+        assertEquals(cn.aslight.workhub.model.mcp.McpCapabilityGroup.DISCOVERY, metadata.capabilityGroup());
+        assertFalse(metadata.writeOperation());
+        assertFalse(metadata.internalAgentOnly());
+        assertEquals("LOW", metadata.defaultRiskLevel());
+        int occurrences = 0;
+        for (JsonNode candidate : tools) {
+            if (TROUBLESHOOTING.equals(candidate.path("name").asText())) {
+                occurrences++;
+            }
+        }
+        assertEquals(1, occurrences);
+    }
+
+    @Test
+    void troubleshootingContext_sharesTheBusinessLineContextAndAddsCoordinates() throws Exception {
+        TroubleshootingContextService service = mock(TroubleshootingContextService.class);
+        Map<String, Object> repositories = repositoriesSection(true, null, SHA_WITH_PHONE_LIKE_RUN);
+        when(service.repositories(any(), eq("BL000006"), eq("PROD"), org.mockito.ArgumentMatchers.isNull())).thenReturn(repositories);
+        when(service.logScopes("BL000006", "PROD")).thenReturn(new TroubleshootingContextService.LogScopes(
+                List.of(Map.of("id", 1L, "watchMode", "ALL", "indexPatterns", List.of("wuliu-*"), "services", List.of())), null));
+        McpRuntimeService runtime = new McpRuntimeService(coordinateCatalog(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        runtime.setTroubleshootingContextService(service);
+        var files = mock(RepositoryFileService.class);
+        when(files.enabled()).thenReturn(true);
+        runtime.setRepositoryFileService(files);
+        runtime.setRepositoryReader(mock(McpRepositoryReader.class));
+
+        JsonNode context = resultOf(callTool(runtime, TROUBLESHOOTING,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"prod\"}"));
+        JsonNode reference = resultOf(callTool(runtime, "get_business_line_context", "{\"businessLine\":\"物流平台\"}"));
+
+        // 共用的六段与 get_business_line_context 逐项相同
+        for (String key : List.of("businessLine", "accessEndpoints", "gitlab", "knowledge", "databaseTargets", "serverTargets")) {
+            assertEquals(reference.path(key), context.path(key), key);
+        }
+        assertEquals("BL000006", context.at("/businessLine/code").asText());
+        assertEquals(List.of("businessLine", "accessEndpoints", "gitlab", "knowledge", "databaseTargets", "serverTargets",
+                "environmentCode", "repositories", "logScopes", "generatedAt"), fieldNames(context));
+        assertEquals("PROD", context.path("environmentCode").asText());
+        assertEquals(objectMapper.valueToTree(repositories), context.path("repositories"));
+        assertEquals(1L, context.at("/logScopes/0/id").asLong());
+        assertEquals(List.of("wuliu-*"), objectMapper.convertValue(context.at("/logScopes/0/indexPatterns"),
+                objectMapper.getTypeFactory().constructCollectionType(List.class, String.class)));
+        assertFalse(context.has("logScopeNote"));
+        assertFalse(context.has("requirement"));
+        assertTrue(context.path("generatedAt").asText().matches("20[0-9]{2}-[0-9]{2}-[0-9]{2}T.*"), context.path("generatedAt").asText());
+        verify(service).repositories(any(), eq("BL000006"), eq("PROD"), org.mockito.ArgumentMatchers.isNull());
+        verify(service).logScopes("BL000006", "PROD");
+    }
+
+    @Test
+    void troubleshootingContext_addsTheScopeNoteWhenLogScopesExplainWhySearchWouldRefuse() throws Exception {
+        TroubleshootingContextService service = mock(TroubleshootingContextService.class);
+        when(service.repositories(any(), any(), any(), any())).thenReturn(repositoriesSection(true, null, null));
+        when(service.logScopes("BL000006", "TEST"))
+                .thenReturn(new TroubleshootingContextService.LogScopes(List.of(), "当前业务线环境没有启用的 ELK 日志范围，search_business_logs 会拒绝查询。"));
+        McpRuntimeService runtime = new McpRuntimeService(coordinateCatalog(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        runtime.setTroubleshootingContextService(service);
+
+        JsonNode context = resultOf(callTool(runtime, TROUBLESHOOTING,
+                "{\"businessLine\":\"BL000006\",\"environmentCode\":\"Test\"}"));
+
+        assertEquals("TEST", context.path("environmentCode").asText());
+        assertEquals(List.of("logScopes", "logScopeNote", "generatedAt"), fieldNames(context).subList(fieldNames(context).size() - 3, fieldNames(context).size()));
+        assertEquals("当前业务线环境没有启用的 ELK 日志范围，search_business_logs 会拒绝查询。", context.path("logScopeNote").asText());
+    }
+
+    @Test
+    void troubleshootingContext_rejectsUnknownCoordinatesBeforeResolvingAnything() throws Exception {
+        TroubleshootingContextService service = mock(TroubleshootingContextService.class);
+        McpRuntimeService runtime = new McpRuntimeService(coordinateCatalog(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        runtime.setTroubleshootingContextService(service);
+
+        String unknownLine = errorTextOf(callTool(runtime, TROUBLESHOOTING, "{\"businessLine\":\"未知\",\"environmentCode\":\"prod\"}"));
+        assertTrue(unknownLine.contains("业务线不存在或无权访问：未知"), unknownLine);
+        assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING, "{\"businessLine\":\"物流平台\",\"environmentCode\":\"sit\"}"))
+                .contains("环境不存在或无权访问：sit"));
+        assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING, "{\"businessLine\":\"物流平台\",\"environmentCode\":\"uat\"}"))
+                .contains("环境不存在或无权访问：uat"));
+        assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING, "{\"environmentCode\":\"prod\"}")).contains("MCP 参数缺少字段"));
+        assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING, "{\"businessLine\":\"物流平台\"}")).contains("MCP 参数缺少字段"));
+        assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"prod\",\"intakeId\":\"0\"}")).contains("intakeId 必须是正整数"));
+        assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"prod\",\"intakeId\":\"abc\"}")).contains("MCP 参数必须是数字"));
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void troubleshootingContext_requirementSectionIsWhatTheRequirementToolReturnsAndFeedsBranchSelection() throws Exception {
+        FakeIntakeService intakeService = new FakeIntakeService();
+        intakeService.detailResponse = new IntakeDetailResponse(
+                88L, "UPLOAD", "需求管理", null, "张三", "李四", LocalDateTime.parse("2026-06-01T10:00:00"), "测试中", "需求原始内容",
+                structuredData(), List.of("assets-saps"), List.of(), List.of(), "已确认", "SUCCEEDED", null,
+                LocalDateTime.parse("2026-06-01T10:05:00"), null, List.of(), List.of(), null,
+                LocalDateTime.parse("2026-06-01T10:00:00"), LocalDateTime.parse("2026-06-01T10:05:00"));
+        TroubleshootingContextService service = mock(TroubleshootingContextService.class);
+        when(service.repositories(any(), any(), any(), any())).thenReturn(repositoriesSection(true, null, null));
+        when(service.logScopes(any(), any())).thenReturn(new TroubleshootingContextService.LogScopes(List.of(), null));
+        McpRuntimeService runtime = new McpRuntimeService(coordinateCatalog(), intakeService, new FakeGitlabRepositoryService());
+        runtime.setTroubleshootingContextService(service);
+        var files = mock(RepositoryFileService.class);
+        when(files.enabled()).thenReturn(true);
+        runtime.setRepositoryFileService(files);
+        runtime.setRepositoryReader(mock(McpRepositoryReader.class));
+
+        JsonNode context = resultOf(callTool(runtime, TROUBLESHOOTING,
+                "{\"businessLine\":\"汇浦\",\"environmentCode\":\"test\",\"intakeId\":\"88\"}"));
+        JsonNode reference = resultOf(callTool(runtime, "get_requirement_test_context",
+                "{\"intakeId\":\"88\",\"environmentCode\":\"test\"}"));
+
+        assertEquals(reference, context.path("requirement"));
+        assertEquals("feature/demo", context.at("/requirement/requirement/developmentBranchName").asText());
+        assertEquals(List.of("logScopes", "requirement", "generatedAt"),
+                fieldNames(context).subList(fieldNames(context).size() - 3, fieldNames(context).size()));
+        verify(service).repositories(any(), eq("BL000007"), eq("TEST"), eq(88L));
+
+        // 需求属于另一条业务线：仓库分支会按这个需求来选，直接说明原因
+        assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\",\"intakeId\":\"88\"}"))
+                .contains("需求 88 不属于业务线 BL000006"));
+    }
+
+    @Test
+    void troubleshootingContext_externalCallerOnlySeesWhatTheRoleAlreadyMaySee() throws Exception {
+        var governance = mock(McpGovernanceConfigService.class);
+        var config = new McpGovernanceConfigEntity();
+        config.setExternalMcpEnabled(true);
+        when(governance.getEntity()).thenReturn(config);
+        var roles = mock(McpRolePolicyService.class);
+        TroubleshootingContextService service = mock(TroubleshootingContextService.class);
+        when(service.repositories(any(), any(), any(), any())).thenReturn(repositoriesSection(true, null, SHA_WITH_PHONE_LIKE_RUN));
+        when(service.logScopes(any(), any())).thenReturn(new TroubleshootingContextService.LogScopes(
+                List.of(Map.of("id", 1L, "watchMode", "ALL", "indexPatterns", List.of("idx-b13812345678c"), "services", List.of())), null));
+        var cryptoService = new McpCryptoService(new McpProperties());
+        BusinessLineAccessConfigEntity withCredential = accessConfig("BL000006", "test", "OPERATIONS", "运营端",
+                "https://ops.example.test", null, true);
+        withCredential.setLoginUsername("ops.user");
+        withCredential.setLoginPasswordEncrypted(cryptoService.encrypt("ops-secret"));
+        FakeIntakeService intakeService = new FakeIntakeService();
+        McpRuntimeService runtime = new McpRuntimeService(coordinateCatalog(), intakeService, new FakeGitlabRepositoryService(),
+                new FakeBusinessLineAccessConfigMapper(List.of(withCredential)), null, null, null, cryptoService);
+        runtime.setTroubleshootingContextService(service);
+        var files = mock(RepositoryFileService.class);
+        when(files.enabled()).thenReturn(true);
+        runtime.setRepositoryFileService(files);
+        runtime.setRepositoryReader(mock(McpRepositoryReader.class));
+        runtime.setMcpAuthorizationService(new McpAuthorizationService(governance, roles, new McpCapabilityCatalog()));
+        runtime.setMcpExternalOutputMasker(new McpExternalOutputMasker(governance));
+        var security = SecurityContextHolder.getContext();
+        SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+        try {
+            var auth = UsernamePasswordAuthenticationToken.authenticated("reader", null, List.of());
+            auth.setDetails(new McpCallerContext(McpCallerContext.CallerType.EXTERNAL_PAT, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                    7L, "reader", "reader", List.of(), List.of(), "client", "Client", null));
+            SecurityContextHolder.getContext().setAuthentication(auth);
+            String arguments = "{\"businessLine\":\"BL000006\",\"environmentCode\":\"test\"}";
+
+            // 角色只有排查上下文：没有仓库读取，也没有 get_business_line_context
+            when(roles.evaluateForUser(eq(7L), eq("reader"), any())).thenReturn(new McpRolePolicyService.EffectiveRoleGrant(
+                    true, List.of(), List.of(), Set.of(TROUBLESHOOTING), false, Set.of("BL000006"), false));
+            JsonNode limited = resultOf(callTool(runtime, TROUBLESHOOTING, arguments));
+            assertEquals(false, limited.at("/repositories/available").asBoolean());
+            assertEquals("当前角色未获授代码仓库读取工具", limited.at("/repositories/reason").asText());
+            assertEquals("[REDACTED]", limited.at("/accessEndpoints/0/loginPassword").asText(), limited.toString());
+            assertEquals(List.of(), objectMapper.convertValue(limited.at("/repositories/items"),
+                    objectMapper.getTypeFactory().constructCollectionType(List.class, Object.class)));
+            verify(service, never()).repositories(any(), any(), any(), any());
+            // 业务线超出角色范围：由授权层拒绝，报错与其它工具相同
+            assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING, "{\"businessLine\":\"BL000007\",\"environmentCode\":\"test\"}"))
+                    .contains("无权访问业务线"));
+            assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING, "{\"businessLine\":\"BL000006\",\"environmentCode\":\"prod\"}"))
+                    .contains("生产环境"));
+            assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING,
+                    "{\"businessLine\":\"BL000006\",\"environmentCode\":\"test\",\"intakeId\":\"88\"}"))
+                    .contains("当前角色未获授 get_requirement_test_context"));
+            assertNull(intakeService.detailIntakeId, "没有需求工具授权时不应读取需求内容");
+
+            // 角色另有仓库读取和 get_business_line_context：仓库段出来，核验过的提交和登录凭据按原文返回
+            when(roles.evaluateForUser(eq(7L), eq("reader"), any())).thenReturn(new McpRolePolicyService.EffectiveRoleGrant(
+                    true, List.of(), List.of(), Set.of(TROUBLESHOOTING, "read_repository_text_file", "get_business_line_context"),
+                    false, Set.of("BL000006"), false));
+            JsonNode full = resultOf(callTool(runtime, TROUBLESHOOTING, arguments));
+            assertEquals(true, full.at("/repositories/available").asBoolean());
+            assertEquals(SHA_WITH_PHONE_LIKE_RUN, full.at("/repositories/items/0/commitSha").asText(), full.toString());
+            assertEquals(SHA_WITH_PHONE_LIKE_RUN, full.at("/repositories/items/0/deploymentSha").asText());
+            // 同一段数字放在没有放行的字段里会被脱敏，说明上面的提交确实是靠放行才保留的
+            assertTrue(!"idx-b13812345678c".equals(full.at("/logScopes/0/indexPatterns/0").asText()), full.toString());
+            assertEquals("ops-secret", full.at("/accessEndpoints/0/loginPassword").asText(), full.toString());
+            verify(service).repositories(any(), eq("BL000006"), eq("TEST"), org.mockito.ArgumentMatchers.isNull());
+        } finally {
+            SecurityContextHolder.setContext(security);
+        }
+    }
+
+    // ---- REQ-a365eca5 数据字典工具 ----
+
+    private static final String SCHEMA_TOOL = McpCapabilityCatalog.BUSINESS_SCHEMA_TOOL;
+
+    private McpRuntimeService schemaRuntime(McpResourceService resources, DatabaseDiagnosticService schemaService) {
+        McpRuntimeService runtime = new McpRuntimeService(resources, new FakeIntakeService(), new FakeGitlabRepositoryService(),
+                null, mock(BusinessLogSearchService.class));
+        runtime.setSchemaServiceFactory(catalog -> schemaService);
+        return runtime;
+    }
+
+    private List<String> stringList(JsonNode array) {
+        return objectMapper.convertValue(array, objectMapper.getTypeFactory().constructCollectionType(List.class, String.class));
+    }
+
+    @Test
+    void businessSchema_isListedAsAReadOnlyDatabaseTool() throws Exception {
+        McpRuntimeService runtime = schemaRuntime(coordinateCatalog(), mock(DatabaseDiagnosticService.class));
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).at("/result/tools");
+
+        JsonNode tool = toolNamed(tools, SCHEMA_TOOL);
+        assertEquals(List.of("businessLine", "environmentCode"), stringList(tool.path("inputSchema").path("required")));
+        for (String name : List.of("targetKey", "profileKey", "schema", "keyword", "tables", "offset", "limit")) {
+            assertTrue(tool.at("/inputSchema/properties").has(name), "缺少可选参数 " + name);
+        }
+        assertEquals("integer", tool.at("/inputSchema/properties/limit/type").asText());
+        assertTrue(tool.at("/annotations/readOnlyHint").asBoolean());
+        assertFalse(tool.at("/annotations/destructiveHint").asBoolean());
+        var metadata = new McpCapabilityCatalog().resolveOrDefault(SCHEMA_TOOL);
+        assertEquals(cn.aslight.workhub.model.mcp.McpCapabilityGroup.DATABASE_READ, metadata.capabilityGroup());
+        assertFalse(metadata.writeOperation());
+        assertFalse(metadata.internalAgentOnly());
+        assertEquals("LOW", metadata.defaultRiskLevel());
+        // 与只读 SQL 工具分属同一分组：授权页按分组展示时，新工具归在“数据库只读”下
+        assertEquals(cn.aslight.workhub.model.mcp.McpCapabilityGroup.DATABASE_READ,
+                new McpCapabilityCatalog().resolveOrDefault("run_readonly_query").capabilityGroup());
+    }
+
+    @Test
+    void businessSchema_picksTheOnlyDatabaseTargetAndPassesTheCoordinatesThrough() throws Exception {
+        DatabaseDiagnosticService schemaService = mock(DatabaseDiagnosticService.class);
+        Map<String, Object> dictionary = Map.of("targetKey", "wuliu-db-test", "cached", false, "total", 0, "tables", List.of());
+        when(schemaService.describeBusinessSchema(any())).thenReturn(dictionary);
+        McpRuntimeService runtime = schemaRuntime(coordinateCatalog(), schemaService);
+
+        JsonNode first = resultOf(callTool(runtime, SCHEMA_TOOL,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"Test\"}"));
+
+        assertEquals(objectMapper.valueToTree(dictionary), first);
+        verify(schemaService).describeBusinessSchema(argThat(request ->
+                "wuliu-db-test".equals(request.target().key()) && request.profileKey() == null
+                        && "BL000006".equals(request.businessLineCode())
+                        // 环境码按调用方原样传给服务，归属比较不区分大小写
+                        && "Test".equals(request.environmentCode())
+                        && request.schema() == null && request.keyword() == null && request.tables() == null
+                        && request.offset() == null && request.limit() == null));
+
+        resultOf(callTool(runtime, SCHEMA_TOOL,
+                "{\"businessLine\":\"BL000007\",\"environmentCode\":\"test\",\"targetKey\":\"assets-db-test\",\"profileKey\":\"diagnostic\","
+                        + "\"schema\":\"assets\",\"keyword\":\"订单\",\"tables\":\"assets.orders,order_item\",\"offset\":\"40\",\"limit\":\"20\"}"));
+
+        verify(schemaService).describeBusinessSchema(argThat(request ->
+                "assets-db-test".equals(request.target().key()) && "diagnostic".equals(request.profileKey())
+                        && "BL000007".equals(request.businessLineCode()) && "assets".equals(request.schema())
+                        && "订单".equals(request.keyword()) && request.tables().equals(List.of("assets.orders", "order_item"))
+                        && request.offset() == 40 && request.limit() == 20));
+    }
+
+    @Test
+    void businessSchema_refusesTargetsOutsideTheLineAndEnvironmentBeforeQuerying() throws Exception {
+        DatabaseDiagnosticService schemaService = mock(DatabaseDiagnosticService.class);
+        McpResourceService resources = resourceService(new McpCatalogResponse(
+                List.of(Map.of("code", "BL000006", "name", "物流平台", "gitlabGroupName", "wuliu", "involvedSystems", List.of("wuliu-tms"),
+                                "globalSystems", List.of(), "enabled", true),
+                        Map.of("code", "BL000007", "name", "汇浦", "gitlabGroupName", "ca-assets", "involvedSystems", List.of("assets-saps"),
+                                "globalSystems", List.of(), "enabled", true)),
+                List.of(Map.of("code", "prod", "name", "生产环境", "production", true, "enabled", true),
+                        Map.of("code", "test", "name", "测试环境", "production", false, "enabled", true)),
+                List.of(databaseTarget("wuliu-db-test", "BL000006", "test", "wuliu-tms"),
+                        databaseTarget("wuliu-db-2-test", "BL000006", "test", "wuliu-tms"),
+                        databaseTarget("wuliu-db-prod", "BL000006", "prod", "wuliu-tms"),
+                        databaseTarget("assets-db-test", "BL000007", "test", "assets-saps")),
+                List.of(), Map.of(), Map.of()));
+        McpRuntimeService runtime = schemaRuntime(resources, schemaService);
+
+        String noTarget = errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"汇浦\",\"environmentCode\":\"prod\"}"));
+        assertTrue(noTarget.contains("该业务线环境没有数据库目标：BL000007 prod"), noTarget);
+        String ambiguous = errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\"}"));
+        assertTrue(ambiguous.contains("请用 targetKey 指定") && ambiguous.contains("wuliu-db-test")
+                && ambiguous.contains("wuliu-db-2-test") && !ambiguous.contains("wuliu-db-prod"), ambiguous);
+        String otherLine = errorTextOf(callTool(runtime, SCHEMA_TOOL,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\",\"targetKey\":\"assets-db-test\"}"));
+        assertTrue(otherLine.contains("数据库目标不存在或不属于该业务线与环境：assets-db-test"), otherLine);
+        String otherEnvironment = errorTextOf(callTool(runtime, SCHEMA_TOOL,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\",\"targetKey\":\"wuliu-db-prod\"}"));
+        assertTrue(otherEnvironment.contains("数据库目标不存在或不属于该业务线与环境：wuliu-db-prod"), otherEnvironment);
+        assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"未知\",\"environmentCode\":\"test\"}"))
+                .contains("业务线不存在或无权访问：未知"));
+        assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\",\"limit\":\"501\"}")).contains("MCP 参数超出范围"));
+        assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL,
+                "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\",\"offset\":\"-1\"}")).contains("MCP 参数超出范围"));
+        assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"物流平台\"}")).contains("MCP 参数缺少字段"));
+        verifyNoInteractions(schemaService);
+
+        // 服务里的校验（标识符、清单外的表名、归属）原样回给调用方
+        when(schemaService.describeBusinessSchema(any())).thenThrow(new IllegalArgumentException("表不在清单里：nope"));
+        assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"物流平台\",\"environmentCode\":\"prod\"}"))
+                .contains("表不在清单里：nope"));
+    }
+
+    @Test
+    void businessSchema_externalCallerOnlyReachesTargetsTheirRoleMayUse() throws Exception {
+        var governance = mock(McpGovernanceConfigService.class);
+        var config = new McpGovernanceConfigEntity();
+        config.setExternalMcpEnabled(true);
+        when(governance.getEntity()).thenReturn(config);
+        var roles = mock(McpRolePolicyService.class);
+        DatabaseDiagnosticService schemaService = mock(DatabaseDiagnosticService.class);
+        when(schemaService.describeBusinessSchema(any()))
+                .thenReturn(Map.of("targetKey", "wuliu-db-test", "cached", false, "total", 0, "tables", List.of()));
+        McpRuntimeService runtime = schemaRuntime(coordinateCatalog(), schemaService);
+        runtime.setMcpAuthorizationService(new McpAuthorizationService(governance, roles, new McpCapabilityCatalog()));
+        var security = SecurityContextHolder.getContext();
+        SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+        try {
+            var auth = UsernamePasswordAuthenticationToken.authenticated("reader", null, List.of());
+            auth.setDetails(new McpCallerContext(McpCallerContext.CallerType.EXTERNAL_PAT, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                    7L, "reader", "reader", List.of(), List.of(), "client", "Client", null));
+            SecurityContextHolder.getContext().setAuthentication(auth);
+            // 角色只获授数据字典工具，业务线只有物流平台，不含生产环境
+            when(roles.evaluateForUser(eq(7L), eq("reader"), any())).thenReturn(new McpRolePolicyService.EffectiveRoleGrant(
+                    true, List.of(), List.of(), Set.of(SCHEMA_TOOL), false, Set.of("BL000006"), false));
+
+            assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"汇浦\",\"environmentCode\":\"test\"}"))
+                    .contains("无权访问业务线"), "业务线超出角色范围时由授权层拒绝");
+            // 别的业务线的目标：授权层按目标归属拒绝，报错与其它工具相同
+            assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL,
+                    "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\",\"targetKey\":\"assets-db-test\"}"))
+                    .contains("无权访问数据库目标"));
+            assertTrue(errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"物流平台\",\"environmentCode\":\"prod\"}"))
+                    .contains("生产环境"), "生产环境未获授");
+            verifyNoInteractions(schemaService);
+
+            assertEquals("wuliu-db-test", resultOf(callTool(runtime, SCHEMA_TOOL,
+                    "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\"}")).path("targetKey").asText());
+            verify(schemaService).describeBusinessSchema(argThat(request ->
+                    "wuliu-db-test".equals(request.target().key()) && "BL000006".equals(request.businessLineCode())));
+        } finally {
+            SecurityContextHolder.setContext(security);
+        }
+    }
+
+    // ---- REQ-a365eca5 服务端指引与工具描述 ----
+
+    @Test
+    void serverInstructionsAndToolDescriptionsPointToTheShortestPath() throws Exception {
+        McpRuntimeService runtime = schemaRuntime(coordinateCatalog(), mock(DatabaseDiagnosticService.class));
+        runtime.setTroubleshootingContextService(mock(TroubleshootingContextService.class));
+
+        var initialize = runtime.handleHttp("""
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"zcode","version":"0"}}}
+                """, null);
+        assertEquals(200, initialize.status(), initialize.body());
+        String instructions = objectMapper.readTree(initialize.body()).at("/result/instructions").asText();
+        assertFalse(instructions.isBlank(), initialize.body());
+        // 三句最短路径：先调排查上下文；日志加 view=clustered 并核对 view；查库前先调数据字典
+        assertTrue(instructions.contains("开始排查先调 get_troubleshooting_context"), instructions);
+        assertTrue(instructions.contains("加 view=clustered") && instructions.contains("核对响应里的 view 字段是 clustered"), instructions);
+        assertTrue(instructions.contains("查库前先调 describe_business_schema"), instructions);
+        // 原有的约束原样保留，新入口排在日志查询之前
+        assertTrue(instructions.contains("必须先确认业务线、环境和分支") && instructions.contains("数据库只允许只读 SQL"), instructions);
+        assertTrue(instructions.indexOf("get_troubleshooting_context") < instructions.indexOf("search_business_logs 实时查询"), instructions);
+
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).at("/result/tools");
+        String logs = toolNamed(tools, "search_business_logs").path("description").asText();
+        for (String expected : List.of("view=clustered", "countKind", "EXACT", "SAMPLE", "sampleLimit", "errorType",
+                "rejected unless view=clustered", "no query receipt")) {
+            assertTrue(logs.contains(expected), "search_business_logs 的描述缺少 " + expected + "：" + logs);
+        }
+        String context = toolNamed(tools, TROUBLESHOOTING).path("description").asText();
+        for (String expected : List.of("get_requirement_test_context", "logScopeNote", "matchesDeployment", "repositories.available is false",
+                "marked with error")) {
+            assertTrue(context.contains(expected), "get_troubleshooting_context 的描述缺少 " + expected + "：" + context);
+        }
+        String dictionary = toolNamed(tools, SCHEMA_TOOL).path("description").asText();
+        for (String expected : List.of("targetKey", "readonly", "non-system schemas", "null for views", "never accepts caller SQL")) {
+            assertTrue(dictionary.contains(expected), "describe_business_schema 的描述缺少 " + expected + "：" + dictionary);
+        }
     }
 
     private McpRuntimeService runtimeWithAttachment(AttachmentEntity entity) {
@@ -1811,7 +2474,8 @@ class McpRuntimeServiceTest {
             }
             annotations.put(tool.path("name").asText(), tool.at("/annotations"));
         }
-        assertEquals(27, annotations.size());
+        // REQ-a365eca5 新增 describe_business_schema
+        assertEquals(28, annotations.size());
 
         // repository_blame（REQ-2c66af44 v2.2）：只读、访问 GitLab；入参 businessLineCode/repository/file 必填，行区间与分支可选
         var blameTool = toolNamed(tools, "repository_blame");
@@ -1968,7 +2632,7 @@ class McpRuntimeServiceTest {
         runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_knowledge_context\",\"arguments\":{\"businessLine\":\"BL000006\"}}}"));
         runtime.toolNames();
         org.junit.jupiter.api.Assertions.assertSame(first, runtime.registry());
-        assertEquals(15, runtime.toolNames().size());
+        assertEquals(16, runtime.toolNames().size());  // REQ-a365eca5 起含 describe_business_schema
 
         // 目录实例变了：下一次请求重建
         current.set(emptyCatalog());
@@ -2069,5 +2733,96 @@ class McpRuntimeServiceTest {
 
     private McpCatalogResponse emptyCatalog() {
         return new McpCatalogResponse(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of());
+    }
+
+    @Test
+    void callTiming_internalCallerOnlyMeasuresExecution() {
+        McpRuntimeService.CallTiming timing = McpRuntimeService.callTiming(1_000, 0, 0, 1_050, 1_060, false);
+
+        assertEquals(0, timing.authorizeMs());
+        assertEquals(0, timing.riskMs());
+        assertEquals(50, timing.executeMs());
+        assertEquals(10, timing.renderMs());
+    }
+
+    @Test
+    void callTiming_externalCallerSplitsEveryStage() {
+        McpRuntimeService.CallTiming timing = McpRuntimeService.callTiming(1_000, 1_010, 1_035, 1_090, 1_100, false);
+
+        assertEquals(10, timing.authorizeMs());
+        assertEquals(25, timing.riskMs());
+        assertEquals(55, timing.executeMs());
+        assertEquals(10, timing.renderMs());
+    }
+
+    @Test
+    void callTiming_rejectedBeforeExecutionAndUnmeasuredApprovalExecution() {
+        McpRuntimeService.CallTiming denied = McpRuntimeService.callTiming(1_000, 1_010, 1_030, 0, 1_030, false);
+        McpRuntimeService.CallTiming approval = McpRuntimeService.callTiming(1_000, 1_010, 1_030, 1_300, 1_302, true);
+
+        assertEquals(10, denied.authorizeMs());
+        assertEquals(20, denied.riskMs());
+        assertEquals(0, denied.executeMs());
+        assertEquals(0, denied.renderMs());
+        assertEquals(10, approval.authorizeMs());
+        assertEquals(20, approval.riskMs());
+        assertEquals(-1, approval.executeMs());
+        assertEquals(2, approval.renderMs());
+    }
+
+    @Test
+    void toolsCall_logsStageTimingResultSizeAndTurnDigestWithoutTheToken() throws Exception {
+        McpRuntimeService runtimeService = new McpRuntimeService(
+                emptyResourceService(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        ch.qos.logback.classic.Logger logger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(McpRuntimeService.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setParameter("turn", "secret-turn-token-for-test");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        try {
+            runtimeService.handle(objectMapper.readTree("""
+                    {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_mcp_targets","arguments":{}}}
+                    """));
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+            logger.detachAppender(appender);
+        }
+
+        String line = appender.list.stream().map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+                .filter(message -> message.startsWith("MCP tool call completed.")).findFirst().orElseThrow();
+        assertTrue(line.contains("tool=list_mcp_targets"), line);
+        assertTrue(line.contains("callerType=INTERNAL_SERVICE"), line);
+        assertTrue(line.matches(".*turnKey=[0-9a-f]{16}.*"), line);
+        assertTrue(line.matches(".*resultBytes=[1-9]\\d*.*"), line);
+        assertTrue(line.matches(".*authorizeMs=0, riskMs=0, executeMs=\\d+, renderMs=\\d+.*"), line);
+        assertFalse(line.contains("secret-turn-token-for-test"));
+    }
+
+    @Test
+    void toolsCall_logsFailedCallWithZeroResultSize() throws Exception {
+        McpRuntimeService runtimeService = new McpRuntimeService(
+                emptyResourceService(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        ch.qos.logback.classic.Logger logger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(McpRuntimeService.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            runtimeService.handle(objectMapper.readTree("""
+                    {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_business_line_context","arguments":{"businessLine":"不存在的业务线"}}}
+                    """));
+        } finally {
+            logger.detachAppender(appender);
+        }
+
+        String line = appender.list.stream().map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+                .filter(message -> message.startsWith("MCP tool call failed.")).findFirst().orElseThrow();
+        assertTrue(line.contains("tool=get_business_line_context"), line);
+        assertTrue(line.matches(".*resultBytes=0, authorizeMs=0, riskMs=0, executeMs=\\d+, renderMs=0.*"), line);
     }
 }

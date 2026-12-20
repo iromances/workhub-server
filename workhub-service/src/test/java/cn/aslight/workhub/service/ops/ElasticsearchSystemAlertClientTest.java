@@ -498,4 +498,180 @@ class ElasticsearchSystemAlertClientTest {
         exchange.getResponseBody().write(bytes);
         exchange.close();
     }
+
+    // ---- REQ-a365eca5 聚类视图：精确总数与样本抓取 ----
+
+    /** 模拟日志库收到的请求路径。聚类视图的请求必须落在业务线的索引模式上，不能打到全库。 */
+    private volatile String clusterRequestPath;
+
+    private ElasticsearchSystemAlertClient clusterClient(com.sun.net.httpserver.HttpHandler searchHandler) throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        // 只登记带索引模式的路径：请求若打到全库的 /_search，这里会直接 404，用例失败
+        server.createContext("/amp-saps-*/_search", exchange -> {
+            clusterRequestPath = exchange.getRequestURI().getPath();
+            searchHandler.handle(exchange);
+        });
+        server.start();
+        SysConfigService sysConfigService = mock(SysConfigService.class);
+        when(sysConfigService.findPlainValues(ElkAlertRuntimeConfigService.CONFIG_GROUP)).thenReturn(Map.of(
+                "enabled", "true",
+                "baseUrl", "http://127.0.0.1:" + server.getAddress().getPort(),
+                "indexPattern", "amp-saps-*",
+                "authType", "NONE"
+        ));
+        return new ElasticsearchSystemAlertClient(
+                new ElkAlertRuntimeConfigService(new ElkAlertProperties(), sysConfigService),
+                new com.fasterxml.jackson.databind.ObjectMapper(),
+                java.net.http.HttpClient.newHttpClient());
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode requestBody(HttpExchange exchange) throws IOException {
+        return new com.fasterxml.jackson.databind.ObjectMapper().readTree(
+                new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+    }
+
+    private static final Instant CLUSTER_FROM = Instant.parse("2026-07-23T00:00:00Z");
+    private static final Instant CLUSTER_TO = Instant.parse("2026-07-23T02:00:00Z");
+
+    @Test
+    void clusterCount_returnsExactTotalAndPerServiceLevelCounts() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<com.fasterxml.jackson.databind.JsonNode> sent =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ElasticsearchSystemAlertClient client = clusterClient(exchange -> {
+            sent.set(requestBody(exchange));
+            respond(exchange, 200, """
+                    {"timed_out":false,"_shards":{"total":1,"successful":1,"failed":0},
+                     "hits":{"total":{"value":123,"relation":"eq"},"hits":[]},
+                     "aggregations":{"services":{"doc_count_error_upper_bound":0,"sum_other_doc_count":0,"buckets":[
+                       {"key":"svc-a","doc_count":100,"levels":{"buckets":[{"key":"ERROR","doc_count":80},{"key":"WARN","doc_count":20}]}},
+                       {"key":"svc-b","doc_count":23,"levels":{"buckets":[{"key":"ERROR","doc_count":23}]}}]}}}
+                    """);
+        });
+
+        ElasticsearchSystemAlertClient.LogCountSummary summary = client.countLogs("amp-saps-*", List.of("svc-a", "svc-b"),
+                "prod", List.of("ERROR", "WARN"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null);
+
+        assertEquals(123, summary.totalHits());
+        assertEquals(3, summary.byServiceLevel().size());
+        assertEquals(new ElasticsearchSystemAlertClient.ServiceLevelCount("svc-a", "WARN", 20), summary.byServiceLevel().get(1));
+        assertFalse(summary.servicesTruncated());
+        com.fasterxml.jackson.databind.JsonNode body = sent.get();
+        assertTrue(body.path("track_total_hits").asBoolean());
+        assertEquals(0, body.path("size").asInt());
+        assertEquals(50, body.at("/aggs/services/terms/size").asInt());
+        assertEquals(4, body.at("/aggs/services/aggs/levels/terms/size").asInt());
+        // 过滤条件包在 query.bool 里：联调时少了这一层，日志库以“[filter] query malformed”拒绝
+        List<String> queryKeys = new ArrayList<>();
+        body.path("query").fieldNames().forEachRemaining(queryKeys::add);
+        assertEquals(List.of("bool"), queryKeys);
+        assertEquals(2, body.at("/query/bool/filter/0/terms").elements().next().size());
+        com.fasterxml.jackson.databind.JsonNode range = java.util.stream.StreamSupport
+                .stream(body.path("query").path("bool").path("filter").spliterator(), false)
+                .filter(node -> node.has("range")).findFirst().orElseThrow();
+        assertEquals(CLUSTER_TO.toString(), range.path("range").elements().next().path("lte").asText());
+        assertFalse(body.has("pit"));
+        assertEquals("/amp-saps-*/_search", clusterRequestPath);
+    }
+
+    @Test
+    void clusterCount_flagsTruncatedServiceBuckets() throws Exception {
+        ElasticsearchSystemAlertClient client = clusterClient(exchange -> respond(exchange, 200, """
+                {"timed_out":false,"_shards":{"total":1,"successful":1,"failed":0},
+                 "hits":{"total":{"value":10,"relation":"eq"},"hits":[]},
+                 "aggregations":{"services":{"sum_other_doc_count":4,"buckets":[
+                   {"key":"svc-a","doc_count":6,"levels":{"buckets":[{"key":"ERROR","doc_count":6}]}}]}}}
+                """));
+
+        ElasticsearchSystemAlertClient.LogCountSummary summary = client.countLogs("amp-saps-*", null, "prod",
+                List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null);
+
+        assertTrue(summary.servicesTruncated());
+        assertEquals(10, summary.totalHits());
+        assertEquals(6, summary.byServiceLevel().getFirst().count());
+    }
+
+    @Test
+    void clusterCount_rejectedAggregationIsReportedAsUnavailable() throws Exception {
+        ElasticsearchSystemAlertClient client = clusterClient(exchange -> respond(exchange, 400,
+                "{\"error\":{\"type\":\"x_content_parse_exception\"},\"status\":400}"));
+
+        assertThrows(ElasticsearchSystemAlertClient.LogCountUnavailableException.class, () -> client.countLogs(
+                "amp-saps-*", null, "prod", List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null));
+    }
+
+    @Test
+    void clusterCount_incompleteOrInexactResponsesStayOrdinaryFailures() throws Exception {
+        ElasticsearchSystemAlertClient incomplete = clusterClient(exchange -> respond(exchange, 200, """
+                {"timed_out":false,"_shards":{"total":2,"successful":1,"failed":1},
+                 "hits":{"total":{"value":1,"relation":"eq"},"hits":[]},"aggregations":{"services":{"buckets":[]}}}
+                """));
+        ElasticsearchSystemAlertClient inexact = clusterClient(exchange -> respond(exchange, 200, """
+                {"timed_out":false,"_shards":{"total":1,"successful":1,"failed":0},
+                 "hits":{"total":{"value":10000,"relation":"gte"},"hits":[]},"aggregations":{"services":{"buckets":[]}}}
+                """));
+        server = null;
+
+        IllegalStateException first = assertThrows(IllegalStateException.class, () -> incomplete.countLogs(
+                "amp-saps-*", null, "prod", List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null));
+        IllegalStateException second = assertThrows(IllegalStateException.class, () -> inexact.countLogs(
+                "amp-saps-*", null, "prod", List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null));
+
+        assertFalse(first instanceof ElasticsearchSystemAlertClient.LogCountUnavailableException);
+        assertFalse(second instanceof ElasticsearchSystemAlertClient.LogCountUnavailableException);
+    }
+
+    @Test
+    void clusterSamples_fetchNewestFirstWithoutPitAndCapTheSize() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<com.fasterxml.jackson.databind.JsonNode> sent =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ElasticsearchSystemAlertClient client = clusterClient(exchange -> {
+            sent.set(requestBody(exchange));
+            respond(exchange, 200, """
+                    {"timed_out":false,"_shards":{"total":1,"successful":1,"failed":0},"hits":{"hits":[
+                      {"_index":"i","_id":"e2","_source":{"@timestamp":"2026-07-23T01:04:04Z","appName":"svc-a","level":"ERROR","message":"b","traceId":"t2"}},
+                      {"_index":"i","_id":"e1","_source":{"@timestamp":"2026-07-23T01:03:04Z","appName":"svc-a","level":"ERROR","message":"a","traceId":"t1"}}
+                    ]}}
+                    """);
+        });
+
+        ElasticsearchSystemAlertClient.LogSamples full = client.fetchLogSamples("amp-saps-*", List.of("svc-a"), "prod",
+                List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null, 2);
+        ElasticsearchSystemAlertClient.LogSamples partial = client.fetchLogSamples("amp-saps-*", List.of("svc-a"), "prod",
+                List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null, 5);
+        ElasticsearchSystemAlertClient.LogSamples capped = client.fetchLogSamples("amp-saps-*", List.of("svc-a"), "prod",
+                List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null, 5_000);
+
+        assertEquals(List.of("b", "a"), full.items().stream().map(ElkSystemAlertLog::message).toList());
+        assertTrue(full.truncated());
+        assertFalse(partial.truncated());
+        com.fasterxml.jackson.databind.JsonNode body = sent.get();
+        assertEquals(1000, body.path("size").asInt());
+        assertEquals("desc", body.path("sort").get(0).elements().next().path("order").asText());
+        assertTrue(body.path("_source").path("includes").isArray());
+        assertFalse(body.path("_source").path("includes").isEmpty());
+        assertFalse(body.has("pit"));
+        assertFalse(body.path("track_total_hits").asBoolean(true));
+        // 取样本的请求同样把过滤条件包在 query.bool 里，条件口径与原始视图相同
+        List<String> queryKeys = new ArrayList<>();
+        body.path("query").fieldNames().forEachRemaining(queryKeys::add);
+        assertEquals(List.of("bool"), queryKeys);
+        com.fasterxml.jackson.databind.JsonNode filters = body.path("query").path("bool").path("filter");
+        assertTrue(filters.isArray());
+        assertTrue(filters.toString().contains("\"term\""), filters.toString());
+        assertTrue(filters.toString().contains("\"range\""), filters.toString());
+        assertFalse(body.path("query").path("bool").has("must"));
+        assertEquals("/amp-saps-*/_search", clusterRequestPath);
+    }
+
+    @Test
+    void clusterSamples_rejectSampleOutsideTheRequestedWindow() throws Exception {
+        ElasticsearchSystemAlertClient client = clusterClient(exchange -> respond(exchange, 200, """
+                {"timed_out":false,"_shards":{"total":1,"successful":1,"failed":0},"hits":{"hits":[
+                  {"_index":"i","_id":"late","_source":{"@timestamp":"2026-07-24T01:03:04Z","appName":"svc-a","level":"ERROR","message":"x"}}
+                ]}}
+                """));
+
+        assertThrows(IllegalStateException.class, () -> client.fetchLogSamples("amp-saps-*", List.of("svc-a"), "prod",
+                List.of("ERROR"), CLUSTER_FROM, CLUSTER_TO, null, null, null, null, 10));
+    }
 }

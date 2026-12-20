@@ -18,6 +18,9 @@ import cn.aslight.workhub.dao.system.SysUserRoleMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
+import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
+import cn.aslight.workhub.mcp.security.SecretResolver;
+import cn.aslight.workhub.mcp.security.SqlPolicyGuard;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
@@ -34,6 +37,7 @@ import cn.aslight.workhub.model.mcp.McpPluginBundleResponse;
 import cn.aslight.workhub.model.mcp.McpRiskRuleSaveRequest;
 import cn.aslight.workhub.model.mcp.McpRolePolicySaveRequest;
 import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
+import cn.aslight.workhub.service.agent.AgentGitLabClient;
 import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiGatewayResult;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
@@ -43,6 +47,8 @@ import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.intake.WecomApprovalService;
+import cn.aslight.workhub.service.ops.SystemAlertScopeService;
+import cn.aslight.workhub.service.system.GitlabSettingsService;
 import cn.aslight.workhub.service.system.IntegrationQueryService;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -74,6 +80,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.sql.Connection;
+import java.time.Clock;
+import java.time.Duration;
 import java.sql.DriverManager;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -85,7 +93,9 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -450,6 +460,153 @@ class McpOpenPlatformIntegrationTest {
         setSecurityCaller(cloudCaller);
         JsonNode cloudBugDenied = callTool("get_zentao_bug", Map.of("bugId", 1001));
         assertTrue(cloudBugDenied.path("result").path("isError").asBoolean());
+    }
+
+    /**
+     * REQ-a365eca5：两个新工具走完整的外部调用链（个人令牌 → 角色授权 → 风控 → 执行 → 脱敏 → 审计），两种角色各看一遍。
+     * 研发角色只有发现与只读库权限、仅限所属业务线、禁止生产环境；运维角色另有仓库读取权限，可看全部业务线和生产环境。
+     * 数据字典在这里只核对能不能到达目标：传不存在的 profile，让它在建连接之前报错。
+     */
+    @Test
+    void troubleshootingTools_personalTokensSeeOnlyWhatTheirRoleAllows() throws Exception {
+        enableExternalMcp(false, true);
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY", "DATABASE_READ"), List.of(), List.of(),
+                "MEMBER_ONLY", List.of(), false, true, List.of("INTERNAL_CLIENT"), "研发"
+        ), "admin", "127.0.0.1");
+        rolePolicyService.saveRolePolicy(3L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY", "DATABASE_READ", "GIT_REPO_READ"), List.of(), List.of(),
+                "ALL", List.of(), true, true, List.of("INTERNAL_CLIENT"), "运维"
+        ), "admin", "127.0.0.1");
+
+        // 仓库读取打开：BL000006 只有一个仓库，生产读生产分支，提交里带数字串
+        String sha = "a1f3c9d2e4" + "b5a6978123" + "4567890123" + "cdef0ab129";
+        URI base = URI.create("https://git.example.com/api/v4");
+        McpRepositoryReader reader = mock(McpRepositoryReader.class);
+        when(reader.projectPaths("BL000006")).thenReturn(List.of("scf/scf-order"));
+        when(reader.productionRead(any(), eq("BL000006"), eq("PROD"))).thenReturn(true);
+        RepositoryFileService repositoryFileService = mock(RepositoryFileService.class);
+        when(repositoryFileService.enabled()).thenReturn(true);
+        runtimeService.setRepositoryReader(reader);
+        runtimeService.setRepositoryFileService(repositoryFileService);
+        RepositoryBranchResolver branches = mock(RepositoryBranchResolver.class);
+        when(branches.resolve(eq("BL000006"), eq("TEST"), eq(false), eq("scf/scf-order"), isNull(), isNull()))
+                .thenReturn(new RepositoryBranchResolver.Selection("release/1.0", "LATEST_TEST_RELEASE", null));
+        when(branches.resolve(eq("BL000006"), eq("PROD"), eq(true), eq("scf/scf-order"), isNull(), isNull()))
+                .thenReturn(new RepositoryBranchResolver.Selection("main", "PRODUCTION_DEFAULT", sha));
+        AgentGitLabClient gitlab = mock(AgentGitLabClient.class);
+        when(gitlab.resolve(eq(base), eq("scf/scf-order"), anyString()))
+                .thenReturn(new AgentGitLabClient.Target(base, 7L, "scf/scf-order", "unit-token"));
+        when(gitlab.branch(any(), eq("release/1.0"))).thenReturn(new AgentGitLabClient.Branch("release/1.0", sha, false, true));
+        when(gitlab.branch(any(), eq("main"))).thenReturn(new AgentGitLabClient.Branch("main", sha, true, true));
+        GitlabSettingsService settings = mock(GitlabSettingsService.class);
+        when(settings.connection()).thenReturn(new GitlabSettingsService.Connection(base.toString(), "unit-token", "main"));
+        runtimeService.setTroubleshootingContextService(new TroubleshootingContextService(reader, branches, gitlab, settings,
+                mock(SystemAlertScopeService.class), Clock.systemUTC(), Duration.ofSeconds(20)));
+        Path schemaAudit = Files.createTempFile("mcp-schema-audit-", ".jsonl");
+        try {
+            runtimeService.setSchemaServiceFactory(catalog -> new DatabaseDiagnosticService(catalog,
+                    new SqlPolicyGuard(), new SecretResolver(), new McpAuditLogger(objectMapper, schemaAudit)));
+
+            // 1. 研发角色的个人令牌：两个新工具可见，仓库读取工具不可见
+            setSecurityCaller(personalTokenCaller("dev_li"));
+            List<String> devTools = visibleToolNames();
+            assertTrue(devTools.contains("get_troubleshooting_context"));
+            assertTrue(devTools.contains("describe_business_schema"));
+            assertFalse(devTools.contains("list_repository_files"));
+
+            // 2. 排查上下文：仓库段按角色授权收起，不出现仓库名和提交；发现类信息与 get_business_line_context 同一段代码
+            JsonNode devContext = toolBody(callTool("get_troubleshooting_context", Map.of("businessLine", "BL000006", "environmentCode", "TEST")));
+            assertFalse(devContext.path("repositories").path("available").asBoolean());
+            assertEquals("当前角色未获授代码仓库读取工具", devContext.path("repositories").path("reason").asText());
+            assertEquals(0, devContext.path("repositories").path("items").size());
+            assertFalse(devContext.toString().contains("scf/scf-order"));
+            assertFalse(devContext.toString().contains(sha));
+            assertEquals("SuperSecretPwd123", accessEndpoint(devContext.path("accessEndpoints"), "TEST").path("loginPassword").asText());
+
+            // 3. 业务线、生产环境和需求段的边界
+            assertTrue(toolError(callTool("get_troubleshooting_context", Map.of("businessLine", "BL000008", "environmentCode", "TEST")))
+                    .contains("无权访问业务线"));
+            assertTrue(toolError(callTool("get_troubleshooting_context", Map.of("businessLine", "BL000006", "environmentCode", "PROD")))
+                    .contains("未获授生产环境访问权限"));
+            assertTrue(toolError(callTool("get_troubleshooting_context", Map.of("businessLine", "BL000006", "environmentCode", "TEST", "intakeId", 1)))
+                    .contains("未获授"));
+
+            // 4. 数据字典：只能到达角色可见的测试库；生产库不在候选里，显式指定也被拒
+            assertEquals("数据库权限 profile 不存在：bl6-test-db.nope", toolError(callTool("describe_business_schema",
+                    Map.of("businessLine", "BL000006", "environmentCode", "TEST", "profileKey", "nope"))));
+            assertTrue(toolError(callTool("describe_business_schema", Map.of("businessLine", "BL000006", "environmentCode", "PROD", "profileKey", "nope")))
+                    .contains("未获授生产环境访问权限"));
+            assertTrue(toolError(callTool("describe_business_schema", Map.of("businessLine", "BL000006", "environmentCode", "TEST", "targetKey", "bl6-prod-db")))
+                    .contains("bl6-prod-db"), "显式指定生产库目标要被拒并点名该目标");
+
+            // 5. 运维角色的个人令牌：仓库段可见，提交里的数字串原样返回，生产环境可达
+            setSecurityCaller(personalTokenCaller("other_user"));
+            assertTrue(visibleToolNames().contains("list_repository_files"));
+            JsonNode testItem = toolBody(callTool("get_troubleshooting_context", Map.of("businessLine", "BL000006", "environmentCode", "TEST")))
+                    .path("repositories").path("items").get(0);
+            assertEquals("scf/scf-order", testItem.path("projectPath").asText());
+            assertEquals("release/1.0", testItem.path("branch").asText());
+            assertEquals(sha, testItem.path("commitSha").asText());
+            JsonNode prodRepositories = toolBody(callTool("get_troubleshooting_context", Map.of("businessLine", "BL000006", "environmentCode", "PROD")))
+                    .path("repositories");
+            assertEquals(true, prodRepositories.path("available").asBoolean());
+            JsonNode prodItem = prodRepositories.path("items").get(0);
+            assertEquals("main", prodItem.path("branch").asText());
+            assertEquals(sha, prodItem.path("commitSha").asText());
+            assertEquals(sha, prodItem.path("deploymentSha").asText());
+            assertEquals(true, prodItem.path("matchesDeployment").asBoolean());
+            assertEquals("数据库权限 profile 不存在：bl6-prod-db.nope", toolError(callTool("describe_business_schema",
+                    Map.of("businessLine", "BL000006", "environmentCode", "PROD", "profileKey", "nope"))));
+
+            // 6. 外部审计：两个新工具每次调用都记了结果字节数和四段耗时
+            List<Map<String, Object>> audit = new java.util.ArrayList<>();
+            for (String line : Files.readAllLines(tempAuditLog)) {
+                audit.add(objectMapper.readValue(line, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {}));
+            }
+            // 排查上下文 6 次（研发 4 次、运维 2 次），数据字典 4 次（研发 3 次、运维 1 次），允许和被拒的都记
+            for (Map.Entry<String, Integer> expected : Map.of("get_troubleshooting_context", 6, "describe_business_schema", 4).entrySet()) {
+                List<Map<String, Object>> rows = audit.stream().filter(row -> expected.getKey().equals(row.get("tool"))).toList();
+                assertEquals(expected.getValue(), rows.size(), expected.getKey());
+                for (Map<String, Object> row : rows) {
+                    assertEquals("EXTERNAL_PAT", row.get("callerType"), row.toString());
+                    assertTrue(((Number) row.get("resultBytes")).longValue() >= 0, row.toString());
+                    for (String stage : List.of("authorizeMs", "riskMs", "executeMs", "renderMs")) {
+                        assertTrue(row.containsKey(stage), row.toString());
+                    }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(schemaAudit);
+        }
+    }
+
+    private McpCallerContext personalTokenCaller(String userName) {
+        McpPersonalTokenCreateResponse created = patService.createToken(
+                userName, new McpPersonalTokenCreateRequest("排查脚本", 7, "INTERNAL_CLIENT"), "127.0.0.1");
+        McpCallerContext caller = patService.authenticatePat(created.token());
+        assertNotNull(caller);
+        assertEquals(McpCallerContext.CallerType.EXTERNAL_PAT, caller.callerType());
+        return caller;
+    }
+
+    private List<String> visibleToolNames() throws Exception {
+        JsonNode list = runtimeService.handle(objectMapper.readTree("""
+                {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+                """));
+        List<String> names = new java.util.ArrayList<>();
+        list.path("result").path("tools").forEach(n -> names.add(n.path("name").asText()));
+        return names;
+    }
+
+    private JsonNode toolBody(JsonNode response) throws Exception {
+        assertFalse(response.path("result").path("isError").asBoolean(), response.toString());
+        return objectMapper.readTree(response.path("result").path("content").get(0).path("text").asText());
+    }
+
+    private static String toolError(JsonNode response) {
+        assertTrue(response.path("result").path("isError").asBoolean(), response.toString());
+        return response.path("result").path("content").get(0).path("text").asText();
     }
 
     /** REQ-47e72fa4：需求清单未命中审批编号时回退查企微审批同步表（概要与正文）。不按账号设限，不调企微，外部输出照常脱敏。 */
