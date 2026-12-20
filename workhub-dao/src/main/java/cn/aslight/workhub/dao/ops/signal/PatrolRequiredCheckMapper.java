@@ -66,9 +66,11 @@ public interface PatrolRequiredCheckMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insert(PatrolRequiredCheckEntity entity);
 
+    /** 业务线、环境、编号与其余字段都更新。前三项联合唯一，改成与另一个检查项都相同时由服务层先查一遍给出提示。 */
     @Update("""
             UPDATE ops_patrol_required_check
-               SET category = #{category}, title = #{title}, params_json = #{paramsJson}, evidence_requirement = #{evidenceRequirement},
+               SET business_line_code = #{businessLineCode}, environment_code = #{environmentCode}, check_code = #{checkCode},
+                   category = #{category}, title = #{title}, params_json = #{paramsJson}, evidence_requirement = #{evidenceRequirement},
                    default_severity = #{defaultSeverity}, enabled = #{enabled}, sort_order = #{sortOrder}, remark = #{remark},
                    updated_by = #{updatedBy}, updated_at = #{updatedAt}
              WHERE id = #{id}

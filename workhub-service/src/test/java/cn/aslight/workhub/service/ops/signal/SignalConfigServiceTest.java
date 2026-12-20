@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.ops.signal;
 
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.ops.PatrolConfigOptions;
 import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
@@ -304,6 +305,75 @@ class SignalConfigServiceTest extends PatrolSignalTestBase {
         assertEquals("巡检员工没有该业务线或环境的授权",
                 assertThrows(IllegalArgumentException.class, () -> configs.create(other.build(), "ops")).getMessage(),
                 "员工对这条业务线的任何环境都没有授权时仍然拒绝");
+    }
+
+    // ---- v1.8：编辑可以改业务线与环境，改了范围才按新增的规则校验 ----
+
+    @Test
+    void anUpdateCanMoveTheConfigToAnotherScope() {
+        SignalModels.SignalConfigResponse response = configs.create(new Req().build(), "ops");
+        Req unauthorized = new Req();
+        unauthorized.environment = "TEST"; // agent-1 只有这条业务线 PROD 的授权
+        assertEquals("巡检员工没有该业务线或环境的授权",
+                assertThrows(IllegalArgumentException.class, () -> configs.update(response.id(), unauthorized.build(), "admin")).getMessage(),
+                "改了范围后员工按新的范围校验授权");
+
+        Req moved = new Req();
+        moved.environment = "TEST";
+        moved.agentId = null;
+
+        SignalModels.SignalConfigResponse updated = configs.update(response.id(), moved.build(), "admin");
+
+        assertEquals(response.id(), updated.id(), "还是原来那一条记录");
+        assertEquals("TEST", updated.environmentCode());
+        assertNull(configs.find(LINE, ENV), "原来的范围不再有配置");
+        assertEquals(List.of("BL000012:TEST"), List.copyOf(configs.resolveEnabled().keySet()), "按新的范围生效");
+        verify(audit).operation(eq("admin"), eq("ops:system-alert:manage"), eq("UPDATE"), eq("SIGNAL_CONFIG"),
+                eq(String.valueOf(response.id())), contains("\"environmentCode\":\"PROD\""), contains("\"environmentCode\":\"TEST\""),
+                eq("SUCCESS"), isNull(), isNull());
+    }
+
+    @Test
+    void anUpdateToAnotherScopeIsCheckedLikeACreate() {
+        SignalModels.SignalConfigResponse response = configs.create(new Req().build(), "ops");
+        Req allEnvironments = new Req();
+        allEnvironments.environment = "";
+        configs.create(allEnvironments.build(), "ops");
+
+        Req taken = new Req();
+        taken.environment = "";
+        assertEquals("该业务线在该环境下已有信号配置",
+                assertThrows(IllegalArgumentException.class, () -> configs.update(response.id(), taken.build(), "admin")).getMessage(),
+                "改成与另一条配置相同的范围");
+        Req badEnvironment = new Req();
+        badEnvironment.environment = "UAT";
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> configs.update(response.id(), badEnvironment.build(), "admin"))
+                .getMessage().contains("环境不在该业务线支持的范围里"));
+        Req unknownLine = new Req();
+        unknownLine.line = "BL999999";
+        assertEquals("业务线不存在或已停用: BL999999",
+                assertThrows(IllegalArgumentException.class, () -> configs.update(response.id(), unknownLine.build(), "admin")).getMessage());
+        assertEquals(2, configs.list().size(), "被拒绝的修改没有落库");
+        assertNotNull(configs.find(LINE, ENV));
+
+        Req shared = new Req();
+        shared.line = "*";
+        shared.environment = "TEST";
+        assertEquals("全部业务线", configs.update(response.id(), shared.build(), "admin").businessLineName(), "挪到全部业务线也可以");
+    }
+
+    @Test
+    void aConfigOnADisabledLineStaysEditableAsLongAsTheScopeIsNotChanged() {
+        SignalModels.SignalConfigResponse response = configs.create(new Req().build(), "ops");
+        // 配置建好后这条业务线停用了：启用的业务线里不再有它
+        when(roster.businessLines()).thenReturn(List.of(
+                new PatrolConfigOptions.BusinessLineOption(OTHER_LINE, "测试线二", List.of("PROD"))));
+
+        Req change = new Req();
+        change.spikeThreshold = 1;
+
+        assertEquals(1, configs.update(response.id(), change.build(), "admin").effective().spikeThreshold(),
+                "范围没变：不校验业务线是否仍启用，参数照常能改");
     }
 
     @Test

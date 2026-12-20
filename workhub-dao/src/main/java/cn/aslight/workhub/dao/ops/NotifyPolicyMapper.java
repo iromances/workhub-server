@@ -56,9 +56,13 @@ public interface NotifyPolicyMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insert(NotifyPolicyEntity entity);
 
+    /** 业务线、环境、级别与渠道、时限都更新。前三项是唯一键，改成与另一条策略都相同时由服务层先查一遍给出提示。 */
     @Update("""
             UPDATE ops_patrol_notify_policy
-               SET channels = #{channels},
+               SET business_line_code = #{businessLineCode},
+                   environment_code = #{environmentCode},
+                   severity = #{severity},
+                   channels = #{channels},
                    respond_minutes = #{respondMinutes},
                    resolve_minutes = #{resolveMinutes},
                    suppress_hours = #{suppressHours},

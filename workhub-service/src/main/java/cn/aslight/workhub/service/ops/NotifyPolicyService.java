@@ -67,9 +67,7 @@ public class NotifyPolicyService {
         requireMinutes(request.respondMinutes(), "响应时限");
         requireMinutes(request.resolveMinutes(), "解决时限");
         requireHours(request.suppressHours());
-        if (policies.find(lineCode, environmentCode, severity) != null) {
-            throw new IllegalArgumentException(PatrolScopes.label(lineCode) + "在该环境下已配置" + severity + "的通报策略");
-        }
+        requireAvailable(null, lineCode, environmentCode, severity);
         LocalDateTime now = now();
         NotifyPolicyEntity entity = new NotifyPolicyEntity();
         entity.setBusinessLineCode(lineCode);
@@ -88,19 +86,25 @@ public class NotifyPolicyService {
         return toResponse(saved, lineNames());
     }
 
-    /** 业务线、环境、级别是唯一键，不可修改；只能改渠道与时限。 */
+    /**
+     * 渠道与时限每次都校验；业务线、环境、级别也可以改。业务线只在改动时校验是否仍启用——策略所在的那条业务线后来停用了，这条策略照常能改。
+     * 业务线、环境、级别是唯一键，改成与另一条策略都相同会被拒绝。
+     */
     @Transactional
     public NotifyPolicyResponse update(Long id, NotifyPolicyRequest request, String operator) {
         NotifyPolicyEntity entity = requireEntity(id);
         String before = snapshot(entity);
-        if (!entity.getBusinessLineCode().equals(trimToNull(request.businessLineCode()))
-                || !entity.getEnvironmentCode().equals(OncallRosterService.normalizeEnvironment(request.environmentCode()))
-                || !entity.getSeverity().equals(requireSeverity(request.severity()))) {
-            throw new IllegalArgumentException("业务线、环境与级别不可修改，请删除后重新新增");
-        }
+        boolean lineChanged = !entity.getBusinessLineCode().equals(trimToNull(request.businessLineCode()));
+        String lineCode = lineChanged ? requireScopeLine(request.businessLineCode()) : entity.getBusinessLineCode();
+        String severity = requireSeverity(request.severity());
+        String environmentCode = OncallRosterService.normalizeEnvironment(request.environmentCode());
         requireMinutes(request.respondMinutes(), "响应时限");
         requireMinutes(request.resolveMinutes(), "解决时限");
         requireHours(request.suppressHours());
+        requireAvailable(id, lineCode, environmentCode, severity);
+        entity.setBusinessLineCode(lineCode);
+        entity.setEnvironmentCode(environmentCode);
+        entity.setSeverity(severity);
         entity.setChannels(requireChannels(request.channels()));
         entity.setRespondMinutes(request.respondMinutes());
         entity.setResolveMinutes(request.resolveMinutes());
@@ -173,6 +177,14 @@ public class NotifyPolicyService {
         if (normalized == null) throw new IllegalArgumentException("业务线编码不能为空");
         if (PatrolScopes.isAllLine(normalized)) return normalized;
         return requireEnabledBusinessLine(normalized).getBusinessLineCode();
+    }
+
+    /** 唯一键（业务线、环境、级别）已被另一条策略占用时拒绝；id 是正在修改的那条，新增时传 null。 */
+    private void requireAvailable(Long id, String lineCode, String environmentCode, String severity) {
+        NotifyPolicyEntity taken = policies.find(lineCode, environmentCode, severity);
+        if (taken != null && !taken.getId().equals(id)) {
+            throw new IllegalArgumentException(PatrolScopes.label(lineCode) + "在该环境下已配置" + severity + "的通报策略");
+        }
     }
 
     private BusinessLineEntity requireEnabledBusinessLine(String code) {

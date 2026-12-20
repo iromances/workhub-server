@@ -90,8 +90,9 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
     }
 
     @Test
-    void updateKeepsScopeAndOnlyChangesChannelsAndLimits() {
+    void updateChangesChannelsAndLimitsAndMayMoveThePolicyToAnotherScope() {
         var created = service.create(new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 30, 240, null), "admin");
+        service.create(new NotifyPolicyRequest("BL000012", "TEST", "P2", List.of("INBOX"), 30, 240, null), "admin");
 
         var updated = service.update(created.id(),
                 new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX", "WECOM"), 15, 480, 6), "operator");
@@ -101,14 +102,53 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
         assertEquals(15, updated.respondMinutes());
         assertEquals(480, updated.resolveMinutes());
         assertEquals(6, updated.suppressHours());
+
+        // 改到别的环境与级别：还是原来那一条记录，按新的范围生效；环境与级别照新增的规则归一化
+        var moved = service.update(created.id(), new NotifyPolicyRequest("BL000012", " test ", "p0", List.of("WECOM"), 15, 480, 6), "operator");
+        assertEquals("TEST", moved.environmentCode());
+        assertEquals("P0", moved.severity());
+        assertEquals(2, service.list(null).size());
+        assertEquals(moved.id(), service.resolve("BL000012", "TEST", "P0").getId());
+        assertNull(service.resolve("BL000012", "PROD", "P1"), "原来的范围不再有策略");
+    }
+
+    @Test
+    void updateRejectsAScopeAnotherPolicyUsesAndInvalidValues() {
+        var created = service.create(new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 30, 240, null), "admin");
+        service.create(new NotifyPolicyRequest("BL000012", "TEST", "P1", List.of("INBOX"), 30, 240, null), "admin");
+
+        assertEquals("该业务线在该环境下已配置P1的通报策略", assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new NotifyPolicyRequest("BL000012", "TEST", "p1", List.of("INBOX"), 15, 480, 6), "operator")).getMessage(),
+                "改成与另一条策略的业务线、环境、级别都相同");
         assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
-                new NotifyPolicyRequest("BL000012", "TEST", "P1", List.of("INBOX"), 15, 480, 6), "operator"));
+                new NotifyPolicyRequest("BL000012", "PROD", "P3", List.of("INBOX"), 15, 480, 6), "operator"), "级别每次都校验");
         assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
-                new NotifyPolicyRequest("BL000012", "PROD", "P2", List.of("INBOX"), 15, 480, 6), "operator"));
+                new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of(), 15, 480, 6), "operator"), "渠道每次都校验");
         assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
-                new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 15, 480, 99999), "operator"));
+                new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 15, 480, 99999), "operator"), "时限每次都校验");
+        assertEquals("业务线不存在或未启用: BL000099", assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new NotifyPolicyRequest("BL000099", "PROD", "P1", List.of("INBOX"), 15, 480, 6), "operator")).getMessage(),
+                "改到停用的业务线");
+        assertEquals(2, service.list(null).size());
+        assertEquals("P1", service.list(null).getFirst().severity(), "被拒绝的修改没有落库");
+        assertEquals("PROD", service.list(null).getFirst().environmentCode());
         assertThrows(IllegalArgumentException.class, () -> service.update(999L,
                 new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 15, 480, 6), "operator"));
+    }
+
+    @Test
+    void aPolicyOnADisabledLineStaysEditableAsLongAsTheLineIsNotChanged() {
+        var created = service.create(new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of("INBOX"), 30, 240, null), "admin");
+        linesByName.get("BL000012").setEnabled(false); // 策略建好后这条业务线停用了
+
+        var edited = service.update(created.id(),
+                new NotifyPolicyRequest("BL000012", "PROD", "P2", List.of("WECOM"), 15, 480, 6), "operator");
+
+        assertEquals(created.id(), edited.id());
+        assertEquals("P2", edited.severity(), "业务线没变：不校验它是否仍启用，级别与时限照常能改");
+
+        var shared = service.update(created.id(), new NotifyPolicyRequest("*", "", "P2", List.of("WECOM"), 15, 480, 6), "operator");
+        assertEquals("*", shared.businessLineCode(), "挪到全部业务线也可以");
     }
 
     @Test

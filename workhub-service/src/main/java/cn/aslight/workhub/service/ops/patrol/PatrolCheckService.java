@@ -60,9 +60,7 @@ public class PatrolCheckService {
         requireLineEnvironment(line, environment);
         String code = request.checkCode() == null ? "" : request.checkCode().strip().toUpperCase(Locale.ROOT);
         if (!CODE.matcher(code).matches()) throw new IllegalArgumentException("检查项编号须是 1 到 64 位的大写字母、数字或下划线，并以字母开头");
-        if (checks.find(line, environment, code) != null) {
-            throw new IllegalArgumentException(PatrolScopes.label(line) + "在该环境下已有这个检查项");
-        }
+        requireAvailable(null, line, environment, code);
         PatrolRequiredCheckEntity entity = new PatrolRequiredCheckEntity();
         entity.setBusinessLineCode(line);
         entity.setEnvironmentCode(environment);
@@ -78,10 +76,28 @@ public class PatrolCheckService {
         return checks.findById(entity.getId());
     }
 
+    /**
+     * 内容每次都校验；业务线、环境、编号也可以改，它们是唯一键，改成与另一个检查项都相同会被拒绝。
+     * 改了编号只校验编号的写法；改了业务线或环境才校验范围（业务线启用、环境在它支持的范围里）——
+     * 检查项所在的那条业务线后来停用了，内容与编号照常能改，只是不能再挪范围。
+     */
     @Transactional
     public PatrolRequiredCheckEntity update(long id, PatrolCheckModels.PatrolCheckRequest request, String operator) {
         PatrolRequiredCheckEntity entity = get(id);
         PatrolRequiredCheckEntity before = copy(entity);
+        String line = require(request.businessLineCode(), "业务线");
+        String environment = OncallRosterService.normalizeEnvironment(request.environmentCode());
+        String code = request.checkCode() == null ? "" : request.checkCode().strip().toUpperCase(Locale.ROOT);
+        boolean moved = !entity.getBusinessLineCode().equals(line) || !entity.getEnvironmentCode().equals(environment);
+        boolean renamed = !entity.getCheckCode().equals(code);
+        if (renamed && !CODE.matcher(code).matches()) {
+            throw new IllegalArgumentException("检查项编号须是 1 到 64 位的大写字母、数字或下划线，并以字母开头");
+        }
+        if (moved) requireLineEnvironment(line, environment);
+        if (moved || renamed) requireAvailable(id, line, environment, code);
+        entity.setBusinessLineCode(line);
+        entity.setEnvironmentCode(environment);
+        entity.setCheckCode(code);
         apply(entity, request);
         entity.setUpdatedBy(operator);
         entity.setUpdatedAt(now());
@@ -227,6 +243,14 @@ public class PatrolCheckService {
             }
         }
         throw new IllegalArgumentException("业务线不存在或已停用: " + line);
+    }
+
+    /** 唯一键（业务线、环境、编号）已被另一个检查项占用时拒绝；id 是正在修改的那条，新增时传 null。 */
+    private void requireAvailable(Long id, String line, String environment, String code) {
+        PatrolRequiredCheckEntity taken = checks.find(line, environment, code);
+        if (taken != null && !taken.getId().equals(id)) {
+            throw new IllegalArgumentException(PatrolScopes.label(line) + "在该环境下已有这个检查项");
+        }
     }
 
     private void record(String operator, String action, PatrolRequiredCheckEntity after, PatrolRequiredCheckEntity before) {

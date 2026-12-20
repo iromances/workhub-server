@@ -71,11 +71,11 @@ class OncallRosterControllerTest {
                         .principal(new TestingAuthenticationToken("admin", null))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"enabled":false,"remark":"休假"}
+                                {"businessLineCode":"BL000012","environmentCode":"PROD","role":"primary","userName":"alice","enabled":false,"remark":"休假"}
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.enabled").value(false));
-        verify(service).update(eq(1L), eq(new OncallRosterRequest.Update(false, "休假")), eq("admin"));
+        verify(service).update(eq(1L), eq(new OncallRosterRequest("BL000012", "PROD", "primary", "alice", false, "休假")), eq("admin"));
 
         mockMvc.perform(delete("/api/ops/oncall-roster/1").principal(new TestingAuthenticationToken("admin", null)))
                 .andExpect(status().isOk())
@@ -111,7 +111,7 @@ class OncallRosterControllerTest {
                         .principal(new TestingAuthenticationToken("admin", null))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"remark":"没有是否启用"}
+                                {"enabled":false,"remark":"没有业务线、角色和人员"}
                                 """))
                 .andExpect(status().isBadRequest());
         verify(service, never()).create(any(), any());
@@ -136,7 +136,7 @@ class OncallRosterControllerTest {
         assertPermission("create", "hasAuthority('ops:system-alert:create') or hasAuthority('ops:system-alert:manage')",
                 OncallRosterRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("update", "hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')",
-                Long.class, OncallRosterRequest.Update.class, org.springframework.security.core.Authentication.class);
+                Long.class, OncallRosterRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("delete", "hasAuthority('ops:system-alert:delete') or hasAuthority('ops:system-alert:manage')", Long.class, org.springframework.security.core.Authentication.class);
     }
 

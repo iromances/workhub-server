@@ -55,7 +55,7 @@ public class OncallRosterController {
     @PutMapping("/{id}")
     @PreAuthorize("hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')")
     public ApiResponse<OncallRosterResponse> update(@PathVariable Long id,
-                                                    @Valid @RequestBody OncallRosterRequest.Update request,
+                                                    @Valid @RequestBody OncallRosterRequest request,
                                                     Authentication auth) {
         return ApiResponse.success(service.update(id, request, auth.getName()));
     }

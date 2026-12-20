@@ -663,9 +663,9 @@ flowchart LR
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET/POST /api/ops/oncall-roster`、`PUT/DELETE /api/ops/oncall-roster/{id}` | 值班与责任表；修改只能改是否启用与备注 |
+| `GET/POST /api/ops/oncall-roster`、`PUT/DELETE /api/ops/oncall-roster/{id}` | 值班与责任表；v1.3 时修改只能改是否启用与备注，v1.8 起六项都能改，修改与新增用同一个请求体（§12） |
 | `GET /api/ops/oncall-roster/options` | 两个表单共用的下拉：启用的业务线及其环境、平台活跃用户、默认静默小时数 |
-| `GET/POST /api/ops/notify-policy`、`PUT/DELETE /api/ops/notify-policy/{id}` | 通报策略；业务线、环境、级别不可改 |
+| `GET/POST /api/ops/notify-policy`、`PUT/DELETE /api/ops/notify-policy/{id}` | 通报策略；v1.3 时业务线、环境、级别不可改，v1.8 起可以改（§12） |
 | `POST /api/iteration-tickets/{id}/acknowledge`（带 `expectedVersion`） | 确认工单 |
 | `GET /api/iteration-tickets/dashboard/overview`、`/dashboard/trend` | 驾驶舱的当前问题与趋势 |
 
@@ -1062,4 +1062,49 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 ### 11.4 回滚
 
 还原 `AgentMapper` 与 `AgentRunStore` 两处即可，没有数据要回退。回滚后长轮次的 `submit_report` 重新可能整笔回滚。
+
+## 12. v1.8：巡检配置可以改范围，全部业务线可以再限定环境（2026-12-20）
+
+对应 Proposal §8。只改四项配置的更新接口与前端四个面板，不改表结构、没有迁移。
+
+### 12.1 问题与证据
+
+- **全部业务线选不了环境。** `workhub-web` 的 `patrolConfig.ts` 里 `environmentChoices` 的选项是「全部环境」加调用方传入的环境列表，四个面板传的是所选业务线支持的环境；选「全部业务线」时找不到对应业务线，列表为空。原来的注释写的是“选的是全部业务线时只有全部环境”，`tests/patrol-config.test.mjs` 里也有一条断言这样约定。规格里没有这条限制：§8.1 的四档范围有（全部业务线, 环境），§8.3 第 3 条写了这一档怎么展开，§8.4 写的是「`*` 与空串都接受」。后端四项配置的新增都接受，`OncallRosterServiceTest`、`NotifyPolicyServiceTest` 里就有 `("*", "PROD")` 的用例。
+- **编辑时范围字段被锁。** 本节上面接口表的两行原本写的是“修改只能改是否启用与备注”“业务线、环境、级别不可改”。代码上：`OncallRosterRequest.Update` 只有是否启用与备注两项，`OncallRosterMapper.update` 只更新这两列；`NotifyPolicyService.update` 发现三项与库里不同就抛“业务线、环境与级别不可修改”；信号配置与应检清单是前端把下拉锁住，后端更新时直接忽略请求里的范围，更新语句也不写范围列。
+- **业务线停用后改不了。** `validatePolicyForm`、`validateSignalConfigForm`、`validateCheckForm` 保存时都要求业务线在启用列表里。用这三个函数实测（业务线编码不在启用列表里）都返回“该业务线不存在或未启用”；`validateRosterForm` 没有这条校验，不受影响。
+- **看不到拒绝的原因。** `GlobalExceptionHandler` 对参数类错误返回 400，原因在响应体的 `message` 里；四个面板的提示取的是请求库的错误文案（axios 的 `settle.js`：`Request failed with status code 400`）。仓库里其他页面都是取响应体里的原因。
+
+### 12.2 设计
+
+**口径：改了什么才校验什么，唯一键每次都比对。**
+
+| 配置 | 每次都校验 | 改了才校验 | 唯一键 |
+| --- | --- | --- | --- |
+| 值班与责任表 | 角色合法、用户是平台活跃用户 | 业务线改了：须是「全部业务线」或启用的业务线 | 业务线、环境、角色、用户 |
+| 通报策略 | 级别、渠道、时限与静默期 | 业务线改了：同上 | 业务线、环境、级别 |
+| 信号配置 | 参数范围；启用时巡检员工对改后的范围有授权 | 业务线或环境改了：业务线启用，环境在它支持的范围里（全部业务线不校验环境） | 业务线、环境 |
+| 应检清单 | 类别、内容、参数、级别、排序；编号改了要合规 | 业务线或环境改了：同信号配置 | 业务线、环境、编号 |
+
+- 唯一键与**另一条**记录相同才拒绝，四个服务各用一个 `requireAvailable(id, …)`，新增时 `id` 传 `null`。值班表的 `countByScopeRoleUser` 换成 `findByScopeRoleUser`。
+- 值班表的修改接口改为与新增同一个请求体（`OncallRosterRequest`，原来的 `Update` 记录删除）。修改时不传是否启用表示不改动，不会把停用的人重新启用；新增时不传仍按启用。列表里的启用/停用按钮改为带上整行。
+- 四个 Mapper 的更新语句补上范围列。审计不用改：修改前后的快照本来就含范围列。
+- 应检清单的编号与范围分开：改编号只校验写法与唯一，改业务线或环境才校验范围。页面实测时发现把编号算进“范围变了”会让停用业务线上的检查项改不了编号，所以拆开。
+
+**前端（`workhub-web` 的 `src/views/ops/patrol/`）。**
+
+- `patrolConfig.ts` 新增三个纯函数：`scopeEnvironments`（这个范围能选的环境，「全部业务线」是各启用业务线支持环境的并集；编辑时带上这条记录原来的环境）、`businessLineFormChoices`（表单的业务线下拉，编辑时带上这条记录原来所在的、后来停用的业务线）、`environmentAfterLineChange`（换业务线后环境还成不成立：新范围支持就保留，不支持退回「全部环境」，四个面板口径统一）。
+- 四个面板编辑时不再锁字段；三份表单校验与后端同一口径（业务线或环境没改就不要求业务线仍启用）；值班表的表单增加重复校验；通报策略编辑时改环境不再自动换级别（只在新增时带出）；应检清单的筛选在选了「全部业务线」后也有环境下拉。
+- 操作失败的提示统一走 `failureMessage`：有后端原因就显示原因。
+
+### 12.3 验证
+
+- 后端单测（H2 上按真实迁移建表、生产 Mapper）：`OncallRosterServiceTest` 13 项、`NotifyPolicyServiceTest` 10 项、`SignalConfigServiceTest` 15 项、`PatrolCheckServiceTest` 13 项、`OncallRosterControllerTest` 5 项。新增与改写的用例覆盖：改业务线、环境、角色、用户、级别、编号后按新范围生效；与另一条记录重复被拒；改到停用或未知的业务线被拒；业务线停用后范围没变仍能改；值班表修改不传是否启用时保持原状。
+- 后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am`：mcp-server 100、service 1871（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败。
+- 前端：`node --test tests/*.test.mjs` 198 项（Node 22.24.0）、`vue-tsc --noEmit`、`tsc --noEmit`、`vite build` 通过。
+- 页面实测（内置浏览器）：在工作树里临时挂了一个测试页，把四个面板原样挂上去，接口在页面内按本节的口径模拟，请求不发出本机；测完已删除测试页并停掉临时服务。逐项结果见 T-24。
+- 没有做的：没有连真实后端联调，也没有在登录后的真实页面上操作。运行中的 8080 接的是开发库，写测试数据会影响真实的通报路由，所以没有动。
+
+### 12.4 回滚
+
+还原两个仓库里 T-24 列出的文件即可，没有表结构与数据要回退。已经通过新页面改过范围的记录在回滚后照常生效：它们本来就在四档范围之内。
 
