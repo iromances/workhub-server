@@ -1,20 +1,16 @@
 package cn.aslight.workhub.maintenance;
 
-import org.flywaydb.core.api.configuration.FluentConfiguration;
-import org.flywaydb.core.internal.parser.ParsingContext;
-import org.flywaydb.core.internal.resource.StringResource;
-import org.flywaydb.database.mysql.MySQLParser;
 import org.junit.jupiter.api.Test;
 
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static cn.aslight.workhub.maintenance.MigrationScripts.normalized;
+import static cn.aslight.workhub.maintenance.MigrationScripts.statements;
+import static cn.aslight.workhub.maintenance.MigrationScripts.tight;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -34,29 +30,9 @@ class PatrolSignalSlowSqlIncidentCleanupMigrationTest {
     private static final String SLOW_SQL_ONLY_BATCHES = """
             SELECT b.id FROM ops_signal_batch b WHERE NOT EXISTS (SELECT 1 FROM ops_signal_batch_item i WHERE i.batch_id = b.id)""";
 
-    private static List<String> statements() throws Exception {
-        String sql;
-        try (var input = PatrolSignalSlowSqlIncidentCleanupMigrationTest.class.getResourceAsStream(MIGRATION)) {
-            sql = new String(input.readAllBytes(), StandardCharsets.UTF_8);
-        }
-        var parser = new MySQLParser(new FluentConfiguration().placeholderReplacement(false), new ParsingContext());
-        List<String> statements = new ArrayList<>();
-        try (var it = parser.parse(new StringResource(sql))) { while (it.hasNext()) statements.add(it.next().getSql()); }
-        return statements;
-    }
-
-    private static String withoutComments(String sql) {
-        return sql.replaceAll("--[^\\n]*", "");
-    }
-
-    /** 去掉注释与全部空白：断言不受脚本里换行位置的影响。 */
-    private static String tight(String sql) {
-        return withoutComments(sql).replaceAll("\\s+", "");
-    }
-
     @Test
     void deletesOnlySlowSqlIncidentsAndTheirOwnRows() throws Exception {
-        List<String> statements = statements();
+        List<String> statements = statements(MIGRATION);
         assertEquals(7, statements.size(), statements.toString());
 
         assertEquals(tight("DELETE FROM ops_signal_batch_item WHERE incident_id IN ( %s )".formatted(SLOW_SQL_INCIDENTS)),
@@ -84,14 +60,14 @@ class PatrolSignalSlowSqlIncidentCleanupMigrationTest {
                 """.formatted(SLOW_SQL_INCIDENTS)), tight(statements.get(4)), "5. 指纹字典里这些事件的条目");
         assertEquals(tight("DELETE FROM ops_signal_incident WHERE id IN ( %s )".formatted(SLOW_SQL_INCIDENTS)), tight(statements.get(5)),
                 "6. 慢 SQL 事件");
-        // 原始行不删，只清掉挂的事件，而且只清事件已经不在了的；指纹留着，SlowSqlTicketCleanupCli 靠它认出慢 SQL 的工单
+        // 原始行不删，只清掉挂的事件，而且只清事件已经不在了的；指纹留着，V20261221_010000 的迁移靠它认出慢 SQL 的工单
         assertEquals(tight("""
                 UPDATE ops_system_alert_event e SET e.incident_id = NULL
                  WHERE e.event_category = 'SLOW_SQL' AND e.incident_id IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM ops_signal_incident i WHERE i.id = e.incident_id)
                 """), tight(statements.get(6)), "7. 清掉慢 SQL 原始行上挂的事件");
 
-        String keywords = withoutComments(String.join(" ; ", statements)).replaceAll("\\s+", " ").toUpperCase(Locale.ROOT);
+        String keywords = normalized(String.join(" ; ", statements));
         for (String forbidden : List.of("DROP", "MODIFY", "CHANGE", "RENAME", "TRUNCATE", "CREATE", "ALTER", "INSERT")) {
             assertFalse(Pattern.compile("\\b" + forbidden + "\\b").matcher(keywords).find(), "不改表结构、不新增数据：" + forbidden);
         }
