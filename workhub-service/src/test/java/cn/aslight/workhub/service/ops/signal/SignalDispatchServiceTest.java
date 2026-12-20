@@ -4,6 +4,7 @@ import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.agent.AgentOrgRelationEntity;
+import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
@@ -310,18 +311,35 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
         verify(conversations).startPatrolTurn(eq("agent-2"), anyString(), anyString(), anyString(), anyString(), eq("owner-b"), any());
     }
 
+    /** 员工中途中不可用（停用、失去授权、被删除）：已经等着的事件退回普通的活跃事件，原因只记一次审计，不起轮次。 */
     @Test
-    void aLineWithoutAnyAvailableEmployeeIsNotServedAndTheReasonIsRecorded() {
-        configMapper.delete(configMapper.find(LINE, ENV).getId());
-        enableLine(LINE, ENV, "agent-gone", false);
-        pendingIncidents(2);
+    void aLineWithoutAnyAvailableEmployeeIsNotServedPendingIncidentsGoBackAndTheReasonIsRecordedOnce() throws Exception {
+        SignalConfigEntity config = configMapper.find(LINE, ENV);
+        config.setAgentId("agent-1");
+        configMapper.update(config); // 建事件时员工还可用，事件进入待派
+        List<SignalIncidentEntity> pending = pendingIncidents(2);
+        assertEquals(2, incidentMapper.listPending(nowUtc(), 10).size());
+        when(agentMapper.findAgent("agent-1")).thenReturn(null); // 之后员工被删除
         clock.advance(61);
 
         assertEquals(0, dispatch.dispatch().batches());
-        assertEquals(2, incidentMapper.listPending(nowUtc(), 10).size(), "事件继续等待，不丢");
+        assertEquals(0, incidentMapper.listPending(nowUtc(), 10).size(), "等着的事件不再等");
+        for (SignalIncidentEntity incident : pending) {
+            SignalIncidentEntity reloaded = incidentMapper.findById(incident.getId());
+            assertEquals(SignalSupport.ACTIVE, reloaded.getStatus(), "事件还是活跃的，没有丢");
+            assertFalse(reloaded.getPendingDispatch());
+        }
+        ArgumentCaptor<String> after = ArgumentCaptor.forClass(String.class);
         verify(audit).operation(eq("system"), anyString(), eq("SIGNAL_LINE_NOT_READY"), eq("SIGNAL_CONFIG"), eq(LINE + ":" + ENV),
-                any(), any(), any(), any(), any());
+                any(), after.capture(), any(), any(), any());
+        assertTrue(after.getValue().contains("\"withdrawnIncidents\":2"), after.getValue());
         verify(conversations, never()).startPatrolTurn(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any());
+
+        // 下一轮已经没有等着的事件，不再重复记
+        clock.advance(61);
+        dispatch.dispatch();
+        verify(audit, times(1)).operation(anyString(), anyString(), eq("SIGNAL_LINE_NOT_READY"), anyString(), anyString(), any(), any(),
+                any(), any(), any());
     }
 
     @Test

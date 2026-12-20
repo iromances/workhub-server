@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.dao.agent.AgentOrgRelationMapper;
 import cn.aslight.workhub.dao.ops.signal.MonitorStatusTransitionMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalCursorMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalFingerprintMapper;
@@ -8,7 +9,6 @@ import cn.aslight.workhub.dao.ops.signal.SignalMergeRuleMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalRowMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
-import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
@@ -74,6 +74,7 @@ public class SignalMergeService {
     private final SignalConfigService configs;
     private final SignalDefaults defaults;
     private final SignalNotifier notifier;
+    private final AgentOrgRelationMapper relations;
     private final ObjectMapper json;
     private final Clock clock;
     private final TransactionTemplate tx;
@@ -82,17 +83,17 @@ public class SignalMergeService {
     public SignalMergeService(SignalRowMapper rows, MonitorStatusTransitionMapper transitions, SignalFingerprintMapper dictionary,
                               SignalMergeRuleMapper rules, SignalIncidentMapper incidents, SignalCursorMapper cursors,
                               IterationTicketMapper tickets, SignalSourceService sources, SignalConfigService configs,
-                              SignalDefaults defaults, SignalNotifier notifier, PlatformTransactionManager transactionManager,
-                              ObjectMapper json) {
-        this(rows, transitions, dictionary, rules, incidents, cursors, tickets, sources, configs, defaults, notifier,
+                              SignalDefaults defaults, SignalNotifier notifier, AgentOrgRelationMapper relations,
+                              PlatformTransactionManager transactionManager, ObjectMapper json) {
+        this(rows, transitions, dictionary, rules, incidents, cursors, tickets, sources, configs, defaults, notifier, relations,
                 transactionManager, json, Clock.systemUTC());
     }
 
     SignalMergeService(SignalRowMapper rows, MonitorStatusTransitionMapper transitions, SignalFingerprintMapper dictionary,
                        SignalMergeRuleMapper rules, SignalIncidentMapper incidents, SignalCursorMapper cursors,
                        IterationTicketMapper tickets, SignalSourceService sources, SignalConfigService configs,
-                       SignalDefaults defaults, SignalNotifier notifier, PlatformTransactionManager transactionManager,
-                       ObjectMapper json, Clock clock) {
+                       SignalDefaults defaults, SignalNotifier notifier, AgentOrgRelationMapper relations,
+                       PlatformTransactionManager transactionManager, ObjectMapper json, Clock clock) {
         this.rows = rows;
         this.transitions = transitions;
         this.dictionary = dictionary;
@@ -104,6 +105,7 @@ public class SignalMergeService {
         this.configs = configs;
         this.defaults = defaults;
         this.notifier = notifier;
+        this.relations = relations;
         this.json = json;
         this.clock = clock;
         this.tx = new TransactionTemplate(transactionManager);
@@ -129,6 +131,8 @@ public class SignalMergeService {
         final Map<String, SignalConfigService.Resolved> enabled;
         final LocalDateTime now;
         final Map<String, SignalFingerprintEntity> dictionaryCache = new HashMap<>();
+        /** 这个范围有没有能接收批次的巡检员工：一轮扫描里按范围算一次。 */
+        final Map<String, Boolean> served = new HashMap<>();
         final Set<String> unknownFingerprints = new HashSet<>();
         List<MergeRule> mergeRules;
         Set<String> explodingServices;
@@ -144,8 +148,15 @@ public class SignalMergeService {
             return resolved == null ? defaults.params() : resolved.params();
         }
 
-        boolean lineEnabled(String line, String environment) {
-            return enabled.containsKey(SignalConfigService.keyOf(line, environment));
+        /**
+         * 事件要不要进入待派：业务线启用了，而且此刻有能接收批次的巡检员工。启用了但没有员工的业务线（比如全部业务线共用一份配置、
+         * 这条线还没有自己的巡检员工）与没启用一样只记事件、不派人，硬信号照常直通通报。
+         */
+        boolean dispatchable(String line, String environment) {
+            String key = SignalConfigService.keyOf(line, environment);
+            SignalConfigService.Resolved resolved = enabled.get(key);
+            if (resolved == null) return false;
+            return served.computeIfAbsent(key, k -> SignalDispatchService.resolveAgent(configs, relations, resolved, line, environment) != null);
         }
 
         SignalConfigService.Resolved resolved(String line, String environment) {
@@ -355,7 +366,7 @@ public class SignalMergeService {
         }
         if (inBatch) {
             // 在未结束批次里的事件由批次收口决定去向
-        } else if (dispatch && context.lineEnabled(line, environment)) {
+        } else if (dispatch && context.dispatchable(line, environment)) {
             if (!Boolean.TRUE.equals(incident.getPendingDispatch())) {
                 incidents.updatePending(incident.getId(), true, 1, hardSignal ? context.now : null, context.now);
                 incident.setPendingDispatch(true);
@@ -363,7 +374,7 @@ public class SignalMergeService {
             }
         } else if (Boolean.TRUE.equals(incident.getPendingDispatch())
                 && (incident.getNextDispatchAt() == null || ticket != null)) {
-            // 这轮判定不需要派人（慢性、已有工单、业务线没启用）：撤掉待派标记。
+            // 这轮判定不需要派人（慢性、已有工单、业务线没启用或没有可用的巡检员工）：撤掉待派标记。
             // 批次收口留下的重派等待带着重派时间，不在这里撤：核实过的未解决事件只要还在发生，每来一条新信号都会走到这里，
             // 撤了它就再也不会被派人；已有工单的除外，那种由工单跟踪
             incidents.updatePending(incident.getId(), false, 0, null, context.now);
@@ -548,12 +559,19 @@ public class SignalMergeService {
 
     // ---- 事件停止与基数监控 ----
 
+    /**
+     * 连续一段时间没有新信号的活跃事件转为已停止：有信号配置的范围按配置里的停止时间（配置行可以是全部业务线或全部环境，
+     * 按 SignalConfigService 展开到具体范围），其余范围按全局默认。
+     */
     private void stopStale(LocalDateTime now) {
-        for (SignalConfigEntity config : configs.entities()) {
-            int minutes = configs.effective(config).stopMinutes();
-            incidents.stopStaleForLine(config.getBusinessLineCode(), config.getEnvironmentCode(), now.minusMinutes(minutes), now);
+        Map<String, SignalConfigService.Resolved> configured = configs.resolveConfigured();
+        int earliest = configured.values().stream().mapToInt(resolved -> resolved.params().stopMinutes()).min().orElse(defaults.stopMinutes());
+        for (SignalIncidentEntity incident : incidents.listStale(now.minusMinutes(Math.min(earliest, defaults.stopMinutes())))) {
+            SignalConfigService.Resolved resolved = configured.get(SignalConfigService.keyOf(incident.getBusinessLineCode(),
+                    incident.getEnvironmentCode()));
+            int minutes = resolved == null ? defaults.stopMinutes() : resolved.params().stopMinutes();
+            if (incident.getLastSeenAt().isBefore(now.minusMinutes(minutes))) incidents.stop(incident.getId(), now);
         }
-        incidents.stopStaleForUnconfiguredLines(now.minusMinutes(defaults.stopMinutes()), now);
     }
 
     /** 10 分钟内新出现的指纹数超过上限的服务；每个服务每小时只提示一次。 */
@@ -619,9 +637,10 @@ public class SignalMergeService {
         entity.setCategory(SignalSupport.CATEGORY_UNKNOWN);
         entity.setDegraded(degraded);
         if (parts != null) {
-            entity.setExceptionClass(parts.fromStack() ? parts.rootCause() : null);
-            entity.setAppFrame(parts.appFrame());
-            entity.setLoggerName(parts.logger());
+            // 三个字段按列宽截断：一个超长的值写不进列就会让整轮归并回滚，所有业务线的信号一起停住
+            entity.setExceptionClass(SignalSupport.abbreviate(parts.fromStack() ? parts.rootCause() : null, 255));
+            entity.setAppFrame(SignalSupport.abbreviate(parts.appFrame(), 500));
+            entity.setLoggerName(SignalSupport.abbreviate(parts.logger(), 255));
             entity.setMessageTemplate(degraded ? null : parts.messageTemplate());
         }
         entity.setRepresentativeMessage(row == null || row.getMessage() == null ? null : SignalSupport.abbreviate(row.getMessage(), 2000));

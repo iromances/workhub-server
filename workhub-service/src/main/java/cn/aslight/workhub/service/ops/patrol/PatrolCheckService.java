@@ -5,6 +5,7 @@ import cn.aslight.workhub.model.ops.PatrolConfigOptions;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels;
 import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
 import cn.aslight.workhub.service.ops.OncallRosterService;
+import cn.aslight.workhub.service.ops.PatrolScopes;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -59,7 +60,9 @@ public class PatrolCheckService {
         requireLineEnvironment(line, environment);
         String code = request.checkCode() == null ? "" : request.checkCode().strip().toUpperCase(Locale.ROOT);
         if (!CODE.matcher(code).matches()) throw new IllegalArgumentException("检查项编号须是 1 到 64 位的大写字母、数字或下划线，并以字母开头");
-        if (checks.find(line, environment, code) != null) throw new IllegalArgumentException("该业务线在该环境下已有这个检查项");
+        if (checks.find(line, environment, code) != null) {
+            throw new IllegalArgumentException(PatrolScopes.label(line) + "在该环境下已有这个检查项");
+        }
         PatrolRequiredCheckEntity entity = new PatrolRequiredCheckEntity();
         entity.setBusinessLineCode(line);
         entity.setEnvironmentCode(environment);
@@ -107,21 +110,60 @@ public class PatrolCheckService {
         record(operator, "DELETE", entity, entity);
     }
 
-    /** 某条业务线在某环境下已有的检查项（含停用与待确认的），没有返回 null。 */
+    /**
+     * 某条业务线在某环境下已有的同编号检查项（含停用与待确认的）：在它实际生效的那一份清单里找（见 {@link #effectiveScope}），
+     * 没有返回 null。
+     */
     public PatrolRequiredCheckEntity find(String businessLineCode, String environmentCode, String checkCode) {
-        return checks.find(businessLineCode, environmentCode, checkCode);
+        PatrolScopes.Scope scope = effectiveScope(businessLineCode, environmentCode);
+        return checks.find(scope.line(), scope.environment(), checkCode);
+    }
+
+    /**
+     * 这条业务线在这个环境下实际生效的那一份清单所在的范围：四档范围里第一个配过检查项的；
+     * 都没配过时就是它自己的范围（业务线, 环境）。
+     */
+    public PatrolScopes.Scope effectiveScope(String businessLineCode, String environmentCode) {
+        List<PatrolScopes.Scope> candidates = PatrolScopes.candidates(businessLineCode, environmentCode);
+        for (PatrolScopes.Scope scope : candidates) {
+            if (checks.countByScope(scope.line(), scope.environment()) > 0) return scope;
+        }
+        return candidates.getFirst();
+    }
+
+    /**
+     * 某条业务线在某环境下实际生效的应检清单（Design §8.2）：沿四档范围找到第一个配过检查项的范围，
+     * 只返回其中启用的。业务线自己配过就用它那一份，哪怕全部停用，不再回退到全部业务线的；都没配过返回空列表。
+     */
+    public List<PatrolRequiredCheckEntity> resolveEnabled(String businessLineCode, String environmentCode) {
+        return resolveEnabled(checks, businessLineCode, environmentCode);
+    }
+
+    /** 同 {@link #resolveEnabled(String, String)}，供已经持有 mapper 的调用方使用，不必再注入本服务。 */
+    public static List<PatrolRequiredCheckEntity> resolveEnabled(PatrolRequiredCheckMapper mapper, String businessLineCode,
+                                                                 String environmentCode) {
+        for (PatrolScopes.Scope scope : PatrolScopes.candidates(businessLineCode, environmentCode)) {
+            if (mapper.countByScope(scope.line(), scope.environment()) == 0) continue;
+            return mapper.listEnabled(scope.line(), scope.environment());
+        }
+        return List.of();
     }
 
     /**
      * 基线回流（T-12）：把已关闭工单的签名起草成一条应检项的提议。一律停用，人在页面上确认后才计入应检清单。
+     * 提议落在这条业务线这个环境实际生效的那一份清单里（Design §8.2）：清单是全部业务线共用的就落进共用那一份，
+     * 不在业务线下另起一份把它盖掉；那一份里已有同编号的检查项时不再起草，直接返回已有的那条。
      *
-     * @return 新建的提议；这个业务线与环境里已有同一编号的检查项时返回已有的那条
+     * @return 新建的提议；实际生效的那一份清单里已有同一编号的检查项时返回已有的那条
      */
     public PatrolRequiredCheckEntity propose(String line, String environment, String code, String category, String title, String params,
                                        String evidence, String severity, Long ticketId, String proposedBy) {
+        PatrolScopes.Scope target = effectiveScope(line, environment);
+        PatrolRequiredCheckEntity existing = checks.find(target.line(), target.environment(), code);
+        if (existing != null) return existing;
         PatrolRequiredCheckEntity entity = new PatrolRequiredCheckEntity();
-        entity.setBusinessLineCode(line);
-        entity.setEnvironmentCode(environment);
+        entity.setBusinessLineCode(target.line());
+        entity.setEnvironmentCode(target.environment());
         entity.setCheckCode(code);
         entity.setCategory(category);
         entity.setTitle(title);
@@ -141,8 +183,8 @@ public class PatrolCheckService {
             checks.insert(entity);
         } catch (org.springframework.dao.DuplicateKeyException ex) {
             // 同一签名先后关了两张工单、或人已经手工建了同一编号的检查项：用已有的那条
-            PatrolRequiredCheckEntity existing = checks.find(line, environment, code);
-            if (existing != null) return existing;
+            PatrolRequiredCheckEntity raced = checks.find(target.line(), target.environment(), code);
+            if (raced != null) return raced;
             throw ex;
         }
         return entity;
@@ -174,10 +216,13 @@ public class PatrolCheckService {
         }
     }
 
+    /** 全部业务线不校验环境；具体业务线可以选「全部环境」，或它支持范围内的某个环境。 */
     private void requireLineEnvironment(String line, String environment) {
-        for (PatrolConfigOptions.BusinessLineOption option : roster.options().businessLines()) {
+        if (PatrolScopes.isAllLine(line)) return;
+        for (PatrolConfigOptions.BusinessLineOption option : roster.businessLines()) {
             if (option.code().equals(line)) {
-                if (option.environments().isEmpty() || option.environments().contains(environment)) return;
+                if (OncallRosterService.ALL_ENVIRONMENTS.equals(environment)
+                        || option.environments().isEmpty() || option.environments().contains(environment)) return;
                 throw new IllegalArgumentException("环境不在该业务线支持的范围里: " + environment);
             }
         }

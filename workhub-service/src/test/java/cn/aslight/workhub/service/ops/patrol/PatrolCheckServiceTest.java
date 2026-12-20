@@ -11,6 +11,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -156,5 +157,74 @@ class PatrolCheckServiceTest extends PatrolSignalTestBase {
 
         verify(audit).operation(eq("admin"), anyString(), eq("CREATE"), any(), any(), isNull(), eq(mapper.writeValueAsString(
                 service.get(requiredCheckMapper.find(LINE, ENV, "XXL_JOB").getId()))), eq("SUCCESS"), isNull(), isNull());
+    }
+
+    // ---- v1.4：全部业务线、全部环境与四档回退 ----
+
+    @Test
+    void theChecklistOfTheLineReplacesTheSharedOneAndOtherwiseTheSharedOneApplies() {
+        assertEquals(List.of(), codes(service.resolveEnabled(LINE, ENV)), "哪里都没配过返回空");
+        requiredCheck("*", "", "GLOBAL_A", true);
+        requiredCheck("*", ENV, "GLOBAL_PROD", true);
+        requiredCheck(OTHER_LINE, "", "OTHER", true);
+        assertEquals(List.of("GLOBAL_PROD"), codes(service.resolveEnabled(LINE, ENV)), "四档里最具体的是全部业务线的生产环境");
+        assertEquals(List.of("GLOBAL_A"), codes(service.resolveEnabled(LINE, "TEST")));
+
+        PatrolRequiredCheckEntity own = requiredCheck(LINE, "", "LINE_ONLY", false);
+        assertEquals(List.of(), codes(service.resolveEnabled(LINE, ENV)), "业务线自己配过就只用它那一份：哪怕全部停用，也不回退到全部业务线");
+        assertEquals(List.of(), codes(service.resolveEnabled(LINE, "TEST")));
+        assertEquals(List.of("OTHER"), codes(service.resolveEnabled(OTHER_LINE, ENV)));
+
+        service.confirm(own.getId(), "admin");
+        assertEquals(List.of("LINE_ONLY"), codes(service.resolveEnabled(LINE, ENV)));
+        requiredCheck(LINE, ENV, "LINE_PROD", true);
+        assertEquals(List.of("LINE_PROD"), codes(service.resolveEnabled(LINE, ENV)), "业务线的生产环境那一份优先于它的全部环境");
+        assertEquals(List.of("LINE_ONLY"), codes(service.resolveEnabled(LINE, "TEST")));
+        assertEquals(List.of("GLOBAL_A"), codes(service.resolveEnabled("BL000099", "UAT")), "没配过的业务线与环境被全部业务线那份覆盖到");
+    }
+
+    @Test
+    void allBusinessLinesAndAllEnvironmentsAreAllowedScopes() {
+        PatrolRequiredCheckEntity shared = service.create(request("*", "", "XXL_JOB", "P1", null), "admin");
+        assertEquals("*", shared.getBusinessLineCode());
+        assertEquals("", shared.getEnvironmentCode());
+        assertEquals("", service.create(request(LINE, null, "SLOW_SQL", "P1", null), "admin").getEnvironmentCode(), "具体业务线可以选全部环境");
+        assertEquals("全部业务线在该环境下已有这个检查项", assertThrows(IllegalArgumentException.class,
+                () -> service.create(request("*", "", "xxl_job", "P1", null), "admin")).getMessage());
+        assertNotNull(service.create(request("*", "UAT", "UAT_ONLY", "P1", null), "admin"), "全部业务线不绑定某一条业务线支持的环境");
+        assertEquals(3, count("ops_patrol_required_check"));
+    }
+
+    @Test
+    void aProposalLandsInTheChecklistThatIsInEffectAndNeverShadowsIt() {
+        // 哪里都没配过：落在工单所在的业务线与环境
+        PatrolRequiredCheckEntity fresh = service.propose(OTHER_LINE, "PROD", "SIGN_VERIFY_3", "LOG", "签名核验 3", null, null, "P1", 91L,
+                "boss-1");
+        assertEquals(OTHER_LINE, fresh.getBusinessLineCode());
+        assertEquals("PROD", fresh.getEnvironmentCode());
+
+        PatrolRequiredCheckEntity shared = requiredCheck("*", "", "XXL_JOB", true);
+
+        // 这条线自己没有清单，用的是全部业务线那一份：提议落进那一份，不在业务线下另起一份把它盖掉
+        PatrolRequiredCheckEntity proposal = service.propose(LINE, ENV, "SIGN_VERIFY", "LOG", "签名核验", null, null, "P1", 88L, "boss-1");
+        assertEquals("*", proposal.getBusinessLineCode());
+        assertEquals("", proposal.getEnvironmentCode());
+        assertEquals(proposal.getId(), service.propose(LINE, ENV, "SIGN_VERIFY", "LOG", "签名核验", null, null, "P1", 89L, "boss-1").getId(),
+                "那一份里已有同编号的检查项：不再起草");
+        assertEquals(proposal.getId(), service.find(LINE, ENV, "SIGN_VERIFY").getId());
+        assertEquals(shared.getId(), service.find(LINE, "TEST", "XXL_JOB").getId(), "工单复查按实际生效的那一份清单找同编号的检查项");
+        assertEquals(List.of("XXL_JOB"), codes(service.resolveEnabled(LINE, ENV)), "提议停用，不计入");
+
+        // 业务线自己有清单：提议落在它实际生效的那一档
+        requiredCheck(LINE, "", "LINE_ONLY", true);
+        PatrolRequiredCheckEntity forLine = service.propose(LINE, ENV, "SIGN_VERIFY_2", "LOG", "签名核验 2", null, null, "P1", 90L, "boss-1");
+        assertEquals(LINE, forLine.getBusinessLineCode());
+        assertEquals("", forLine.getEnvironmentCode(), "落在业务线的全部环境那一档，不是工单所在的生产环境");
+        assertEquals(List.of("LINE_ONLY"), codes(service.resolveEnabled(LINE, ENV)));
+        assertEquals(5, count("ops_patrol_required_check"));
+    }
+
+    private static List<String> codes(List<PatrolRequiredCheckEntity> checks) {
+        return checks.stream().map(PatrolRequiredCheckEntity::getCheckCode).toList();
     }
 }

@@ -15,7 +15,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** REQ-5e0a9e11 T-04：ZCode 对话会话协议（create/resume、流式事件、活动回调、续接失败信号、反向请求答复、workhub_task 随会话带入）。 */
+/** REQ-5e0a9e11 T-04：ZCode 对话会话协议（create/resume、流式事件、活动回调、续接失败信号、反向请求答复、workhub_task 随会话带入）；REQ-8537152e v1.5：后台子代理与 CLI 续接轮次。 */
 class ZCodeChatConversationTest {
     private final ObjectMapper json = new ObjectMapper();
     private static final String MCP_URL = "http://127.0.0.1:8080/api/mcp/runtime";
@@ -245,6 +245,193 @@ class ZCodeChatConversationTest {
         assertTrue(failure.getMessage().contains("PROVIDER_503"));
     }
 
+    // ---- 后台子代理：主会话先结束本轮时不收口，等 CLI 发起的续接轮次（REQ-8537152e v1.5） ----
+    // 事件形状取自 CLI 0.18.4 实测（2026-12-20，批次 #22）：同一件事来两条——子代理自己的一条与后台任务清单的一条，启动与结束都带 status。
+
+    private static final long LONG_WAIT = 5 * 60 * 1000L;
+
+    /** 建会话、订阅并发送消息，返回平台的 inputId；之后处于 RUNNING 之前的 SEND 阶段。 */
+    private String send(ZCodeChatConversation conversation, ByteArrayOutputStream out) throws IOException {
+        conversation.start(stub(out));
+        request(out);
+        assertNull(conversation.accept(parse(createResult())));
+        assertEquals("session/subscribe", request(out).path("method").asText());
+        assertNull(conversation.accept(parse(SUBSCRIBE_SESS_1)));
+        String inputId = request(out).path("params").path("inputId").asText();
+        assertNull(conversation.accept(parse("{\"id\":\"wh-send\",\"result\":{\"sessionId\":\"sess-1\",\"accepted\":true}}")));
+        assertEquals("ZCode 已开始处理消息", conversation.accept(event(1, "turn-1", "turn.started", Map.of("inputId", inputId))));
+        return inputId;
+    }
+
+    private static Map<String, Object> spawnPayload(String child, String toolCall, boolean background) {
+        return Map.ofEntries(Map.entry("agentId", "agent-x"), Map.entry("taskId", "agent-x"), Map.entry("executionId", "exec-1"),
+                Map.entry("agentType", "general-purpose"), Map.entry("childSessionId", child), Map.entry("description", "核实 e1"),
+                Map.entry("prompt", "只读核实"), Map.entry("parentToolCallId", toolCall), Map.entry("status", "running"),
+                Map.entry("allowedTools", List.of("Read")), Map.entry("outputFile", "/tmp/task.output"), Map.entry("background", background));
+    }
+
+    /** 后台任务清单里的一条：启动后 status=running，结束后带 completedAt、cancellable=false。 */
+    private static Map<String, Object> taskPayload(String child, String toolCall, String status, boolean completed) {
+        Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("taskId", "agent-x");
+        payload.put("toolCallId", toolCall);
+        payload.put("toolName", "Agent");
+        payload.put("taskKind", "subagent");
+        payload.put("childSessionId", child);
+        payload.put("cancellable", !completed);
+        payload.put("description", "核实 e1");
+        payload.put("status", status);
+        if (completed) payload.put("completedAt", "2026-12-20T01:50:00.000Z");
+        payload.put("outputPath", "/tmp/task.output");
+        payload.put("terminalId", "agent-x");
+        return payload;
+    }
+
+    /** 子代理自己的结束事件：status 是 completed、failed、stopped 之一。 */
+    private static Map<String, Object> stopPayload(String child, String toolCall, String status) {
+        return Map.of("agentId", "agent-x", "executionId", "exec-1", "agentType", "general-purpose", "childSessionId", child,
+                "parentToolCallId", toolCall, "status", status, "outputFile", "/tmp/task.output", "background", true);
+    }
+
+    /** 一次启动的完整事件：子代理自己的一条加后台任务清单的两条。 */
+    private static void spawned(ZCodeChatConversation conversation, long seq, String child, String toolCall) throws IOException {
+        assertNull(conversation.accept(event(seq, "turn-1", "session.updated", spawnPayload(child, toolCall, true))));
+        assertNull(conversation.accept(event(seq + 1, "turn-1", "session.updated", taskPayload(child, toolCall, "running", false))));
+        assertNull(conversation.accept(event(seq + 2, "turn-1", "session.updated", taskPayload(child, toolCall, "running", false))));
+    }
+
+    /** 一次结束的完整事件：后台任务清单的一条加子代理自己的一条。 */
+    private static void stopped(ZCodeChatConversation conversation, long seq, String child, String toolCall) throws IOException {
+        assertNull(conversation.accept(event(seq, "turn-1", "session.updated", taskPayload(child, toolCall, "cancelled", true))));
+        assertNull(conversation.accept(event(seq + 1, "turn-1", "session.updated", stopPayload(child, toolCall, "completed"))));
+    }
+
+    @Test
+    void backgroundSubagentsKeepTheTurnOpenUntilTheCliContinuationHasConsumedTheirResults() throws Exception {
+        var events = new Recorded();
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, events, LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        // 两个后台子代理启动；主会话把阶段性回复说完就结束了本轮
+        assertEquals("ZCode 正在调用 Agent",
+                conversation.accept(event(2, "turn-1", "tool.updated", Map.of("toolName", "Agent", "kind", "scheduled", "toolCallId", "call-1"))));
+        spawned(conversation, 3, "child-1", "call-1");
+        spawned(conversation, 6, "child-2", "call-2");
+        String waiting = conversation.accept(event(9, "turn-1", "turn.completed",
+                Map.of("resultType", "success", "response", "4 个子代理已启动，等它们返回后汇总", "inputId", inputId)));
+        assertTrue(waiting.contains("2 个后台子代理"), waiting);
+        assertThrows(IllegalStateException.class, conversation::resultText, "还有子代理在跑，本轮不收口");
+        // 第一个子代理结束：CLI 自行发起续接轮次，inputId 不是平台的
+        stopped(conversation, 10, "child-1", "call-1");
+        assertEquals("ZCode 在后台子代理返回结果后继续处理",
+                conversation.accept(event(12, "turn-1b", "turn.started", Map.of("inputId", "generated-by-cli", "turnNumber", 2))));
+        assertNull(conversation.accept(event(13, "turn-1b", "model.streaming",
+                Map.of("assistantMessageId", "m2", "delta", "第一个结论已收到", "done", false, "kind", "text_delta"))));
+        assertEquals(List.of("第一个结论已收到"), events.deltas, "续接轮次的流式文本从头累积");
+        String stillWaiting = conversation.accept(event(14, "turn-1b", "turn.completed", Map.of("resultType", "success",
+                "response", "还有一个子代理在跑", "inputId", "generated-by-cli", "backgroundSubagentResultConsumed", true)));
+        assertTrue(stillWaiting.contains("1 个后台子代理"), stillWaiting);
+        assertThrows(IllegalStateException.class, conversation::resultText);
+        // 第二个子代理也结束：续接轮次提交了报告、没有正文，以最后一次阶段性回复收口
+        stopped(conversation, 15, "child-2", "call-2");
+        conversation.accept(event(17, "turn-1c", "turn.started", Map.of("inputId", "generated-by-cli-2")));
+        assertNull(conversation.accept(event(18, "turn-1c", "turn.completed",
+                Map.of("resultType", "success", "response", "", "inputId", "generated-by-cli-2", "backgroundSubagentResultConsumed", true))));
+        assertEquals("还有一个子代理在跑", conversation.resultText());
+        assertEquals("sess-1", conversation.sessionId());
+    }
+
+    @Test
+    void aSubagentThatFinishedBeforeTheMainTurnDoesNotKeepTheTurnOpen() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        spawned(conversation, 2, "child-1", "call-1");
+        stopped(conversation, 5, "child-1", "call-1");
+        // 与子代理无关的 session.updated 不影响收口
+        assertNull(conversation.accept(event(7, "turn-1", "session.updated", Map.of("foo", "bar"))));
+        assertNull(conversation.accept(event(8, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "结论", "inputId", inputId))));
+        assertEquals("结论", conversation.resultText());
+    }
+
+    /** 前台子代理在同一轮里同步等结果，拖不住本轮：只报了启动、还没结束也不影响收口。 */
+    @Test
+    void aForegroundSubagentDoesNotKeepTheTurnOpen() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        assertNull(conversation.accept(event(2, "turn-1", "session.updated", spawnPayload("child-1", "call-1", false))));
+        assertNull(conversation.accept(event(3, "turn-1", "session.updated", stopPayload("child-1", "call-1", "stopped"))));
+        assertNull(conversation.accept(event(4, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "结论", "inputId", inputId))));
+        assertEquals("结论", conversation.resultText());
+    }
+
+    @Test
+    void aFailedOrStoppedSubagentCountsAsFinished() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        spawned(conversation, 2, "child-1", "call-1");
+        spawned(conversation, 5, "child-2", "call-2");
+        assertTrue(conversation.accept(event(8, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "已启动", "inputId", inputId)))
+                .contains("2 个后台子代理"));
+        // 一个失败、一个被停止：都算结束，不再等它们
+        assertNull(conversation.accept(event(9, "turn-1", "session.updated", stopPayload("child-1", "call-1", "failed"))));
+        assertNull(conversation.accept(event(10, "turn-1", "session.updated", stopPayload("child-2", "call-2", "stopped"))));
+        conversation.accept(event(11, "turn-1b", "turn.started", Map.of("inputId", "generated-by-cli")));
+        assertNull(conversation.accept(event(12, "turn-1b", "turn.completed",
+                Map.of("resultType", "success", "response", "一个失败了，一个被停止", "inputId", "generated-by-cli"))));
+        assertEquals("一个失败了，一个被停止", conversation.resultText());
+    }
+
+    /** 事件类型是 subagent.lifecycle 时以 phase 为准；状态看不懂的后台子代理按还在跑处理，有看门狗兜底。 */
+    @Test
+    void typedLifecycleEventsFollowPhaseAndUnknownStatusCountsAsRunning() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        assertNull(conversation.accept(event(2, "turn-1", "subagent.lifecycle",
+                Map.of("phase", "spawned", "agentId", "agent-x", "childSessionId", "child-9", "background", true, "status", "running"))));
+        // 没有 status 的后台子代理：按还在跑处理
+        assertNull(conversation.accept(event(3, "turn-1", "session.updated",
+                Map.of("agentId", "agent-y", "childSessionId", "child-10", "parentToolCallId", "call-2", "background", true))));
+        assertTrue(conversation.accept(event(4, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "已启动", "inputId", inputId)))
+                .contains("2 个后台子代理"));
+        assertNull(conversation.accept(event(5, "turn-1", "subagent.lifecycle",
+                Map.of("phase", "stopped", "agentId", "agent-x", "childSessionId", "child-9", "background", true, "status", "completed"))));
+        assertNull(conversation.accept(event(6, "turn-1", "session.updated",
+                Map.of("agentId", "agent-y", "childSessionId", "child-10", "parentToolCallId", "call-2", "background", true, "status", "done"))));
+        conversation.accept(event(7, "turn-1b", "turn.started", Map.of("inputId", "generated-by-cli")));
+        assertNull(conversation.accept(event(8, "turn-1b", "turn.completed", Map.of("resultType", "success", "response", "汇总完成", "inputId", "generated-by-cli"))));
+        assertEquals("汇总完成", conversation.resultText());
+    }
+
+    @Test
+    void waitingGivesUpAfterTheLimitAndClosesWithTheStageReply() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), 150L);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        spawned(conversation, 2, "child-1", "call-1");
+        conversation.accept(event(5, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "阶段性回复", "inputId", inputId)));
+        assertThrows(IllegalStateException.class, conversation::resultText);
+        Thread.sleep(600);
+        assertEquals("阶段性回复", conversation.resultText(), "超过上限后以阶段性回复收口，不让轮次无限挂着");
+    }
+
+    @Test
+    void aFailedContinuationTurnFailsTheRun() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        spawned(conversation, 2, "child-1", "call-1");
+        conversation.accept(event(5, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "已启动", "inputId", inputId)));
+        stopped(conversation, 6, "child-1", "call-1");
+        conversation.accept(event(8, "turn-1b", "turn.started", Map.of("inputId", "generated-by-cli")));
+        var failure = assertThrows(IllegalArgumentException.class, () ->
+                conversation.accept(event(9, "turn-1b", "turn.failed", Map.of("error", Map.of("code", "PROVIDER_503"), "inputId", "generated-by-cli"))));
+        assertTrue(failure.getMessage().contains("PROVIDER_503"));
+    }
+
     private static java.io.OutputStream stub(ByteArrayOutputStream out) {
         return new java.io.OutputStream() {
             @Override public void write(int b) throws IOException { out.write(b); }
@@ -263,8 +450,12 @@ class ZCodeChatConversationTest {
     }
 
     private static JsonNode event(long seq, String type, Object payload) {
+        return event(seq, "turn-1", type, payload);
+    }
+
+    private static JsonNode event(long seq, String turnId, String type, Object payload) {
         return parse("{\"jsonrpc\":\"2.0\",\"method\":\"session/event\",\"params\":{\"sessionId\":\"sess-1\",\"seq\":" + seq
-                + ",\"turnId\":\"turn-1\",\"type\":\"" + type + "\",\"payload\":"
+                + ",\"turnId\":\"" + turnId + "\",\"type\":\"" + type + "\",\"payload\":"
                 + new ObjectMapper().writeValueAsString(payload) + "}}");
     }
 }

@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * 巡检任务的对账视图（REQ-8537152e）：巡检负责人名下每条业务线在最近一个窗口里应交、已交、缺项、失败与超时的情况。
- * 任务列表在 /api/ops/signal-incidents/tasks。权限沿用系统预警的权限码，不新增。
+ * 任务列表在 /api/ops/signal-incidents/tasks。读接口在系统预警的权限之外，另接受「Agent团队」下「信号事件」菜单的权限码（v1.4）。
  */
 @RestController
 @RequestMapping("/api/ops/patrol-tasks")
@@ -26,14 +26,14 @@ public class PatrolTaskController {
 
     /** 有下属的数字员工（巡检负责人）。 */
     @GetMapping("/superiors")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<List<PatrolCheckModels.SuperiorOption>> superiors() {
         return ApiResponse.success(service.superiors());
     }
 
     /** 负责人的对账；hours 不传取默认对账窗口。 */
     @GetMapping("/reconcile")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<PatrolCheckModels.PatrolReconcileView> reconcile(@RequestParam String agentId,
                                                                         @RequestParam(required = false) Integer hours) {
         return ApiResponse.success(service.view(agentId, hours));

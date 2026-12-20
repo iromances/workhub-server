@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Input;
@@ -222,6 +223,88 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
         assertEquals(SignalSupport.REASON_RECURRENT, incident.getReason(), "已知指纹安静超过 7 天后再次出现算复发");
         assertTrue(incident.getPendingDispatch());
+    }
+
+    /** 启用了但没有能接收批次的巡检员工（比如全部业务线共用一份配置，这条线还没有自己的巡检员工）：照常记事件，不进入待派。 */
+    @Test
+    void anEnabledLineWithoutAnAvailableEmployeeRecordsIncidentsWithoutQueuingThem() {
+        enableLine(LINE, ENV, "agent-gone", false); // 配置指定的员工不存在，组织关系里也没有负责这条线的下属
+        distinctSignal(0, "订单 1 扣款失败");
+        distinctSignal(1, "订单 2 扣款失败");
+
+        merge.ingest();
+
+        List<SignalIncidentEntity> incidents = incidentMapper.list(LINE, ENV, null, null, null, null, 10, 0);
+        assertEquals(2, incidents.size());
+        for (SignalIncidentEntity incident : incidents) {
+            assertEquals(SignalSupport.ACTIVE, incident.getStatus());
+            assertEquals(SignalSupport.REASON_NEW, incident.getReason(), "判定不受影响");
+            assertFalse(incident.getPendingDispatch(), "没有可用的巡检员工：不进入待派");
+            assertNull(incident.getPendingSince());
+        }
+    }
+
+    @Test
+    void stopMinutesOfAConfigForAllLinesApplyToEveryLineItCovers() {
+        // 两行都停用：这些范围不参与分发，事件保持活跃；停止时间照配置算
+        SignalConfigEntity own = configRow(LINE, ENV);
+        own.setEnabled(false);
+        configMapper.insert(own);
+        SignalConfigEntity shared = configRow("*", "");
+        shared.setEnabled(false);
+        shared.setStopMinutes(10);
+        configMapper.insert(shared);
+        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        long other = signal(OTHER_LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        merge.ingest();
+        long firstId = rowMapper.findById(id).getIncidentId();
+        long otherId = rowMapper.findById(other).getIncidentId();
+
+        clock.advance(9 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(firstId).getStatus());
+        clock.advance(2 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(firstId).getStatus(),
+                "业务线自己的行没填停止时间，沿用全部业务线那行的 10 分钟，不等全局默认的 30 分钟");
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(otherId).getStatus(), "别的业务线也被同一行配置覆盖到");
+    }
+
+    @Test
+    void anIncidentWithSignalsInMoreThanFiftyFiveDifferentMinutesKeepsAccumulating() {
+        // 开发库上出过的故障：window_counts 原为 VARCHAR(1000)，一个事件持续出现超过约 55 个不同的分钟后累加写入超长，整轮归并回滚
+        enableLine(LINE, ENV, "agent-1", false);
+        LocalDateTime start = LocalDateTime.of(2026, 12, 19, 9, 0);
+        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
+        for (int minute = 0; minute <= 120; minute++) {
+            signal(LINE, ENV, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null, "ELK", start.plusMinutes(minute));
+        }
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(121, scan.rows());
+        assertEquals(1, scan.created());
+        assertEquals(1, count("ops_signal_incident"), "同一个指纹的两小时仍然是一个事件");
+        SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals(121L, incident.getSignalCount());
+        assertEquals(121, SignalSupport.parseCounts(incident.getWindowCounts()).size(), "每一分钟一个桶");
+        assertTrue(incident.getWindowCounts().length() > 1000, "早就超过 1000 个字符：列必须是 TEXT");
+    }
+
+    @Test
+    void overlongExceptionClassAndFrameParsedFromTheStackAreCutToTheColumnWidths() {
+        // 与 window_counts 超长是同一类故障：从堆栈里解析出来的超长类名写不进列，整轮归并回滚，所有业务线的信号一起停住
+        String exception = "com.demo." + "x".repeat(300) + "Exception";
+        String frameOwner = "com.demo." + "y".repeat(600) + "Service";
+        String stack = exception + ": 订单 123 扣款失败\n\tat " + frameOwner + ".deduct(PayService.java:88)";
+        signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", stack, null);
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(1, scan.rows());
+        SignalFingerprintEntity template = dictionaryMapper.findById(jdbc.queryForObject("SELECT id FROM ops_signal_fingerprint", Long.class));
+        assertEquals(exception.substring(0, 255), template.getExceptionClass(), "异常类 VARCHAR(255)");
+        assertEquals((frameOwner + ".deduct").substring(0, 500), template.getAppFrame(), "应用帧 VARCHAR(500)");
     }
 
     @Test

@@ -145,6 +145,50 @@ class OncallRosterServiceTest extends PatrolClosedLoopTestBase {
         assertThrows(IllegalArgumentException.class, () -> service.update(999L, new OncallRosterRequest.Update(true, null), "admin"));
     }
 
+    // ---- v1.4：全部业务线与四档回退 ----
+
+    @Test
+    void theLineComesFirstAndARoleMissingThereIsTakenFromAllLines() {
+        service.create(new OncallRosterRequest("*", "", "PRIMARY", "bob", true, "全局兜底"), "admin");
+        service.create(new OncallRosterRequest("*", "", "BACKUP", "bob", true, null), "admin");
+        service.create(new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", true, null), "admin");
+
+        assertEquals(List.of("alice"), service.resolve("BL000012", "PROD", OncallRole.PRIMARY), "业务线自己配了这个角色就用它的");
+        assertEquals(List.of("bob"), service.resolve("BL000012", "PROD", OncallRole.BACKUP), "业务线没配这个角色：用全部业务线的");
+        assertEquals(List.of("bob"), service.resolve("BL000012", "TEST", OncallRole.PRIMARY), "业务线没配这个环境：用全部业务线的");
+        assertEquals(List.of("bob"), service.resolve("BL000013", "PROD", OncallRole.PRIMARY), "没配过值班的业务线也用全部业务线的");
+        assertEquals(List.of(), service.resolve("BL000012", "PROD", OncallRole.BIZ_OWNER), "哪里都没配的角色返回空");
+    }
+
+    @Test
+    void aLineScopeWithOnlyDisabledPeopleFallsBackToAllLines() {
+        var disabled = service.create(new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", true, null), "admin");
+        service.create(new OncallRosterRequest("*", "", "PRIMARY", "bob", true, null), "admin");
+        assertEquals(List.of("alice"), service.resolve("BL000012", "PROD", OncallRole.PRIMARY));
+
+        service.update(disabled.id(), new OncallRosterRequest.Update(false, "休假"), "admin");
+
+        assertEquals(List.of("bob"), service.resolve("BL000012", "PROD", OncallRole.PRIMARY), "业务线这一档没有启用的人时退到全部业务线");
+    }
+
+    @Test
+    void allBusinessLinesIsAnAllowedScopeAndIsListedByName() {
+        var created = service.create(new OncallRosterRequest(" * ", null, "PRIMARY", "bob", true, "兜底"), "admin");
+
+        assertEquals("*", created.businessLineCode());
+        assertEquals("全部业务线", created.businessLineName());
+        assertEquals(OncallRosterService.ALL_ENVIRONMENTS, created.environmentCode());
+        assertThrows(IllegalArgumentException.class,
+                () -> service.create(new OncallRosterRequest("*", "", "primary", "bob", true, null), "admin"), "同一范围内同角色同用户不能重复");
+        service.create(new OncallRosterRequest("*", "PROD", "PRIMARY", "bob", true, null), "admin");
+        service.create(new OncallRosterRequest("BL000012", "", "PRIMARY", "alice", true, null), "admin");
+
+        assertEquals(2, service.list("*").size(), "按全部业务线筛选");
+        assertEquals(1, service.list("BL000012").size());
+        assertEquals(3, service.list(null).size());
+        assertEquals("全部业务线", service.list("*").getFirst().businessLineName());
+    }
+
     private static BusinessLineEntity line(String code, boolean enabled, String name) {
         var line = new BusinessLineEntity();
         line.setBusinessLineCode(code);

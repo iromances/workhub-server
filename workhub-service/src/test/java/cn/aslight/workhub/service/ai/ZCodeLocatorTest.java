@@ -13,7 +13,6 @@ import static org.junit.jupiter.api.Assertions.*;
 class ZCodeLocatorTest {
     @TempDir Path directory;
     private final AtomicReference<String> override = new AtomicReference<>();
-    private final AtomicReference<String> nodeOverride = new AtomicReference<>();
     private final AtomicReference<List<String>> installations = new AtomicReference<>(List.of());
     private final AtomicInteger queries = new AtomicInteger();
 
@@ -25,17 +24,14 @@ class ZCodeLocatorTest {
     }
 
     private ZCodeLocator locator(boolean windows) {
-        return new ZCodeLocator(windows, directory, override::get, nodeOverride::get, () -> { queries.incrementAndGet(); return installations.get(); });
+        return new ZCodeLocator(windows, directory, override::get, () -> { queries.incrementAndGet(); return installations.get(); });
     }
 
-    @Test void runtimeFallsBackToTheLocalEnvironmentAndThenPathNodeOnlyWhenNotConfigured() {
+    @Test void runtimeIsTheConfiguredProgramAndOtherwiseTheNodeOnPath() {
         var locator = locator(true);
         assertEquals("/opt/node/bin/node", locator.node(" /opt/node/bin/node "));
         assertEquals("node", locator.node(null));
         assertEquals("node", locator.node(" "));
-        nodeOverride.set(" D:\\nodejs\\node.exe ");
-        assertEquals("D:\\nodejs\\node.exe", locator.node(null));
-        assertEquals("/opt/node/bin/node", locator.node(" /opt/node/bin/node "));
     }
 
     @Test void windowsTakesTheFirstRegisteredInstallationThatContainsTheScript() throws Exception {

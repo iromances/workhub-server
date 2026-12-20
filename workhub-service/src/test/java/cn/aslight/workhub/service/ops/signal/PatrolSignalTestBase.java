@@ -154,6 +154,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : stage3Statements()) statement.execute(sql);
             for (String sql : stage4Statements()) statement.execute(sql);
             for (String sql : exceptionCheckedStatements()) statement.execute(sql);
+            for (String sql : windowCountsStatements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -208,7 +209,7 @@ public abstract class PatrolSignalTestBase {
         monitorStatus = new MonitorStatusService(monitorMapper, transitionMapper);
         routingAndNotifier();
         merge = new SignalMergeService(rowMapper, transitionMapper, dictionaryMapper, ruleMapper, incidentMapper, cursorMapper, ticketMapper,
-                sources, configs, defaults, notifier, manager, json, clock);
+                sources, configs, defaults, notifier, relationMapper, manager, json, clock);
         batchService = new SignalBatchService(batchMapper, incidentMapper, dictionaryMapper, taskMapper, agentMapper, reportMapper, reportService,
                 ticketMapper, configs, defaults, notifier, manager, clock);
         patrolTasks = new PatrolTaskService(taskMapper, requiredCheckMapper, reportService, reportMapper, agentMapper, json, manager, clock);
@@ -234,10 +235,9 @@ public abstract class PatrolSignalTestBase {
         when(relationMapper.listByLine(anyString())).thenReturn(List.of());
         when(reportService.count(anyString())).thenReturn(0L);
         when(reportService.findings(anyString())).thenReturn(null);
-        when(roster.options()).thenReturn(new PatrolConfigOptions(
-                List.of(new PatrolConfigOptions.BusinessLineOption(LINE, "测试线一", List.of("PROD", "TEST")),
-                        new PatrolConfigOptions.BusinessLineOption(OTHER_LINE, "测试线二", List.of("PROD"))),
-                List.of(), 24));
+        when(roster.businessLines()).thenReturn(List.of(
+                new PatrolConfigOptions.BusinessLineOption(LINE, "测试线一", List.of("PROD", "TEST")),
+                new PatrolConfigOptions.BusinessLineOption(OTHER_LINE, "测试线二", List.of("PROD"))));
         when(roster.resolve(anyString(), anyString(), any())).thenReturn(List.of("oncall-a"));
         when(users.findActiveUsers()).thenReturn(List.of());
         when(users.findBusinessLineMembers(anyString())).thenReturn(List.of());
@@ -295,6 +295,18 @@ public abstract class PatrolSignalTestBase {
         entity.setUpdatedAt(LocalDateTime.of(2026, 12, 19, 2, 0));
         configMapper.insert(entity);
         return configMapper.find(line, environment);
+    }
+
+    /** 一条还没落库的配置行：时间已填好，由测试改字段后用 configMapper 插入。 */
+    protected static SignalConfigEntity configRow(String line, String environment) {
+        SignalConfigEntity entity = new SignalConfigEntity();
+        entity.setBusinessLineCode(line);
+        entity.setEnvironmentCode(environment);
+        entity.setEnabled(false);
+        entity.setDirectNotifyEnabled(false);
+        entity.setCreatedAt(LocalDateTime.of(2026, 12, 19, 2, 0));
+        entity.setUpdatedAt(LocalDateTime.of(2026, 12, 19, 2, 0));
+        return entity;
     }
 
     /** 一条应检项：code 是检查项编号，标题统一为“检查 编号”。 */
@@ -429,10 +441,19 @@ public abstract class PatrolSignalTestBase {
 
     /** 联调修正的迁移（阶段 3 之后）：巡检任务的「例外已检查」列，与「例外已回报」分开记。 */
     static List<String> exceptionCheckedStatements() throws Exception {
+        return migrationStatements("V20261219_150000__patrol_exception_checked.sql");
+    }
+
+    /** 缺陷修正的迁移：事件表的 window_counts 加宽为 TEXT，放得下一个保留周期的分钟桶。 */
+    static List<String> windowCountsStatements() throws Exception {
+        return migrationStatements("V20261220_010000__signal_incident_window_counts_text.sql");
+    }
+
+    private static List<String> migrationStatements(String file) throws Exception {
         List<String> statements = new ArrayList<>();
-        Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_150000__patrol_exception_checked.sql");
+        Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", file);
         if (!Files.isRegularFile(path)) {
-            path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", "V20261219_150000__patrol_exception_checked.sql");
+            path = Path.of("workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", file);
         }
         for (String statement : Files.readString(path).replace("\r\n", "\n").replaceAll("(?m)^\s*--.*$", "").split(";")) {
             if (!statement.isBlank()) statements.add(statement.strip());

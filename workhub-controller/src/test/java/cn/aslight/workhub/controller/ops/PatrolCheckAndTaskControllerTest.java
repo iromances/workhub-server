@@ -33,10 +33,14 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-/** 应检清单与巡检任务对账的接口契约与权限注解（REQ-8537152e，T-10、T-11）。沿用系统预警的权限码，不新增。 */
+/**
+ * 应检清单与巡检任务对账的接口契约与权限注解（REQ-8537152e，T-10、T-11）。写接口沿用系统预警的权限码；
+ * v1.4 起读接口另接受「Agent团队」下「信号事件」菜单的权限码。
+ */
 class PatrolCheckAndTaskControllerTest {
     private static final LocalDateTime T0 = LocalDateTime.of(2026, 12, 19, 2, 0);
-    private static final String VIEW = "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')";
+    private static final String VIEW = "hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')"
+            + " or hasAuthority('agent:signal-incident:view')";
     private static final String UPDATE = "hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')";
 
     private static PatrolRequiredCheckEntity check() {

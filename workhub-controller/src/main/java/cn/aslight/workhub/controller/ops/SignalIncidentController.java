@@ -25,7 +25,8 @@ import java.util.List;
 
 /**
  * 信号事件（REQ-8537152e）：事件列表与详情、批次、巡检任务、指纹字典、归并特例、翻转流水。
- * 权限沿用系统预警的权限码，不新增；读用 view，写用 update、create、delete（有 manage 的都可以）。
+ * 读接口在系统预警的权限之外，另接受「Agent团队」下「信号事件」菜单的权限码（v1.4）；写接口沿用系统预警的权限码，
+ * 用 update、create、delete（有 manage 的都可以）。
  */
 @RestController
 @RequestMapping("/api/ops/signal-incidents")
@@ -39,7 +40,7 @@ public class SignalIncidentController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<PageResponse<SignalModels.SignalIncidentResponse>> incidents(@RequestParam(required = false) String businessLineCode,
                                                                                      @RequestParam(required = false) String environmentCode,
                                                                                      @RequestParam(required = false) String status,
@@ -52,7 +53,7 @@ public class SignalIncidentController {
     }
 
     @GetMapping("/{id}")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<SignalModels.SignalIncidentDetail> incident(@PathVariable long id) {
         return ApiResponse.success(service.incident(id));
     }
@@ -73,7 +74,7 @@ public class SignalIncidentController {
     }
 
     @GetMapping("/batches")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<PageResponse<SignalModels.SignalBatchResponse>> batches(@RequestParam(required = false) String businessLineCode,
                                                                                 @RequestParam(required = false) String environmentCode,
                                                                                 @RequestParam(required = false) String status,
@@ -83,13 +84,13 @@ public class SignalIncidentController {
     }
 
     @GetMapping("/batches/{id}")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<SignalModels.SignalBatchResponse> batch(@PathVariable long id) {
         return ApiResponse.success(service.batch(id));
     }
 
     @GetMapping("/tasks")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<PageResponse<PatrolTaskResponse>> tasks(@RequestParam(required = false) String triggerType,
                                                               @RequestParam(required = false) String businessLineCode,
                                                               @RequestParam(required = false) String environmentCode,
@@ -100,7 +101,7 @@ public class SignalIncidentController {
     }
 
     @GetMapping("/fingerprints")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<PageResponse<SignalFingerprintEntity>> fingerprints(@RequestParam(required = false) String businessLineCode,
                                                                             @RequestParam(required = false) String environmentCode,
                                                                             @RequestParam(required = false) String category,
@@ -118,7 +119,7 @@ public class SignalIncidentController {
     }
 
     @GetMapping("/merge-rules")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<List<SignalMergeRuleEntity>> rules() {
         return ApiResponse.success(service.rules());
     }
@@ -143,7 +144,7 @@ public class SignalIncidentController {
     }
 
     @GetMapping("/transitions")
-    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage')")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
     public ApiResponse<List<MonitorStatusTransitionEntity>> transitions(@RequestParam(required = false) String monitorType,
                                                                         @RequestParam(required = false) String businessLineCode,
                                                                         @RequestParam(required = false) String environmentCode,

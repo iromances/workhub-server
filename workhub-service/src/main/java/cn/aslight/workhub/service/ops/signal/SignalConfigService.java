@@ -9,6 +9,7 @@ import cn.aslight.workhub.model.ops.PatrolConfigOptions;
 import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.service.ops.OncallRosterService;
+import cn.aslight.workhub.service.ops.PatrolScopes;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import tools.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
@@ -16,12 +17,22 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Function;
 
 /**
- * 每条业务线的信号配置（REQ-8537152e）：是否启用、接收批次的巡检员工、直通开关，以及分流与分发用到的全部参数。
- * 表内留空的值取 {@link SignalDefaults} 的全局默认值；归并任务每轮扫描都重新读取，页面修改后无需重启。
+ * 信号配置（REQ-8537152e）：是否启用、接收批次的巡检员工、直通开关，以及分流与分发用到的全部参数。
+ * 配置可以针对一条业务线，也可以针对全部业务线；查找时沿四档范围回退（{@link PatrolScopes}），表内留空的值先沿用更宽的配置行，
+ * 再取 {@link SignalDefaults} 的默认值。归并任务每轮扫描都重新读取，页面修改后无需重启。
  * 每次修改记录修改人、时间、旧值与新值到操作审计。
  */
 @Service
@@ -67,17 +78,18 @@ public class SignalConfigService {
 
     /** 全部配置（含未启用的），供页面展示。 */
     public List<SignalModels.SignalConfigResponse> list() {
-        return configs.list().stream().map(this::toResponse).toList();
+        Map<String, SignalConfigEntity> index = index();
+        return configs.list().stream().map(entity -> toResponse(entity, index)).toList();
     }
 
     public SignalModels.SignalConfigResponse get(Long id) {
         SignalConfigEntity entity = configs.findById(id);
         if (entity == null) throw new IllegalArgumentException("信号配置不存在: " + id);
-        return toResponse(entity);
+        return toResponse(entity, index());
     }
 
     public SignalModels.SignalConfigOptions options() {
-        List<PatrolConfigOptions.BusinessLineOption> lines = roster.options().businessLines();
+        List<PatrolConfigOptions.BusinessLineOption> lines = roster.businessLines();
         List<SignalModels.SignalConfigOptions.AgentOption> agentOptions = agents.listAgents(null, 0, 500).stream()
                 .map(agent -> new SignalModels.SignalConfigOptions.AgentOption(agent.id(), nameOf(agent), agent.ownerName(),
                         agent.enabled(), scopesOf(agent)))
@@ -91,7 +103,7 @@ public class SignalConfigService {
         String environment = OncallRosterService.normalizeEnvironment(request.environmentCode());
         requireLineEnvironment(line, environment);
         if (configs.find(line, environment) != null) {
-            throw new IllegalArgumentException("该业务线在该环境下已有信号配置");
+            throw new IllegalArgumentException(PatrolScopes.label(line) + "在该环境下已有信号配置");
         }
         SignalConfigEntity entity = new SignalConfigEntity();
         entity.setBusinessLineCode(line);
@@ -104,7 +116,7 @@ public class SignalConfigService {
         apply(entity, request, line, environment);
         configs.insert(entity);
         record(operator, "CREATE", entity.getId(), null, entity);
-        return toResponse(configs.findById(entity.getId()));
+        return toResponse(configs.findById(entity.getId()), index());
     }
 
     @Transactional
@@ -119,7 +131,7 @@ public class SignalConfigService {
             throw new IllegalArgumentException("信号配置已被删除，请刷新后重试");
         }
         record(operator, "UPDATE", id, before, entity);
-        return toResponse(configs.findById(id));
+        return toResponse(configs.findById(id), index());
     }
 
     @Transactional
@@ -131,19 +143,114 @@ public class SignalConfigService {
     }
 
     /**
-     * 归并任务每轮扫描用：读出启用的配置并算出实际生效的参数。
+     * 归并任务每轮扫描与事件分发用：把启用的配置（含「全部业务线 / 全部环境」的配置行）展开成具体的「业务线:环境」，
+     * 并算出每个范围实际生效的设置（Design §8.3）。
      *
-     * @return 以“业务线:环境”为键；该线没有配置或未启用时不在结果里。
+     * @return 以“业务线:环境”为键；实际生效的设置是停用的范围不在结果里。
      */
-    public java.util.Map<String, Resolved> resolveEnabled() {
-        java.util.Map<String, Resolved> resolved = new java.util.HashMap<>();
-        for (SignalConfigEntity entity : configs.listEnabled()) {
-            if (!Boolean.TRUE.equals(entity.getEnabled())) continue;
-            resolved.put(entity.getBusinessLineCode() + ":" + entity.getEnvironmentCode(), new Resolved(
-                    entity.getBusinessLineCode(), entity.getEnvironmentCode(), true, trimToNull(entity.getAgentId()),
-                    Boolean.TRUE.equals(entity.getDirectNotifyEnabled()), effective(entity)));
+    public Map<String, Resolved> resolveEnabled() {
+        Map<String, Resolved> resolved = resolveConfigured();
+        resolved.values().removeIf(item -> !item.enabled());
+        return resolved;
+    }
+
+    /** 同 {@link #resolveEnabled()}，但保留实际生效为停用的范围：判断某个范围有没有配置、该用哪份参数时用。 */
+    public Map<String, Resolved> resolveConfigured() {
+        Map<String, SignalConfigEntity> index = index();
+        Map<String, Resolved> resolved = new TreeMap<>();
+        for (String key : scopesOf(index.values())) {
+            int split = key.indexOf(':');
+            Resolved item = resolve(index, key.substring(0, split), key.substring(split + 1));
+            if (item != null) resolved.put(key, item);
         }
         return resolved;
+    }
+
+    /**
+     * 某业务线在某环境下实际生效的设置（Design §8.2）：沿四档范围取配置行，最具体的配置行决定启不启用、直不直通；
+     * 巡检员工与各参数按字段取第一个非空的值，都没有取系统默认。四档范围里都没有配置行时返回 null。
+     */
+    public Resolved resolve(String businessLineCode, String environmentCode) {
+        return resolve(index(), businessLineCode, environmentCode);
+    }
+
+    private Resolved resolve(Map<String, SignalConfigEntity> index, String businessLineCode, String environmentCode) {
+        List<SignalConfigEntity> chain = new ArrayList<>();
+        for (PatrolScopes.Scope scope
+                : PatrolScopes.candidates(businessLineCode, environmentCode)) {
+            SignalConfigEntity entity = index.get(keyOf(scope.line(), scope.environment()));
+            if (entity != null) chain.add(entity);
+        }
+        if (chain.isEmpty()) return null;
+        SignalConfigEntity head = chain.getFirst();
+        return new Resolved(businessLineCode, OncallRosterService.normalizeEnvironment(environmentCode),
+                Boolean.TRUE.equals(head.getEnabled()), trimToNull(firstNonNull(chain, SignalConfigEntity::getAgentId)),
+                Boolean.TRUE.equals(head.getDirectNotifyEnabled()), effective(merge(chain)));
+    }
+
+    private Map<String, SignalConfigEntity> index() {
+        Map<String, SignalConfigEntity> index = new HashMap<>();
+        for (SignalConfigEntity entity : configs.list()) {
+            index.put(keyOf(entity.getBusinessLineCode(), entity.getEnvironmentCode()), entity);
+        }
+        return index;
+    }
+
+    /**
+     * 配置行能覆盖到的具体范围：通配的业务线展开成每条启用的业务线，通配的环境展开成该业务线支持的每个环境。
+     * 「全部业务线」配了具体环境时，业务线没有环境列表或支持这个环境才纳入；主数据里找不到的业务线无从展开它支持的环境，跳过。
+     */
+    private List<String> scopesOf(Collection<SignalConfigEntity> rows) {
+        Map<String, PatrolConfigOptions.BusinessLineOption> lines = new LinkedHashMap<>();
+        for (PatrolConfigOptions.BusinessLineOption line : roster.businessLines()) lines.put(line.code(), line);
+        Set<String> keys = new LinkedHashSet<>();
+        for (SignalConfigEntity row : rows) {
+            boolean allLines = PatrolScopes.isAllLine(row.getBusinessLineCode());
+            boolean allEnvironments = OncallRosterService.ALL_ENVIRONMENTS.equals(row.getEnvironmentCode());
+            List<String> lineCodes = allLines ? List.copyOf(lines.keySet()) : List.of(row.getBusinessLineCode());
+            for (String line : lineCodes) {
+                PatrolConfigOptions.BusinessLineOption option = lines.get(line);
+                if (allEnvironments) {
+                    if (option == null) continue;
+                    for (String environment : option.environments()) keys.add(keyOf(line, environment));
+                } else {
+                    if (allLines && option != null && !option.environments().isEmpty()
+                            && !option.environments().contains(row.getEnvironmentCode())) continue;
+                    keys.add(keyOf(line, row.getEnvironmentCode()));
+                }
+            }
+        }
+        return List.copyOf(keys);
+    }
+
+    /** 按字段取第一个非空的值：最具体的配置行留空的字段，沿用更宽的配置行。 */
+    private static SignalConfigEntity merge(List<SignalConfigEntity> chain) {
+        SignalConfigEntity merged = copy(chain.getFirst());
+        merged.setHardSignalTypes(firstNonNull(chain, SignalConfigEntity::getHardSignalTypes));
+        merged.setNewWindowHours(firstNonNull(chain, SignalConfigEntity::getNewWindowHours));
+        merged.setSpikeWindowMinutes(firstNonNull(chain, SignalConfigEntity::getSpikeWindowMinutes));
+        merged.setSpikeThreshold(firstNonNull(chain, SignalConfigEntity::getSpikeThreshold));
+        merged.setRecurrentQuietDays(firstNonNull(chain, SignalConfigEntity::getRecurrentQuietDays));
+        merged.setChronicDays(firstNonNull(chain, SignalConfigEntity::getChronicDays));
+        merged.setChronicStableRatio(firstNonNull(chain, SignalConfigEntity::getChronicStableRatio));
+        merged.setStopMinutes(firstNonNull(chain, SignalConfigEntity::getStopMinutes));
+        merged.setBatchWindowSeconds(firstNonNull(chain, SignalConfigEntity::getBatchWindowSeconds));
+        merged.setBatchSize(firstNonNull(chain, SignalConfigEntity::getBatchSize));
+        merged.setLineSlots(firstNonNull(chain, SignalConfigEntity::getLineSlots));
+        merged.setRedispatchMinutes(firstNonNull(chain, SignalConfigEntity::getRedispatchMinutes));
+        merged.setShiftHours(firstNonNull(chain, SignalConfigEntity::getShiftHours));
+        merged.setShiftMaxBatches(firstNonNull(chain, SignalConfigEntity::getShiftMaxBatches));
+        merged.setBacklogThreshold(firstNonNull(chain, SignalConfigEntity::getBacklogThreshold));
+        merged.setFallbackMinutes(firstNonNull(chain, SignalConfigEntity::getFallbackMinutes));
+        return merged;
+    }
+
+    private static <T> T firstNonNull(List<SignalConfigEntity> chain, Function<SignalConfigEntity, T> getter) {
+        for (SignalConfigEntity entity : chain) {
+            T value = getter.apply(entity);
+            if (value != null) return value;
+        }
+        return null;
     }
 
     /** 把表内的值与全局默认合并：业务线单独设置的值优先。 */
@@ -178,9 +285,25 @@ public class SignalConfigService {
         if (!agent.enabled()) return "巡检员工已停用";
         AgentConfiguration configuration = scopesConfiguration(agent);
         if (configuration == null) return "巡检员工的配置无法解析";
-        if (!configuration.allowsScope(new AgentScope(businessLineCode, environmentCode))) return "巡检员工没有该业务线或环境的授权";
+        // 业务线传 null 表示不绑定具体范围（全部业务线的配置）：不校验授权，派发时再对每个范围校验
+        if (businessLineCode != null && !serves(configuration, businessLineCode, environmentCode)) {
+            return "巡检员工没有该业务线或环境的授权";
+        }
         if (agent.ownerName() == null || agent.ownerName().isBlank()) return "巡检员工没有归属人";
         return null;
+    }
+
+    /**
+     * 员工能否服务这条业务线的这个环境。环境是「全部环境」时，对这条业务线的任一环境有授权即可：配置行覆盖哪几个环境要到展开时才知道，
+     * 派发时再按具体环境校验。
+     */
+    private static boolean serves(AgentConfiguration configuration, String line, String environment) {
+        if (configuration.allowsScope(new AgentScope(line, environment))) return true;
+        if (!OncallRosterService.ALL_ENVIRONMENTS.equals(environment) || configuration.scopes() == null) return false;
+        for (AgentScope scope : configuration.scopes()) {
+            if (line.equals(scope.businessLineCode())) return true;
+        }
+        return false;
     }
 
     private void apply(SignalConfigEntity entity, SignalModels.SignalConfigRequest request, String line, String environment) {
@@ -188,7 +311,8 @@ public class SignalConfigService {
         entity.setDirectNotifyEnabled(Boolean.TRUE.equals(request.directNotifyEnabled()));
         String agentId = trimToNull(request.agentId());
         if (agentId != null) {
-            String reason = unavailableReason(agentId, line, environment);
+            // 全部业务线的配置不绑定具体范围：只校验员工本身，派发时再对每个业务线与环境校验授权
+            String reason = unavailableReason(agentId, PatrolScopes.isAllLine(line) ? null : line, environment);
             if (reason != null && Boolean.TRUE.equals(entity.getEnabled())) throw new IllegalArgumentException(reason);
         }
         entity.setAgentId(agentId);
@@ -212,26 +336,40 @@ public class SignalConfigService {
         entity.setRemark(trimToNull(request.remark()));
     }
 
-    private SignalModels.SignalConfigResponse toResponse(SignalConfigEntity entity) {
+    private SignalModels.SignalConfigResponse toResponse(SignalConfigEntity entity, Map<String, SignalConfigEntity> index) {
         String lineName = null;
-        for (PatrolConfigOptions.BusinessLineOption option : roster.options().businessLines()) {
+        for (PatrolConfigOptions.BusinessLineOption option : roster.businessLines()) {
             if (option.code().equals(entity.getBusinessLineCode())) lineName = option.name();
         }
         AgentDefinitionEntity agent = entity.getAgentId() == null ? null : agents.findAgent(entity.getAgentId());
-        return new SignalModels.SignalConfigResponse(entity.getId(), entity.getBusinessLineCode(), lineName,
+        return new SignalModels.SignalConfigResponse(entity.getId(), entity.getBusinessLineCode(),
+                PatrolScopes.displayName(entity.getBusinessLineCode(), lineName),
                 entity.getEnvironmentCode(), entity.getEnabled(), entity.getAgentId(), agent == null ? null : nameOf(agent),
                 entity.getDirectNotifyEnabled(), entity.getHardSignalTypes(), entity.getNewWindowHours(),
                 entity.getSpikeWindowMinutes(), entity.getSpikeThreshold(), entity.getRecurrentQuietDays(),
                 entity.getChronicDays(), entity.getChronicStableRatio(), entity.getStopMinutes(), entity.getBatchWindowSeconds(),
                 entity.getBatchSize(), entity.getLineSlots(), entity.getRedispatchMinutes(), entity.getShiftHours(),
                 entity.getShiftMaxBatches(), entity.getBacklogThreshold(), entity.getFallbackMinutes(), entity.getRemark(),
-                effective(entity), entity.getCreatedAt(), entity.getUpdatedAt());
+                effectiveOf(entity, index), entity.getCreatedAt(), entity.getUpdatedAt());
     }
 
+    /**
+     * 页面上显示的生效参数。具体到「业务线 + 环境」的配置行按四档范围合并后显示：它留空的值可能取自全部业务线那行。
+     * 带通配的配置行（全部业务线，或全部环境）只显示自己设置的值与系统默认值：它覆盖到的各个范围留空的值各不相同，没有单一的生效值。
+     */
+    private SignalModels.SignalParams effectiveOf(SignalConfigEntity entity, Map<String, SignalConfigEntity> index) {
+        boolean concrete = !PatrolScopes.isAllLine(entity.getBusinessLineCode())
+                && !OncallRosterService.ALL_ENVIRONMENTS.equals(entity.getEnvironmentCode());
+        return concrete ? resolve(index, entity.getBusinessLineCode(), entity.getEnvironmentCode()).params() : effective(entity);
+    }
+
+    /** 全部业务线不校验环境；具体业务线可以选「全部环境」，或它支持范围内的某个环境。 */
     private void requireLineEnvironment(String line, String environment) {
-        for (PatrolConfigOptions.BusinessLineOption option : roster.options().businessLines()) {
+        if (PatrolScopes.isAllLine(line)) return;
+        for (PatrolConfigOptions.BusinessLineOption option : roster.businessLines()) {
             if (option.code().equals(line)) {
-                if (option.environments().isEmpty() || option.environments().contains(environment)) return;
+                if (OncallRosterService.ALL_ENVIRONMENTS.equals(environment)
+                        || option.environments().isEmpty() || option.environments().contains(environment)) return;
                 throw new IllegalArgumentException("环境不在该业务线支持的范围里: " + environment);
             }
         }

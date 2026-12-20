@@ -7,6 +7,7 @@ import cn.aslight.workhub.dao.ops.signal.SignalIncidentMapper;
 import cn.aslight.workhub.dao.ops.signal.PatrolTaskMapper;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentOrgRelationEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
@@ -140,7 +141,7 @@ public class SignalDispatchService {
             if (ready.isEmpty()) continue;
             String agentId = resolveAgent(resolved, line, environment);
             if (agentId == null) {
-                notReadyHint(line, environment, ready.size(), now);
+                notReady(line, environment, now);
                 continue;
             }
             SignalBatchEntity batch = createBatch(line, environment, agentId, ready, params, now);
@@ -291,21 +292,33 @@ public class SignalDispatchService {
     record Duty(String sourceRef, String conversationId) {
     }
 
-    /** 接收批次的巡检员工：信号配置里指定的优先；没有指定时取组织关系里负责该线的下属。两者都没有返回 null。 */
+    /** 接收批次的巡检员工：信号配置里指定的优先；没有指定时取组织关系里负责该线的下属。两者都没有或都不可用返回 null。 */
     String resolveAgent(SignalConfigService.Resolved resolved, String line, String environment) {
+        return resolveAgent(configs, relations, resolved, line, environment);
+    }
+
+    /** 同 {@link #resolveAgent(SignalConfigService.Resolved, String, String)}，归并任务判断事件要不要进入待派时也用它。 */
+    static String resolveAgent(SignalConfigService configs, AgentOrgRelationMapper relations, SignalConfigService.Resolved resolved,
+                               String line, String environment) {
         if (resolved.agentId() != null) {
             return configs.unavailableReason(resolved.agentId(), line, environment) == null ? resolved.agentId() : null;
         }
-        for (var relation : relations.listByLine(line)) {
+        for (AgentOrgRelationEntity relation : relations.listByLine(line)) {
             if (configs.unavailableReason(relation.subordinateAgentId(), line, environment) == null) return relation.subordinateAgentId();
         }
         return null;
     }
 
-    private void notReadyHint(String line, String environment, int waiting, LocalDateTime now) {
+    /**
+     * 这个范围没有能接收批次的巡检员工（员工停用、失去授权或被删除）：等着的事件不能一直等，退回普通的活跃事件，
+     * 以后再来新信号时重新判断；写一条审计说明原因。归并任务用同一个判断，这类范围的事件从一开始就不进入待派，
+     * 这里兜住员工中途变得不可用的情况，所以审计只会在变化时写一次。
+     */
+    private void notReady(String line, String environment, LocalDateTime now) {
+        int withdrawn = incidents.withdrawPending(line, environment, now);
         notifier.audit("SIGNAL_LINE_NOT_READY", "SIGNAL_CONFIG", line + ":" + environment,
-                Map.of("line", line, "environment", environment, "waitingIncidents", waiting,
-                        "reason", "没有可用的巡检员工：请在信号配置里指定，或在组织关系里给该业务线配下属"));
+                Map.of("line", line, "environment", environment, "withdrawnIncidents", withdrawn,
+                        "reason", "没有可用的巡检员工：事件不派人，硬信号照常直通通报。请在信号配置里指定，或在组织关系里给该业务线配下属"));
     }
 
     private void backlogNotice(String line, String environment, long waiting, LocalDateTime now) {

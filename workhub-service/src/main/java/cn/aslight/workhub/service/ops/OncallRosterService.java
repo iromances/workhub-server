@@ -26,8 +26,8 @@ import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
- * REQ-8537152e 值班与责任表：每条业务线可按环境配置主值班、备值班、开发负责人、业务负责人。
- * 查找时先找该环境的配置，没有再退回“全部环境”的配置。第一版是静态配置，不做日历轮班。
+ * REQ-8537152e 值班与责任表：按业务线（或「全部业务线」）与环境（或「全部环境」）配置主值班、备值班、开发负责人、业务负责人。
+ * 查找时沿四档范围从具体到宽泛回退，见 {@link PatrolScopes}；按角色分别回退，不合并。第一版是静态配置，不做日历轮班。
  */
 @Service
 public class OncallRosterService {
@@ -63,17 +63,22 @@ public class OncallRosterService {
     /** 值班表与通报策略表单的下拉：启用的业务线及其支持的环境、平台活跃用户，以及通报策略的默认静默小时数。 */
     public PatrolConfigOptions options() {
         return new PatrolConfigOptions(
-                businessLines.findAll(null).stream()
-                        .filter(line -> Boolean.TRUE.equals(line.getEnabled()) && line.getBusinessLineCode() != null)
-                        .map(line -> new PatrolConfigOptions.BusinessLineOption(line.getBusinessLineCode(),
-                                line.getBusinessLineName() == null ? line.getBusinessLineCode() : line.getBusinessLineName(),
-                                environments(line.getSupportedEnvironments())))
-                        .toList(),
+                businessLines(),
                 users.findActiveUsers().stream()
                         .filter(user -> user.userName() != null)
                         .map(user -> new PatrolConfigOptions.UserOption(user.userName(), user.displayName()))
                         .toList(),
                 switches.defaultSuppressHours());
+    }
+
+    /** 启用的业务线及其支持的环境：各配置下拉的来源，也是信号配置把「全部业务线」展开成具体范围的依据。 */
+    public List<PatrolConfigOptions.BusinessLineOption> businessLines() {
+        return businessLines.findAll(null).stream()
+                .filter(line -> Boolean.TRUE.equals(line.getEnabled()) && line.getBusinessLineCode() != null)
+                .map(line -> new PatrolConfigOptions.BusinessLineOption(line.getBusinessLineCode(),
+                        line.getBusinessLineName() == null ? line.getBusinessLineCode() : line.getBusinessLineName(),
+                        environments(line.getSupportedEnvironments())))
+                .toList();
     }
 
     public List<OncallRosterResponse> list(String businessLineCode) {
@@ -86,16 +91,16 @@ public class OncallRosterService {
 
     @Transactional
     public OncallRosterResponse create(OncallRosterRequest request, String operator) {
-        BusinessLineEntity line = requireEnabledBusinessLine(request.businessLineCode());
+        String lineCode = requireScopeLine(request.businessLineCode());
         OncallRole role = OncallRole.parse(request.role());
         String userName = requireActiveUser(request.userName());
         String environmentCode = normalizeEnvironment(request.environmentCode());
-        if (roster.countByScopeRoleUser(line.getBusinessLineCode(), environmentCode, role.name(), userName) > 0) {
-            throw new IllegalArgumentException("该用户已是此业务线在该环境下的" + role.label());
+        if (roster.countByScopeRoleUser(lineCode, environmentCode, role.name(), userName) > 0) {
+            throw new IllegalArgumentException("该用户已是" + PatrolScopes.label(lineCode) + "在该环境下的" + role.label());
         }
         LocalDateTime now = now();
         OncallRosterEntity entity = new OncallRosterEntity();
-        entity.setBusinessLineCode(line.getBusinessLineCode());
+        entity.setBusinessLineCode(lineCode);
         entity.setEnvironmentCode(environmentCode);
         entity.setRole(role.name());
         entity.setUserName(userName);
@@ -143,12 +148,16 @@ public class OncallRosterService {
         if (audit != null) audit.record(operator, action, TARGET, id, snapshot(before), snapshot(after));
     }
 
-    /** 某业务线在某环境某角色下的启用值班人；该环境没有配置时退回全部环境的配置。返回的用户名已去重、保持先后。 */
+    /**
+     * 某业务线在某环境某角色下的启用值班人。沿四档范围找第一个配了人的范围（Design §8.1）：该环境没有时退回全部环境，
+     * 业务线没有时退回全部业务线。按角色分别回退，不合并。返回的用户名已去重、保持先后。
+     */
     public List<String> resolve(String businessLineCode, String environmentCode, OncallRole role) {
-        String env = normalizeEnvironment(environmentCode);
-        List<String> names = names(roster.listEnabled(businessLineCode, env, role.name()));
-        return names.isEmpty() && !ALL_ENVIRONMENTS.equals(env)
-                ? names(roster.listEnabled(businessLineCode, ALL_ENVIRONMENTS, role.name())) : names;
+        for (PatrolScopes.Scope scope : PatrolScopes.candidates(businessLineCode, environmentCode)) {
+            List<String> names = names(roster.listEnabled(scope.line(), scope.environment(), role.name()));
+            if (!names.isEmpty()) return names;
+        }
+        return List.of();
     }
 
     private List<String> names(List<OncallRosterEntity> entities) {
@@ -170,11 +179,19 @@ public class OncallRosterService {
                                             Map<String, String> displayNames) {
         OncallRole role = OncallRole.parse(entity.getRole());
         return new OncallRosterResponse(entity.getId(), entity.getBusinessLineCode(),
-                lineNames.getOrDefault(entity.getBusinessLineCode(), entity.getBusinessLineCode()),
+                PatrolScopes.displayName(entity.getBusinessLineCode(), lineNames.get(entity.getBusinessLineCode())),
                 entity.getEnvironmentCode(), role.name(), role.label(), entity.getUserName(),
                 displayNames.getOrDefault(entity.getUserName(), entity.getUserName()),
                 Boolean.TRUE.equals(entity.getEnabled()), entity.getRemark(), entity.getCreatedBy(),
                 entity.getCreatedAt(), entity.getUpdatedAt());
+    }
+
+    /** 配置可以用的业务线编码：「全部业务线」，或一条存在且启用的业务线。 */
+    private String requireScopeLine(String code) {
+        String normalized = trimToNull(code);
+        if (normalized == null) throw new IllegalArgumentException("业务线编码不能为空");
+        if (PatrolScopes.isAllLine(normalized)) return normalized;
+        return requireEnabledBusinessLine(normalized).getBusinessLineCode();
     }
 
     private BusinessLineEntity requireEnabledBusinessLine(String code) {
