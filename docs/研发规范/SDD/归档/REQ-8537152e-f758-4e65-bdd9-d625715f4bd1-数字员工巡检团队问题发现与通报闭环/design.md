@@ -1201,7 +1201,7 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 
 ## 15. v1.11：删除存量的慢 SQL 事件及其关联数据
 
-对应 Proposal §11。新增一条迁移和一个不进迁移的清理命令（§15.3），没有接口、权限与页面改动。迁移已在 2026-12-20 23:26 需求发起人重启 8080 时于开发库执行（§15.4）。范围是「信号功能为慢 SQL 产生过的数据」：在没有跑过信号功能的环境里每条语句都是空操作，所以可以随发布执行。需求发起人指示「都删了吧」之后核对的三类下游（原始行、工单、报告）没有放进迁移：原始行改由系统预警自带的清理任务删，报告不动，工单由一次性维护命令删（§15.3）。
+对应 Proposal §11。新增一条迁移和一个不进迁移的清理命令（§15.3），没有接口、权限与页面改动。迁移已在 2026-12-20 23:26 需求发起人重启 8080 时于开发库执行（§15.4）。范围是「信号功能为慢 SQL 产生过的数据」：在没有跑过信号功能的环境里每条语句都是空操作，所以可以随发布执行。需求发起人指示「都删了吧」之后核对的三类下游（原始行、工单、报告）没有放进迁移：原始行改由系统预警自带的清理任务删，报告不动，工单由一次性维护命令删（§15.3）。v1.15 起工单改由迁移在启动时删，命令已从代码里去掉（§19）；本节的命令部分留作记录。
 
 ### 15.1 现状与证据
 
@@ -1256,6 +1256,8 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 - **原始行、工单与报告为什么不在迁移里。** 需求发起人指示「都删了吧」之后核对了这三类（§15.1）：原始行属于系统预警，随发布删会波及正式环境的慢 SQL 预警历史，改由系统预警自带的清理任务删；工单与报告不能随发布自动执行。需求发起人选定：报告不动（值班会话按业务线共用，按轮次删除是一项独立功能）；工单只删还没有开始任何环节的，做成一次性维护命令（§15.3）。
 
 ### 15.3 工单：一次性维护命令
+
+2026-12-21 起这一节的做法被 §19 的迁移取代，命令已从代码里去掉，始终没有对开发库运行过。以下留作记录。
 
 需求发起人选定的做法。不进迁移，对着库单独运行，由运行的人看着演练结果再决定删不删。
 
@@ -1410,4 +1412,104 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 ### 18.5 回滚
 
 还原 T-30 列出的文件。没有表结构变更。
+
+## 19. v1.15：还没开始任何环节的慢 SQL 工单改由迁移在启动时删除
+
+对应 Proposal §15。新增一条迁移，去掉 v1.11 的一次性维护命令（§15.3），没有接口、权限与页面改动。需求发起人指示「改，并且合并到main」，细节没有另行确认。
+
+### 19.1 现状与证据
+
+- **v1.11 的迁移之后，指纹的形状是确定的。** `V20261220_220000` 删掉名下都是慢 SQL 的事件，把这些事件名下的慢 SQL 原始行上的 `incident_id` 清空、`fingerprint` 留下；名下混了错误日志的事件不删，挂在它名下的慢 SQL 行也还挂着事件（§15.2 第 7 条）。所以类别为 `SLOW_SQL`、`fingerprint` 非空、`incident_id` 为空的原始行，就是已删的慢 SQL 事件的指纹。v1.11 的命令里「行上还挂着事件时只取名下都是慢 SQL 的事件」那一段是为迁移之前运行准备的，这条迁移排在那条之后，用不上。
+- **引用工单的表有五张。** `pm_iteration_ticket_log.ticket_id`（流转日志）、`ops_ticket_recheck.ticket_id`（复查记录）、`pm_collab_disposition.ticket_id`（回执）、`ops_patrol_required_check.source_ticket_id`（回流提议）、`pm_collab_handoff.ticket_id`（协作平台的交接记录）。前四张 v1.11 已经核对过（§15.1）；最后一张当时漏了：它是 `VARCHAR(32)`，存的是迭代工单 ID 的字符串（`TeamHandoff.bind` 写入，`TicketBaselineGuard`、`TicketBridge`、`PatrolQueries` 读取），协作平台给工单交付成果时才有。协作平台没有部署，开发库里应当没有这样的行；有的话，这张工单按动过处理，留下。
+- **确认与升级都会写流转日志。** `IterationTicketService.acknowledge` 写 `ACKNOWLEDGE`，`TicketSlaService` 升级时写 `ESCALATE`，都不是 `CREATE`。「流转日志只有建单那一条」已经把这两种情况排除在外。
+- **系统里没有删工单的路径。** 工单只能流转状态，没有删除接口（§15.1），所以流转日志与回执不会原本就指向一张不存在的工单。
+- **MySQL 不允许在单表 `DELETE` 的子查询里读正在删的那张表**（错误 1093，`ER_UPDATE_TABLE_USED`）。v1.11 的命令在 Java 里先查出工单，再按工单 ID 删日志与回执，不受这个限制；写成 SQL 之后，「删流转日志」的语句里不能再套「流转日志只有建单那一条」这个判据。测试基座是 H2（2.2.224，MySQL 模式），实测不支持 MySQL 的多表 `DELETE` 写法（`DELETE l FROM l JOIN t …` 报语法错误），所以也不能用它绕开。
+- **两张表的字符集与排序规则相同。** `ops_system_alert_event` 与 `pm_iteration_ticket` 都是 `DEFAULT CHARSET=utf8mb4`、没有另指定排序规则（`V1__init.sql`、`V20261214_100000`），业务线与指纹的跨表比较不会报排序规则冲突。
+
+### 19.2 设计
+
+迁移 `V20261221_010000__patrol_signal_slow_sql_ticket_cleanup.sql`，三条语句，按顺序执行，可重复执行，不改表结构。
+
+| 序 | 语句 | 作用 |
+| --- | --- | --- |
+| 1 | `DELETE` `pm_iteration_ticket` | 删掉没动过的慢 SQL 工单 |
+| 2 | `DELETE` `pm_iteration_ticket_log` | 删掉找不到工单的流转日志 |
+| 3 | `DELETE` `pm_collab_disposition` | 删掉找不到工单的回执（`ticket_id` 非空的） |
+
+第 1 条的判据（与 v1.11 的命令同一套，多一条交接记录）：
+
+- **是慢 SQL 工单**：存在 `ops_system_alert_event` 的行，类别为 `SLOW_SQL`、`fingerprint` 非空、`incident_id` 为空，且 `business_line_code` 等于工单的业务线、`fingerprint` 等于工单的 `signature`。
+- **没动过**：`status = 'PENDING_DEV'`；`dev_conversation_id`、`acceptance_conversation_id`、`release_check_conversation_id` 都为空；流转日志里没有 `CREATE` 以外的动作；`ops_ticket_recheck` 没有记录；`ops_patrol_required_check` 没有以它为来源的行；`pm_collab_handoff` 没有以它为工单的行（`CAST(h.ticket_id AS DECIMAL(32, 0))` 等于工单 ID）。
+
+第 2、3 条按结果判定：工单删了之后，指向它的日志与回执找不到工单。两条各带一个「有慢 SQL 指纹」的条件（存在上面那种形状的原始行）。
+
+| 数据 | 处理 |
+| --- | --- |
+| 没动过的慢 SQL 工单 | 物理删除 |
+| 它们的流转日志与协作平台的回执 | 物理删除 |
+| 动过的慢 SQL 工单，及其日志、回执、复查记录、回流提议、交接记录 | 不动 |
+| 别的签名的工单、业务线对不上的工单、混了错误日志的事件的工单 | 不动 |
+| 没有指向工单的回执（`ticket_id` 为空） | 不动 |
+| 本来就找不到工单的日志与回执 | 有慢 SQL 指纹的环境里一并删除 |
+| 站内通知、慢 SQL 的原始行、数字员工的会话/轮次/报告 | 不动 |
+
+- **工单的判据只写一次。** 第 1 条按判据删工单，第 2、3 条按「找不到工单」删下游，不在删日志的语句里再套工单的判据（§19.1）。三条语句的子查询都不读自己正在删的表，`PatrolSignalSlowSqlTicketCleanupMigrationTest` 对每条语句各有一条断言。
+- **「找不到工单」的范围。** 系统没有删工单的路径，正常情况下只有第 1 条会造出这样的行。万一有历史残留（例如有人手工删过工单），一并清掉：这类行不再对应任何工单。
+- **随发布是安全的。** 第 1 条要同时满足「有慢 SQL 指纹的原始行」和「工单对得上」，第 2、3 条带着「有慢 SQL 指纹」的条件，三者都只在信号功能归并过慢 SQL 的环境里出现。`DELETE` 只有三条，只落在 `pm_iteration_ticket`、`pm_iteration_ticket_log`、`pm_collab_disposition` 三张表上。
+- **交接记录的 `ticket_id` 是字符串**，转成整数再比：`CAST(… AS DECIMAL(32, 0))` 在 MySQL 与 H2 上都支持。
+- 三条都是数据写入，MySQL 上在一个事务里执行；没有 DDL。执行时间取决于工单表与原始行表的量，是一次性的。
+- 不写系统审计：Flyway 历史表里这一条迁移记录就是这次删除的凭证。
+- **和系统预警清理任务的先后。** 这条迁移靠原始行上的指纹认工单。慢 SQL 的原始行被系统预警的「模糊删除任务」删掉之后认不出，工单就留下不删。所以模糊删除任务要在执行过这条迁移的重启之后再提交。v1.11 的命令没有对开发库运行过；原始行是否还在，实施方没有连库，待核对（T-31）。
+- **代价：没有演练清单。** 重启之前要看会删哪些，用 §19.4 的只读查询。
+
+### 19.3 验证
+
+- 后端单测（H2 上按真实迁移建表、生产 Mapper），`SignalSlowSqlTicketCleanupMigrationTest`（新增，3 项）。数据是 v1.11 的迁移执行之后的形状：一个事件名下只有慢 SQL、已被删掉，它的慢 SQL 行上事件已清、指纹还在；一个事件混了错误日志、还在，挂在它名下的慢 SQL 行也还挂着事件；另一条业务线有一行慢 SQL；还有一行没有归并过。十二张工单：本线七张签名是慢 SQL 指纹，分别没动过、改过信息、有开发会话、已流转、有复查、有回流提议、没动过但有交接记录；另一条业务线一张没动过的；另有四张不是候选：属于混了错误日志的事件、是错误日志的签名、签名是慢 SQL 指纹但业务线对不上、签名是没有归并过的慢 SQL。外加本来就找不到工单的一条日志与一条回执、一条没有指向工单的回执。
+  - `deletesOnlyUntouchedSlowSqlTicketsWithWhatIsLeftOfThem`：执行迁移后两张没动过的连同两条建单日志、一条回执删除，找不到工单的那条日志与回执一并删除；其余十张工单与它们的日志、回执、复查、提议、交接记录原样保留，没有指向工单的回执不动。
+  - `cleanupCanBeAppliedAgainWithoutChangingAnything`：连续执行两遍，行数不变。
+  - `nothingIsDeletedWithoutSlowSqlRows`：把慢 SQL 的原始行删掉之后再执行，三张表的行数都不变（找不到工单的日志与回执也不删）。
+- 测试基座 `PatrolSignalTestBase`：建表时补上协作平台的回执与交接两张表（按迁移里的列），并在 v1.11 的迁移之后执行这条迁移，全部信号测试都过一遍它的语法。
+- 迁移：`PatrolSignalSlowSqlTicketCleanupMigrationTest`（新增）验证 Flyway 的 MySQL 解析器能解析；三条语句的内容与顺序；没有改表与新增数据的语句；`DELETE` 只有三条、只落在三张表上，每条语句里自己这张表只出现在 `DELETE FROM` 之后。读脚本、拆语句的公共部分抽成了 `MigrationScripts`，v1.11 的那条迁移改用它。
+- 命令去掉：已跟踪的文件里查 `SlowSqlTicketCleanup`，只剩 `V20261220_220000` 注释里的两处。那条迁移已经在开发库执行，改注释会让 Flyway 的校验失败，所以留着。
+- 后端全量 `mvn -o -B test -pl workhub-bootstrap -am`：mcp-server 102、service 1886（跳过 19）、controller 113、bootstrap 102（跳过 50），0 失败，用时 2 分 54 秒。这次定向测试和全量都在工作区的临时副本里跑，主检出里没有跑过 Maven：主检出的 `target/classes` 是运行中的 8080 在用的，迁移文件一旦被资源插件拷进去，中途重启就会把还没定稿的脚本执行到开发库。
+- 没有验证的：这条迁移没有在真实 MySQL 上执行过，只在 H2 和 Flyway 的 MySQL 解析器上验证。本机没有 MySQL，实施方也不连开发库。开发库上要等需求发起人重启 8080（T-31）。
+
+### 19.4 重启之前先看清单（只读）
+
+迁移自动执行，没有演练步骤。要留底，在重启 8080 之前导出下面的结果；要删的工单的日志与回执，把 `SELECT` 与 `FROM` 之间的列换成 `t.id`，作为子查询套进 `IN (…)` 去查两张表。
+
+```sql
+-- 将被删除的工单（与迁移第 1 条的条件相同）
+SELECT t.id, t.ticket_no, t.title, t.status, t.business_line_code, t.dev_owner, t.created_at
+  FROM pm_iteration_ticket t
+ WHERE t.status = 'PENDING_DEV'
+   AND t.dev_conversation_id IS NULL
+   AND t.acceptance_conversation_id IS NULL
+   AND t.release_check_conversation_id IS NULL
+   AND EXISTS (
+     SELECT 1 FROM ops_system_alert_event e
+      WHERE e.event_category = 'SLOW_SQL'
+        AND e.fingerprint IS NOT NULL
+        AND e.incident_id IS NULL
+        AND e.business_line_code = t.business_line_code
+        AND e.fingerprint = t.signature
+   )
+   AND NOT EXISTS (
+     SELECT 1 FROM pm_iteration_ticket_log l
+      WHERE l.ticket_id = t.id AND l.action_type <> 'CREATE'
+   )
+   AND NOT EXISTS (SELECT 1 FROM ops_ticket_recheck r WHERE r.ticket_id = t.id)
+   AND NOT EXISTS (SELECT 1 FROM ops_patrol_required_check c WHERE c.source_ticket_id = t.id)
+   AND NOT EXISTS (
+     SELECT 1 FROM pm_collab_handoff h WHERE CAST(h.ticket_id AS DECIMAL(32, 0)) = t.id
+   );
+```
+
+### 19.5 回滚
+
+- 执行前撤销：开发库还没有执行这条迁移，删掉迁移文件即可，没有任何数据变化。
+- 执行之后不要删迁移文件：Flyway 开着 `validate-on-migrate`，已执行的迁移在代码里找不到会让下次启动校验失败。
+- 数据不可恢复：删掉的工单、日志与回执没有备份，只能按 §19.4 事前导出的内容手工重建。
+- 在 MySQL 上执行失败时：三条语句在一个事务里，失败即回滚，不会删一半。Flyway 通常会在历史表里留一条失败的记录，下次启动因此报错；修正脚本后删掉这条记录（或执行 `flyway repair`）再重启。
+- 命令去掉的回滚：还原 T-31 列出的两个主代码类与它们的测试。
 
