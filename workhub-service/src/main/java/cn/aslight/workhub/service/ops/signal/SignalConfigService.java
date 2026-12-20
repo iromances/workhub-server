@@ -102,9 +102,7 @@ public class SignalConfigService {
         String line = requireTrim(request.businessLineCode(), "业务线");
         String environment = OncallRosterService.normalizeEnvironment(request.environmentCode());
         requireLineEnvironment(line, environment);
-        if (configs.find(line, environment) != null) {
-            throw new IllegalArgumentException(PatrolScopes.label(line) + "在该环境下已有信号配置");
-        }
+        requireAvailable(null, line, environment);
         SignalConfigEntity entity = new SignalConfigEntity();
         entity.setBusinessLineCode(line);
         entity.setEnvironmentCode(environment);
@@ -119,12 +117,24 @@ public class SignalConfigService {
         return toResponse(configs.findById(entity.getId()), index());
     }
 
+    /**
+     * 其余字段每次都校验；业务线与环境也可以改，它们是唯一键，改成与另一条配置都相同会被拒绝。
+     * 范围只在改动时校验（业务线启用、环境在它支持的范围里）——配置所在的那条业务线后来停用了，这条配置照常能改。
+     */
     @Transactional
     public SignalModels.SignalConfigResponse update(Long id, SignalModels.SignalConfigRequest request, String operator) {
         SignalConfigEntity entity = configs.findById(id);
         if (entity == null) throw new IllegalArgumentException("信号配置不存在: " + id);
         SignalConfigEntity before = copy(entity);
-        apply(entity, request, entity.getBusinessLineCode(), entity.getEnvironmentCode());
+        String line = requireTrim(request.businessLineCode(), "业务线");
+        String environment = OncallRosterService.normalizeEnvironment(request.environmentCode());
+        if (!entity.getBusinessLineCode().equals(line) || !entity.getEnvironmentCode().equals(environment)) {
+            requireLineEnvironment(line, environment);
+            requireAvailable(id, line, environment);
+        }
+        entity.setBusinessLineCode(line);
+        entity.setEnvironmentCode(environment);
+        apply(entity, request, line, environment);
         entity.setUpdatedBy(operator);
         entity.setUpdatedAt(now());
         if (configs.update(entity) != 1) {
@@ -374,6 +384,14 @@ public class SignalConfigService {
             }
         }
         throw new IllegalArgumentException("业务线不存在或已停用: " + line);
+    }
+
+    /** 唯一键（业务线、环境）已被另一条配置占用时拒绝；id 是正在修改的那条，新增时传 null。 */
+    private void requireAvailable(Long id, String line, String environment) {
+        SignalConfigEntity taken = configs.find(line, environment);
+        if (taken != null && !taken.getId().equals(id)) {
+            throw new IllegalArgumentException(PatrolScopes.label(line) + "在该环境下已有信号配置");
+        }
     }
 
     private AgentConfiguration scopesConfiguration(AgentDefinitionEntity agent) {

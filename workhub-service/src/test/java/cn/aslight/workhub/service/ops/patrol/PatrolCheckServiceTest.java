@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.patrol;
 
+import cn.aslight.workhub.model.ops.PatrolConfigOptions;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.PatrolCheckRequest;
 import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
 import cn.aslight.workhub.service.ops.signal.PatrolSignalTestBase;
@@ -21,6 +22,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * 应检清单的维护（REQ-8537152e，T-10）：新增、修改、确认回流的提议、删除、列表筛选与校验；每次修改写审计。
@@ -103,19 +105,60 @@ class PatrolCheckServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void updateChangesTheContentButNotTheIdentity() {
+    void updateChangesTheContentAndMayMoveTheCheckToAnotherScope() {
         PatrolRequiredCheckEntity created = service.create(request(LINE, ENV, "XXL_JOB", "P1", null), "admin");
 
-        PatrolRequiredCheckEntity updated = service.update(created.getId(), request(OTHER_LINE, "TEST", "RENAMED", "P0", false), "ops");
+        PatrolRequiredCheckEntity moved = service.update(created.getId(), request(OTHER_LINE, "PROD", "RENAMED", "P0", false), "ops");
 
-        assertEquals(LINE, updated.getBusinessLineCode(), "业务线、环境与编号创建后不能改");
-        assertEquals(ENV, updated.getEnvironmentCode());
-        assertEquals("XXL_JOB", updated.getCheckCode());
-        assertEquals("P0", updated.getDefaultSeverity());
-        assertFalse(updated.getEnabled());
-        assertEquals("ops", updated.getUpdatedBy());
+        assertEquals(OTHER_LINE, moved.getBusinessLineCode(), "业务线、环境与编号可以改");
+        assertEquals(ENV, moved.getEnvironmentCode());
+        assertEquals("RENAMED", moved.getCheckCode());
+        assertEquals("P0", moved.getDefaultSeverity());
+        assertFalse(moved.getEnabled());
+        assertEquals("ops", moved.getUpdatedBy());
+        assertEquals("MANUAL", moved.getOrigin(), "来源不变");
+        assertEquals(created.getId(), moved.getId(), "还是原来那一条记录");
+        assertNull(requiredCheckMapper.find(LINE, ENV, "XXL_JOB"), "原来位置的检查项不在了");
+        assertEquals(moved.getId(), requiredCheckMapper.find(OTHER_LINE, ENV, "RENAMED").getId());
+        assertEquals(1, count("ops_patrol_required_check"));
         verify(audit).operation(eq("ops"), eq("ops:system-alert:manage"), eq("UPDATE"), eq("PATROL_REQUIRED_CHECK"),
                 eq(String.valueOf(created.getId())), anyString(), anyString(), eq("SUCCESS"), isNull(), isNull());
+    }
+
+    @Test
+    void anUpdateToAnotherScopeOrCodeIsCheckedLikeACreate() {
+        PatrolRequiredCheckEntity created = service.create(request(LINE, ENV, "XXL_JOB", "P1", null), "admin");
+        service.create(request(LINE, "TEST", "XXL_JOB", "P1", null), "admin");
+
+        assertEquals("该业务线在该环境下已有这个检查项", assertThrows(IllegalArgumentException.class, () -> service.update(created.getId(),
+                request(LINE, "test", "XXL_JOB", "P1", null), "admin")).getMessage(), "改成与另一个检查项的范围与编号都相同");
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.update(created.getId(),
+                request(LINE, "UAT", "XXL_JOB", "P1", null), "admin")).getMessage().contains("环境不在该业务线支持的范围里"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.update(created.getId(),
+                request("BL000099", ENV, "XXL_JOB", "P1", null), "admin")).getMessage().contains("业务线不存在或已停用"));
+        assertThrows(IllegalArgumentException.class, () -> service.update(created.getId(),
+                request(LINE, ENV, "has-dash", "P1", null), "admin"), "改了编号就按写法校验");
+        assertEquals("XXL_JOB", requiredCheckMapper.findById(created.getId()).getCheckCode(), "被拒绝的修改没有落库");
+        assertEquals(2, count("ops_patrol_required_check"));
+    }
+
+    @Test
+    void aCheckOnADisabledLineStaysEditableAsLongAsItsScopeAndCodeAreNotChanged() {
+        PatrolRequiredCheckEntity created = service.create(request(LINE, ENV, "XXL_JOB", "P1", null), "admin");
+        // 检查项建好后这条业务线停用了：启用的业务线里不再有它
+        when(roster.businessLines()).thenReturn(List.of(new PatrolConfigOptions.BusinessLineOption(OTHER_LINE, "测试线二", List.of("PROD"))));
+
+        PatrolRequiredCheckEntity edited = service.update(created.getId(), request(LINE, ENV, "XXL_JOB", "P0", true), "ops");
+
+        assertEquals("P0", edited.getDefaultSeverity(), "范围与编号没改：不校验业务线是否仍启用，内容照常能改");
+        assertTrue(edited.getEnabled());
+
+        PatrolRequiredCheckEntity renamed = service.update(created.getId(), request(LINE, ENV, "RENAMED", "P0", true), "ops");
+        assertEquals("RENAMED", renamed.getCheckCode(), "改编号只校验写法与唯一，业务线停用了也能改");
+        assertEquals("ops", renamed.getUpdatedBy());
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.update(created.getId(),
+                request(LINE, "TEST", "RENAMED", "P0", true), "ops")).getMessage().contains("业务线不存在或已停用"),
+                "改了环境就要校验范围：停用的业务线不行");
     }
 
     @Test

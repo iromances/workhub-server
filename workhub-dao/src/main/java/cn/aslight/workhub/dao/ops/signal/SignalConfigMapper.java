@@ -49,9 +49,11 @@ public interface SignalConfigMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insert(SignalConfigEntity entity);
 
+    /** 业务线、环境与其余字段都更新。业务线与环境联合唯一，改成与另一条配置都相同时由服务层先查一遍给出提示。 */
     @Update("""
             UPDATE ops_patrol_signal_config
-               SET enabled = #{enabled}, agent_id = #{agentId}, direct_notify_enabled = #{directNotifyEnabled},
+               SET business_line_code = #{businessLineCode}, environment_code = #{environmentCode},
+                   enabled = #{enabled}, agent_id = #{agentId}, direct_notify_enabled = #{directNotifyEnabled},
                    hard_signal_types = #{hardSignalTypes}, new_window_hours = #{newWindowHours},
                    spike_window_minutes = #{spikeWindowMinutes}, spike_threshold = #{spikeThreshold},
                    recurrent_quiet_days = #{recurrentQuietDays}, chronic_days = #{chronicDays},

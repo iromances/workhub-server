@@ -117,21 +117,77 @@ class OncallRosterServiceTest extends PatrolClosedLoopTestBase {
     }
 
     @Test
-    void updateOnlyChangesEnabledAndRemarkAndDisabledPeopleAreNotResolved() {
+    void updateChangesEnabledAndRemarkAndADisabledPersonIsNoLongerResolved() {
         var created = service.create(new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", true, "最初"), "admin");
 
-        var updated = service.update(created.id(), new OncallRosterRequest.Update(false, "休假"), "operator");
+        var updated = service.update(created.id(), new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", false, "休假"), "operator");
 
         assertFalse(updated.enabled());
         assertEquals("休假", updated.remark());
-        assertEquals("alice", updated.userName(), "唯一键的四项不可修改");
+        assertEquals("alice", updated.userName());
         assertEquals("PRIMARY", updated.role());
         assertEquals(clock.instant().atOffset(java.time.ZoneOffset.UTC).toLocalDateTime(), updated.updatedAt());
         assertEquals(List.of(), service.resolve("BL000012", "PROD", OncallRole.PRIMARY), "停用后不再参与路由");
 
-        service.update(created.id(), new OncallRosterRequest.Update(true, null), "operator");
+        var kept = service.update(created.id(), new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", null, "  "), "operator");
+        assertFalse(kept.enabled(), "修改时不传是否启用：保持原状，不把停用的人重新启用");
+        assertTrue(kept.remark() == null);
+
+        service.update(created.id(), new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", true, null), "operator");
         assertEquals(List.of("alice"), service.resolve("BL000012", "PROD", OncallRole.PRIMARY));
         assertTrue(service.list(null).getFirst().remark() == null);
+    }
+
+    // ---- v1.8：编辑可以改业务线、环境、角色、用户 ----
+
+    @Test
+    void updateCanChangeTheLineEnvironmentRoleAndUser() {
+        var created = service.create(new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", true, "最初"), "admin");
+
+        // 换人、换环境；角色、环境与首尾空格照新增的规则归一化
+        var moved = service.update(created.id(), new OncallRosterRequest("BL000012", " test ", "primary", " bob ", true, "换人"), "operator");
+
+        assertEquals(created.id(), moved.id(), "还是原来那一条记录");
+        assertEquals("TEST", moved.environmentCode());
+        assertEquals("PRIMARY", moved.role());
+        assertEquals("bob", moved.userName());
+        assertEquals(1, service.list(null).size());
+        assertEquals(List.of("bob"), service.resolve("BL000012", "TEST", OncallRole.PRIMARY), "改完后按新的范围路由");
+        assertEquals(List.of(), service.resolve("BL000012", "PROD", OncallRole.PRIMARY), "原来的范围不再有主值班");
+    }
+
+    @Test
+    void updateRejectsARangeAnotherRecordUsesBadRolesAndUnknownUsers() {
+        var created = service.create(new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", true, null), "admin");
+        service.create(new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "bob", true, null), "admin");
+
+        assertEquals("该用户已是该业务线在该环境下的主值班", assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new OncallRosterRequest("BL000012", "prod", "PRIMARY", "bob", true, null), "admin")).getMessage(),
+                "改成与另一条记录的业务线、环境、角色、用户都相同；环境不分大小写");
+        assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new OncallRosterRequest("BL000012", "PROD", "MANAGER", "alice", true, null), "admin"), "角色每次都校验");
+        assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "nobody", true, null), "admin"), "用户每次都校验");
+        assertEquals("alice", service.list(null).getFirst().userName(), "被拒绝的修改没有落库");
+        assertEquals("PROD", service.list(null).getFirst().environmentCode());
+    }
+
+    @Test
+    void updateChecksThatTheLineIsEnabledOnlyWhenTheLineChanges() {
+        var created = service.create(new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", true, null), "admin");
+        linesByName.get("BL000012").setEnabled(false); // 记录建好后这条业务线停用了
+
+        var edited = service.update(created.id(),
+                new OncallRosterRequest("BL000012", "PROD", "BACKUP", "alice", true, "业务线停用后改角色"), "operator");
+        assertEquals("BACKUP", edited.role(), "业务线没变：不校验它是否仍启用，照常能改");
+
+        assertEquals("业务线不存在或未启用: BL000013", assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new OncallRosterRequest("BL000013", "PROD", "PRIMARY", "alice", true, null), "operator")).getMessage(),
+                "改到别的业务线：那一条必须启用");
+
+        var shared = service.update(created.id(), new OncallRosterRequest("*", "PROD", "PRIMARY", "alice", true, null), "operator");
+        assertEquals("*", shared.businessLineCode());
+        assertEquals("全部业务线", shared.businessLineName());
     }
 
     @Test
@@ -142,7 +198,8 @@ class OncallRosterServiceTest extends PatrolClosedLoopTestBase {
 
         assertEquals(0, service.list(null).size());
         assertThrows(IllegalArgumentException.class, () -> service.delete(created.id(), "admin"));
-        assertThrows(IllegalArgumentException.class, () -> service.update(999L, new OncallRosterRequest.Update(true, null), "admin"));
+        assertThrows(IllegalArgumentException.class, () -> service.update(999L,
+                new OncallRosterRequest("BL000012", "", "PRIMARY", "alice", true, null), "admin"));
     }
 
     // ---- v1.4：全部业务线与四档回退 ----
@@ -166,7 +223,7 @@ class OncallRosterServiceTest extends PatrolClosedLoopTestBase {
         service.create(new OncallRosterRequest("*", "", "PRIMARY", "bob", true, null), "admin");
         assertEquals(List.of("alice"), service.resolve("BL000012", "PROD", OncallRole.PRIMARY));
 
-        service.update(disabled.id(), new OncallRosterRequest.Update(false, "休假"), "admin");
+        service.update(disabled.id(), new OncallRosterRequest("BL000012", "PROD", "PRIMARY", "alice", false, "休假"), "admin");
 
         assertEquals(List.of("bob"), service.resolve("BL000012", "PROD", OncallRole.PRIMARY), "业务线这一档没有启用的人时退到全部业务线");
     }

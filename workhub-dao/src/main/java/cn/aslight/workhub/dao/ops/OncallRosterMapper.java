@@ -46,17 +46,18 @@ public interface OncallRosterMapper {
                                          @Param("environmentCode") String environmentCode,
                                          @Param("role") String role);
 
-    @Select("""
-            SELECT COUNT(*) FROM ops_oncall_roster
+    /** 同一范围（业务线、环境）下某个角色的这个用户；四项是唯一键，至多一条，没有返回 null。 */
+    @Select("SELECT " + COLUMNS + """
+              FROM ops_oncall_roster
              WHERE business_line_code = #{businessLineCode}
                AND environment_code = #{environmentCode}
                AND role = #{role}
                AND user_name = #{userName}
             """)
-    long countByScopeRoleUser(@Param("businessLineCode") String businessLineCode,
-                              @Param("environmentCode") String environmentCode,
-                              @Param("role") String role,
-                              @Param("userName") String userName);
+    OncallRosterEntity findByScopeRoleUser(@Param("businessLineCode") String businessLineCode,
+                                           @Param("environmentCode") String environmentCode,
+                                           @Param("role") String role,
+                                           @Param("userName") String userName);
 
     @Insert("""
             INSERT INTO ops_oncall_roster(
@@ -68,10 +69,11 @@ public interface OncallRosterMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insert(OncallRosterEntity entity);
 
-    /** 只更新是否启用与备注；业务线、环境、角色、用户是唯一键，不可修改。 */
+    /** 六项都更新。业务线、环境、角色、用户是唯一键，改成与另一条记录都相同时由服务层先查一遍给出提示。 */
     @Update("""
             UPDATE ops_oncall_roster
-               SET enabled = #{enabled}, remark = #{remark}, updated_at = #{updatedAt}
+               SET business_line_code = #{businessLineCode}, environment_code = #{environmentCode},
+                   role = #{role}, user_name = #{userName}, enabled = #{enabled}, remark = #{remark}, updated_at = #{updatedAt}
              WHERE id = #{id}
             """)
     int update(OncallRosterEntity entity);

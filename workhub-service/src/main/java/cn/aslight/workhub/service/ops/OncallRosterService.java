@@ -95,9 +95,7 @@ public class OncallRosterService {
         OncallRole role = OncallRole.parse(request.role());
         String userName = requireActiveUser(request.userName());
         String environmentCode = normalizeEnvironment(request.environmentCode());
-        if (roster.countByScopeRoleUser(lineCode, environmentCode, role.name(), userName) > 0) {
-            throw new IllegalArgumentException("该用户已是" + PatrolScopes.label(lineCode) + "在该环境下的" + role.label());
-        }
+        requireAvailable(null, lineCode, environmentCode, role, userName);
         LocalDateTime now = now();
         OncallRosterEntity entity = new OncallRosterEntity();
         entity.setBusinessLineCode(lineCode);
@@ -115,12 +113,25 @@ public class OncallRosterService {
         return toResponse(saved, lineNames(), displayNames());
     }
 
-    /** 只改是否启用与备注。 */
+    /**
+     * 六项都可以改。角色与用户每次都校验；业务线只在改动时校验是否仍启用——记录所在的那条业务线后来停用了，这条记录照常能改。
+     * 业务线、环境、角色、用户是唯一键，改成与另一条记录都相同会被拒绝。
+     */
     @Transactional
-    public OncallRosterResponse update(Long id, OncallRosterRequest.Update request, String operator) {
+    public OncallRosterResponse update(Long id, OncallRosterRequest request, String operator) {
         OncallRosterEntity entity = requireEntity(id);
         String before = snapshot(entity);
-        entity.setEnabled(Boolean.TRUE.equals(request.enabled()));
+        boolean lineChanged = !entity.getBusinessLineCode().equals(trimToNull(request.businessLineCode()));
+        String lineCode = lineChanged ? requireScopeLine(request.businessLineCode()) : entity.getBusinessLineCode();
+        OncallRole role = OncallRole.parse(request.role());
+        String userName = requireActiveUser(request.userName());
+        String environmentCode = normalizeEnvironment(request.environmentCode());
+        requireAvailable(id, lineCode, environmentCode, role, userName);
+        entity.setBusinessLineCode(lineCode);
+        entity.setEnvironmentCode(environmentCode);
+        entity.setRole(role.name());
+        entity.setUserName(userName);
+        entity.setEnabled(request.enabled() == null ? entity.getEnabled() : request.enabled());
         entity.setRemark(trimToNull(request.remark()));
         entity.setUpdatedAt(now());
         if (roster.update(entity) != 1) {
@@ -192,6 +203,14 @@ public class OncallRosterService {
         if (normalized == null) throw new IllegalArgumentException("业务线编码不能为空");
         if (PatrolScopes.isAllLine(normalized)) return normalized;
         return requireEnabledBusinessLine(normalized).getBusinessLineCode();
+    }
+
+    /** 唯一键（业务线、环境、角色、用户）已被另一条记录占用时拒绝；id 是正在修改的那条，新增时传 null。 */
+    private void requireAvailable(Long id, String lineCode, String environmentCode, OncallRole role, String userName) {
+        OncallRosterEntity taken = roster.findByScopeRoleUser(lineCode, environmentCode, role.name(), userName);
+        if (taken != null && !taken.getId().equals(id)) {
+            throw new IllegalArgumentException("该用户已是" + PatrolScopes.label(lineCode) + "在该环境下的" + role.label());
+        }
     }
 
     private BusinessLineEntity requireEnabledBusinessLine(String code) {
