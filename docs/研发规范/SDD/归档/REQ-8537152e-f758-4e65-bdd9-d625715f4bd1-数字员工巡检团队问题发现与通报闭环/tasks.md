@@ -9,9 +9,9 @@
 - 所属项目或业务线（适用时）：沿用 Proposal，`工作台（BL000000）`
 - Proposal 版本：v1.3；v1.4（全局配置与独立菜单，2026-12-19 确认）；v1.5（后台子代理与续接轮次，需求发起人 2026-12-20 指示「把子代理的问题也修复掉」）；v1.6（启动不了的轮次不再搁置、巡检任务跟着收口，需求发起人 2026-12-20 指示「有问题修复下然后重启服务」）；v1.7（对话内工具留痕不再因序号冲突整笔回滚，同一条指示）；v1.8（巡检配置可以改范围、全部业务线可以再限定环境，需求发起人 2026-12-20 指示「放开编辑不是为了推翻老的决定，可以保留强校验，但是页面能编辑，改错了会有校验拦着」）；v1.9（慢 SQL 不参与巡检，登记为默认停用的内置信号源，需求发起人 2026-12-20 指示「保留在系统预警的慢sql里，不参与巡检」，并在两种做法里选定「登记为信号源吧」）
 - Design/契约版本：Design v1.3、§8（v1.4）与 §9（v1.5）、§10（v1.6）、§11（v1.7）、§12（v1.8）与 §13（v1.9）；[信号接入契约](contracts.md) v1.1；[ADR-01](ADR-01.md) 已采纳
-- 研发分支：v1.3 两仓均为功能分支 `feature/patrol-closed-loop-8537152e`（已于 2026-12-19 合入 `main` 并推送）。v1.4 两仓均为功能分支 `feature/patrol-global-config-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-global-config-8537152e/`，基线 `workhub-server` `main@a09da733`、`workhub-web` `main@ea2a152`。未收到合入推送的指示前不推送、不合入 `main`；2026-12-20 按需求发起人「合并到main并且推送」的指示，在 v1.5 验证通过后合入并推送：后端合并提交 `b741197d`、前端合并提交 `54165aa`。v1.8 两仓均为修复分支 `fix/patrol-config-edit-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-config-edit-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@fef2cc00`、`workhub-web` `main@59382aa`；2026-12-20 按需求发起人对「提交并合入 `main`」的答复「要」提交并合入：后端提交 `0748858f`（功能）、`183b4a04`（文档），合并提交 `a97e28d9`；前端提交 `d851186`（功能）、`498bebc`（文档），合并提交 `998d905`。未推送。v1.9 两仓均为功能分支 `feature/patrol-slow-sql-source-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-slow-sql-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@230af1a1`、`workhub-web` `main@998d905`；2026-12-20 按需求发起人「提交并合入main」的指示提交并合入：后端提交 `c5e92a40`（功能）、`290f8301`（文档），合并提交 `e0cbc6dc`；前端提交 `71d412e`（功能）、`8c164b2`（文档），合并提交 `132f49e`。未推送；
+- 研发分支：v1.3 两仓均为功能分支 `feature/patrol-closed-loop-8537152e`（已于 2026-12-19 合入 `main` 并推送）。v1.4 两仓均为功能分支 `feature/patrol-global-config-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-global-config-8537152e/`，基线 `workhub-server` `main@a09da733`、`workhub-web` `main@ea2a152`。未收到合入推送的指示前不推送、不合入 `main`；2026-12-20 按需求发起人「合并到main并且推送」的指示，在 v1.5 验证通过后合入并推送：后端合并提交 `b741197d`、前端合并提交 `54165aa`。v1.8 两仓均为修复分支 `fix/patrol-config-edit-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-config-edit-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@fef2cc00`、`workhub-web` `main@59382aa`；2026-12-20 按需求发起人对「提交并合入 `main`」的答复「要」提交并合入：后端提交 `0748858f`（功能）、`183b4a04`（文档），合并提交 `a97e28d9`；前端提交 `d851186`（功能）、`498bebc`（文档），合并提交 `998d905`。未推送。v1.9 两仓均为功能分支 `feature/patrol-slow-sql-source-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-slow-sql-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@230af1a1`、`workhub-web` `main@998d905`；2026-12-20 按需求发起人「提交并合入main」的指示提交并合入：后端提交 `c5e92a40`（功能）、`290f8301`（文档），合并提交 `e0cbc6dc`；前端提交 `71d412e`（功能）、`8c164b2`（文档），合并提交 `132f49e`；随后为修正「信号源」页签首次打开为空，前端提交 `ee634e6`，合并提交 `8ac611d`。未推送；
 - v1.4 规格确认（2026-12-19，需求发起人）：范围是 Proposal §4 与 Design §8 的全部改动。三项做法由需求发起人在三个问题里选定：值班与责任表按角色业务线优先、缺的角色用全局；应检清单业务线配了就只用业务线的；信号配置的全局覆盖全部业务线、各自全部环境。随后需求发起人指示「整理完方案就直接开工」，视为确认实施。
-- 任务计划状态：v1.3 已实现、已合入、待验收；v1.4 与 v1.5 已实现、已合入、待验收；v1.6 与 v1.7 已实现、已合入 `main`、待验收，开发分支为 `fix/patrol-stranded-run-8537152e`（工作树 `/Users/aslight/.zcode/worktrees/patrol-stranded-run-8537152e/`，基线 `main@0a65dd85`）；v1.8 已实现、已合入 `main`、待验收，分支见上一条；v1.9 已实现、已合入 `main`、待验收，未推送、未重启，分支见上文；合入与推送情况见本节末
+- 任务计划状态：v1.3 已实现、已合入、待验收；v1.4 与 v1.5 已实现、已合入、待验收；v1.6 与 v1.7 已实现、已合入 `main`、待验收，开发分支为 `fix/patrol-stranded-run-8537152e`（工作树 `/Users/aslight/.zcode/worktrees/patrol-stranded-run-8537152e/`，基线 `main@0a65dd85`）；v1.8 已实现、已合入 `main`、待验收，分支见上一条；v1.9 已实现、已合入 `main`、已重启、待验收，开发库上已生效，未推送，分支见上文；合入与推送情况见本节末
 - 阶段 1 回归（2026-12-19，功能分支）：后端 `mvn -o -B test -pl workhub-bootstrap -am` 全量通过，mcp-server 100、service 1630、controller 103、bootstrap 89，0 失败（跳过的 70 项是原本就要特定环境变量才跑的用例）；前端 `npm run build` 通过，`node --test tests/*.test.mjs` 在 Node 22.22.0 下 155 项通过，默认 Node 18.20.8 下失败的仍是原先 8 个直接引用 `.ts` 的文件。两仓各一次本地提交，未推送、未合入。
 - 联调（2026-12-19，功能分支）：另起实例接开发库，用现有的巡检员工走完信号、事件、批次、核实、通报、建单、时限升级、负责人回报与工单复查；发现并修正的问题与证据见 [联调报告](验证证据/联调/联调报告.md) 与 Design §3.5。回归：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp 100、service 1811、controller 113、bootstrap 98，0 失败；前端 `node --test` 180 项通过，类型检查与构建通过。本地提交，未推送、未合入。
 - v1.4 回归（2026-12-20，功能分支）：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1845（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败；前端 `node --test tests/*.test.mjs` 186 项、`vue-tsc --noEmit`、`npm run build` 通过。后端提交 `a756a922`（功能）、`b052eabb`（没有可用员工的范围不进待派）、`9a535f78`（`window_counts` 加宽）、`a36bec53`（超长类名截断）、`f70cd419`（Node 一律取 PATH）；前端提交 `90c7245`、`7746ec0`、`32d496a`。未推送、未合入。
@@ -22,7 +22,7 @@
 - v1.8 回归（2026-12-20，fix 分支）：后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1871（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败。前端 `node --test tests/*.test.mjs` 198 项（Node 22.24.0）、`vue-tsc --noEmit`、`tsc --noEmit`、`vite build` 通过。提交 `0748858f`、`183b4a04`。页面实测与未验证项见 T-24。
 - v1.8 的合入（2026-12-20）：需求发起人答复「要」后在主检出里合入，后端合并提交 `a97e28d9`、前端合并提交 `998d905`，合并后的内容与修复分支完全一致（逐文件比对无差异）；主检出里未提交的 `application.yml` 原样保留。没有推送。运行中的 8080 仍是旧代码，要重启才生效；前端要重新构建发布，并随后端一起上（T-24 的未验证项里写了原因）。
 - v1.9 回归（2026-12-20，功能分支）：后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1876（跳过 19）、controller 113、bootstrap 99（跳过 50），0 失败；前端 `node --test tests/*.test.mjs` 198 项（Node 22.24.0）、`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json` 通过。
-- v1.9 的合入（2026-12-20）：需求发起人指示「提交并合入main」后在主检出里合入，后端提交 `c5e92a40`（功能）、`290f8301`（文档），合并提交 `e0cbc6dc`；前端提交 `71d412e`（功能）、`8c164b2`（文档），合并提交 `132f49e`。合并后的内容与功能分支完全一致（`git diff` 分支与 `main` 无差异）；主检出里别人未提交的 `application.yml`、`业务运维分析方法.md`（后端）与 `shell.css`（前端）原样保留。没有推送。运行中的 8080 仍是旧代码，迁移 `V20261220_210000` 也还没在开发库执行，要重启才生效；前端开发服务读的是主检出，刷新页面就是新代码，但库里还没有 `ELK_SLOW_SQL` 这一行，要等后端重启之后「信号源」里才看得到「慢 SQL」。重启与开发库上的核对还没有做，等需求发起人指示。
+- v1.9 的合入（2026-12-20）：需求发起人指示「提交并合入main」后在主检出里合入，后端提交 `c5e92a40`（功能）、`290f8301`（文档），合并提交 `e0cbc6dc`；前端提交 `71d412e`（功能）、`8c164b2`（文档），合并提交 `132f49e`。合并后的内容与功能分支完全一致（`git diff` 分支与 `main` 无差异）；主检出里别人未提交的 `application.yml`、`业务运维分析方法.md`（后端）与 `shell.css`（前端）原样保留。没有推送。运行中的 8080 仍是旧代码，迁移 `V20261220_210000` 也还没在开发库执行，要重启才生效；前端开发服务读的是主检出，刷新页面就是新代码，但库里还没有 `ELK_SLOW_SQL` 这一行，要等后端重启之后「信号源」里才看得到「慢 SQL」。需求发起人随后重启了 8080（21:01:31 启动完成），迁移随之在开发库执行；重启后的核对，以及核对中发现并修正的「信号源」页签首次打开为空，见 T-25。前端为这一处修正又合入一次：提交 `ee634e6`，合并提交 `8ac611d`。仍然没有推送。
 - v1.6 与 v1.7 的合入、重启与推送（2026-12-20）：本地合并提交 `7039ba03`（v1.6）、`cf42f3b3`（v1.7）。按需求发起人「修复下然后重启服务」的指示，14:35 由实施方优雅停止 8080（IDEA 调试模式起的进程）并在 14:37 用同一份类路径、工作目录与环境变量从命令行重新启动，不带 IDEA 的调试器；停机约 2 分钟，当时在跑的 4 个批次被打断、记为执行器失联，事件按 60 分钟的间隔在 15:37 后重派并全部出报告。需求发起人答复「要」后推送，推送后的 `main` 为 `（以仓库为准）`。
 - 评审人：需求发起人
 - v1.6 修复（2026-12-20）：需求发起人指示「帮我监控下各业务线的巡检情况，如果卡住了检查下有问题修复下然后重启服务，保证跑完」。监控中发现保费分期 08:00 的定时巡检轮次因 CLI 预检不通过被收成「等待资源」，之后不重试、不能重发，巡检任务一直排队（Design §10.1）。当天先做了不涉及代码的恢复：9 个搁置的轮次用取消接口清掉，保费分期那条消息重发后正常排队执行；根因修复的规格见 Proposal §6、Design §10 与 T-22。开工依据与 v1.5 相同：需求发起人针对这个问题直接指示了修复并重启，规格先写后改；范围只限这两处判定，五个范围外的问题没有动。
@@ -56,7 +56,7 @@
 | T-22（v1.6） | 启动不了的轮次按失败收尾；巡检任务把等待资源当作已结束 | T-21 | 无 | Design §10；AC-35～AC-37 | 已实现，待验收 |
 | T-23（v1.7） | 对话内工具留痕撞上序号冲突时按最新序号重取 | T-22 | 无 | Design §11；AC-38～AC-40 | 已实现，待验收 |
 | T-24（v1.8） | 巡检配置可以改范围；全部业务线可以再限定环境 | T-23 | 无 | Design §12；AC-41～AC-45 | 已实现，待验收；已合入 `main`（`a97e28d9`），待重启、待发布前端 |
-| T-25（v1.9） | 慢 SQL 不参与巡检：登记为默认停用的内置信号源 | T-24 | 无 | Design §13；AC-46～AC-50 | 已实现，待验收；已合入 `main`（`e0cbc6dc`），未推送、待重启 |
+| T-25（v1.9） | 慢 SQL 不参与巡检：登记为默认停用的内置信号源 | T-24 | 无 | Design §13；AC-46～AC-50 | 已实现，待验收；已合入 `main`（`e0cbc6dc`），已重启，开发库已生效，未推送 |
 
 执行顺序：
 
@@ -652,7 +652,7 @@
 
 - 任务来源：需求发起人 2026-12-20 看信号事件时提出「我看到慢sql问题似乎还是很多」，决定「我倾向于把慢sql拆出去单独处理，这种属于不重要不紧急的事情」「保留在系统预警的慢sql里，不参与巡检」；问过「现在参与巡检的情况是不是在哪里配置的啊，默认不勾选慢SQL？」之后，在「登记为信号源」与「业务线配置页加勾选框」两种做法里选定「登记为信号源吧」。
 - 描述与目标：把慢 SQL 登记为内置信号源 `ELK_SLOW_SQL`，默认停用；归并任务对 `ELK` 来源里类别为「慢 SQL」的行按这个来源的启用开关决定处理还是越过；系统预警照常采集慢 SQL，留在「系统预警 → 慢 SQL」。
-- 输出：后端 `db/schema/mysql/V20261220_210000__patrol_signal_slow_sql_source.sql`（新增）、`SignalSourceService`、`SignalMergeService`、`SignalSourceServiceTest`、`SignalMergeServiceTest`、`PatrolSignalTestBase`、`PatrolSignalSlowSqlSourceMigrationTest`（新增）；前端 `src/views/ops/patrol/signalConfig.ts`、`tests/signal-config.test.mjs`；Proposal §9、Design §13、本节。
+- 输出：后端 `db/schema/mysql/V20261220_210000__patrol_signal_slow_sql_source.sql`（新增）、`SignalSourceService`、`SignalMergeService`、`SignalSourceServiceTest`、`SignalMergeServiceTest`、`PatrolSignalTestBase`、`PatrolSignalSlowSqlSourceMigrationTest`（新增）；前端 `src/views/ops/patrol/signalConfig.ts`、`tests/signal-config.test.mjs`、`src/views/ops/patrol/SignalConfigPanel.vue`（重启后核对时修正原有的缺陷：打开页面时一并加载信号源列表）；Proposal §9、Design §13、本节。
 - 前置依赖：T-24（已在 `main`）。
 - 允许修改范围：上述文件。
 - 明确不修改范围：系统预警的采集、过滤规则与页面；`ops_system_alert_event` 的表结构与 `source_type`；已有的事件、指纹字典与工单；信号配置表与四项配置的页面；归并特例。
@@ -661,7 +661,7 @@
 
 - [x] 条件 1（AC-46）：默认不参与。迁移后 `ELK_SLOW_SQL` 存在且停用、`ELK` 仍启用；`ELK` 来源里类别为 `SLOW_SQL` 的行不产生事件与字典、行上的指纹与事件为空、水位越过它；同来源的错误日志照常归并。（`theBuiltInSourcesAreSeededWithTheAgreedSwitches`、`slowSqlStaysOutOfPatrolWhileItsSourceIsOff`）
 - [x] 条件 2（AC-47）：打开即参与。`ELK_SLOW_SQL` 启用后，慢 SQL 行按原有规则归并成事件，预置的 `StatFilter` 归并特例照常生效；慢 SQL 的判断只看 `ELK_SLOW_SQL`，与 `ELK` 是否启用无关。（`slowSqlIsMergedOnceItsSourceIsSwitchedOn`、`slowSqlFollowsItsOwnSourceNotTheErrorLogSource`、改写的 `seededSlowSqlRuleStripsTrailingParameters`）
-- [ ] 条件 3（AC-48）：系统预警不受影响。目前只核对了改动范围：本次没有改系统预警的采集、过滤规则、表与页面（改动文件见本节的输出）。运行中的实例还是旧代码，开发库上的实际核对要等重启之后做。
+- [x] 条件 3（AC-48）：系统预警不受影响。本次没有改系统预警的采集、过滤规则、表与页面（改动文件见本节的输出）；重启后按「系统预警」页的默认筛选（prod、ERROR、慢 SQL）查询，21:05–21:08 仍有新的慢 SQL 事件，行上都没有归并（见下面的「重启后的核对」）。
 - [x] 条件 4（AC-49）：`ELK_SLOW_SQL` 不能删除、不能被重复登记；启用与停用写审计；迁移可重复执行。（`slowSqlIsABuiltInSourceThatStaysOffUntilItIsSwitchedOn`、`theSlowSqlSourceSeedCanBeAppliedAgainWithoutTouchingTheSwitch`、`PatrolSignalSlowSqlSourceMigrationTest`）
 - [x] 条件 5（AC-50）：后端全量回归 0 失败；前端单测通过。（结果见本节与元信息里的「v1.9 回归」）
 
@@ -671,12 +671,16 @@
 - 后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am`（已执行，通过）：mcp-server 100、service 1876（跳过 19）、controller 113、bootstrap 99（跳过 50），0 失败。迁移在这条命令里于 H2 上随服务层与启动模块的测试执行。
 - 前端（已执行，通过）：`node --test tests/*.test.mjs` 198 项（Node 22.24.0）、`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json`。工作树里没有重装依赖，`node_modules` 链到主检出已装好的那份。
 - 关键前提的核对（2026-12-20 20:55，开发库）：经事件详情接口抽了 4 个慢 SQL 事件各 50 行原始信号，类别都是 `SLOW_SQL`、来源都是 `ELK`（Design §13.1）。
-- 未验证项：
-  - 迁移没有在真实 MySQL 上执行过，只在 H2 与 Flyway 的 MySQL 解析器上验证。真实执行要等合入并重启 8080，由那时的 Flyway 完成；语句与 `V20261219_210000` 同形。
-  - 没有在真实页面上看到「信号源」里多出的「慢 SQL」一行和它没有删除按钮：运行中的 8080 与前端开发服务都是 `main` 的代码，库里也还没有这一行。
-  - 没有另起实例接开发库验证，理由同上。
+- 重启后的核对（2026-12-20 21:02–21:15，开发库；需求发起人 21:01 重启 8080，进程 21:01:31 启动完成）：
+  - 迁移在真实 MySQL 8.4 上执行成功：Flyway 日志 `Migrating schema workhub to version "20261220.210000 - patrol signal slow sql source"`、`Successfully applied 1 migration`，用时 0.154 秒。
+  - 慢 SQL 不再归并：信号事件里 logger 为 `StatFilter` 的事件共 536 行，重启之后新建 0 行、最近出现时间被更新 0 行，最晚的最近出现时间是 20:59:19（重启前）。21:10 时活跃 18 行、已停止 518 行，剩下的在各自的停止时间到后转为「已停止」。
+  - 系统预警照常采集：按「系统预警」页的默认筛选（prod、ERROR、慢 SQL）查询 1.7 秒返回，最新 8 条慢 SQL 事件的产生时间都在 21:05–21:08，行上的指纹都为空，即没有被归并。
+  - 页面：「信号配置 → 信号源」里有 `ELK_SLOW_SQL`「慢 SQL」一行，停用，只有「编辑」没有「删除」；`ELK` 仍是启用。
+- 核对中发现并修正的一处（前端）：页面刚打开时切到「信号源」显示“暂无数据”，接口里却有这一行。`SignalConfigPanel` 的 `onMounted` 只加载了下拉选项与业务线配置，信号源列表只在登记、修改、删除之后才取；自阶段 2 的前端（`3225b5a`）起就是这样，不是这次改动引入的，但它正好挡住了这次要用的功能。改成打开页面时一并加载，提交 `ee634e6`，合并提交 `8ac611d`；合并后在真实页面上看到了上面那一行。
+- 核对时留下的两条错误日志：为了看系统预警的慢 SQL，有两次请求没带环境与级别筛选（`GET /api/ops/system-alerts?eventCategory=SLOW_SQL`），各跑满 30 秒被取消，记了两条 `QueryTimeoutException`。重启后的其余日志没有错误。这个问题本身记在第 4 节的范围外问题第 7 项。
+- 没有做的：没有在页面上把「慢 SQL」打开再关掉，那会真的让慢 SQL 重新参与巡检；打开后的行为由单测覆盖。
 
-状态及真实结果：已实现，待验收；已合入 `main`（后端 `e0cbc6dc`、前端 `132f49e`），未推送、未重启。开发库里慢 SQL 此刻仍在参与巡检，重启 8080（迁移随之执行）之后才不参与。
+状态及真实结果：已实现，已合入 `main`（后端 `e0cbc6dc`；前端 `132f49e` 与 `8ac611d`），已重启，开发库上已生效：慢 SQL 只留在系统预警，不参与巡检。未推送，待验收。
 
 ## 4. 覆盖与评审
 
@@ -726,7 +730,8 @@
   3. **模型通道的业务错误**。批次 #24 在启动 4 个子代理后主会话的模型请求返回 `PROVIDER_BUSINESS_ERROR`，轮次失败，子代理被连带取消；平台只记了错误类型，没有记通道返回的原话。
   4. **数据库连接闪断会直接让进行中的轮次失败**。10:10:50 前后开发库连接断了一次，约 30 秒；跨过去的 4 个轮次都以 `Communications link failure` 失败（含批次 #26），没有重试。
   5. **`submit_report` 写轮次事件时序号冲突，整次提交回滚**。批次 #28（叉车，4 个事件）的助手 10:55、10:56、11:00、11:01 四次提交报告都被拒：`Duplicate entry 'ec7579f7-…-51'（-55、-62、-64）for key 'pm_agent_event.uk_agent_event_order'`，最后只能向巡检负责人上报「已核实但提交不了」。查库核对，这四个序号都是同一秒写入的对话活动事件（`CHAT_ACTIVITY`，`submit_report scheduled`）。代码里 `AgentRunStore.recordToolEvent` 等六处都是先 `nextEventOrdinal(runId)` 再 `insertEvent`，两步之间没有锁；按现象推断是工具自己的事务读最大序号时，同一刻的活动事件还没提交，读到的是旧值，插入就撞上它刚占的序号。撞键让事务回滚，事件键的幂等也帮不上。为什么这一轮四次都输给活动事件没有查清（今天其余 19 个批次的报告都提交成功），轮次长、活动事件多时可能更容易遇到。与子代理无关（#28 一次子代理都没开）。这是平台原有的问题；当天下午它又让保费分期的补跑巡检交不出报告，按需求发起人「有问题修复下」的指示由 T-23（v1.7）修复。
-  6. **信号事件、对账两个面板的错误提示不显示后端原因**（2026-12-20，排查 v1.8 时看到，没有改）。与 T-24 修正的四个面板是同一种写法（取请求库的错误文案），归并特例的增改、事件反馈被后端拒绝时看不到原因。排查时只读了代码，没有在页面上复现。
+  6. **信号事件、对账两个面板的错误提示不显示后端原因**（2026-12-20，排查 v1.8 时看到，没有改）。与 v1.8 时一样的错误提示写法（取请求库的错误文案），归并特例的增改、事件反馈被后端拒绝时看不到原因。排查时只读了代码，没有在页面上复现。
+  7. **系统预警看板不带环境、级别与时间范围时查询超时**（2026-12-20，核对 v1.9 时触发，没有改）。`GET /api/ops/system-alerts?eventCategory=SLOW_SQL` 跑满 30 秒被取消，返回 500；带上页面默认的 prod 与 ERROR 两个筛选时 1.7 秒返回。页面上把环境和级别筛选清空、又不选时间范围时会遇到。
 - v1.8（2026-12-20）：规格是 Proposal §8 与 Design §12，范围由需求发起人的指示确定，原话见 T-24 的任务来源；实施前把排查结论与三项改动列给需求发起人，需求发起人回复上述指示后开工，没有另行确认。`workhub-web` 的 `docs/frontend-architecture.md` 已随代码更新。工作台现状与迭代日志没有更新：本会话没有 WorkHub MCP 工具，主检出里也没有这两份文档的缓存（`workhub-cache/docs/BL000000-工作台/` 下只有 `需求/`），与 T-14 待开始是同一个原因。v1.8 没有表结构与配置变更，两个仓库都发布后才生效。
 - v1.9（2026-12-20）：规格是 Proposal §9 与 Design §13，范围由需求发起人的指示确定，原话见 T-25 的任务来源。实施前把现状、拟定规格（目标、做法、存量处理、限制、验证）和开关位置的三种选择列给需求发起人；需求发起人先选「信号配置页勾选框」，看过两种页内位置的对比与改动量后选定「登记为信号源吧」，视为确认实施，没有另行确认。工作台现状与迭代日志没有更新，原因同 v1.8（本会话没有 WorkHub MCP 工具，主检出里没有这两份文档的缓存）。v1.9 有一条迁移，两个仓库都发布并重启后才生效。
 - 已生效事实的核实与目标项目系统设计、迭代日志及专项文档更新：阶段 1 的 T-01～T-04 已实现、尚未验收，代码在功能分支上未合入，所以还没有已生效的事实；`workhub-web` 的两份前端文档已随代码更新。工作台现状与迭代日志在阶段 1 验收、合入后由 T-13、T-14 承接。v1.4 已生效的事实只有两个迁移：四个菜单（`V20261219_210000`）与 `window_counts` 加宽（`V20261220_010000`）已在开发库执行，对 `main` 的代码无害。v1.4 与 v1.5 的代码同在功能分支 `feature/patrol-global-config-8537152e` 上；需求发起人 2026-12-20 指示「合并到main并且推送」，并要求子代理的问题「验证收没问题再合并」，实施方在验证通过后执行了合入与推送：后端 `main` `a09da733..b741197d`、前端 `main` `ea2a152..54165aa`，10:51 推送成功；后端主检出里别人未提交的 `application.yml` 原样保留。合入后运行中的 8080 仍是旧代码，要重启才生效；`application.yml` 里巡检信号开关 `subagent-enabled` 现为 `false`，要用子代理需改成 `true` 再重启。合并后的代码只在开发库上多起一台实例验证过批次收口（见 T-21），没有部署到别的环境。v1.5 没有表结构与配置变更。

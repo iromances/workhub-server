@@ -1110,7 +1110,7 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 
 ## 13. v1.9：慢 SQL 不参与巡检，登记为默认停用的内置信号源（2026-12-20）
 
-对应 Proposal §9。新增一条迁移，改归并任务的一处判断与内置来源清单，前端改一个常量。
+对应 Proposal §9。新增一条迁移，改归并任务的一处判断与内置来源清单，前端改一个常量；开发库上核对时另修正了「信号源」页签首次打开为空的原有缺陷。
 
 ### 13.1 问题与证据
 
@@ -1139,6 +1139,7 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 - 判定只认类别，不认 logger：类别由系统预警的过滤规则决定。过滤规则把一条慢 SQL 归到「系统异常」时，它仍按错误日志处理。
 - 其他来源写入的行不受影响：只有 `ELK` 来源的慢 SQL 类别行改归属。
 - 归并特例第 1 条（`StatFilter` 去掉日志末尾的参数表）原样保留，启用后照常生效。
+- 前端：`signalConfig.ts` 的 `BUILT_IN_SOURCES` 加 `ELK_SLOW_SQL`，内置来源不显示删除。核对时另修正一处原有的缺陷：`SignalConfigPanel` 打开页面时不取信号源列表，切到「信号源」是空的；改成与业务线配置一并加载。
 
 **存量。** 不回填、不删除已有的慢 SQL 事件与字典；不拦截已经待派的事件；不改 `ops_system_alert_event` 的 `source_type`。活跃的慢 SQL 事件没有新信号可累加，到停止时间后由 `stopStale` 转为「已停止」。
 
@@ -1151,7 +1152,7 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
   - 迁移：`PatrolSignalSlowSqlSourceMigrationTest` 验证 Flyway 的 MySQL 解析器能解析、只有一条带条件的 `INSERT`、没有改表语句。
 - 后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am`：0 失败。
 - 前端：`node --test tests/*.test.mjs`（`BUILT_IN_SOURCES` 的断言随之更新）、`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json`。
-- 开发库上的核对（合入并重启 8080 之后，由需求发起人重启）：「信号配置 → 信号源」多一行停用的「慢 SQL」；「系统预警 → 慢 SQL」仍有新事件；「信号事件」里不再新增慢 SQL 事件，原有活跃的慢 SQL 事件在停止时间后转为「已停止」。
+- 开发库上的核对（2026-12-20 21:02–21:15，需求发起人 21:01 重启 8080 之后），结果与预期一致：迁移在 MySQL 8.4 上执行成功（`20261220.210000`）；「信号配置 → 信号源」多一行停用的「慢 SQL」，只有「编辑」没有「删除」；「系统预警 → 慢 SQL」21:05–21:08 仍有新事件，行上没有归并；「信号事件」里重启后没有新增或更新慢 SQL 事件，21:10 时 536 行里活跃 18 行、已停止 518 行，其余在停止时间到后转为「已停止」。核对时发现页面刚打开切到「信号源」是空的，这是自阶段 2 起就有的前端缺陷（信号源列表只在登记、修改、删除之后才取），已一并修正：`SignalConfigPanel` 打开页面时一并加载。详见 T-25。
 
 ### 13.4 回滚
 
