@@ -42,7 +42,7 @@ class SignalConfigAndSourceControllerTest {
         MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new SignalConfigController(service))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
         SignalModels.SignalParams params = new SignalDefaults(24, 10, 50, 7, 7, 200, 30, 60, 10, 1, 60, 24, 20, 50, 10, 10, 3,
-                "XXL_JOB", 200, 20000, false).params();
+                "XXL_JOB", 200, 20000, false, 1440).params();
         SignalModels.SignalConfigResponse response = new SignalModels.SignalConfigResponse(1L, "BL000012", "测试业务线", "PROD", true,
                 "agent-1", "巡检员工甲", true, "XXL_JOB", null, null, 20, null, null, null, null, 60, 5, null, null, null, null,
                 null, null, "试点", params, T0, T0);

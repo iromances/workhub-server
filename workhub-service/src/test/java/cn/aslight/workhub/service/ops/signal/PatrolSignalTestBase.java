@@ -203,7 +203,7 @@ public abstract class PatrolSignalTestBase {
         json = new ObjectMapper();
         stubAgentSide();
 
-        defaults = new SignalDefaults(24, 10, 50, 7, 7, 200, 30, 60, 10, 1, 60, 24, 20, 50, 10, 10, 3, "XXL_JOB", 200, 20000, false);
+        defaults = new SignalDefaults(24, 10, 50, 7, 7, 200, 30, 60, 10, 1, 60, 24, 20, 50, 10, 10, 3, "XXL_JOB", 200, 20000, false, 1440);
         switches = new ClosedLoopSwitches(true, true, true, false, "platform-owner", 24);
         sources = new SignalSourceService(sourceMapper, audit, json);
         configs = new SignalConfigService(configMapper, defaults, agentMapper, roster, audit, json);

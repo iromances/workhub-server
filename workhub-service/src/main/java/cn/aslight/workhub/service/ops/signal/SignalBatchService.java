@@ -211,7 +211,7 @@ public class SignalBatchService {
                     incidents.stop(incident.getId(), now);
                     resolved++;
                 } else {
-                    incidents.stopIfQuiet(incident.getId(), now.minusMinutes(params.stopMinutes()), now);
+                    incidents.stopIfQuiet(incident.getId(), now.minusMinutes(quietMinutes(incident, params)), now);
                 }
                 if (finding != null && !text(finding, "key").isBlank()) batches.updateItemFinding(item.getId(), text(finding, "key"));
                 SignalFingerprintEntity dict = dictionary.find(incident.getBusinessLineCode(), incident.getEnvironmentCode(),
@@ -291,6 +291,13 @@ public class SignalBatchService {
 
     private int fallbackMinutes(SignalBatchEntity batch) {
         return paramsOf(batch).fallbackMinutes();
+    }
+
+    /** 未解决的事件在批次收口后安静多久算停止，与归并任务的停止判断一致：回来的问题至少按「复发停止时间」算。 */
+    private int quietMinutes(SignalIncidentEntity incident, SignalModels.SignalParams params) {
+        SignalIncidentEntity previous = incident.getPreviousIncidentId() == null ? null : incidents.findById(incident.getPreviousIncidentId());
+        return SignalSupport.cameBack(incident, previous, defaults.recurringStopMinutes())
+                ? Math.max(params.stopMinutes(), defaults.recurringStopMinutes()) : params.stopMinutes();
     }
 
     private SignalModels.SignalParams paramsOf(SignalBatchEntity batch) {
