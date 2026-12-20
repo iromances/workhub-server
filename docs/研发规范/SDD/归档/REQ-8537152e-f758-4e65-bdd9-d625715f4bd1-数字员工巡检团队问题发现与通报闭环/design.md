@@ -944,3 +944,65 @@ v1.4 验收后给各业务线配置巡检时，发现运行实例（8080，`main
 ### 8.8 回滚
 
 应用回退到 v1.3 后，`*` 的配置行读不到（v1.3 按业务线编码精确查找），等同于没有全局配置；已有的按业务线的配置不受影响。菜单迁移新增的四个权限点保留即可，前端回退后「系统预警」里的页签恢复。
+
+## 9. v1.5：后台子代理与续接轮次（2026-12-20）
+
+### 9.1 问题出在哪
+
+ZCode CLI 0.18.4 里，Agent 工具启动的子代理默认在后台运行。主会话把事件分派完就结束自己的本轮，CLI 发出 `turn.completed`；子代理各自在自己的子会话里继续跑。一个子代理返回结果时，CLI 往主会话的输入队列里放一条「后台任务结果通知」，并**自己发起一轮新的执行**去消费它，这一轮的 inputId 不是平台的。v1.3 的 `ZCodeChatConversation.accept()` 在第一个 `turn.completed` 就关闭 stdin 收口，主执行器随即结束进程树，还在跑的子代理被一并取消。T-19 记录的批次 #8、#9、#10、#11、#14 都是这样失败的（「轮次结束但没有提交正式报告」）。
+
+### 9.2 协议事实
+
+以下取自 CLI 0.18.4 的 `zcode.cjs`，并在 2026-12-20 的真实轮次上逐条对上（开发库、ZCode CLI 通道、模型 glm-5.4）。
+
+| 事实 | 依据 |
+| --- | --- |
+| 子代理的启动与结束都作为 `session/event` 通知转来，类型一律是 `session.updated`，负载是 CLI 内部会话事件的原样 | 批次 #22（09:49:22 启动、09:58:49 结束）与下文 9.4 的验证轮次（10:16:26 三个启动）的调试日志 |
+| 同一件事来两条：子代理自己的一条（`agentId`、`executionId`、`agentType`、`background`、`childSessionId`、`parentToolCallId`、`status`、`outputFile`…）与后台任务清单的一条（`taskId`、`toolCallId`、`toolName=Agent`、`taskKind=subagent`、`childSessionId`、`cancellable`、`status`、`startedAt`、`completedAt`…） | 同上；CLI 里 `SubagentSpawned`/`SubagentStopped` 与 `BackgroundTaskStarted`/`BackgroundTaskCompleted` 两组事件 |
+| 启动与结束**都带 status**：启动是 `running`；结束是 `completed`、`failed`，被停止时子代理那条是 `stopped`、清单那条是 `cancelled`。清单那条结束时带 `completedAt`，`cancellable` 变为 false | CLI 里状态的取值（`vH`）与各处发事件时的写法；实测到 `running` 与 `completed` |
+| 前台子代理的启动与结束也是同样的事件，只是 `background` 为 false；它在本轮里同步等结果，拖不住本轮 | CLI 里前台分支的写法 |
+| 主会话结束后子代理返回结果：CLI 往主会话输入队列放一条 `backgroundNotification`，随后自己发起一轮；这一轮的 `turn.completed` 可能带 `backgroundSubagentResultConsumed=true` | CLI 的输入队列表里 10:25:31 这一条状态为 `promoted`；CLI 里 `drainPendingRuntimeCommandsForActiveLoop` 的写法 |
+| 事件类型为 `subagent.lifecycle`（带 `phase=spawned/stopped`）的是会话事件读取接口（`session/events`）的形态，实时通知里没有出现；代码里兼容，以 `phase` 为准 | CLI 里把内部事件映射成 `subagent.lifecycle` 的地方 |
+
+### 9.3 设计
+
+**轮次的状态。** 在原有的 `SEND → RUNNING → COMPLETE` 之间加一个等待态：
+
+```
+SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台子代理在跑──▶ COMPLETE
+                         │  ▲
+            turn.completed│  │turn.started（CLI 自己发起的续接轮次，turnId 是新的）
+            且还有后台子代理│  │
+                         ▼  │
+                  WAITING_BACKGROUND ──超过上限──▶ COMPLETE（以阶段性回复收口）
+```
+
+- 进入等待时记下本轮的回复作为阶段性回复，清空流式累积；续接轮次没有正文时用它收口。
+- 续接轮次的 `turn.started` 不校验 inputId（不是平台的），只要求带 turnId；之后的 `turn.completed`、`turn.failed`、流式事件按原规则处理。
+- 续接轮次结束时如果还有后台子代理在跑（例如三个子代理只回来一个），再次进入等待，直到没有为止。续接轮次里再启动新的后台子代理也同样对账。
+- `turn.failed`、`resultType` 不是 `success`：取消等待，按失败处理，错误不吞。
+
+**后台子代理的对账。** 两个集合（已启动、已结束），键是 `childSessionId`，在跑的个数是差集的大小。
+
+- 只记后台的：负载 `background` 为 true，或 `taskKind` 是 `subagent`（后台任务清单只收后台的）。前台子代理不计。
+- 结束的判定：类型是 `subagent.lifecycle` 时看 `phase` 是否为 `stopped`；否则带 `completedAt`，或 `status` 非空且不是 `running`、`pending`、`queued`、`starting`。
+- 状态看不懂（没有 `status`，也没有别的结束标志）时按仍在运行处理。多等一轮有上限兜底；少等会掐掉还在工作的子代理，后果更重。
+
+这一点是实测后才改对的：最初的写法是「带 status 的是结束」，而启动事件就带 `status=running`，会把刚启动的子代理记成已结束，等于没有修复。
+
+**等待上限。** 默认 30 分钟：每次进入等待时起一个虚拟线程重新计时，续接轮次开始时取消；到点仍没有子代理返回结果（没有续接轮次开始）就以阶段性回复收口并记一条告警。联调与 2026-12-20 的真实轮次里，单个子代理最长跑了约 16 分钟（15 分 32 秒、16 分 05 秒），30 分钟留出一倍余量。上限由构造参数传入，测试里可以调短。
+
+**任务文本。** 开着子代理时，在第 1 条要求后面补一句：「子代理在后台运行：启动后不要结束本轮，先做应检清单里不依赖它们的核实，等它们的结论都回来后再汇总提交报告。」实测模型据此用短间隔的等待守住本轮（批次 #22，单轮 21 分钟出报告）；续接是它提前结束本轮时的兜底，两条路都通。
+
+**调试留痕。** 子代理的启动与结束各记一条 DEBUG；每种非 `session/event` 的通知只记一次形状（遥测通知每分钟几十条，逐条记会刷满日志）。进入等待与续接轮次开始记 INFO，运行时能从日志看出轮次走到了哪一步。
+
+**收口缺陷。** `SignalBatchService.settle()` 里，没有报告时事件的核实结论与批次的失败原因取的是轮次的 `errorMessage`，没有截断。批次 #26 的轮次因数据库连接中断失败，错误信息连着 MyBatis 的报错共 1288 个字符，超过 `verification_summary` 与 `failure_reason` 的 1000 个字符，`UPDATE` 报 `Data too long`，收口事务整笔回滚：批次一直停在 `RUNNING`、占着这条线的会话位，每 30 秒告警一次，两台实例都收不了口。修法是在取原因的地方截到 1000 个字符。它与多实例无关，单实例同样会中；失败原因是一段报错文本时都会触发。
+
+### 9.4 验证
+
+- 单元测试（`ZCodeChatConversationTest` 15 项）：事件形状取自上面的实测；覆盖续接全流程（两个子代理分两次返回、中间再一次进入等待、最后没有正文时用阶段性回复收口）、本轮内已结束的后台子代理不影响收口、前台子代理不影响收口、失败与被停止都算结束、`subagent.lifecycle` 形态与状态看不懂时按在跑处理、超时收口、续接轮次失败。`SignalBatchServiceTest` 新增一项：1288 个字符的失败原因收口后两列都是 1000 个字符；还原修复时这项复现 `Value too long for column "verification_summary"`。
+- 真实轮次见 T-21。
+
+### 9.5 回滚
+
+应用回退到 v1.4 后，开着子代理的批次回到「主会话一结束就收口」的行为，应当同时把 `workhub.patrol.signal.subagent-enabled` 关掉。没有表结构变更，没有配置变更。
