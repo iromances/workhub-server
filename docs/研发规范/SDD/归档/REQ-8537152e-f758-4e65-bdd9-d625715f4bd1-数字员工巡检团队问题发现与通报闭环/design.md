@@ -1057,7 +1057,7 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 - 单元测试 `AgentRunStoreTest` 4 项：工具留痕撞键后按加锁读重取成功；重试上限与不吞错；同键事件已存在时不重复写；执行器留痕撞键后同样重取。只还原 `AgentRunStore` 时 3 项失败，报的就是 `Duplicate entry 'run-1-51' for key 'pm_agent_event.uk_agent_event_order'`。
 - 开发库上的只读实测见 11.1。
 - 后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am`。
-- 真实轮次：重启后重发保费分期的巡检消息，核对这次 `submit_report` 落库、任务已出报告（结果记在 T-23）。
+- 真实轮次（已执行，通过）：重启后重发保费分期的巡检消息，轮次 `ba542f4b` 在已有 108 条事件后 15:01:21 提交报告成功；同样的指令在旧代码上（轮次 `bcf8737e`）提交被拒。细节见 T-23。
 
 ### 11.4 回滚
 

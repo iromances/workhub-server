@@ -11,7 +11,7 @@
 - Design/契约版本：Design v1.3、§8（v1.4）与 §9（v1.5）、§10（v1.6）与 §11（v1.7）；[信号接入契约](contracts.md) v1.1；[ADR-01](ADR-01.md) 已采纳
 - 研发分支：v1.3 两仓均为功能分支 `feature/patrol-closed-loop-8537152e`（已于 2026-12-19 合入 `main` 并推送）。v1.4 两仓均为功能分支 `feature/patrol-global-config-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-global-config-8537152e/`，基线 `workhub-server` `main@a09da733`、`workhub-web` `main@ea2a152`。未收到合入推送的指示前不推送、不合入 `main`；2026-12-20 按需求发起人「合并到main并且推送」的指示，在 v1.5 验证通过后合入并推送：后端合并提交 `b741197d`、前端合并提交 `54165aa`
 - v1.4 规格确认（2026-12-19，需求发起人）：范围是 Proposal §4 与 Design §8 的全部改动。三项做法由需求发起人在三个问题里选定：值班与责任表按角色业务线优先、缺的角色用全局；应检清单业务线配了就只用业务线的；信号配置的全局覆盖全部业务线、各自全部环境。随后需求发起人指示「整理完方案就直接开工」，视为确认实施。
-- 任务计划状态：v1.3 已实现、已合入、待验收；v1.4 与 v1.5 已实现、已合入、待验收；v1.6 与 v1.7 已实现、待验收，在分支 `fix/patrol-stranded-run-8537152e` 上（工作树 `/Users/aslight/.zcode/worktrees/patrol-stranded-run-8537152e/`，基线 `main@0a65dd85`）；合入与推送情况见本节末
+- 任务计划状态：v1.3 已实现、已合入、待验收；v1.4 与 v1.5 已实现、已合入、待验收；v1.6 与 v1.7 已实现、已合入 `main`、待验收，开发分支为 `fix/patrol-stranded-run-8537152e`（工作树 `/Users/aslight/.zcode/worktrees/patrol-stranded-run-8537152e/`，基线 `main@0a65dd85`）；合入与推送情况见本节末
 - 阶段 1 回归（2026-12-19，功能分支）：后端 `mvn -o -B test -pl workhub-bootstrap -am` 全量通过，mcp-server 100、service 1630、controller 103、bootstrap 89，0 失败（跳过的 70 项是原本就要特定环境变量才跑的用例）；前端 `npm run build` 通过，`node --test tests/*.test.mjs` 在 Node 22.22.0 下 155 项通过，默认 Node 18.20.8 下失败的仍是原先 8 个直接引用 `.ts` 的文件。两仓各一次本地提交，未推送、未合入。
 - 联调（2026-12-19，功能分支）：另起实例接开发库，用现有的巡检员工走完信号、事件、批次、核实、通报、建单、时限升级、负责人回报与工单复查；发现并修正的问题与证据见 [联调报告](验证证据/联调/联调报告.md) 与 Design §3.5。回归：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp 100、service 1811、controller 113、bootstrap 98，0 失败；前端 `node --test` 180 项通过，类型检查与构建通过。本地提交，未推送、未合入。
 - v1.4 回归（2026-12-20，功能分支）：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1845（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败；前端 `node --test tests/*.test.mjs` 186 项、`vue-tsc --noEmit`、`npm run build` 通过。后端提交 `a756a922`（功能）、`b052eabb`（没有可用员工的范围不进待派）、`9a535f78`（`window_counts` 加宽）、`a36bec53`（超长类名截断）、`f70cd419`（Node 一律取 PATH）；前端提交 `90c7245`、`7746ec0`、`32d496a`。未推送、未合入。
@@ -19,7 +19,7 @@
 - v1.5 回归与上线配置（2026-12-20，功能分支）：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1853（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败。真实轮次验证与收口缺陷见 T-21。上线配置：需求发起人点名的六条业务线（BL000001 保费分期、BL000002 账单管理、BL000004 消费分期、BL000005 智能柜、BL000006 物流平台、BL000008 叉车）各配 PROD 的通报策略、应检清单（ELK 窗口统一为近 24 小时）、信号配置，巡检助手的定时都是每天 8 点、定时指令按保费分期的既有指令逐线改写并逐字核对；账单管理与物流平台的主数据原先只登记了 TEST 环境，经主数据接口补上 PROD（它们的 XXL-JOB 监测项与错误日志都在 PROD），并为这两条线新建了巡检助手（归属 admin，挂在巡检负责人下）。BL000011 新消费分期不在点名的范围里，事件核实保持之前的启用状态，定时没有配。启用后一分钟内账单管理就建了第一批（#29，2 个事件），20 分钟后出报告；账单管理 #31（7 个事件）与物流平台 #30（1 个事件）由开着子代理的验证实例创建，带子代理的任务文本，写下本条时还在核实。
 - v1.6 回归（2026-12-20，fix 分支）：后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1857（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败。提交 `e875fba2`。真实轮次验证没有做，理由见 Design §10.3。
 - v1.7 回归（2026-12-20，fix 分支）：后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1861（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败。提交 `0346f17b`。
-- 负责人：实施 ZCode（本会话）
+- v1.6 与 v1.7 的合入、重启与推送（2026-12-20）：本地合并提交 `7039ba03`（v1.6）、`cf42f3b3`（v1.7）。按需求发起人「修复下然后重启服务」的指示，14:35 由实施方优雅停止 8080（IDEA 调试模式起的进程）并在 14:37 用同一份类路径、工作目录与环境变量从命令行重新启动，不带 IDEA 的调试器；停机约 2 分钟，当时在跑的 4 个批次被打断、记为执行器失联，事件按 60 分钟的间隔在 15:37 后重派并全部出报告。需求发起人答复「要」后推送，推送后的 `main` 为 `（以仓库为准）`。
 - 评审人：需求发起人
 - v1.6 修复（2026-12-20）：需求发起人指示「帮我监控下各业务线的巡检情况，如果卡住了检查下有问题修复下然后重启服务，保证跑完」。监控中发现保费分期 08:00 的定时巡检轮次因 CLI 预检不通过被收成「等待资源」，之后不重试、不能重发，巡检任务一直排队（Design §10.1）。当天先做了不涉及代码的恢复：9 个搁置的轮次用取消接口清掉，保费分期那条消息重发后正常排队执行；根因修复的规格见 Proposal §6、Design §10 与 T-22。开工依据与 v1.5 相同：需求发起人针对这个问题直接指示了修复并重启，规格先写后改；范围只限这两处判定，五个范围外的问题没有动。
 
@@ -581,7 +581,7 @@
 - 真实轮次验证不做的理由见 Design §10.3；上线后第一次自然出现时核对。
 - 后端全量（已执行，通过）：`mvn -o -B -q test -pl workhub-bootstrap -am`，结果见条件 3。
 
-状态及真实结果：已实现，待验收；在分支 `fix/patrol-stranded-run-8537152e` 上，运行中的 8080 还是旧代码，要重启才生效。
+状态及真实结果：已实现，待验收；已合入 `main`（`7039ba03`），14:37 重启后 8080 上生效。库里原有的 9 个搁置轮次已用取消接口清掉，对应的巡检任务 `PT20261220-0001`、`PT20261219-0007` 随之落到已取消。
 
 ### T-23（v1.7）：对话内工具留痕撞上序号冲突时按最新序号重取
 
@@ -597,16 +597,16 @@
 - [x] 条件 1（AC-38）：撞上并发写入的序号后按加锁读到的序号重取成功，工具事务不回滚。（单测 `aToolEventThatHitsAConcurrentWritersOrdinalIsRetakenWithALockingRead`、`anExecutorEventThatHitsTheOrdinalTakenByAToolEventIsRetakenToo`；还原 `AgentRunStore` 后两项报 `Duplicate entry 'run-1-51' … uk_agent_event_order`、`'run-1-9'`）
 - [x] 条件 2（AC-39）：重试有上限、不吞错；同键事件已存在时不重复写。（单测 `theRetryIsGivenUpAfterTwoMoreAttemptsAndTheErrorIsNotSwallowed`、`anExistingEventWithTheSameKeyIsReturnedWithoutWritingAgain`）
 - [x] 条件 3（AC-40）：后端全量回归 0 失败。（mcp-server 100、service 1861（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败）
-- [ ] 条件 4：真实轮次——重启后重发保费分期的巡检消息，`submit_report` 落库并出报告。（结果见下）
+- [x] 条件 4：真实轮次——重启后重发保费分期的巡检消息，`submit_report` 落库并出报告。（轮次 `ba542f4b`：14:44 开始，15:01:21 `REPORT_SUBMITTED` 落库，报告《保费分期业务线 PROD 巡检报告（2026-12-20，14:40 日常巡检）》，22 个问题、20 条已核实，15:02:54 轮次完成；提交前轮次里已有 108 条事件）
 
 计划验证方式与结果：
 
 - 单元测试（已执行，通过）：`AgentRunStoreTest` 4 项。
 - 开发库只读实测：见 Design §11.1。
 - 后端全量（已执行，通过）：`mvn -o -B -q test -pl workhub-bootstrap -am`，结果见条件 3。
-- 真实轮次：待补（需要先重启 8080）。
+- 真实轮次（已执行，通过）：8080 在 14:37 用合并后的代码重启后，以原定时指令逐字发起新会话（`847e4da7`，轮次 `ba542f4b`），业务监测批次 24 提交并返回，15:01:21 提交报告成功、没有被拒；同样的指令在 13:39 那一轮（旧代码，轮次 `bcf8737e`）提交被拒、没有报告。重启后到 15:55 的 10 个事件核实批次全部出报告。
 
-状态及真实结果：已实现，待验收；分支 `fix/patrol-stranded-run-8537152e`，运行中的 8080 还是旧代码。
+状态及真实结果：已实现，待验收；已合入 `main`（`cf42f3b3`），14:37 重启后 8080 上生效。
 
 ## 4. 覆盖与评审
 
