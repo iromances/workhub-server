@@ -7,11 +7,11 @@
 - 需求名称与编码（沿用 Proposal 的固定编码，格式 `需求名称（需求编码）`）：`数字员工巡检团队问题发现与通报闭环（REQ-8537152e-f758-4e65-bdd9-d625715f4bd1）`
 - 涉及仓库与功能域：沿用 Proposal。`workhub-server` 的 `service/ops`、`service/agent`、`service/ticket`、`db/schema/mysql` 与 `workhub-job` 中的采集与监测任务；`workhub-web` 的驾驶舱、值班、策略、事件、应检清单、巡检任务与工单页面
 - 所属项目或业务线（适用时）：沿用 Proposal，`工作台（BL000000）`
-- Proposal 版本：v1.3；v1.4（全局配置与独立菜单，2026-12-19 确认）；v1.5（后台子代理与续接轮次，需求发起人 2026-12-20 指示「把子代理的问题也修复掉」）；v1.6（启动不了的轮次不再搁置、巡检任务跟着收口，需求发起人 2026-12-20 指示「有问题修复下然后重启服务」）；v1.7（对话内工具留痕不再因序号冲突整笔回滚，同一条指示）；v1.8（巡检配置可以改范围、全部业务线可以再限定环境，需求发起人 2026-12-20 指示「放开编辑不是为了推翻老的决定，可以保留强校验，但是页面能编辑，改错了会有校验拦着」）；v1.9（慢 SQL 不参与巡检，登记为默认停用的内置信号源，需求发起人 2026-12-20 指示「保留在系统预警的慢sql里，不参与巡检」，并在两种做法里选定「登记为信号源吧」）；v1.10（去掉巡检页面顶部的说明段落，需求发起人 2026-12-20 指示「删除文案以及类似的这种页面上的说明」）
-- Design/契约版本：Design v1.3、§8（v1.4）与 §9（v1.5）、§10（v1.6）、§11（v1.7）、§12（v1.8）、§13（v1.9）与 §14（v1.10）；[信号接入契约](contracts.md) v1.1；[ADR-01](ADR-01.md) 已采纳
-- 研发分支：v1.3 两仓均为功能分支 `feature/patrol-closed-loop-8537152e`（已于 2026-12-19 合入 `main` 并推送）。v1.4 两仓均为功能分支 `feature/patrol-global-config-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-global-config-8537152e/`，基线 `workhub-server` `main@a09da733`、`workhub-web` `main@ea2a152`。未收到合入推送的指示前不推送、不合入 `main`；2026-12-20 按需求发起人「合并到main并且推送」的指示，在 v1.5 验证通过后合入并推送：后端合并提交 `b741197d`、前端合并提交 `54165aa`。v1.8 两仓均为修复分支 `fix/patrol-config-edit-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-config-edit-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@fef2cc00`、`workhub-web` `main@59382aa`；2026-12-20 按需求发起人对「提交并合入 `main`」的答复「要」提交并合入：后端提交 `0748858f`（功能）、`183b4a04`（文档），合并提交 `a97e28d9`；前端提交 `d851186`（功能）、`498bebc`（文档），合并提交 `998d905`。未推送。v1.9 两仓均为功能分支 `feature/patrol-slow-sql-source-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-slow-sql-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@230af1a1`、`workhub-web` `main@998d905`；2026-12-20 按需求发起人「提交并合入main」的指示提交并合入：后端提交 `c5e92a40`（功能）、`290f8301`（文档），合并提交 `e0cbc6dc`；前端提交 `71d412e`（功能）、`8c164b2`（文档），合并提交 `132f49e`；随后为修正「信号源」页签首次打开为空，前端提交 `ee634e6`，合并提交 `8ac611d`。未推送。v1.10 两仓均为功能分支 `feature/patrol-page-copy-8537152e`，沿用 v1.9 的工作树，基线 `workhub-server` `main@b6c3b353`、`workhub-web` `main@8ac611d`；2026-12-20 按需求发起人「一并去掉，合入main」的指示提交并合入：后端提交 `a22bfb76`（文档），合并提交 `f6814c67`；前端提交 `aba97c7`（功能）、`61c4f43`（文档），合并提交 `4fdf991`。未推送。
+- Proposal 版本：v1.3；v1.4（全局配置与独立菜单，2026-12-19 确认）；v1.5（后台子代理与续接轮次，需求发起人 2026-12-20 指示「把子代理的问题也修复掉」）；v1.6（启动不了的轮次不再搁置、巡检任务跟着收口，需求发起人 2026-12-20 指示「有问题修复下然后重启服务」）；v1.7（对话内工具留痕不再因序号冲突整笔回滚，同一条指示）；v1.8（巡检配置可以改范围、全部业务线可以再限定环境，需求发起人 2026-12-20 指示「放开编辑不是为了推翻老的决定，可以保留强校验，但是页面能编辑，改错了会有校验拦着」）；v1.9（慢 SQL 不参与巡检，登记为默认停用的内置信号源，需求发起人 2026-12-20 指示「保留在系统预警的慢sql里，不参与巡检」，并在两种做法里选定「登记为信号源吧」）；v1.10（去掉巡检页面顶部的说明段落，需求发起人 2026-12-20 指示「删除文案以及类似的这种页面上的说明」）；v1.11（删除存量的慢 SQL 事件及其关联数据，需求发起人 2026-12-20 指示「帮我把事件里slow sql都删掉」，并答复「1.慢sql删除时，关联数据也删掉 2.数据物理删除」「都删了吧」「工单选1，报告选1」）
+- Design/契约版本：Design v1.3、§8（v1.4）与 §9（v1.5）、§10（v1.6）、§11（v1.7）、§12（v1.8）、§13（v1.9）、§14（v1.10）与 §15（v1.11）；[信号接入契约](contracts.md) v1.1；[ADR-01](ADR-01.md) 已采纳
+- 研发分支：v1.3 两仓均为功能分支 `feature/patrol-closed-loop-8537152e`（已于 2026-12-19 合入 `main` 并推送）。v1.4 两仓均为功能分支 `feature/patrol-global-config-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-global-config-8537152e/`，基线 `workhub-server` `main@a09da733`、`workhub-web` `main@ea2a152`。未收到合入推送的指示前不推送、不合入 `main`；2026-12-20 按需求发起人「合并到main并且推送」的指示，在 v1.5 验证通过后合入并推送：后端合并提交 `b741197d`、前端合并提交 `54165aa`。v1.8 两仓均为修复分支 `fix/patrol-config-edit-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-config-edit-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@fef2cc00`、`workhub-web` `main@59382aa`；2026-12-20 按需求发起人对「提交并合入 `main`」的答复「要」提交并合入：后端提交 `0748858f`（功能）、`183b4a04`（文档），合并提交 `a97e28d9`；前端提交 `d851186`（功能）、`498bebc`（文档），合并提交 `998d905`。未推送。v1.9 两仓均为功能分支 `feature/patrol-slow-sql-source-8537152e`，工作树 `/Users/aslight/.zcode/worktrees/patrol-slow-sql-8537152e/` 下的 `workhub-server` 与 `workhub-web`，基线 `workhub-server` `main@230af1a1`、`workhub-web` `main@998d905`；2026-12-20 按需求发起人「提交并合入main」的指示提交并合入：后端提交 `c5e92a40`（功能）、`290f8301`（文档），合并提交 `e0cbc6dc`；前端提交 `71d412e`（功能）、`8c164b2`（文档），合并提交 `132f49e`；随后为修正「信号源」页签首次打开为空，前端提交 `ee634e6`，合并提交 `8ac611d`。未推送。v1.10 两仓均为功能分支 `feature/patrol-page-copy-8537152e`，沿用 v1.9 的工作树，基线 `workhub-server` `main@b6c3b353`、`workhub-web` `main@8ac611d`；2026-12-20 按需求发起人「一并去掉，合入main」的指示提交并合入：后端提交 `a22bfb76`（文档），合并提交 `f6814c67`；前端提交 `aba97c7`（功能）、`61c4f43`（文档），合并提交 `4fdf991`。未推送。v1.11 的改动起初直接落在主检出的工作区里（基线 `main@981e1557`），2026-12-20 按需求发起人「合并到main」的指示移到功能分支 `feature/patrol-slow-sql-cleanup-8537152e` 上提交并合入，后端提交 `1a7b1eb2`（功能）；文档提交、合并提交与补记见元信息里的「v1.11 的提交与合入」。未推送。
 - v1.4 规格确认（2026-12-19，需求发起人）：范围是 Proposal §4 与 Design §8 的全部改动。三项做法由需求发起人在三个问题里选定：值班与责任表按角色业务线优先、缺的角色用全局；应检清单业务线配了就只用业务线的；信号配置的全局覆盖全部业务线、各自全部环境。随后需求发起人指示「整理完方案就直接开工」，视为确认实施。
-- 任务计划状态：v1.3 已实现、已合入、待验收；v1.4 与 v1.5 已实现、已合入、待验收；v1.6 与 v1.7 已实现、已合入 `main`、待验收，开发分支为 `fix/patrol-stranded-run-8537152e`（工作树 `/Users/aslight/.zcode/worktrees/patrol-stranded-run-8537152e/`，基线 `main@0a65dd85`）；v1.8 已实现、已合入 `main`、待验收，分支见上一条；v1.9 已实现、已合入 `main`、已重启、待验收，开发库上已生效，未推送，分支见上文；v1.10 已实现、已合入 `main`、待验收，开发服务上已生效，未推送，分支见上文；合入与推送情况见本节末
+- 任务计划状态：v1.3 已实现、已合入、待验收；v1.4 与 v1.5 已实现、已合入、待验收；v1.6 与 v1.7 已实现、已合入 `main`、待验收，开发分支为 `fix/patrol-stranded-run-8537152e`（工作树 `/Users/aslight/.zcode/worktrees/patrol-stranded-run-8537152e/`，基线 `main@0a65dd85`）；v1.8 已实现、已合入 `main`、待验收，分支见上一条；v1.9 已实现、已合入 `main`、已重启、待验收，开发库上已生效，未推送，分支见上文；v1.10 已实现、已合入 `main`、待验收，开发服务上已生效，未推送，分支见上文；v1.11 已实现、已合入 `main`、待验收，未推送，迁移 `V20261220_220000` 已在开发库执行（23:26 重启），库里的结果待核对；删慢 SQL 工单的清理命令没有对开发库运行过，分支见上文；合入与推送情况见本节末
 - 阶段 1 回归（2026-12-19，功能分支）：后端 `mvn -o -B test -pl workhub-bootstrap -am` 全量通过，mcp-server 100、service 1630、controller 103、bootstrap 89，0 失败（跳过的 70 项是原本就要特定环境变量才跑的用例）；前端 `npm run build` 通过，`node --test tests/*.test.mjs` 在 Node 22.22.0 下 155 项通过，默认 Node 18.20.8 下失败的仍是原先 8 个直接引用 `.ts` 的文件。两仓各一次本地提交，未推送、未合入。
 - 联调（2026-12-19，功能分支）：另起实例接开发库，用现有的巡检员工走完信号、事件、批次、核实、通报、建单、时限升级、负责人回报与工单复查；发现并修正的问题与证据见 [联调报告](验证证据/联调/联调报告.md) 与 Design §3.5。回归：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp 100、service 1811、controller 113、bootstrap 98，0 失败；前端 `node --test` 180 项通过，类型检查与构建通过。本地提交，未推送、未合入。
 - v1.4 回归（2026-12-20，功能分支）：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp-server 100、service 1845（跳过 19）、controller 113、bootstrap 98（跳过 50），0 失败；前端 `node --test tests/*.test.mjs` 186 项、`vue-tsc --noEmit`、`npm run build` 通过。后端提交 `a756a922`（功能）、`b052eabb`（没有可用员工的范围不进待派）、`9a535f78`（`window_counts` 加宽）、`a36bec53`（超长类名截断）、`f70cd419`（Node 一律取 PATH）；前端提交 `90c7245`、`7746ec0`、`32d496a`。未推送、未合入。
@@ -25,6 +25,7 @@
 - v1.9 的合入（2026-12-20）：需求发起人指示「提交并合入main」后在主检出里合入，后端提交 `c5e92a40`（功能）、`290f8301`（文档），合并提交 `e0cbc6dc`；前端提交 `71d412e`（功能）、`8c164b2`（文档），合并提交 `132f49e`。合并后的内容与功能分支完全一致（`git diff` 分支与 `main` 无差异）；主检出里别人未提交的 `application.yml`、`业务运维分析方法.md`（后端）与 `shell.css`（前端）原样保留。没有推送。运行中的 8080 仍是旧代码，迁移 `V20261220_210000` 也还没在开发库执行，要重启才生效；前端开发服务读的是主检出，刷新页面就是新代码，但库里还没有 `ELK_SLOW_SQL` 这一行，要等后端重启之后「信号源」里才看得到「慢 SQL」。需求发起人随后重启了 8080（21:01:31 启动完成），迁移随之在开发库执行；重启后的核对，以及核对中发现并修正的「信号源」页签首次打开为空，见 T-25。前端为这一处修正又合入一次：提交 `ee634e6`，合并提交 `8ac611d`。仍然没有推送。
 - v1.10 回归（2026-12-20，功能分支）：只改前端的展示文字。前端 `node --test tests/*.test.mjs` 198 项（Node 22.24.0）、`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json`、`vite build` 通过；页面实测见 T-26。需求发起人指示「一并去掉，合入main」，没有推送的指示。
 - v1.10 的合入（2026-12-20）：需求发起人指示「一并去掉，合入main」后在主检出里合入，后端提交 `a22bfb76`（文档），合并提交 `f6814c67`；前端提交 `aba97c7`（功能）、`61c4f43`（文档），合并提交 `4fdf991`。合并后的内容与功能分支完全一致（`git diff` 分支与 `main` 无差异）；主检出里别人未提交的文件原样保留。没有推送。只改前端的展示文字，没有后端、接口、表结构与配置变更，开发服务合入后即生效；合入后在开发服务上的页面核对见 T-26。
+- v1.11 回归（2026-12-20，主检出的工作区，提交之前）：后端全量 `mvn -o -B test -pl workhub-bootstrap -am` 通过，mcp-server 102、service 1883（跳过 19）、controller 113、bootstrap 101（跳过 50），0 失败（含清理命令的版本；之前的五条、七条语句两个版本分别是 service 1879，同样 0 失败）。为了让运行中的 8080（从主检出的 `target/classes` 起的）不被重写 class 文件，全量是在工作区的临时副本里跑的（`rsync` 排除 `.git`、`target`、`workhub-cache`、`logs`、`.idea` 与两个未跟踪目录），命令与项目惯用的一致，副本跑完已删除。只改后端，没有前端改动；主代码只新增清理命令的两个类，没有接口与权限变更。
 - v1.6 与 v1.7 的合入、重启与推送（2026-12-20）：本地合并提交 `7039ba03`（v1.6）、`cf42f3b3`（v1.7）。按需求发起人「修复下然后重启服务」的指示，14:35 由实施方优雅停止 8080（IDEA 调试模式起的进程）并在 14:37 用同一份类路径、工作目录与环境变量从命令行重新启动，不带 IDEA 的调试器；停机约 2 分钟，当时在跑的 4 个批次被打断、记为执行器失联，事件按 60 分钟的间隔在 15:37 后重派并全部出报告。需求发起人答复「要」后推送，推送后的 `main` 为 `（以仓库为准）`。
 - 评审人：需求发起人
 - v1.6 修复（2026-12-20）：需求发起人指示「帮我监控下各业务线的巡检情况，如果卡住了检查下有问题修复下然后重启服务，保证跑完」。监控中发现保费分期 08:00 的定时巡检轮次因 CLI 预检不通过被收成「等待资源」，之后不重试、不能重发，巡检任务一直排队（Design §10.1）。当天先做了不涉及代码的恢复：9 个搁置的轮次用取消接口清掉，保费分期那条消息重发后正常排队执行；根因修复的规格见 Proposal §6、Design §10 与 T-22。开工依据与 v1.5 相同：需求发起人针对这个问题直接指示了修复并重启，规格先写后改；范围只限这两处判定，五个范围外的问题没有动。
@@ -60,6 +61,7 @@
 | T-24（v1.8） | 巡检配置可以改范围；全部业务线可以再限定环境 | T-23 | 无 | Design §12；AC-41～AC-45 | 已实现，待验收；已合入 `main`（`a97e28d9`），待重启、待发布前端 |
 | T-25（v1.9） | 慢 SQL 不参与巡检：登记为默认停用的内置信号源 | T-24 | 无 | Design §13；AC-46～AC-50 | 已实现，待验收；已合入 `main`（`e0cbc6dc`），已重启，开发库已生效，未推送 |
 | T-26（v1.10） | 去掉巡检页面顶部的说明段落 | T-25 | 无 | Design §14；AC-51～AC-53 | 已实现，待验收；已合入 `main`（后端 `f6814c67`、前端 `4fdf991`），未推送 |
+| T-27（v1.11） | 删除存量的慢 SQL 事件及其关联数据 | T-25 | 无 | Design §15；AC-54～AC-59 | 已实现，待验收；已合入 `main`，未推送；迁移已在开发库执行（23:26 重启），库里的结果待核对；清理命令未对开发库运行 |
 
 执行顺序：
 
@@ -721,6 +723,99 @@
 
 状态及真实结果：已实现，已合入 `main`（后端 `f6814c67`、前端 `4fdf991`），开发服务上已生效，未推送，待验收。没有后端、接口、表结构与配置变更；正式环境要发布前端后才生效。
 
+### T-27（v1.11）删除存量的慢 SQL 事件及其关联数据
+
+- 任务来源：需求发起人 2026-12-20 看信号事件时指示「帮我把事件里slow sql都删掉」。
+- 描述与目标：一条迁移物理删除存量的慢 SQL 事件，连同指纹字典里对应的条目、批次里指向它们的明细、只核实过慢 SQL 的批次及其巡检任务（核实过别的类别事件的批次留下，事件数重算），并清掉慢 SQL 原始行上挂的事件（指纹留着）。原始慢 SQL 行由系统预警自带的清理任务删；还没有开始任何环节的慢 SQL 工单由一次性维护命令删（不进迁移）；动过的慢 SQL 工单与数字员工的会话、轮次、报告不动（Proposal §11、Design §15）。
+- 规格确认：分三轮。第一轮：实施前把现状与两件事列给需求发起人——删除范围三档（事件＋指纹字典＋行回填 / 只删事件 / 推荐项＋清批次明细）与执行方式三种（迁移脚本 / 实施方直连开发库 / 只给 SQL），外加一句「原始慢 SQL 行本身不建议删」。需求发起人答复「1.慢sql删除时，关联数据也删掉 2.数据物理删除」，按最宽的一档定范围：事件、指纹字典条目、批次明细都物理删除。执行方式没有指定，实施方取迁移脚本：可审阅、可测试、不直连数据库，而且只在需求发起人重启 8080 时执行。第一版交回时把「原始慢 SQL 行与批次、巡检任务、报告、工单不删」列给需求发起人确认，并说这几类「各加一条语句」。
+  第二轮：需求发起人答复「都删了吧」。实施方核对了这几类的下游（Design §15.1），发现上一轮的说法低估了：只核实过慢 SQL 的批次及其巡检任务自成一体，加进迁移（七条语句）；原始慢 SQL 行是系统预警的数据，随发布删会波及正式环境的慢 SQL 预警历史，改由系统预警自带的清理任务删；工单与报告的下游成串、值班会话按业务线共用，没有放进迁移，列出做法请需求发起人选。
+  第三轮：需求发起人答复「工单选1，报告选1」。工单只删还没有开始任何环节的，做成一次性维护命令；报告不动。
+- 输出：后端 `db/schema/mysql/V20261220_220000__patrol_signal_slow_sql_incident_cleanup.sql`（新增）、`service/ops/signal/SlowSqlTicketCleanup`（新增，主代码）、`maintenance/SlowSqlTicketCleanupCli`（新增，主代码）、`PatrolSignalTestBase`、`SignalSlowSqlCleanupMigrationTest`（新增）、`SlowSqlTicketCleanupTest`（新增）、`PatrolSignalSlowSqlIncidentCleanupMigrationTest`（新增）；Proposal §11、Design §15、本节。没有前端改动，没有接口与权限变更。
+- 前置依赖：T-25（v1.9，已在 `main`）。
+- 允许修改范围：上述文件。
+- 明确不修改范围：除新增的清理命令之外的主代码；接口、权限与页面；`ops_system_alert_event` 的行与表结构（迁移只清挂的事件）；数字员工的会话、轮次与报告；动过的工单；系统预警的采集与过滤规则。
+
+验收条件：
+
+- [x] 条件 1（AC-54）：只删慢 SQL 事件。名下原始行都是 `SLOW_SQL` 的事件删除，两条业务线都覆盖；错误日志的事件与它的原始行不变；名下混了错误日志的事件不删。（`cleanupDeletesSlowSqlIncidentsWithTheirDictionaryEntriesAndBatchItemsOnly`）
+- [x] 条件 2（AC-55）：关联数据一起删。慢 SQL 事件的字典条目删除；指向它们的批次明细删除；只核实过慢 SQL 的批次与它的巡检任务删除；核实过错误日志事件的批次留下、事件数重算成 1、它的巡检任务不变；定时巡检的任务不变；错误日志的字典条目与明细不变。（同一个用例）
+- [x] 条件 3（AC-56）：原始的慢 SQL 行留在系统预警。行还在，挂的 `incident_id` 清空、`fingerprint` 留着；没有归并过的慢 SQL 行原样不动；事件还在时挂在它名下的慢 SQL 行也不清。（同一个用例）
+- [x] 条件 4（AC-57）：迁移可重复执行，不改表结构；后端全量回归 0 失败。（`cleanupCanBeAppliedAgainWithoutChangingAnything`、`cleanupChangesNothingWhenNoSlowSqlWasEverMerged`、`PatrolSignalSlowSqlIncidentCleanupMigrationTest`；全量结果见下面与元信息里的「v1.11 回归」）
+- [x] 条件 5（AC-58）：迁移随发布是安全的。`DELETE` 只有五条，只落在批次明细、巡检任务、批次、指纹字典与事件五张表上；没有改表与新增数据的语句。（`PatrolSignalSlowSqlIncidentCleanupMigrationTest`）
+- [x] 条件 6（AC-59）：清理命令只删没动过的慢 SQL 工单。演练不写库；写库只删没动过的及其流转日志与回执，动过的留下并列出原因，别的签名的工单不碰；迁移执行之后照样认得出；认不出指纹时什么都不删。（`SlowSqlTicketCleanupTest` 4 项，启动方式另按 §15.3 的环境变量与参数实际跑过一遍）
+
+计划验证方式与结果：
+
+- 单测（已执行，通过）：`SignalSlowSqlCleanupMigrationTest` 3 项、`SlowSqlTicketCleanupTest` 4 项、`PatrolSignalSlowSqlIncidentCleanupMigrationTest` 1 项，内容见 Design §15.4。迁移测试数据的形状由真实的归并服务产生：先把慢 SQL 来源打开让它归并出事件，再关掉。第一版迁移（只删事件并清原始行，两条语句）的几轮失败都出在测试自己身上：没有先让水位跑过一遍、迁移之后才去读已经被清掉的事件 ID、期望串里多写了空格；之后的两个版本改完一次通过。清理命令的测试第一轮有两处断言写错（把「另一条业务线那一行本来就没有事件引用」算成了 1，又用错了指纹），改的是断言，命令的语句没有改。
+- 后端全量 `mvn -o -B test -pl workhub-bootstrap -am`（已执行，通过，含清理命令的版本）：mcp-server 102、service 1883（跳过 19）、controller 113、bootstrap 101（跳过 50），0 失败，用时 1 分 45 秒；在临时副本里跑，原因见元信息里的「v1.11 回归」。
+- 清理命令的启动方式（已执行，通过）：用编译产物加内存库的驱动，按 §15.3 的环境变量与参数实际启动，对一个临时库跑了一遍——演练只列清单；`--apply` 删掉两张没动过的慢 SQL 工单（两条建单日志、一条回执），已流转的那张与别的签名的工单保留；再演练一次没有可删的；参数不对、缺环境变量各报一条明确的错误。第一次冒烟给临时库设了空密码，命令拒绝空白的连接信息（与 `AttachmentContentBackfillCli` 一致），换一个密码后通过。
+- 没有做的：
+  - 实施方没有连开发库。没有逐项核对删掉的行数，库里的数字沿用 T-25 在 21:10 的核对（慢 SQL 事件 536 行）；也不知道开发库里有多少张没动过的慢 SQL 工单，要等清理命令演练。
+  - 清理命令没有在真实 MySQL 上执行过，只在 H2 和用内存库启动命令上验证。
+  - 没有推送。
+- 迁移在开发库上的执行（2026-12-20 23:26–23:27，需求发起人重启 8080，实施方从应用日志 `logs/workhub-server.log` 里读到，没有连库）：`Current version of schema workhub: 20261220.210000` → `Migrating schema workhub to version "20261220.220000 - patrol signal slow sql incident cleanup"` → `Successfully applied 1 migration to schema workhub, now at version v20261220.220000 (execution time 01:06.346s)`。启动时加载的那份脚本与工作区里的逐字一致（七条语句，第 7 条保留指纹），所以开发库里名下都是慢 SQL 的事件、它们的字典条目、批次里的慢 SQL 明细、只核实过慢 SQL 的批次及其巡检任务已经删除，慢 SQL 原始行上挂着的事件已清、指纹还在。执行用了 1 分 06 秒（原始行表的 `incident_id` 上没有索引，几条子查询各扫一遍），这段时间应用还没起来。重启之后到 23:40 为止没有 ERROR 日志，信号归并与批次对账没有异常。
+- 迁移之后开发库上的核对（待做，实施方没有连库）：
+
+  ```sql
+  -- 应为 0：慢 SQL 事件（不为 0 说明这些事件的原始行已被清空，迁移认不出来）
+  SELECT COUNT(*) FROM ops_signal_incident WHERE logger_name = 'com.alibaba.druid.filter.stat.StatFilter';
+  -- 应为 0：慢 SQL 的字典条目
+  SELECT COUNT(*) FROM ops_signal_fingerprint WHERE logger_name = 'com.alibaba.druid.filter.stat.StatFilter';
+  -- 应为 0：没有明细的批次
+  SELECT COUNT(*) FROM ops_signal_batch b
+   WHERE NOT EXISTS (SELECT 1 FROM ops_signal_batch_item i WHERE i.batch_id = b.id);
+  -- 应为 0：批次已经不在了的巡检任务
+  SELECT COUNT(*) FROM ops_patrol_task t
+   WHERE t.batch_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ops_signal_batch b WHERE b.id = t.batch_id);
+  -- 应为 0：事件数与明细数不一致的批次
+  SELECT COUNT(*) FROM ops_signal_batch b
+   WHERE b.incident_count <> (SELECT COUNT(*) FROM ops_signal_batch_item i WHERE i.batch_id = b.id);
+  -- 应为 0：慢 SQL 行上还挂着事件；第二个数大于 0 说明指纹还在，清理命令认得出工单
+  SELECT COUNT(*) AS linked FROM ops_system_alert_event WHERE event_category = 'SLOW_SQL' AND incident_id IS NOT NULL;
+  SELECT COUNT(DISTINCT business_line_code, fingerprint) AS fingerprints FROM ops_system_alert_event
+   WHERE event_category = 'SLOW_SQL' AND fingerprint IS NOT NULL;
+  ```
+- 怎么运行（待需求发起人执行；连接信息取 `application-dev.yml` 里 `spring.datasource.druid` 的 url、username、password）：
+
+  ```bash
+  cd workhub-server
+  export WORKHUB_SLOW_SQL_TICKET_CLEANUP_JDBC_URL='<druid.url>' \
+         WORKHUB_SLOW_SQL_TICKET_CLEANUP_DB_USER='<druid.username>' \
+         WORKHUB_SLOW_SQL_TICKET_CLEANUP_DB_PASSWORD='<druid.password>'
+  CP="workhub-bootstrap/target/classes:workhub-service/target/classes:$HOME/.m2/repository/com/mysql/mysql-connector-j/9.6.0/mysql-connector-j-9.6.0.jar"
+  java -cp "$CP" cn.aslight.workhub.maintenance.SlowSqlTicketCleanupCli            # ① 演练：只列清单
+  java -cp "$CP" cn.aslight.workhub.maintenance.SlowSqlTicketCleanupCli --apply    # ② 删除
+  ```
+
+  - `target/classes` 里要有这两个新类：23:26 重启时 IDEA 已经编译进去（编译产物晚于源文件）。
+  - 运行顺序：①演练，看清单（`DELETE` 行留底）；②`--apply`；③系统预警的模糊删除任务。①②必须在③之前——③会把原始行删掉，之后命令认不出工单（输出 `NO_FINGERPRINT`）。迁移已经在 23:26 重启时执行，认工单用的指纹还在原始行上，所以现在就可以跑。
+  - 输出里 `KEEP … reason=…` 的工单是动过的，留在工单中心。
+- 原始慢 SQL 行怎么删（不由迁移删，放在清理命令之后）：在「系统预警」页提交「模糊删除任务」，消息关键字填 `slow sql`。它在全部历史预警里物理删除错误消息模糊匹配的事件及关联站内通知，有清理任务记录，不影响 ELK 原始日志；当前页面的查询条件不参与。慢 SQL 的采集仍在继续，删完之后新采集的行照常入库。
+- 报告（值班会话里核实慢 SQL 的轮次）：需求发起人选定不动。轮次留在值班会话的历史里，对应的批次与任务已经删了。
+- 重启后的核对（待做）：8080 重启时 Flyway 执行 `20261220.220000`，之后在开发库上查：
+
+  ```sql
+  -- 迁移记录：一行，success 为 1
+  SELECT installed_on, execution_time, success FROM flyway_schema_history WHERE version = '20261220.220000';
+  -- 应为 0：慢 SQL 事件（不为 0 说明这些事件的原始行已被清空，迁移认不出来）
+  SELECT COUNT(*) FROM ops_signal_incident WHERE logger_name = 'com.alibaba.druid.filter.stat.StatFilter';
+  -- 应为 0：慢 SQL 的字典条目
+  SELECT COUNT(*) FROM ops_signal_fingerprint WHERE logger_name = 'com.alibaba.druid.filter.stat.StatFilter';
+  -- 应为 0：没有明细的批次
+  SELECT COUNT(*) FROM ops_signal_batch b
+   WHERE NOT EXISTS (SELECT 1 FROM ops_signal_batch_item i WHERE i.batch_id = b.id);
+  -- 应为 0：批次已经不在了的巡检任务（trigger_type 为 SIGNAL 且 batch_id 不为空）
+  SELECT COUNT(*) FROM ops_patrol_task t
+   WHERE t.batch_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ops_signal_batch b WHERE b.id = t.batch_id);
+  -- 应为 0：事件数与明细数不一致的批次
+  SELECT COUNT(*) FROM ops_signal_batch b
+   WHERE b.incident_count <> (SELECT COUNT(*) FROM ops_signal_batch_item i WHERE i.batch_id = b.id);
+  -- 应为 0：慢 SQL 行上还挂着事件
+  SELECT COUNT(*) FROM ops_system_alert_event WHERE event_category = 'SLOW_SQL' AND incident_id IS NOT NULL;
+  ```
+
+状态及真实结果：已实现，已合入 `main`、待验收，未推送。迁移 `V20261220_220000` 已在开发库执行（2026-12-20 23:26，需求发起人重启 8080 时由 Flyway 执行，见上面「迁移在开发库上的执行」）；库里的结果还没有人用查询核对。清理命令没有对开发库运行过，等需求发起人演练后决定；原始慢 SQL 行、动过的慢 SQL 工单与数字员工的报告没有删。
+
 ## 4. 覆盖与评审
 
 - Proposal 成功标准是否均映射至任务：
@@ -761,6 +856,7 @@
   | AC-41～AC-45 | T-24 |
   | AC-46～AC-50 | T-25 |
   | AC-51～AC-53 | T-26 |
+  | AC-54～AC-59 | T-27 |
 
 - Design 接口/数据/非功能约束是否均有承接：数据模型里的每张表与变更都对应到一个任务；幂等、并发与防风暴在 T-05、T-06、T-07、T-08；权限、审计与降级在各任务的验收条件里；开关与灰度在 T-13；信号接入契约在 T-05 落地、T-13 交付。
 - 未覆盖项及原因：本需求的规格没有未覆盖项。Design 第 6 节各项的确认状态见该节。
@@ -775,7 +871,8 @@
 - v1.8（2026-12-20）：规格是 Proposal §8 与 Design §12，范围由需求发起人的指示确定，原话见 T-24 的任务来源；实施前把排查结论与三项改动列给需求发起人，需求发起人回复上述指示后开工，没有另行确认。`workhub-web` 的 `docs/frontend-architecture.md` 已随代码更新。工作台现状与迭代日志没有更新：本会话没有 WorkHub MCP 工具，主检出里也没有这两份文档的缓存（`workhub-cache/docs/BL000000-工作台/` 下只有 `需求/`），与 T-14 待开始是同一个原因。v1.8 没有表结构与配置变更，两个仓库都发布后才生效。
 - v1.9（2026-12-20）：规格是 Proposal §9 与 Design §13，范围由需求发起人的指示确定，原话见 T-25 的任务来源。实施前把现状、拟定规格（目标、做法、存量处理、限制、验证）和开关位置的三种选择列给需求发起人；需求发起人先选「信号配置页勾选框」，看过两种页内位置的对比与改动量后选定「登记为信号源吧」，视为确认实施，没有另行确认。工作台现状与迭代日志没有更新，原因同 v1.8（本会话没有 WorkHub MCP 工具，主检出里没有这两份文档的缓存）。v1.9 有一条迁移，两个仓库都发布并重启后才生效。
 - v1.10（2026-12-20）：规格是 Proposal §10 与 Design §14，范围由需求发起人的指示确定，原话见 T-26 的任务来源；只改前端的展示文字，没有后端、接口、表结构与配置变更，前端发布后生效。工作台现状与迭代日志没有更新，原因同 v1.8。当天已按需求发起人的指示合入 `main`，合入后的核对见 T-26。
+- v1.11（2026-12-20）：规格是 Proposal §11 与 Design §15，范围由需求发起人的指示与答复确定，原话见 T-27 的任务来源；只新增一条迁移与一个不进迁移的清理命令，没有接口、权限与前端变更。需求发起人 23:26 重启 8080 时迁移已在开发库执行（从应用日志确认，库里的结果待核对）。需求发起人随后指示「都删了吧」，又答复「工单选1，报告选1」：只核实过慢 SQL 的批次及其巡检任务加进了迁移；还没开始任何环节的慢 SQL 工单由一次性维护命令 `SlowSqlTicketCleanupCli` 删（默认演练，`--apply` 才写库，不进迁移，没有对开发库运行过）；原始慢 SQL 行改由系统预警自带的清理任务删；数字员工的报告不动。工作台现状与迭代日志没有更新，原因同 v1.8。已按需求发起人的指示提交并合入 `main`，没有推送。
 - 已生效事实的核实与目标项目系统设计、迭代日志及专项文档更新：阶段 1 的 T-01～T-04 已实现、尚未验收，代码在功能分支上未合入，所以还没有已生效的事实；`workhub-web` 的两份前端文档已随代码更新。工作台现状与迭代日志在阶段 1 验收、合入后由 T-13、T-14 承接。v1.4 已生效的事实只有两个迁移：四个菜单（`V20261219_210000`）与 `window_counts` 加宽（`V20261220_010000`）已在开发库执行，对 `main` 的代码无害。v1.4 与 v1.5 的代码同在功能分支 `feature/patrol-global-config-8537152e` 上；需求发起人 2026-12-20 指示「合并到main并且推送」，并要求子代理的问题「验证收没问题再合并」，实施方在验证通过后执行了合入与推送：后端 `main` `a09da733..b741197d`、前端 `main` `ea2a152..54165aa`，10:51 推送成功；后端主检出里别人未提交的 `application.yml` 原样保留。合入后运行中的 8080 仍是旧代码，要重启才生效；`application.yml` 里巡检信号开关 `subagent-enabled` 现为 `false`，要用子代理需改成 `true` 再重启。合并后的代码只在开发库上多起一台实例验证过批次收口（见 T-21），没有部署到别的环境。v1.5 没有表结构与配置变更。
-- 关联 Proposal、Design 与契约的版本链接：[Proposal](proposal.md) v1.3（§4 为 v1.4、§5 为 v1.5、§6 为 v1.6、§7 为 v1.7、§8 为 v1.8、§9 为 v1.9、§10 为 v1.10）、[Design](design.md) v1.3（§3.1 为实施补充，§8 为 v1.4，§9 为 v1.5，§10 为 v1.6，§11 为 v1.7，§12 为 v1.8，§13 为 v1.9，§14 为 v1.10）、[信号接入契约](contracts.md) v1.1、[ADR-01](ADR-01.md) 已采纳。
+- 关联 Proposal、Design 与契约的版本链接：[Proposal](proposal.md) v1.3（§4 为 v1.4、§5 为 v1.5、§6 为 v1.6、§7 为 v1.7、§8 为 v1.8、§9 为 v1.9、§10 为 v1.10、§11 为 v1.11）、[Design](design.md) v1.3（§3.1 为实施补充，§8 为 v1.4，§9 为 v1.5，§10 为 v1.6，§11 为 v1.7，§12 为 v1.8，§13 为 v1.9，§14 为 v1.10，§15 为 v1.11）、[信号接入契约](contracts.md) v1.1、[ADR-01](ADR-01.md) 已采纳。
 - 已收到的单项确认与澄清（需求发起人，2026-12-19）：事件分发由平台完成，不由巡检负责人分发（Design 的 Q14）；“保活”指平台一直监控各业务线的事件，由平台监控承担，不让巡检员工的进程常驻（Q13 关闭）；首批接入的信号为 ELK 错误日志与 xxljob，MQ 与 Sentry 暂缓，服务器维度与各服务运行情况预留不接（Q5 的一部分）。这两项只确认了结论，不代表完整规格已确认。v1.5 的范围由需求发起人 2026-12-20 的指示确定（原话「4.把子代理的问题也修复掉，验证收没问题再合并到main并推送」），实施前写明在 Proposal §5 与 Design §9，没有另行确认；收口时失败原因超列宽的缺陷是验证中发现的，一并修正并记在 T-21。
 - 完整规格统一确认的范围、规格版本、结论、确认人与日期：**范围**为四个阶段的全部规格（Proposal、Design、信号接入契约、ADR-01）；**规格版本** v1.3；**结论**可以开工，原话“可以最后整理一次方案， 可以开工了”；**确认人**需求发起人；**日期** 2026-12-19。实施按阶段 1 到 4 的顺序，每个阶段独立验收。Design 第 6 节的 Q1–Q4、Q7–Q12 按建议值实施，验收前可另行指示；Q11 的只读授权需在执行 T-00 前单独取得。
