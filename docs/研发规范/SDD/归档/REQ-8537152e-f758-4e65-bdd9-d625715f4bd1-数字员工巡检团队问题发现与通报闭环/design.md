@@ -1108,3 +1108,53 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 
 还原两个仓库里 T-24 列出的文件即可，没有表结构与数据要回退。已经通过新页面改过范围的记录在回滚后照常生效：它们本来就在四档范围之内。
 
+## 13. v1.9：慢 SQL 不参与巡检，登记为默认停用的内置信号源（2026-12-20）
+
+对应 Proposal §9。新增一条迁移，改归并任务的一处判断与内置来源清单，前端改一个常量。
+
+### 13.1 问题与证据
+
+- **归并任务不看类别。** `SignalMergeService.ingestRows` 读 `ops_system_alert_event` 水位之后的行，唯一的过滤是 `SignalSourceService.enabledLogCodes()`：来源启用且是日志类。
+- **两类日志同一个来源。** `SystemAlertCollectionStore` 按过滤规则分类：`IGNORE` 不入库，`SLOW_SQL` 写 `event_category = 'SLOW_SQL'`，其余写 `SYSTEM_ERROR`；`source_type` 都是 `ELK`。`ops_signal_source` 里 `ELK` 一行的名称是「ELK 错误日志」，慢 SQL 是跟着它一起被归并的。
+- **开发库的现状（2026-12-20 20:20 前后，经页面接口读取）**：事件 876 行，其中 logger 为 `com.alibaba.druid.filter.stat.StatFilter` 的 529 行，对应 149 个指纹，分布在工作台与 7 条业务线的 16 个服务上；活跃 39 行（已知问题 31、不派人 7、新问题 1），分布在 10 个「业务线 / 服务」。
+- **两个相邻的机制都不适用。** 归并特例只能把消息模板合成一个（每个服务一个事件），事件照建、照派人；「信号源」的启用开关按来源编码过滤，慢 SQL 没有自己的来源编码。
+- **开发库里的慢 SQL 行确实是这个形状。** 2026-12-20 20:55 经事件详情接口抽了 4 个慢 SQL 事件（`amp-capital`、`amp-payment` 两个、`amp-saps`）各 50 行原始信号：类别都是 `SLOW_SQL`，来源都是 `ELK`，标题都是 logger 名 `com.alibaba.druid.filter.stat.StatFilter`。
+
+### 13.2 设计
+
+**来源登记。** 迁移 `V20261220_210000__patrol_signal_slow_sql_source.sql` 往 `ops_signal_source` 写一行：`source_code = 'ELK_SLOW_SQL'`，`source_name = '慢 SQL'`，`signal_type = 'LOG'`，`collect_mode = 'SCHEDULED'`，`default_interval_seconds = 60`，`enabled = 0`，说明写明它由系统预警采集、默认不参与巡检。写法与 `V20261219_210000` 相同（`INSERT … SELECT * FROM (SELECT …) AS s WHERE NOT EXISTS (…)`），可重复执行；不改表结构。
+
+**内置来源。** `SignalSourceService.BUILT_IN` 加入 `ELK_SLOW_SQL`：不能删除（沿用已有的守卫），也不能被重复登记（`create` 拒绝内置编码）；名称、说明与启用可以改，修改写审计，与别的来源一样。
+
+**归并判断。** `SignalMergeService.ingestRows` 给每行算一个「归属来源」：`source_type = 'ELK'` 且 `event_category = 'SLOW_SQL'` 的行算 `ELK_SLOW_SQL`，其余行沿用 `source_type`。之后的判断不变：归属来源不在启用的日志类来源里就跳过，只让水位越过它。
+
+| 行 | `ELK` | `ELK_SLOW_SQL` | 结果 |
+| --- | --- | --- | --- |
+| 错误日志（`SYSTEM_ERROR`） | 启用 | 任意 | 归并 |
+| 错误日志（`SYSTEM_ERROR`） | 停用 | 任意 | 跳过（原有行为） |
+| 慢 SQL（`SLOW_SQL`） | 任意 | 停用（默认） | 跳过，留在系统预警 |
+| 慢 SQL（`SLOW_SQL`） | 任意 | 启用 | 归并，与 v1.8 及之前一致 |
+
+- 事件的 `sourceCode` 仍记物理来源 `ELK`：它只用于展示。
+- 判定只认类别，不认 logger：类别由系统预警的过滤规则决定。过滤规则把一条慢 SQL 归到「系统异常」时，它仍按错误日志处理。
+- 其他来源写入的行不受影响：只有 `ELK` 来源的慢 SQL 类别行改归属。
+- 归并特例第 1 条（`StatFilter` 去掉日志末尾的参数表）原样保留，启用后照常生效。
+
+**存量。** 不回填、不删除已有的慢 SQL 事件与字典；不拦截已经待派的事件；不改 `ops_system_alert_event` 的 `source_type`。活跃的慢 SQL 事件没有新信号可累加，到停止时间后由 `stopStale` 转为「已停止」。
+
+### 13.3 验证
+
+- 后端单测（H2 上按真实迁移建表、生产 Mapper）：
+  - `SignalSourceServiceTest`：种子多出 `ELK_SLOW_SQL` 且停用、`ELK` 仍启用（改写 `theBuiltInSourcesAreSeededWithTheAgreedSwitches`）；内置编码不能删除、不能重复登记，打开后 `enabledLogCodes()` 含它并写审计（`slowSqlIsABuiltInSourceThatStaysOffUntilItIsSwitchedOn`）；迁移在 H2 上再执行一遍不重复登记、也不改已经打开的开关（`theSlowSqlSourceSeedCanBeAppliedAgainWithoutTouchingTheSwitch`）。
+  - `SignalMergeServiceTest`：慢 SQL 行在默认配置下不产生事件与字典、行上的指纹与事件为空、水位越过它，同来源的错误日志照常归并（`slowSqlStaysOutOfPatrolWhileItsSourceIsOff`）；停用期间越过的行不补算、打开后新入库的慢 SQL 照常归并成事件、事件的来源仍记 `ELK`（`slowSqlIsMergedOnceItsSourceIsSwitchedOn`）；`ELK` 停用时慢 SQL 只看 `ELK_SLOW_SQL`（`slowSqlFollowsItsOwnSourceNotTheErrorLogSource`）。原有的 `seededSlowSqlRuleStripsTrailingParameters` 改成按真实类别写行并打开来源，证明预置的 `StatFilter` 归并特例在打开后照常生效。
+  - 测试基座 `PatrolSignalTestBase` 建表时执行这条迁移，并新增 `slowSql(…)`：按真实形状写一行（类别 `SLOW_SQL`、来源 `ELK`、标题是 logger 名）。
+  - 迁移：`PatrolSignalSlowSqlSourceMigrationTest` 验证 Flyway 的 MySQL 解析器能解析、只有一条带条件的 `INSERT`、没有改表语句。
+- 后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am`：0 失败。
+- 前端：`node --test tests/*.test.mjs`（`BUILT_IN_SOURCES` 的断言随之更新）、`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json`。
+- 开发库上的核对（合入并重启 8080 之后，由需求发起人重启）：「信号配置 → 信号源」多一行停用的「慢 SQL」；「系统预警 → 慢 SQL」仍有新事件；「信号事件」里不再新增慢 SQL 事件，原有活跃的慢 SQL 事件在停止时间后转为「已停止」。
+
+### 13.4 回滚
+
+- 行为回滚：在「信号源」里把「慢 SQL」置为启用，慢 SQL 即恢复参与，不用回代码。
+- 代码回滚：还原两个仓库里 T-25 列出的文件。迁移写入的那一行留在表里无害：旧代码不认识这个来源，慢 SQL 行按 `ELK` 归并，与 v1.8 一致。
+
