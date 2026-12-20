@@ -1199,3 +1199,43 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 
 还原 T-26 列出的前端文件。没有数据与接口影响。
 
+## 16. v1.12：去掉其余页面标题下的一句话副标题
+
+对应 Proposal §12。只改 `workhub-web` 的七个页面组件、项目页的一个区块和三份样式，没有接口改动。
+
+### 16.1 现状与证据
+
+| 位置 | 组件 | 原副标题 | 页头其余内容 |
+| --- | --- | --- | --- |
+| 工作项 | `work-item/WorkItemListView.vue` | 需求、缺陷、运维、任务统一在一个模型中流转。 | 「新建工作项」 |
+| 项目 | `project/ProjectListView.vue` | 所有工作项必须归属项目，运维事项也不例外。 | 「新增项目」 |
+| 工作台 | `dashboard/DashboardView.vue` | 按需求阶段和业务线快速查看未启动、开发中、测试中、待上线和已暂停的事项。 | 枢纽风格下的页标题、「生成报告截图」 |
+| 支付配置 | `payment/PaymentConfigView.vue` | 统一管理支付渠道、商户账号、商户参数以及项目用途绑定。 | 无 |
+| 系统配置 | `system/SystemConfigView.vue` | 管理系统参数。密码、Token、API Key 等敏感值仅脱敏展示。 | 无 |
+| 集成 | `system/IntegrationView.vue` | 查看外部系统接入能力，在详情中维护禅道、Jenkins 和 GitLab 的连接配置及 GitLab 仓库策略。 | 「新增系统」 |
+| 开发资源 | `project/DeveloperResourceView.vue` | 维护任务评估负责人下拉框的独立人员资源，不和项目或业务线绑定。 | 无 |
+| 项目 → 中台系统 | `project/ProjectListView.vue` | 所有业务线的研发任务都可以选择启用中的中台系统。 | 「新增中台系统」 |
+
+- 前七处是全局类 `.page-desc`（`src/assets/main.css`），放在各页 `.page-header` 的第一个子元素里；枢纽风格在 `src/styles/hub/base.css` 与 `dashboard.css` 里另有三条只作用于它的规则。最后一处是项目页自己的 `.section-desc`。
+- 页面标题由顶部导航栏显示，卡片里的页头没有标题，只有这句副标题和操作按钮。
+- 页头 `.page-header` 是两端对齐：副标题在左、按钮在右。副标题去掉后页头只剩按钮，会掉到左边；按钮上带着权限判断，没有权限的人会看到一条空的页头。
+- 测试与文档都没有引用这些文字。
+
+### 16.2 设计
+
+- 页头还有操作按钮的（工作项、项目、集成，以及项目页的中台系统区块）：删副标题，给页头加靠右对齐的修饰类（全局 `.page-header-end`，项目页区块自己的 `.section-header-end`），把按钮上的权限判断挪到页头上，没有权限时整个页头不渲染。
+- 页头只有副标题的（支付配置、系统配置、开发资源）：整个页头删掉。
+- 工作台只删副标题，页标题与按钮不变。
+- 样式：`main.css` 里 `.page-desc` 换成 `.page-header-end`；枢纽风格里三条只作用于 `.page-desc` 的规则删掉；项目页的 `.section-desc` 换成 `.section-header-end`。
+- 不动：带操作指引的提示条（系统配置页顶部关于 GitLab 只读、ELK 配置约定的两条）与表单里的填写提示；顶部导航栏里的页面标题。
+
+### 16.3 验证
+
+- `src/` 下查 `page-desc`、`section-desc` 与八句话，无命中。
+- `node --test tests/*.test.mjs`、`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json`、`vite build`。
+- 页面：八个位置逐个打开，确认没有副标题、按钮在右侧、其余内容都在。
+
+### 16.4 回滚
+
+还原 T-28 列出的前端文件。没有数据与接口影响。
+
