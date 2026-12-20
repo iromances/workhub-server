@@ -5,6 +5,7 @@ import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -95,10 +96,27 @@ public class AgentRunStore {
     public AgentEventEntity recordToolEvent(String runId, String key, String kind, Object payload) {
         var existing = mapper.findEventByKey(runId, key);
         if (existing != null) return existing;
-        var event = new AgentEventEntity(UUID.randomUUID().toString(), runId, key, mapper.nextEventOrdinal(runId),
-                kind, json.writeValueAsString(eventPayload(kind, payload)), "agent-runtime", now());
-        mapper.insertEvent(event);
-        return event;
+        return insertWithOrdinal(new AgentEventEntity(UUID.randomUUID().toString(), runId, key, 0,
+                kind, json.writeValueAsString(eventPayload(kind, payload)), "agent-runtime", now()));
+    }
+
+    /**
+     * 按该轮次当前最大的序号加一写入事件。对话活动与对话内工具会同时给同一个轮次留痕，两边各自事务里读到的最大值可能已经过期
+     * （事务里的普通读停在开事务时的快照），后插入的撞上 uk_agent_event_order，整笔工具事务回滚：2026-12-20 两次让 submit_report
+     * 提交不了。撞上后改用加锁读取最新已提交的序号重试，最多再试两次；数据库只回滚这一条插入语句，事务还能继续用。
+     */
+    private AgentEventEntity insertWithOrdinal(AgentEventEntity event) {
+        for (int attempt = 0; ; attempt++) {
+            var next = new AgentEventEntity(event.id(), event.runId(), event.eventKey(),
+                    attempt == 0 ? mapper.nextEventOrdinal(event.runId()) : mapper.nextEventOrdinalForUpdate(event.runId()),
+                    event.kind(), event.payloadJson(), event.actor(), event.createdAt());
+            try {
+                mapper.insertEvent(next);
+                return next;
+            } catch (DuplicateKeyException ex) {
+                if (attempt >= 2) throw ex;
+            }
+        }
     }
 
     /** 与场景提交共用事务锁，租约变化不能穿过提交边界。 */
@@ -415,7 +433,7 @@ public class AgentRunStore {
 
     private void append(String runId, String key, String kind, Object payload) {
         if (mapper.findEventByKey(runId, key) != null) return;
-        mapper.insertEvent(new AgentEventEntity(UUID.randomUUID().toString(), runId, key, mapper.nextEventOrdinal(runId),
+        insertWithOrdinal(new AgentEventEntity(UUID.randomUUID().toString(), runId, key, 0,
                 kind, json.writeValueAsString(eventPayload(kind, payload)), "agent-runtime", now()));
     }
 
