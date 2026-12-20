@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.ops.signal;
 import cn.aslight.workhub.model.ops.signal.SignalConfigEntity;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
+import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Input;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.MergeRule;
 import org.junit.jupiter.api.BeforeEach;
@@ -331,13 +332,64 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
     @Test
     void seededSlowSqlRuleStripsTrailingParameters() {
         assertTrue(ruleMapper.listEnabled().stream().anyMatch(rule -> "com.alibaba.druid.filter.stat.StatFilter".equals(rule.getMatchValue())));
-        signal(LINE, SERVICE, "com.alibaba.druid.filter.stat.StatFilter", "slow sql 1200 millis. select * from t where a = ?[\"CTCLYQJN\",1,2]", null, null);
-        signal(LINE, SERVICE, "com.alibaba.druid.filter.stat.StatFilter", "slow sql 3400 millis. select * from t where a = ?[\"CTCLYAWWPQM\",9]", null, null);
+        sources.update("ELK_SLOW_SQL", new SignalModels.SignalSourceRequest("慢 SQL", "LOG", "SCHEDULED", 60, true, null), "ops");
+        slowSql(LINE, SERVICE, "slow sql 1200 millis. select * from t where a = ?[\"CTCLYQJN\",1,2]");
+        slowSql(LINE, SERVICE, "slow sql 3400 millis. select * from t where a = ?[\"CTCLYAWWPQM\",9]");
 
         merge.ingest();
 
         assertEquals(1, count("ops_signal_incident"), "慢 SQL 末尾的参数表不参与指纹");
         assertEquals("slow sql <N> millis. select * from t where a = ?", incidentMapper.list(LINE, ENV, null, null, null, null, 1, 0).getFirst().getMessageTemplate());
+    }
+
+    @Test
+    void slowSqlStaysOutOfPatrolWhileItsSourceIsOff() {
+        enableLine(LINE, ENV, "agent-1", true);
+        long slow = slowSql(LINE, SERVICE, "slow sql 1200 millis. select * from t where a = ?");
+        long error = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(2, scan.rows(), "慢 SQL 的行照常读过来，水位越过它");
+        assertEquals(1, scan.created());
+        assertNull(rowMapper.findById(slow).getFingerprint(), "慢 SQL 不算指纹");
+        assertNull(rowMapper.findById(slow).getIncidentId(), "慢 SQL 不建事件");
+        assertNotNull(rowMapper.findById(error).getIncidentId(), "错误日志仍按 ELK 的开关归并");
+        assertEquals(1, count("ops_signal_incident"));
+        assertEquals(1, count("ops_signal_fingerprint"), "字典里只有错误日志那一条");
+        assertEquals(error, cursorMapper.find(SignalSupport.CURSOR_ROWS), "水位越过慢 SQL 的行，停在本轮最后一行，以后不再读它");
+    }
+
+    @Test
+    void slowSqlIsMergedOnceItsSourceIsSwitchedOn() {
+        enableLine(LINE, ENV, "agent-1", false);
+        long skipped = slowSql(LINE, SERVICE, "slow sql 1200 millis. select * from t where a = ?");
+        merge.ingest();
+        sources.update("ELK_SLOW_SQL", new SignalModels.SignalSourceRequest("慢 SQL", "LOG", "SCHEDULED", 60, true, null), "ops");
+        long merged = slowSql(LINE, SERVICE, "slow sql 900 millis. select * from t where a = ?");
+
+        SignalMergeService.Scan scan = merge.ingest();
+
+        assertEquals(1, scan.rows());
+        assertEquals(1, scan.created());
+        assertNull(rowMapper.findById(skipped).getIncidentId(), "停用期间越过的慢 SQL 不补算");
+        SignalIncidentEntity incident = incidentMapper.findById(rowMapper.findById(merged).getIncidentId());
+        assertEquals("ELK", incident.getSourceCode(), "事件记的仍是行上的物理来源");
+        assertEquals("slow sql <N> millis. select * from t where a = ?", incident.getMessageTemplate());
+    }
+
+    @Test
+    void slowSqlFollowsItsOwnSourceNotTheErrorLogSource() {
+        enableLine(LINE, ENV, "agent-1", false);
+        jdbc.update("UPDATE ops_signal_source SET enabled = 0 WHERE source_code = 'ELK'");
+        sources.update("ELK_SLOW_SQL", new SignalModels.SignalSourceRequest("慢 SQL", "LOG", "SCHEDULED", 60, true, null), "ops");
+        long slow = slowSql(LINE, SERVICE, "slow sql 1200 millis. select * from t where a = ?");
+        long error = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+
+        merge.ingest();
+
+        assertNotNull(rowMapper.findById(slow).getIncidentId(), "错误日志的来源停了，不影响慢 SQL");
+        assertNull(rowMapper.findById(error).getIncidentId(), "错误日志仍按 ELK 的开关跳过");
     }
 
     @Test

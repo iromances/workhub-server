@@ -8,6 +8,7 @@ import cn.aslight.workhub.dao.ops.signal.SignalIncidentMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalMergeRuleMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalRowMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
+import cn.aslight.workhub.model.ops.SystemAlertEventCategory;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
@@ -50,7 +51,8 @@ import java.util.stream.Collectors;
  * 不依赖任何数字员工在线。
  *
  * <p>每轮扫描是一个事务：任何一步失败整体回滚，水位不动，下一轮重试；重复执行不改变结果。
- * 归并与触发只认两种信号形态（日志类、状态类），不认具体来源。信号配置只控制“派不派人”：
+ * 归并与触发只认两种信号形态（日志类、状态类），不认具体来源；来源停用的行只让水位越过。ELK 采集里归入「慢 SQL」的行
+ * 算独立的来源 {@link SignalSourceService#ELK_SLOW_SQL}，默认停用，慢 SQL 因此只留在系统预警（v1.9）。信号配置只控制“派不派人”：
  * 没启用的业务线照常计算指纹、累积字典与事件，只是不标记待派。
  *
  * <p>分流情形固定、参数可配（不做规则引擎）。多个情形同时命中时的优先级：
@@ -173,6 +175,18 @@ public class SignalMergeService {
 
     // ---- 日志类信号 ----
 
+    /**
+     * 信号行归属的来源（Design §13.2）：ELK 采集里归入「慢 SQL」的行算独立的来源 {@link SignalSourceService#ELK_SLOW_SQL}，
+     * 是否参与巡检由它自己的启用开关决定；其余行沿用行上的来源编码。只认类别不认 logger，类别由系统预警的过滤规则决定。
+     */
+    static String sourceOf(SignalRowEntity row) {
+        String source = row.getSourceType() == null ? "" : row.getSourceType();
+        if (SignalSourceService.ELK.equals(source) && SystemAlertEventCategory.SLOW_SQL.name().equalsIgnoreCase(row.getEventCategory())) {
+            return SignalSourceService.ELK_SLOW_SQL;
+        }
+        return source;
+    }
+
     private int ingestRows(Context context) {
         Long cursor = cursors.find(SignalSupport.CURSOR_ROWS);
         if (cursor == null) return initializeRowCursor(context.now);
@@ -186,8 +200,7 @@ public class SignalMergeService {
         Map<String, List<SignalRowEntity>> groups = new LinkedHashMap<>();
         Map<String, SignalFingerprintEntity> templates = new HashMap<>();
         for (SignalRowEntity row : batch) {
-            String source = row.getSourceType() == null ? "" : row.getSourceType();
-            if (!logSources.contains(source)) continue; // 来源已停用：不算指纹，只让水位越过它
+            if (!logSources.contains(sourceOf(row))) continue; // 来源已停用：不算指纹，只让水位越过它
             String line = row.getBusinessLineCode();
             String environment = row.getEnvironmentCode() == null ? "" : row.getEnvironmentCode();
             String service = row.getServiceName() == null ? "" : row.getServiceName();

@@ -20,6 +20,7 @@ import java.util.stream.Collectors;
  * 信号源登记（REQ-8537152e，[信号接入契约]）。归并与触发只认两种信号形态（日志类、状态类），不认具体来源；
  * 新来源在这里登记后，经 {@link SignalIngestService} 写入即可复用后面全部环节。
  * ELK 与 xxljob 是平台已有采集器登记的来源，编码固定；其余（MQ、Sentry、服务器维度、各服务运行情况）本期只登记、不实现采集器。
+ * ELK 采集里归入「慢 SQL」的日志另算一个来源 {@link #ELK_SLOW_SQL}，默认停用（v1.9）：慢 SQL 只留在系统预警，不参与巡检。
  * 关闭的来源：统一入口拒绝写入，归并任务跳过它已有的信号行。
  */
 @Service
@@ -29,8 +30,15 @@ public class SignalSourceService {
     static final String SCHEDULED = "SCHEDULED";
     static final String ON_DEMAND = "ON_DEMAND";
     static final String PUSH = "PUSH";
+    /** 平台已有采集器写入的错误日志：系统预警的采集任务直接写表，不经统一入口。 */
+    public static final String ELK = "ELK";
+    /**
+     * ELK 采集里归入「慢 SQL」的日志（{@code event_category = SLOW_SQL}）。行上的来源仍是 {@link #ELK}，归并任务按类别把它归到这个来源，
+     * 是否参与巡检由它自己的启用开关决定，默认停用。
+     */
+    public static final String ELK_SLOW_SQL = "ELK_SLOW_SQL";
     /** 平台已有采集器登记的来源，不能删除。 */
-    static final Set<String> BUILT_IN = Set.of("ELK", "XXL_JOB");
+    static final Set<String> BUILT_IN = Set.of(ELK, ELK_SLOW_SQL, "XXL_JOB");
 
     private final SignalSourceMapper sources;
     private final SystemAuditService audit;

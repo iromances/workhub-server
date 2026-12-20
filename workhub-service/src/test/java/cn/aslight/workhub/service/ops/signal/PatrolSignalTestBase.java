@@ -155,6 +155,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : stage4Statements()) statement.execute(sql);
             for (String sql : exceptionCheckedStatements()) statement.execute(sql);
             for (String sql : windowCountsStatements()) statement.execute(sql);
+            for (String sql : slowSqlSourceStatements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -274,12 +275,23 @@ public abstract class PatrolSignalTestBase {
 
     protected long signal(String line, String environment, String service, String title, String message, String stack, String errorType,
                           String sourceType, LocalDateTime createdAt) {
+        return insertSignal(line, environment, service, title, message, stack, errorType, sourceType, createdAt, "SYSTEM_ERROR");
+    }
+
+    /** 写一行系统预警归入「慢 SQL」的日志：类别 SLOW_SQL，来源仍是 ELK，标题是 logger 名（Design §13.2）。 */
+    protected long slowSql(String line, String service, String message) {
+        LocalDateTime createdAt = clock.instant().atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
+        return insertSignal(line, ENV, service, "com.alibaba.druid.filter.stat.StatFilter", message, null, null, "ELK", createdAt, "SLOW_SQL");
+    }
+
+    private long insertSignal(String line, String environment, String service, String title, String message, String stack, String errorType,
+                              String sourceType, LocalDateTime createdAt, String eventCategory) {
         long id = nextId();
         jdbc.update("""
                 INSERT INTO ops_system_alert_event(business_line_code, environment_code, service_name, log_level, event_category, title, message,
                                                    error_type, stack_trace, occurred_at, source_type, source_event_id, created_at)
-                VALUES (?, ?, ?, 'ERROR', 'SYSTEM_ERROR', ?, ?, ?, ?, ?, ?, ?, ?)
-                """, line, environment, service, title, message, errorType, stack, createdAt, sourceType, "src-" + id, createdAt);
+                VALUES (?, ?, ?, 'ERROR', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, line, environment, service, eventCategory, title, message, errorType, stack, createdAt, sourceType, "src-" + id, createdAt);
         return jdbc.queryForObject("SELECT id FROM ops_system_alert_event WHERE source_event_id = ?", Long.class, "src-" + id);
     }
 
@@ -447,6 +459,11 @@ public abstract class PatrolSignalTestBase {
     /** 缺陷修正的迁移：事件表的 window_counts 加宽为 TEXT，放得下一个保留周期的分钟桶。 */
     static List<String> windowCountsStatements() throws Exception {
         return migrationStatements("V20261220_010000__signal_incident_window_counts_text.sql");
+    }
+
+    /** v1.9 的迁移：把慢 SQL 登记为默认停用的内置信号源 ELK_SLOW_SQL。 */
+    static List<String> slowSqlSourceStatements() throws Exception {
+        return migrationStatements("V20261220_210000__patrol_signal_slow_sql_source.sql");
     }
 
     private static List<String> migrationStatements(String file) throws Exception {
