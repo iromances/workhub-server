@@ -142,6 +142,20 @@ public abstract class PatrolSignalTestBase {
         PatrolClosedLoopSchema.apply(keepAlive);
         try (var statement = keepAlive.createStatement()) {
             for (String sql : signalTableStatements()) statement.execute(sql);
+            // 协作平台的回执与交接表（V20261216_180501、V20261216_180200 里的列）：v1.15 的迁移会读它们
+            statement.execute("""
+                    CREATE TABLE pm_collab_disposition (
+                      run_id VARCHAR(64) NOT NULL, finding_key VARCHAR(128) NOT NULL, channel VARCHAR(24) NOT NULL,
+                      outcome VARCHAR(24) NOT NULL, ticket_id BIGINT NULL, recorded_at DATETIME(6) NOT NULL,
+                      PRIMARY KEY (run_id, finding_key, channel))
+                    """);
+            statement.execute("""
+                    CREATE TABLE pm_collab_handoff (
+                      id VARCHAR(36) PRIMARY KEY, item_id VARCHAR(36) NOT NULL UNIQUE, ticket_id VARCHAR(32) NOT NULL,
+                      phase VARCHAR(24) NOT NULL, baseline_digest CHAR(64) NOT NULL, proof LONGTEXT NOT NULL,
+                      expired_at DATETIME(6) NULL, created_at DATETIME(6) NOT NULL,
+                      UNIQUE (ticket_id, phase, baseline_digest))
+                    """);
             statement.execute("""
                     CREATE TABLE ops_monitor_config (
                       id BIGINT NOT NULL AUTO_INCREMENT, monitor_type VARCHAR(32) NOT NULL, monitor_key VARCHAR(128) NOT NULL,
@@ -157,6 +171,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : windowCountsStatements()) statement.execute(sql);
             for (String sql : slowSqlSourceStatements()) statement.execute(sql);
             for (String sql : slowSqlIncidentCleanupStatements()) statement.execute(sql);
+            for (String sql : slowSqlTicketCleanupStatements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -470,6 +485,11 @@ public abstract class PatrolSignalTestBase {
     /** v1.11 的迁移：删除存量的慢 SQL 事件，清掉慢 SQL 原始行上的归并结果。 */
     static List<String> slowSqlIncidentCleanupStatements() throws Exception {
         return migrationStatements("V20261220_220000__patrol_signal_slow_sql_incident_cleanup.sql");
+    }
+
+    /** v1.15 的迁移：启动时删除还没开始任何环节的慢 SQL 工单，以及之后找不到工单的流转日志与回执。 */
+    static List<String> slowSqlTicketCleanupStatements() throws Exception {
+        return migrationStatements("V20261221_010000__patrol_signal_slow_sql_ticket_cleanup.sql");
     }
 
     private static List<String> migrationStatements(String file) throws Exception {

@@ -122,7 +122,7 @@ class SignalSlowSqlCleanupMigrationTest extends PatrolSignalTestBase {
         SignalRowEntity slowRow = rowMapper.findById(slow);
         assertNotNull(slowRow, "原始的慢 SQL 行不删，留在系统预警");
         assertNull(slowRow.getIncidentId(), "行上挂的事件清掉");
-        assertEquals(slowFingerprint, slowRow.getFingerprint(), "指纹留着：SlowSqlTicketCleanupCli 靠它认出慢 SQL 的工单");
+                assertEquals(slowFingerprint, slowRow.getFingerprint(), "指纹留着：V20261221_010000 的迁移靠它认出慢 SQL 的工单");
         SignalRowEntity otherLineRow = rowMapper.findById(slowOnOtherLine);
         assertNotNull(otherLineRow, "其他业务线的慢 SQL 行也不删");
         assertNull(otherLineRow.getIncidentId(), "行上挂的事件清掉");
