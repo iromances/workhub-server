@@ -58,6 +58,45 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void anUnresolvedIncidentThatCameBackWithinADayIsNotStoppedWhenTheBatchSettles() {
+        // v1.14：批次收口时「安静就停止」也要认回来的问题。先把这条线停用，第一段才会按停止时间停下来、第二段才会另建
+        String message = "订单 123 扣款失败";
+        jdbc.update("UPDATE ops_patrol_signal_config SET enabled = 0 WHERE business_line_code = ?", LINE);
+        signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        merge.ingest();
+        clock.advance(31 * 60);
+        merge.ingest();
+        signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        merge.ingest();
+        long secondId = incidentMapper.list(LINE, ENV, null, null, null, null, 1, 0).getFirst().getId();
+        assertEquals(2, count("ops_signal_incident"));
+
+        // 重新启用后再来一条：第二段是新问题、待派；另备一个只出现过一次的事件作对照
+        jdbc.update("UPDATE ops_patrol_signal_config SET enabled = 1 WHERE business_line_code = ?", LINE);
+        signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        distinctSignal(7, "订单 700 扣款失败");
+        merge.ingest();
+        clock.advance(61);
+        assertEquals(1, dispatch.dispatch().batches());
+        SignalBatchEntity batch = unfinishedBatch();
+        List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());
+        assertEquals(2, members.size());
+        reportCovering(members, "UNRESOLVED");
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
+
+        clock.advance(40 * 60); // 核实期间没有新信号，早就超过了停止时间
+        batchService.afterTurn("run-1");
+
+        SignalIncidentEntity cameBack = incidentMapper.findById(secondId);
+        assertEquals(SignalSupport.ACTIVE, cameBack.getStatus(), "24 小时内回来过的事件不按停止时间停下来");
+        assertTrue(cameBack.getPendingDispatch(), "仍未解决：隔重派间隔再派");
+        for (SignalIncidentEntity member : members) {
+            if (member.getId() == secondId) continue;
+            assertEquals(SignalSupport.STOPPED, incidentMapper.findById(member.getId()).getStatus(), "只出现过一次的事件照旧：安静超过停止时间就停止");
+        }
+    }
+
+    @Test
     void resolvedFindingsStopTheIncidentsAndMarkTheFingerprintsVerified() {
         SignalBatchEntity batch = dispatchedBatch(2);
         List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());

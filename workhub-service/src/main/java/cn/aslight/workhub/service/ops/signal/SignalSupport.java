@@ -1,5 +1,7 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -155,5 +157,15 @@ final class SignalSupport {
         if (value == null) return null;
         String stripped = value.strip();
         return stripped.isEmpty() ? null : stripped;
+    }
+
+    /**
+     * 这个事件段是不是「回来的问题」（v1.14）：日志类，而且上一个事件段在本段开始前不久才结束。回来的问题不再按停止时间切碎，
+     * 每一段都按「复发停止时间」判断，一天里后来的出现都累加进同一段。判定只看本段开始时的样子，不随时间变。
+     */
+    static boolean cameBack(SignalIncidentEntity incident, SignalIncidentEntity previous, int recurringStopMinutes) {
+        if (incident == null || previous == null || !LOG.equals(incident.getSignalType()) || recurringStopMinutes <= 0) return false;
+        if (incident.getFirstSeenAt() == null || previous.getLastSeenAt() == null) return false;
+        return !previous.getLastSeenAt().isBefore(incident.getFirstSeenAt().minusMinutes(recurringStopMinutes));
     }
 }
