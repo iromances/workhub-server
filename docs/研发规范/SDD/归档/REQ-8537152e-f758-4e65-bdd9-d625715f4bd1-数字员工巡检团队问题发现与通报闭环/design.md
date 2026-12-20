@@ -1033,3 +1033,33 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 ### 10.4 回滚
 
 还原 `AgentChatExecutionService` 的三行与 `PatrolTaskService` 的判定即可，没有数据要回退。回滚后这类轮次重新回到「等待资源、不能重发、任务一直排队」的现状。
+
+## 11. v1.7：对话内工具留痕不再因序号冲突整笔回滚（2026-12-20）
+
+### 11.1 问题与证据
+
+- `AgentRunStore.recordToolEvent()` 与私有的 `append()` 都是先 `mapper.nextEventOrdinal(runId)`（`SELECT COALESCE(MAX(ordinal),0)+1 … WHERE run_id=?`，普通读）再 `insertEvent`。
+- `AgentReportToolService.submitForChatTurn()` 是一个默认隔离级别（可重复读）的事务：先查轮次，再存报告、建工单（约 1 秒），最后 `recordToolEvent`。它的快照定在查轮次那一刻；执行器在另一条连接上写的 `CHAT_ACTIVITY` 事件（`submit_report scheduled`）只要在快照之后、插入之前提交，工具这边读到的最大值就旧一号。
+- 批次 #28（轮次 `ec7579f7`）四次被拒的序号 51、55、62、64 都是同一秒写入的 `CHAT_ACTIVITY`。保费分期的补跑（轮次 `bcf8737e`，116 条事件）13:58:24 提交被拒，收尾文本是「等待计时结束后我会立即重试提交报告（上次提交因平台事件序号竞态未落库，已确认无残留）」，没有报告。
+- 开发库上的只读实测（`SnapCheck`）：一个可重复读事务里，第一次普通读 46，25 秒后再普通读仍是 46，同一语句加 `FOR UPDATE` 读到 50。说明重取必须是加锁读，普通读拿不到别的连接新提交的序号。
+
+### 11.2 设计
+
+`AgentMapper` 加 `nextEventOrdinalForUpdate`（同一条查询加 `FOR UPDATE`）。`AgentRunStore` 里两处写入改走 `insertWithOrdinal`：第一次按原来的普通读取序号；插入抛 `DuplicateKeyException` 时改用加锁读取再试，最多再试两次，仍失败把异常抛出去。
+
+- 数据库这一侧：MySQL 的重复键错误只回滚这一条插入语句，事务还能继续用；加锁读取的是最新已提交的数据，不受事务快照影响。
+- Spring 这一侧：异常是在事务方法内部捕获的，没有穿过事务边界，事务不会被标成只能回滚。
+- 正常路径不加锁、不多一次查询，只有撞上时才多付一次加锁读和一次插入。两侧（工具、执行器）都走同一个方法，谁后插入谁重取。
+- 不动另外四处直接调用 `insertEvent` 的地方，理由见 Proposal §7。
+
+### 11.3 验证
+
+- 单元测试 `AgentRunStoreTest` 4 项：工具留痕撞键后按加锁读重取成功；重试上限与不吞错；同键事件已存在时不重复写；执行器留痕撞键后同样重取。只还原 `AgentRunStore` 时 3 项失败，报的就是 `Duplicate entry 'run-1-51' for key 'pm_agent_event.uk_agent_event_order'`。
+- 开发库上的只读实测见 11.1。
+- 后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am`。
+- 真实轮次：重启后重发保费分期的巡检消息，核对这次 `submit_report` 落库、任务已出报告（结果记在 T-23）。
+
+### 11.4 回滚
+
+还原 `AgentMapper` 与 `AgentRunStore` 两处即可，没有数据要回退。回滚后长轮次的 `submit_report` 重新可能整笔回滚。
+
