@@ -37,7 +37,7 @@ public class ZCodeCliClient {
             // CJS 冷启动在 Windows 杀软扫描或并发场景下可超 15 秒，预检预算放宽至 30 秒；CLI 本体异常仍由后续会话回执校验。
             if (!process.waitFor(30, TimeUnit.SECONDS)) throw new IllegalArgumentException("ZCode CLI 预检超时");
             reader.join(1000);
-            if (reader.isAlive() || bytes.size() > 65536 || process.exitValue() != 0) throw new IllegalArgumentException("ZCode CLI 无法启动；CJS 分发需要已安装且支持 node:sqlite 的 Node 运行时");
+            if (reader.isAlive() || bytes.size() > 65536 || process.exitValue() != 0) throw new IllegalArgumentException("ZCode CLI 无法启动；CJS 分发需要 22.5 以上、支持 node:sqlite 的 Node，请检查 PATH 上的 node，或在接入配置里填写 Node 程序");
             String help = bytes.toString(StandardCharsets.UTF_8);
             // 跟随服务配置指向的 CLI 版本；具体协议兼容性由后续会话回执验证。
             if (help.lines().noneMatch(line -> line.stripLeading().matches("app-server(?:\\s.*)?"))) {
@@ -237,7 +237,7 @@ public class ZCodeCliClient {
         }
     }
 
-    /** 本机 ZCode 脚本由 node 运行；运行程序留空时取本机环境变量 WORKHUB_ZCODE_NODE，其次取 PATH 上的 node。 */
+    /** 本机 ZCode 脚本由 node 运行；运行程序留空时取 PATH 上的 node。 */
     private List<String> command(AiProviderConfigEntity provider) {
         Path script = script(provider);
         if (script == null) return List.of(executable(provider.getCliCommand()));

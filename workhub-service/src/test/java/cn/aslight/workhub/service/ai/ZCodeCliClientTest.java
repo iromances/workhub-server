@@ -154,7 +154,7 @@ class ZCodeCliClientTest {
         Path builtin = install.resolve("resources/config/provider/zcode-builtin.json");
         Files.createDirectories(builtin.getParent());
         Files.writeString(builtin, "{\"schemaVersion\":1,\"config\":{\"providerConfigRules\":{}}}");
-        var local = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> null, () -> List.of(install.toString())));
+        var local = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> List.of(install.toString())));
         String runtime = fixtureProgram().toString();
         for (String command : Arrays.asList(null, " ", "zcode", "ZCode.CJS")) {
             var provider = provider(); provider.setCliCommand(command); provider.setCliRuntimeCommand(runtime);
@@ -165,28 +165,29 @@ class ZCodeCliClientTest {
             assertEquals(Files.readString(builtin), Files.readString(run.resolve("builtin.json")));
         }
     }
-    @Test void blankRuntimeUsesTheLocalEnvironmentBeforePathNode() throws Exception {
+    @Test void blankRuntimeRunsTheScriptWithTheNodeOnPathAndAConfiguredOneWins() throws Exception {
         Path script = installedScript("ZCode");
         Files.createDirectories(script.getParent().getParent().resolve("config/provider"));
         Files.writeString(script.getParent().getParent().resolve("config/provider/zcode-builtin.json"), "{\"schemaVersion\":1,\"config\":{\"providerConfigRules\":{}}}");
-        String runtime = fixtureProgram().toString();
-        var local = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> runtime, () -> List.of(directory.resolve("ZCode").toString())));
+        var local = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> List.of(directory.resolve("ZCode").toString())));
+        // 留空时取 PATH 上的 node：命令里是它在 PATH 上解析出的绝对路径，运行账号的环境变量决定是哪一个
+        String nodeOnPath = ZCodeCliClient.executable("node");
+        assertTrue(nodeOnPath.endsWith("/node"), nodeOnPath);
         for (String configured : Arrays.asList(null, " ")) {
             var provider = provider(); provider.setCliCommand("zcode"); provider.setCliRuntimeCommand(configured);
             Path run = Files.createTempDirectory(directory, "run");
             var launch = local.prepare(provider, provider.getDefaultModel(), "enabled", run, run.resolve("result.json"), "task", List.of(), null, null);
-            assertEquals(List.of(runtime, script.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
+            assertEquals(List.of(nodeOnPath, script.toString(), "app-server", "--stdio", "--cwd", run.resolve("work").toString()), launch.builder().command());
         }
         var explicit = provider(); explicit.setCliCommand("zcode"); explicit.setCliRuntimeCommand(fixtureProgram().toString());
         Path run = Files.createTempDirectory(directory, "run");
-        assertEquals(explicit.getCliRuntimeCommand(), new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null,
-                () -> "missing-node-should-not-be-used", () -> List.of(directory.resolve("ZCode").toString())))
+        assertEquals(explicit.getCliRuntimeCommand(), local
                 .prepare(explicit, explicit.getDefaultModel(), "enabled", run, run.resolve("result.json"), "task", List.of(), null, null)
                 .builder().command().getFirst());
     }
     @Test void explicitScriptPathIsUsedAsConfiguredWithoutLocalLocation() throws Exception {
         Path script = installedScript("explicit");
-        var configured = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null, () -> null,
+        var configured = new ZCodeCliClient(json, new ZCodeLocator(true, directory, () -> null,
                 () -> { throw new AssertionError("显式配置了脚本路径时不应定位本机安装"); }));
         var provider = provider(); provider.setCliCommand(script.toString()); provider.setCliRuntimeCommand(fixtureProgram().toString());
         Path run = Files.createTempDirectory(directory, "run");

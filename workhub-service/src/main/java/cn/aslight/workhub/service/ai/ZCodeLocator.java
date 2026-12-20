@@ -14,14 +14,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
- * 定位本机运行 ZCode 所需的两样东西。接入配置留空或填 zcode 时使用：本机环境变量优先，其次取安装器登记的安装位置。
+ * 定位本机安装的 zcode.cjs，并给出运行它的程序。接入配置留空或填 zcode 时使用：本机环境变量优先，其次取安装器登记的安装位置；
+ * 运行程序留空时取 PATH 上的 node，它的版本由运行账号的系统环境变量保证（ZCode CLI 的 CJS 分发需要 22.5 以上）。
  * 不安装、不升级，也不改写任何 ZCode 配置。
  */
 final class ZCodeLocator {
     /** 本机覆盖项：安装目录或 zcode.cjs 的绝对路径，供安装位置未登记的情况使用。 */
     static final String EXECUTABLE_ENVIRONMENT = "WORKHUB_ZCODE_EXECUTABLE";
-    /** 本机覆盖项：运行 zcode.cjs 的 node 程序绝对路径，供运行账号的 PATH 上没有兼容版本的情况使用。 */
-    static final String NODE_ENVIRONMENT = "WORKHUB_ZCODE_NODE";
     static final String NOT_FOUND = "本机未找到已安装的 ZCode，请填写 zcode.cjs 的绝对路径或设置环境变量 " + EXECUTABLE_ENVIRONMENT;
     private static final String QUERY_FAILED = "无法查询本机 ZCode 安装位置，请填写 zcode.cjs 的绝对路径或设置环境变量 " + EXECUTABLE_ENVIRONMENT;
 
@@ -35,29 +34,24 @@ final class ZCodeLocator {
     private final boolean windows;
     private final Path home;
     private final Supplier<String> override;
-    private final Supplier<String> nodeOverride;
     private final Supplier<List<String>> windowsInstallations;
     private volatile Path cached;
 
-    ZCodeLocator(boolean windows, Path home, Supplier<String> override, Supplier<String> nodeOverride,
-                 Supplier<List<String>> windowsInstallations) {
+    ZCodeLocator(boolean windows, Path home, Supplier<String> override, Supplier<List<String>> windowsInstallations) {
         this.windows = windows;
         this.home = home;
         this.override = override;
-        this.nodeOverride = nodeOverride;
         this.windowsInstallations = windowsInstallations;
     }
 
     static ZCodeLocator host() {
         return new ZCodeLocator(HostTools.windows(), Path.of(System.getProperty("user.home")),
-                () -> System.getenv(EXECUTABLE_ENVIRONMENT), () -> System.getenv(NODE_ENVIRONMENT), ZCodeLocator::registeredInstallations);
+                () -> System.getenv(EXECUTABLE_ENVIRONMENT), ZCodeLocator::registeredInstallations);
     }
 
-    /** 配置留空时的运行程序：本机环境变量 WORKHUB_ZCODE_NODE 优先，否则取 PATH 上的 node。 */
+    /** 配置留空时的运行程序：取 PATH 上的 node。 */
     String node(String configured) {
-        if (configured != null && !configured.isBlank()) return configured.trim();
-        String override = nodeOverride.get();
-        return override == null || override.isBlank() ? "node" : override.trim();
+        return configured != null && !configured.isBlank() ? configured.trim() : "node";
     }
 
     /** 本机 zcode.cjs；找不到时说明如何显式配置。定位成功后复用，文件被移走时重新定位。 */
