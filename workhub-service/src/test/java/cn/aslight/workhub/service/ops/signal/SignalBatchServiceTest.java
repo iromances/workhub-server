@@ -232,6 +232,23 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         verifyFallback("员工通道不可用", batch.getId(), 1);
     }
 
+    /** 缺陷修正（2026-12-20，批次 #26）：轮次的错误信息带着整段报错，有 1288 个字符，超过批次与事件两列的宽度，收口事务整笔回滚，批次一直停在运行中。 */
+    @Test
+    void aFailureReasonLongerThanTheColumnIsCutBeforeSettling() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        when(agentMapper.findRun("run-1")).thenReturn(failedRun("run-1", "x".repeat(1288)));
+
+        batchService.afterTurn("run-1");
+
+        SignalBatchEntity stored = batchMapper.findById(batch.getId());
+        assertEquals(SignalSupport.BATCH_FAILED, stored.getStatus());
+        assertEquals(1000, stored.getFailureReason().length(), "失败原因截到列宽");
+        SignalIncidentEntity incident = incidentMapper.findById(batchMapper.listItems(batch.getId()).getFirst().getIncidentId());
+        assertEquals(1000, incident.getVerificationSummary().length(), "事件上的核实结论同样截到列宽");
+        assertTrue(incident.getPendingDispatch());
+        assertNotNull(stored.getFallbackNotifiedAt());
+    }
+
     @Test
     void theFallbackIsNotSentWhileDirectNotifyIsOff() {
         jdbc.update("UPDATE ops_patrol_signal_config SET direct_notify_enabled = 0 WHERE business_line_code = ? AND environment_code = ?", LINE, ENV);

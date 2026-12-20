@@ -185,7 +185,10 @@ public class SignalBatchService {
                 summary = SignalSupport.abbreviate(text(findings, "title") + "｜" + text(findings, "conclusion"), 1000);
             }
             String status = hasReport ? SignalSupport.BATCH_REPORTED : SignalSupport.BATCH_FAILED;
-            String reason = hasReport ? null : failureReason == null ? "轮次结束但没有提交正式报告" : failureReason;
+            // 失败原因是轮次的错误信息，可能带着整段报错：批次与事件的这两列都只有 1000 个字符，写库前截到列宽，
+            // 否则收口事务整笔回滚，批次一直停在运行中、占着会话位（2026-12-20 批次 #26）
+            String reason = hasReport ? null : SignalSupport.abbreviate(
+                    failureReason == null ? "轮次结束但没有提交正式报告" : failureReason, 1000);
             SignalModels.SignalParams params = paramsOf(batch);
             int redispatched = 0;
             int resolved = 0;
