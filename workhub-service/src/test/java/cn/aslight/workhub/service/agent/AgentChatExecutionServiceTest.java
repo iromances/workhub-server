@@ -33,6 +33,7 @@ import org.springframework.transaction.annotation.AnnotationTransactionAttribute
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -168,10 +169,17 @@ class AgentChatExecutionServiceTest {
     }
 
     private AgentChatExecutionService chatService(Supplier<String> mode, Function<String, Path> transcripts) {
+        return chatService(mode, transcripts, null);
+    }
+
+    /** preflightError 非空时协议的环境检查抛这个原因的异常，模拟 CLI 起不来（例如 PATH 上的 Node 不满足要求）。 */
+    private AgentChatExecutionService chatService(Supplier<String> mode, Function<String, Path> transcripts, String preflightError) {
         var protocol = new AgentCliProtocol() {
             // 两种通道共用本地夹具传输，只验证执行器的提示词选择，不依赖真实 CLI。
             @Override public boolean supports(AiProviderConfigEntity provider) { return "CLI".equals(provider.getChannelType()); }
-            @Override public void preflight(AiProviderConfigEntity provider) { }
+            @Override public void preflight(AiProviderConfigEntity provider) throws IOException {
+                if (preflightError != null) throw new IOException(preflightError);
+            }
             @Override public cn.aslight.workhub.service.ai.CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, String reasoningLevel, Path workspace,
                     Path turnDirectory, String resumeSessionId, String message, String mcpUrl, String token,
                     ChatConversation.Listener events) {
@@ -264,6 +272,45 @@ class AgentChatExecutionServiceTest {
         assertTrue(transcript.contains("本次使用者消息\n看下今早的账务差异"));
         assertTrue(transcript.startsWith(Files.readString(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md"))));
         verify(configs).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
+    }
+
+    /**
+     * CLI 还没启动、环境检查就不通过：按失败收尾，原因照旧，消息可以重发。不再收成「等待资源」把轮次搁置
+     * （REQ-8537152e v1.6，AC-35；2026-12-20 保费分期 08:00 的定时巡检就是这样挂了五个多小时）。
+     */
+    @Test
+    void preflightFailureEndsTheTurnAsFailedSoTheMessageCanBeRetried() throws Exception {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI");
+        String reason = "ZCode CLI 无法启动；CJS 分发需要已安装且支持 node:sqlite 的 Node 运行时";
+        chatService = chatService(() -> "create", phase -> workspaceRoot.resolve(agent.id()).resolve("transcript-" + phase + ".txt"), reason);
+        var run = chatRun(agent, "看下今早的账务差异", "k1", "owner");
+        var claim = store.claim();
+        chatService.execute(claim.id(), claim.ownerToken());
+
+        var after = store.get(run.id());
+        assertEquals("FAILED", after.status());
+        assertEquals(reason, after.errorMessage());
+
+        var retried = conversations.retry(agent.id(), run.conversationId(), run.messageId(), new AgentMessageRetryRequest("r1"), "owner");
+        assertEquals("QUEUED", retried.run().status(), "失败的消息可以重发：换一个新轮次");
+        assertNotEquals(run.id(), retried.run().id());
+    }
+
+    /** 选了 CLI 通道却没有唯一匹配的协议适配器：同样在 CLI 启动之前，按失败收尾。 */
+    @Test
+    void aCliChannelWithoutAProtocolAdapterEndsTheTurnAsFailed() throws Exception {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI");
+        chatService = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
+                List.of(), broadcaster, json, new cn.aslight.workhub.config.McpProperties(), "", "8080", "");
+        var run = chatRun(agent, "看下今早的账务差异", "k1", "owner");
+        var claim = store.claim();
+        chatService.execute(claim.id(), claim.ownerToken());
+
+        var after = store.get(run.id());
+        assertEquals("FAILED", after.status());
+        assertTrue(after.errorMessage().startsWith("所选 CLI 尚无唯一匹配的原生协议适配器"), after.errorMessage());
     }
 
     /** 领取时签发本轮工具令牌（与租约凭据不同），CLI 拿到的 MCP 地址带 turn=令牌；轮次结束后令牌失效。 */

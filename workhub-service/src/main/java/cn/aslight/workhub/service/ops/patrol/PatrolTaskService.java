@@ -52,6 +52,8 @@ public class PatrolTaskService {
     static final String REPORTED = "REPORTED";
     static final String FAILED = "FAILED";
     static final String CANCELLED = "CANCELLED";
+    /** 轮次的「等待资源」：环境检查没过、执行器停了或租约丢了。平台不会再动它，对巡检来说就是没交报告。 */
+    static final String STRANDED = "WAITING_RESOURCE";
     /** 附在任务正文后面的应检清单文本上限，免得挤占任务本身的内容。 */
     static final int MAX_CHECKLIST_TEXT = 2400;
 
@@ -225,7 +227,8 @@ public class PatrolTaskService {
         AgentRunEntity run = agents.findRun(runId);
         if (run == null) return;
         boolean completed = "COMPLETED".equals(run.status());
-        boolean ended = completed || FAILED.equals(run.status()) || CANCELLED.equals(run.status());
+        boolean stranded = STRANDED.equals(run.status());
+        boolean ended = completed || stranded || FAILED.equals(run.status()) || CANCELLED.equals(run.status());
         if (!ended) {
             for (PatrolTaskEntity task : list) if (QUEUED.equals(task.getStatus()) && "RUNNING".equals(run.status())) running(task);
             return;
@@ -244,7 +247,8 @@ public class PatrolTaskService {
                     if (!Objects.equals(missing, task.getMissingJson())) tasks.updateMissing(task.getId(), missing);
                     return;
                 }
-                String next = completed ? (report != null ? REPORTED : FAILED) : run.status();
+                // 任务只有五种状态：搁置的轮次按失败落，原因在轮次上
+                String next = completed ? (report != null ? REPORTED : FAILED) : stranded ? FAILED : run.status();
                 tasks.updateStatus(task.getId(), next, null, reportId, null, now, null);
                 if (!Objects.equals(missing, task.getMissingJson())) tasks.updateMissing(task.getId(), missing);
             });
@@ -252,8 +256,8 @@ public class PatrolTaskService {
     }
 
     /**
-     * 每轮对账：未结束的任务里，轮次已经结束的补做收口（轮次结束钩子失败时兜底）；排队中的任务轮次已在执行则转为进行中；
-     * 建了任务但轮次没起来的，非信号任务过一阵按失败收口。
+     * 每轮对账：未结束的任务里，轮次已经结束的补做收口（轮次结束钩子失败时兜底），轮次搁置在等待资源的按失败收口；
+     * 排队中的任务轮次已在执行则转为进行中；建了任务但轮次没起来的，非信号任务过一阵按失败收口。
      */
     public int reconcile() {
         int settled = 0;
@@ -270,7 +274,9 @@ public class PatrolTaskService {
                     }
                     continue;
                 }
-                if ("COMPLETED".equals(run.status()) || FAILED.equals(run.status()) || CANCELLED.equals(run.status())) {
+                boolean completed = "COMPLETED".equals(run.status());
+                boolean stranded = STRANDED.equals(run.status());
+                if (completed || stranded || FAILED.equals(run.status()) || CANCELLED.equals(run.status())) {
                     settle(run.id());
                     settled++;
                 } else if (QUEUED.equals(task.getStatus()) && "RUNNING".equals(run.status())) {

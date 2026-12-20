@@ -189,14 +189,14 @@ public class AgentChatExecutionService {
         String runId = run.id();
         var matches = protocols.stream().filter(protocol -> protocol.supports(provider)).toList();
         if (matches.size() != 1) {
-            store.finish(runId, owner, "WAITING_RESOURCE", null, "所选 CLI 尚无唯一匹配的原生协议适配器；未转给其他 AI 或套用其他 CLI 参数");
+            preflightFailed(runId, owner, "所选 CLI 尚无唯一匹配的原生协议适配器；未转给其他 AI 或套用其他 CLI 参数");
             return;
         }
         AgentCliProtocol protocol = matches.getFirst();
         try {
             protocol.preflight(provider);
         } catch (IOException | IllegalArgumentException ex) {
-            store.finish(runId, owner, "WAITING_RESOURCE", null, ex.getMessage());
+            preflightFailed(runId, owner, ex.getMessage());
             return;
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
@@ -211,7 +211,7 @@ public class AgentChatExecutionService {
         try {
             cliType = AiCliType.resolve(provider.getCliType(), provider.getCliCommand());
         } catch (IllegalArgumentException ex) {
-            store.finish(runId, owner, "WAITING_RESOURCE", null, ex.getMessage());
+            preflightFailed(runId, owner, ex.getMessage());
             return;
         }
         String userMessage = context.spec().objective();
@@ -225,6 +225,14 @@ public class AgentChatExecutionService {
         if (launchCliTurn(context, owner, protocol, provider, null, message) != Outcome.DONE) {
             throw new IllegalStateException("CLI 未能创建对话会话");
         }
+    }
+
+    /**
+     * CLI 进程启动之前的环境检查不通过，按失败收尾。这时没有租约之外的外部动作，等不出结果；收成「等待资源」的话
+     * 平台不重试、消息不能重发，定时巡检的任务会一直排队（2026-12-20 保费分期 08:00 的轮次）。
+     */
+    private void preflightFailed(String runId, String owner, String reason) {
+        store.finish(runId, owner, "FAILED", null, reason);
     }
 
     private enum Outcome { DONE, RESUME_FALLBACK }
