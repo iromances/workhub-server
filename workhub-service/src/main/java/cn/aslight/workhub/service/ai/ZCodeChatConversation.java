@@ -25,8 +25,21 @@ import java.util.UUID;
  *   为 model.streaming 事件 {assistantMessageId, delta, done, kind}，message.upserted 不出现）；
  * - tool.updated(kind=scheduled) 经 {@link ChatConversation.Listener#activity} 回调；
  * - turn.completed 的 response 与已累积文本合并为最终回复；turn.failed 按失败处理。
+ * - 后台子代理（REQ-8537152e v1.5）：主会话启动后台子代理后可能先把本轮结束，CLI 会在子代理返回结果后自行发起续接轮次
+ *   （inputId 不是平台的）。还有后台子代理在跑时本类不收口，保持进程等续接轮次消费完它们的结果再收口；
+ *   子代理的启动与结束由 CLI 作为 session.updated 事件原样转来，启动与结束都带 status（启动 running，结束 completed、
+ *   failed、stopped 或 cancelled），见 {@link #trackSubagent(JsonNode)}。
  */
 public final class ZCodeChatConversation implements ChatConversation {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ZCodeChatConversation.class);
+    /**
+     * 每次进入等待后等后台子代理结果的上限：超过后以阶段性回复收口，不让轮次无限挂着。
+     * 联调与 2026-12-20 的真实轮次里，单个子代理最长跑了约 16 分钟，这里留出一倍余量。
+     */
+    static final long DEFAULT_BACKGROUND_WAIT_MILLIS = 30 * 60 * 1000L;
+    private static final String WAITING_BACKGROUND = "WAITING_BACKGROUND";
+    /** 子代理还没结束的 status；CLI 0.18.4 实测启动是 running，结束是 completed、failed、stopped、cancelled。 */
+    private static final Set<String> SUBAGENT_RUNNING = Set.of("running", "pending", "queued", "starting");
     /** 会话内 MCP 服务器名与工具暴露前缀；session/create 不会连接 mcpServers，须显式 mcp/list connect。 */
     private static final String MCP_SERVER_NAME = "workhub_task";
     private final ObjectMapper json;
@@ -49,6 +62,17 @@ public final class ZCodeChatConversation implements ChatConversation {
     private long thinkingAccumulatedMillis;
     private String finalText;
     private boolean resumeFailed;
+    private final long backgroundWaitMillis;
+    /** 后台子代理里已启动与已结束的（按子会话标识）；只记后台的，前台子代理在同一轮里同步等结果，拖不住本轮。 */
+    private final java.util.Set<String> subagentStarts = new java.util.HashSet<>();
+    private final java.util.Set<String> subagentStops = new java.util.HashSet<>();
+    /** 调试留痕用：每种通知只记一次形状，免得遥测通知把日志刷满。 */
+    private final Set<String> describedNotices = new java.util.HashSet<>();
+    /** 当前轮是不是续接轮次（CLI 在后台子代理返回结果后自行发起）。 */
+    private boolean continuation;
+    /** 进入等待时的阶段性回复：续接轮次没有正文时作为最终回复。 */
+    private String stageText;
+    private Thread backgroundWatchdog;
 
     /** 工位 work 目录（会话创建的 workspace 身份，也决定记忆目录 slug）。 */
     record PathWork(java.nio.file.Path directory) { }
@@ -59,10 +83,24 @@ public final class ZCodeChatConversation implements ChatConversation {
         this(json, new PathWork(workDirectory), resumeSessionId, selection, message, mcpUrl, token, listener);
     }
 
+    /** 等后台子代理结果的上限由调用方给定的构造（测试用短时限验证超时收口）。 */
+    public ZCodeChatConversation(ObjectMapper json, java.nio.file.Path workDirectory, String resumeSessionId,
+                                 Map<String, Object> selection, String message, String mcpUrl, String token,
+                                 ChatConversation.Listener listener, long backgroundWaitMillis) {
+        this(json, new PathWork(workDirectory), resumeSessionId, selection, message, mcpUrl, token, listener, backgroundWaitMillis);
+    }
+
     ZCodeChatConversation(ObjectMapper json, PathWork work, String resumeSessionId,
                           Map<String, Object> selection, String message, String mcpUrl, String token,
                           ChatConversation.Listener listener) {
+        this(json, work, resumeSessionId, selection, message, mcpUrl, token, listener, DEFAULT_BACKGROUND_WAIT_MILLIS);
+    }
+
+    ZCodeChatConversation(ObjectMapper json, PathWork work, String resumeSessionId,
+                          Map<String, Object> selection, String message, String mcpUrl, String token,
+                          ChatConversation.Listener listener, long backgroundWaitMillis) {
         this.json = json;
+        this.backgroundWaitMillis = backgroundWaitMillis;
         this.work = work;
         this.resumeSessionId = resumeSessionId;
         this.selection = selection;
@@ -137,14 +175,39 @@ public final class ZCodeChatConversation implements ChatConversation {
             response(message);
             return null;
         }
-        if (!"session/event".equals(message.path("method").asText())) return null;
+        String method = message.path("method").asText();
+        if (!"session/event".equals(method)) {
+            // state.updated 等通知不参与收口；调试时每种留一次消息形状，便于核对协议里与后台任务有关的消息
+            if (log.isDebugEnabled() && describedNotices.add(method)) {
+                log.debug("ZCode session notification ignored (once per method). method={}, params={}", method, shape(message.path("params")));
+            }
+            return null;
+        }
         JsonNode event = message.path("params");
         if (sessionId == null || !sessionId.equals(event.path("sessionId").asText())) throw invalid("事件不属于本次会话");
         if (!event.path("seq").isIntegralNumber() || event.path("seq").asLong() <= lastSequence) throw invalid("事件顺序无效");
         lastSequence = event.path("seq").asLong();
         String type = event.path("type").asText();
         JsonNode payload = event.path("payload");
+        if ("session.updated".equals(type) || "subagent.lifecycle".equals(type)) {
+            trackSubagent(payload);
+            return null;
+        }
         if ("turn.started".equals(type)) {
+            if (WAITING_BACKGROUND.equals(phase)) {
+                // 续接轮次：CLI 在后台子代理返回结果后自行发起，inputId 不是本平台的，turnId 是新的
+                if (event.path("turnId").asText().isBlank()) throw invalid("续接轮次缺少标识");
+                turnId = event.path("turnId").asText();
+                continuation = true;
+                cancelBackgroundWatchdog();
+                streamedText.setLength(0);
+                streamedThinking.setLength(0);
+                thinkingAccumulatedMillis = 0;
+                thinkingSegmentStartedNanos = 0L;
+                phase = "RUNNING";
+                log.info("ZCode 续接轮次开始：后台子代理的结果已返回，仍在运行的还有 {} 个", backgroundRunning());
+                return "ZCode 在后台子代理返回结果后继续处理";
+            }
             if (!"SEND".equals(phase) && !"RUNNING".equals(phase)) throw invalid("未提交消息却收到运行事件");
             if (!inputId.equals(payload.path("inputId").asText()) || event.path("turnId").asText().isBlank()) throw invalid("运行身份不匹配");
             turnId = event.path("turnId").asText();
@@ -152,18 +215,25 @@ public final class ZCodeChatConversation implements ChatConversation {
         }
         if ("turn.failed".equals(type)) {
             requireTurn(event);
+            cancelBackgroundWatchdog();
             throw invalid("对话执行失败；错误类型 " + safeCode(payload.path("error").path("code").asText()));
         }
         if ("turn.completed".equals(type)) {
             requireTurn(event);
-            if (!"success".equals(payload.path("resultType").asText())) throw invalid("对话未成功完成：" + safeCode(payload.path("resultType").asText()));
+            if (!"success".equals(payload.path("resultType").asText())) {
+                cancelBackgroundWatchdog();
+                throw invalid("对话未成功完成：" + safeCode(payload.path("resultType").asText()));
+            }
+            // 还有后台子代理在跑：本轮不是终点，等 CLI 在它们返回结果后发起的续接轮次
+            if (backgroundRunning() > 0) return waitForBackground(payload);
+            cancelBackgroundWatchdog();
             complete(payload);
             return null;
         }
         // 流式文本与思维链：model.streaming 负载 {assistantMessageId, delta, done, kind}；
         // text_delta 累积正文，reasoning_start/reasoning_delta/reasoning_end 累积思考内容与思考耗时（不含工具执行间隙）。
         if ("model.streaming".equals(type)) {
-            if (!"RUNNING".equals(phase) && !"SEND".equals(phase)) throw invalid("未提交消息却收到流式事件");
+            if (!"RUNNING".equals(phase) && !"SEND".equals(phase) && !WAITING_BACKGROUND.equals(phase)) throw invalid("未提交消息却收到流式事件");
             JsonNode delta = payload.path("delta");
             String kind = payload.path("kind").asText("");
             if ("reasoning_start".equals(kind)) {
@@ -214,18 +284,115 @@ public final class ZCodeChatConversation implements ChatConversation {
 
     /** turn.completed 的 response 与已收到的流式文本合并为回复：优先终值 response，缺省回落累积快照。 */
     private void complete(JsonNode payload) throws IOException {
-        if (thinkingSegmentStartedNanos > 0L) {
-            thinkingAccumulatedMillis += Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L);
-            thinkingSegmentStartedNanos = 0L;
-            if (!streamedThinking.isEmpty()) listener.thinking(streamedThinking.toString(), Math.max(1L, thinkingAccumulatedMillis));
-        }
+        flushThinking();
         String response = payload.has("response") && payload.path("response").isString() ? payload.path("response").asText() : null;
         String text = response != null && !response.isBlank() ? response : streamedText.toString();
+        // 续接轮次可能没有正文（报告已经通过工具提交）：沿用进入等待时的阶段性回复
+        if (text.isBlank() && stageText != null && !stageText.isBlank()) text = stageText;
         if (text.isBlank()) throw invalid("对话回复为空");
         finalText = text;
         phase = "COMPLETE";
         // EOF 触发 CLI 正常资源清理；主执行器仍等待进程树全部结束才接受结果。
         input.close();
+    }
+
+    /** 结算思维链耗时并回调整段思考内容。 */
+    private void flushThinking() {
+        if (thinkingSegmentStartedNanos > 0L) {
+            thinkingAccumulatedMillis += Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L);
+            thinkingSegmentStartedNanos = 0L;
+        }
+        if (!streamedThinking.isEmpty()) listener.thinking(streamedThinking.toString(), Math.max(1L, thinkingAccumulatedMillis));
+    }
+
+    /**
+     * 主会话本轮已结束但后台子代理还在跑：不收口，保持进程，等 CLI 在它们返回结果后发起的续接轮次。
+     * 本轮的回复作为阶段性回复留给使用者看，续接轮次没有正文时也用它收口。
+     */
+    private String waitForBackground(JsonNode payload) {
+        flushThinking();
+        String response = payload.has("response") && payload.path("response").isString() ? payload.path("response").asText() : "";
+        if (!response.isBlank()) stageText = response;
+        else if (stageText == null || stageText.isBlank()) stageText = streamedText.toString();
+        streamedText.setLength(0);
+        streamedThinking.setLength(0);
+        thinkingAccumulatedMillis = 0;
+        thinkingSegmentStartedNanos = 0L;
+        phase = WAITING_BACKGROUND;
+        armBackgroundWatchdog();
+        log.info("ZCode 主会话已结束本轮，还有 {} 个后台子代理在运行；保持进程，等 CLI 在它们返回结果后发起续接轮次", backgroundRunning());
+        return "主会话已给出阶段性回复，还有 " + backgroundRunning() + " 个后台子代理在运行，等它们的结果返回后继续";
+    }
+
+    /** 还在跑的子代理个数：已启动的减去已结束的。 */
+    private int backgroundRunning() {
+        int running = 0;
+        for (String child : subagentStarts) if (!subagentStops.contains(child)) running++;
+        return running;
+    }
+
+    /**
+     * 子代理的启动或结束，按子会话标识对账。CLI 0.18.4 把会话事件原样作为 session.updated 转来，同一件事会来两条：
+     * 子代理自己的一条（带 agentId、background、status）与后台任务清单的一条（taskKind=subagent，带 status）。
+     * 启动与结束都带 status：启动是 running，结束是 completed、failed、stopped 或 cancelled。事件类型是 subagent.lifecycle 时以 phase 为准。
+     *
+     * <p>状态看不懂（没有 status，也不是已知的结束标志）时按还在跑处理：多等一轮有看门狗兜底，少等会掐掉还在工作的子代理。
+     */
+    private void trackSubagent(JsonNode payload) {
+        String child = payload.path("childSessionId").asText("");
+        if (child.isBlank()) return;
+        if (!payload.path("background").asBoolean(false) && !"subagent".equals(payload.path("taskKind").asText(""))) return;
+        String status = payload.path("status").asText("");
+        boolean stopped = "stopped".equals(payload.path("phase").asText("")) || payload.has("completedAt")
+                || (!status.isBlank() && !SUBAGENT_RUNNING.contains(status));
+        (stopped ? subagentStops : subagentStarts).add(child);
+        if (log.isDebugEnabled()) log.debug("ZCode subagent {}. running={}, {}", stopped ? "stopped" : "started", backgroundRunning(), describeSubagent(payload));
+    }
+
+    /** 等后台子代理结果的上限：超过后以阶段性回复收口，不让轮次无限挂着。 */
+    private void armBackgroundWatchdog() {
+        cancelBackgroundWatchdog();
+        backgroundWatchdog = Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(backgroundWaitMillis);
+            } catch (InterruptedException interrupted) {
+                return;
+            }
+            giveUpWaiting();
+        });
+    }
+
+    private void cancelBackgroundWatchdog() {
+        if (backgroundWatchdog == null) return;
+        backgroundWatchdog.interrupt();
+        backgroundWatchdog = null;
+    }
+
+    private synchronized void giveUpWaiting() {
+        if (!WAITING_BACKGROUND.equals(phase)) return;
+        log.warn("ZCode 等待后台子代理的结果超时，以阶段性回复收口。waitedMillis={}, running={}", backgroundWaitMillis, backgroundRunning());
+        finalText = stageText == null || stageText.isBlank() ? "等待后台子代理的结果超时，本轮没有得出结论" : stageText;
+        phase = "COMPLETE";
+        try {
+            input.close();
+        } catch (IOException ignored) {
+            // 进程已经结束
+        }
+    }
+
+    private static String shape(JsonNode node) {
+        if (node == null || !node.isObject()) return "[]";
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        node.properties().forEach(entry -> keys.add(entry.getKey()));
+        return keys.toString();
+    }
+
+    /** 调试留痕用：只取子代理生命周期里的分类字段，不带提示词与输出内容；子会话标识的前缀都一样，只留尾段。 */
+    private static String describeSubagent(JsonNode payload) {
+        String child = payload.path("childSessionId").asText("");
+        return "agentType=" + payload.path("agentType").asText("") + ", background=" + payload.path("background").asText("")
+                + ", taskKind=" + payload.path("taskKind").asText("") + ", status=" + payload.path("status").asText("")
+                + ", child=…" + (child.length() > 8 ? child.substring(child.length() - 8) : child) + ", keys=" + shape(payload);
     }
 
     private void reverseRequest(JsonNode request) throws IOException {
@@ -326,8 +493,9 @@ public final class ZCodeChatConversation implements ChatConversation {
     }
 
     private void requireTurn(JsonNode event) {
+        // 续接轮次由 CLI 发起，inputId 不是本平台的，只认 turnId
         if ((!"RUNNING".equals(phase) && !"SEND".equals(phase)) || turnId == null || !turnId.equals(event.path("turnId").asText())
-                || !inputId.equals(event.path("payload").path("inputId").asText())) throw invalid("终态不属于本次对话");
+                || (!continuation && !inputId.equals(event.path("payload").path("inputId").asText()))) throw invalid("终态不属于本次对话");
     }
 
     private IllegalArgumentException protocolError(JsonNode message) {
