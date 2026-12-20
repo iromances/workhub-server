@@ -156,6 +156,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : exceptionCheckedStatements()) statement.execute(sql);
             for (String sql : windowCountsStatements()) statement.execute(sql);
             for (String sql : slowSqlSourceStatements()) statement.execute(sql);
+            for (String sql : slowSqlIncidentCleanupStatements()) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -202,7 +203,7 @@ public abstract class PatrolSignalTestBase {
         json = new ObjectMapper();
         stubAgentSide();
 
-        defaults = new SignalDefaults(24, 10, 50, 7, 7, 200, 30, 60, 10, 1, 60, 24, 20, 50, 10, 10, 3, "XXL_JOB", 200, 20000, false);
+        defaults = new SignalDefaults(24, 10, 50, 7, 7, 200, 30, 60, 10, 1, 60, 24, 20, 50, 10, 10, 3, "XXL_JOB", 200, 20000, false, 1440);
         switches = new ClosedLoopSwitches(true, true, true, false, "platform-owner", 24);
         sources = new SignalSourceService(sourceMapper, audit, json);
         configs = new SignalConfigService(configMapper, defaults, agentMapper, roster, audit, json);
@@ -464,6 +465,11 @@ public abstract class PatrolSignalTestBase {
     /** v1.9 的迁移：把慢 SQL 登记为默认停用的内置信号源 ELK_SLOW_SQL。 */
     static List<String> slowSqlSourceStatements() throws Exception {
         return migrationStatements("V20261220_210000__patrol_signal_slow_sql_source.sql");
+    }
+
+    /** v1.11 的迁移：删除存量的慢 SQL 事件，清掉慢 SQL 原始行上的归并结果。 */
+    static List<String> slowSqlIncidentCleanupStatements() throws Exception {
+        return migrationStatements("V20261220_220000__patrol_signal_slow_sql_incident_cleanup.sql");
     }
 
     private static List<String> migrationStatements(String file) throws Exception {

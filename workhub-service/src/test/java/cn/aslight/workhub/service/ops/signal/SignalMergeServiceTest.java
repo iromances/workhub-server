@@ -330,6 +330,75 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void aFingerprintThatCameBackWithinADayIsNoLongerCutAtTheStopTime() {
+        // v1.14：开发库里「您的银行卡已签约」一天被切成 13 段。24 小时内回来过的，后面不再切
+        String message = "订单 123 扣款失败";
+        long first = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        merge.ingest();
+        long firstId = rowMapper.findById(first).getIncidentId();
+        clock.advance(45 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(firstId).getStatus(), "第一段照旧：30 分钟没有新信号就停止");
+
+        long second = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        merge.ingest();
+        long secondId = rowMapper.findById(second).getIncidentId();
+        assertTrue(secondId != firstId);
+        assertEquals(firstId, incidentMapper.findById(secondId).getPreviousIncidentId());
+
+        clock.advance(3 * 60 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(secondId).getStatus(), "24 小时内回来过：安静 3 小时仍是同一段");
+        long third = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        merge.ingest();
+        assertEquals(secondId, rowMapper.findById(third).getIncidentId(), "后来的信号累加进这一段，不再新建事件");
+        assertEquals(2, count("ops_signal_incident"));
+
+        clock.advance(24 * 60 * 60 + 60);
+        merge.ingest();
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(secondId).getStatus(), "最后一次出现后 24 小时没有新信号才停止");
+    }
+
+    @Test
+    void aFingerprintThatWasAwayForMoreThanADayIsCutAtTheStopTimeAgain() {
+        String message = "订单 123 扣款失败";
+        signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        merge.ingest();
+        clock.advance(31 * 60);
+        merge.ingest();
+        clock.advance(24 * 60 * 60); // 安静了一整天再回来
+
+        long second = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        merge.ingest();
+        SignalIncidentEntity next = incidentMapper.findById(rowMapper.findById(second).getIncidentId());
+        assertNotNull(next.getPreviousIncidentId(), "仍关联上一个事件");
+        clock.advance(31 * 60);
+        merge.ingest();
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(next.getId()).getStatus(), "离开超过 24 小时才回来的，按停止时间切");
+    }
+
+    @Test
+    void cameBackOnlyAppliesToLogIncidentsWhosePreviousEpisodeJustEnded() {
+        LocalDateTime start = LocalDateTime.of(2026, 12, 20, 9, 0);
+        SignalIncidentEntity incident = new SignalIncidentEntity();
+        incident.setSignalType(SignalSupport.LOG);
+        incident.setFirstSeenAt(start);
+        SignalIncidentEntity previous = new SignalIncidentEntity();
+        previous.setLastSeenAt(start.minusHours(23).minusMinutes(59));
+        assertTrue(SignalSupport.cameBack(incident, previous, 1440), "上一段在 24 小时内结束");
+        previous.setLastSeenAt(start.minusHours(25));
+        assertFalse(SignalSupport.cameBack(incident, previous, 1440), "上一段结束已超过 24 小时");
+        assertFalse(SignalSupport.cameBack(incident, null, 1440), "第一段没有上一段");
+        assertFalse(SignalSupport.cameBack(incident, previous, 0), "0 表示关闭");
+        previous.setLastSeenAt(start.minusHours(1));
+        incident.setSignalType(SignalSupport.STATE);
+        assertFalse(SignalSupport.cameBack(incident, previous, 1440), "状态类按翻转恢复收尾，不走这条规则");
+        incident.setSignalType(SignalSupport.LOG);
+        incident.setFirstSeenAt(null);
+        assertFalse(SignalSupport.cameBack(incident, previous, 1440), "缺时间不判");
+    }
+
+    @Test
     void seededSlowSqlRuleStripsTrailingParameters() {
         assertTrue(ruleMapper.listEnabled().stream().anyMatch(rule -> "com.alibaba.druid.filter.stat.StatFilter".equals(rule.getMatchValue())));
         sources.update("ELK_SLOW_SQL", new SignalModels.SignalSourceRequest("慢 SQL", "LOG", "SCHEDULED", 60, true, null), "ops");

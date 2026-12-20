@@ -39,7 +39,12 @@ public record SignalDefaults(
         @Value("${workhub.patrol.signal.cardinality-limit:200}") int cardinalityLimit,
         @Value("${workhub.patrol.signal.scan-max-rows:20000}") int scanMaxRows,
         /** 信号核实轮次是否允许数字员工开子代理；放开前先小范围实测。 */
-        @Value("${workhub.patrol.signal.subagent-enabled:false}") boolean subagentEnabled) {
+        @Value("${workhub.patrol.signal.subagent-enabled:false}") boolean subagentEnabled,
+        /**
+         * 回来的问题不再按停止时间切碎（v1.14）：同一个指纹在这个时长内刚结束过一段，下一段就按这个时长判断停止，
+         * 不按「事件停止时间」；0 表示关闭。只有全局值。
+         */
+        @Value("${workhub.patrol.signal.defaults.recurring-stop-minutes:1440}") int recurringStopMinutes) {
 
     /** 全局默认的一套参数。 */
     public SignalModels.SignalParams params() {

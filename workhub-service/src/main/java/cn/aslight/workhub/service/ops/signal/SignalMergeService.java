@@ -574,7 +574,8 @@ public class SignalMergeService {
 
     /**
      * 连续一段时间没有新信号的活跃事件转为已停止：有信号配置的范围按配置里的停止时间（配置行可以是全部业务线或全部环境，
-     * 按 SignalConfigService 展开到具体范围），其余范围按全局默认。
+     * 按 SignalConfigService 展开到具体范围），其余范围按全局默认。回来的问题（见 {@link SignalSupport#cameBack}）
+     * 至少按「复发停止时间」算，不再切成一段一段。
      */
     private void stopStale(LocalDateTime now) {
         Map<String, SignalConfigService.Resolved> configured = configs.resolveConfigured();
@@ -582,9 +583,16 @@ public class SignalMergeService {
         for (SignalIncidentEntity incident : incidents.listStale(now.minusMinutes(Math.min(earliest, defaults.stopMinutes())))) {
             SignalConfigService.Resolved resolved = configured.get(SignalConfigService.keyOf(incident.getBusinessLineCode(),
                     incident.getEnvironmentCode()));
-            int minutes = resolved == null ? defaults.stopMinutes() : resolved.params().stopMinutes();
+            int minutes = quietMinutes(incident, resolved == null ? defaults.stopMinutes() : resolved.params().stopMinutes());
             if (incident.getLastSeenAt().isBefore(now.minusMinutes(minutes))) incidents.stop(incident.getId(), now);
         }
+    }
+
+    /** 事件安静多久算停止：回来的问题至少按「复发停止时间」算，其余按这个范围的停止时间。 */
+    private int quietMinutes(SignalIncidentEntity incident, int stopMinutes) {
+        SignalIncidentEntity previous = incident.getPreviousIncidentId() == null ? null : incidents.findById(incident.getPreviousIncidentId());
+        return SignalSupport.cameBack(incident, previous, defaults.recurringStopMinutes())
+                ? Math.max(stopMinutes, defaults.recurringStopMinutes()) : stopMinutes;
     }
 
     /** 10 分钟内新出现的指纹数超过上限的服务；每个服务每小时只提示一次。 */
