@@ -286,6 +286,38 @@ class PatrolTaskServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void aTurnLeftWaitingForResourceFailsItsTaskOnTheNextReconcileAndStaysFailed() {
+        requiredCheck(LINE, ENV, "A", true);
+        requiredCheck(LINE, ENV, "B", true);
+        patrolTasks.recordScheduled(scheduled("agent-1", LINE_SCOPE, T0.minusHours(1), T0), "run-w");
+        when(agentMapper.findRun("run-w")).thenReturn(run("run-w", "WAITING_RESOURCE"));
+
+        patrolTasks.reconcile();
+        patrolTasks.reconcile();
+
+        PatrolTaskEntity task = taskMapper.listByRun("run-w").getFirst();
+        assertEquals(PatrolTaskService.FAILED, task.getStatus(), "轮次搁置在等待资源：平台不会再动它，任务按失败收口");
+        assertEquals(T0, task.getEndedAt(), "重复对账不改写结束时间");
+        assertEquals(List.of(new MissingCheck("A", "检查 A", "MISSING"), new MissingCheck("B", "检查 B", "MISSING")),
+                PatrolCheckJson.missing(task.getMissingJson(), json));
+
+        patrolTasks.recordManual("agent-1", new AgentScope(LINE, ENV), "run-w2", null);
+        when(agentMapper.findRun("run-w2")).thenReturn(run("run-w2", "WAITING_RESOURCE"));
+        patrolTasks.settle("run-w2");
+        assertEquals(PatrolTaskService.FAILED, taskMapper.listByRun("run-w2").getFirst().getStatus(), "轮次结束钩子直接收口时同样落失败");
+    }
+
+    @Test
+    void aTurnWaitingForTheUsersAnswerIsNotTreatedAsEnded() {
+        patrolTasks.recordManual("agent-1", new AgentScope(LINE, ENV), "run-i", null);
+        when(agentMapper.findRun("run-i")).thenReturn(run("run-i", "WAITING_INPUT"));
+
+        patrolTasks.reconcile();
+
+        assertEquals(PatrolTaskService.QUEUED, taskMapper.listByRun("run-i").getFirst().getStatus(), "数字员工在等人回答：任务不收口");
+    }
+
+    @Test
     void anAlreadyClosedTaskOnlyGetsItsMissingItems() {
         requiredCheck(LINE, ENV, "A", true);
         PatrolTaskEntity task = patrolTasks.create(PatrolTaskService.SIGNAL, LINE, ENV, "agent-1", 7L, "run-x", null, null, T0.plusMinutes(45));

@@ -1006,3 +1006,30 @@ SEND ──turn.started──▶ RUNNING ──turn.completed，且没有后台�
 ### 9.5 回滚
 
 应用回退到 v1.4 后，开着子代理的批次回到「主会话一结束就收口」的行为，应当同时把 `workhub.patrol.signal.subagent-enabled` 关掉。没有表结构变更，没有配置变更。
+
+## 10. v1.6：启动不了的轮次不再搁置，巡检任务跟着收口（2026-12-20）
+
+### 10.1 问题与证据
+
+- `AgentChatExecutionService.cliTurn()` 里，CLI 进程启动之前有三处 `store.finish(runId, owner, "WAITING_RESOURCE", null, 原因)`：没有唯一匹配的协议适配器、`protocol.preflight()` 抛 `IOException | IllegalArgumentException`、`AiCliType.resolve()` 抛参数异常。2026-12-20 08:00:04 保费分期的定时轮次 `c03b6911` 在 2 秒后走到第二处，原因是「ZCode CLI 无法启动；CJS 分发需要已安装且支持 node:sqlite 的 Node 运行时」。
+- 「等待资源」被当作已结束：`AgentRunStore.END_STATES` 含它，派发不会再认领；`AgentConversationService.retry()` 只接受失败和已停止；前端 `agentPresentation.ts` 把它显示为「等待确认」。
+- `PatrolTaskService.settle()` 与 `reconcile()` 只认完成、失败、已停止三种结束，轮次是等待资源时任务原地不动：巡检任务 `PT20261220-0001`（保费分期，08:00）从早上排队到 13:2x，`PT20261219-0007`（工作台，前一天 21:00）同理，都没有回报例外。
+- 恢复手段是现成的：取消接口对没有持有者、没有外部句柄的轮次直接落已停止（`AgentMapper.requestCancel`），之后消息可重发。2026-12-20 用这条路处理了 9 个搁置的轮次，保费分期那条消息重发后正常排队执行。
+
+### 10.2 设计
+
+**轮次侧（一处文件、三行）。** `cliTurn()` 里上述三处把状态改为 `FAILED`，原因不变。判断依据是这三处都在 CLI 进程启动之前，没有租约外的外部动作需要核实，不存在「等一等会自己好」的对象。`WAITING_RESOURCE` 的其余来源不动：「执行器正在停止」（协调器停机时）与「执行器失去租约，外部执行结果待核实」（`AgentRunStore` 的失联恢复），这两处的语义是「不自动重发、不宣告停止」，仍然正确。
+
+**巡检任务侧。** `PatrolTaskService.settle()` 的「已结束」判定加上 `WAITING_RESOURCE`：轮次是这个状态时任务落 `FAILED`（任务状态只有排队、进行中、已出报告、失败、已取消五种，不新造状态），缺项取全部缺；`reconcile()` 同步。这样两种仍写等待资源的情况（停机、租约丢失）所对应的巡检任务也不会悬挂，都走既有的失败收口与例外回报。`WAITING_INPUT`（数字员工在等人回答）不算结束，保持现状。
+
+**数据。** 没有表结构与配置变更。库里现有的 9 个搁置轮次已取消，不需要迁移；今后新产生的由第 10.2 节第二段兜住。
+
+### 10.3 验证
+
+- 单元测试：`AgentChatExecutionServiceTest` 增加一项，预检抛异常时轮次是失败、错误信息是异常原文；`PatrolTaskServiceTest` 增加一项，轮次是等待资源时任务落失败、缺项为全部，重复对账幂等。现有断言「等待资源」的用例（失联恢复、停机）逐项核对不受影响。
+- 后端全量 `mvn -o -B -q test -pl workhub-bootstrap -am`。
+- **真实轮次验证没有做**，原因是做不安全：要复现预检失败，得让一台 Node 不满足的验证实例去认领轮次，而派发是跨实例的，它会同时认领真实巡检的批次并让它们失败，事件还要再等 60 分钟的重派间隔。已有的真实证据是今天库里 9 个搁置轮次的错误信息（`ZCode CLI 无法启动；CJS 分发需要已安装且支持 node:sqlite 的 Node 运行时`），说明真实环境下走的就是 `protocol.preflight()` 抛 `IOException` 这条分支，单测覆盖的正是接住它的收尾。上线后第一次自然出现时核对：轮次是失败、消息可重发、巡检任务落失败。
+
+### 10.4 回滚
+
+还原 `AgentChatExecutionService` 的三行与 `PatrolTaskService` 的判定即可，没有数据要回退。回滚后这类轮次重新回到「等待资源、不能重发、任务一直排队」的现状。
