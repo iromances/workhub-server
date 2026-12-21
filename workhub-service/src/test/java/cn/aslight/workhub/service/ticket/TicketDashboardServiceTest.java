@@ -14,7 +14,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * 问题驾驶舱（REQ-8537152e）。当前时间 2026-12-19T02:00Z，服务器时区东八区（本地 12-19 10:00）。
+ * 巡检中心（REQ-8537152e，v1.16 前叫问题驾驶舱）。当前时间 2026-12-19T02:00Z，服务器时区东八区（本地 12-19 10:00）。
  * 工单时间是 UTC，趋势按本地日期切分。
  */
 class TicketDashboardServiceTest extends PatrolClosedLoopTestBase {

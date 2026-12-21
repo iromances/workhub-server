@@ -321,7 +321,7 @@ public interface IterationTicketMapper {
             """)
     int resetEscalation(@Param("id") Long id);
 
-    /** REQ-8537152e 驾驶舱：按级别统计当前未关闭的工单数，以及其中响应超时、解决超时的数量。 */
+    /** REQ-8537152e 巡检中心：按级别统计当前未关闭的工单数，以及其中响应超时、解决超时的数量。 */
     record SeveritySlaCount(String severity, long openCount, long respondOverdue, long resolveOverdue) { }
 
     @Select("""
