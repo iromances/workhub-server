@@ -11,6 +11,7 @@ import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.service.agent.AgentReportService;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -67,6 +68,13 @@ public class PatrolTaskService {
     private final Clock clock;
     /** 定时与即时派发没有给截止时间时，任务在计划时间之后这么多分钟内要交报告。 */
     private int dueMinutes = 60;
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    public void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     @Autowired
     public PatrolTaskService(PatrolTaskMapper tasks, PatrolRequiredCheckMapper checks, AgentReportService reports,
@@ -116,7 +124,7 @@ public class PatrolTaskService {
     public String checklistText(String line, String environment) {
         List<PatrolRequiredCheckEntity> enabled = PatrolCheckService.resolveEnabled(checks, line, environment);
         if (enabled.isEmpty()) return "";
-        StringBuilder text = new StringBuilder("\n\n应检清单：业务线 ").append(line).append(" 在 ").append(environment)
+        StringBuilder text = new StringBuilder("\n\n应检清单：业务线 ").append(businessLineNames.label(line)).append(" 在 ").append(environment)
                 .append(" 必须检查下面这些项，逐项写进报告的 checks，key 用给定的编号。\n");
         int ordinal = 0;
         for (PatrolRequiredCheckEntity check : enabled) {

@@ -361,6 +361,7 @@ class AgentChatBridgeServiceTest {
         assertEquals("P1", ticket.get("severity"));
         assertEquals("PENDING_DEV", ticket.get("status"));
         assertEquals("待开发", ticket.get("statusLabel"));
+        assertEquals("工作台（" + scope + "）", ticket.get("businessLineLabel"), "名称（编码）（REQ-a4dda753）");
         assertTrue(String.valueOf(created.get("pagePath")).startsWith("/demands/tickets?ticketId="));
         var row = jdbc.queryForMap("SELECT business_line_code,environment_code,problem_summary,source_run_id,source_type FROM pm_iteration_ticket WHERE id=?", ticket.get("id"));
         assertEquals(scope, row.get("BUSINESS_LINE_CODE"));

@@ -13,6 +13,7 @@ import cn.aslight.workhub.model.agent.AgentOrgTaskView;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.agent.AgentScope;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,6 +70,13 @@ public class AgentOrgTasks {
     @Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private PatrolTaskService patrolTasks;
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     @Autowired
     public AgentOrgTasks(AgentMapper agents, AgentOrgTaskMapper tasks, AgentOrgRelationMapper relations,
@@ -133,7 +141,7 @@ public class AgentOrgTasks {
                 dueMinutes == null ? null : now.plusMinutes(dueMinutes), report, null, run.id(), hop,
                 AgentOrgTaskEntity.OPEN, null, null, null, null, run.requestedBy(), now, now);
         tasks.insert(entity);
-        String message = assignmentMessage(entity, superior, zone(subordinate));
+        String message = assignmentMessage(entity, superior, zone(subordinate), businessLineNames.label(scope.businessLineCode()));
         String checklist = checklistFor(scope);
         // 使用者消息上限 12000；任务内容本身很长时不附清单，免得派发因此失败
         if (message.length() + checklist.length() <= 11900) message += checklist;
@@ -530,8 +538,13 @@ public class AgentOrgTasks {
 
     /** 给下属的首条消息：写明来源、范围、截止与任务，并说明结果会不会自动回报。 */
     static String assignmentMessage(AgentOrgTaskEntity task, AgentDefinitionEntity superior, ZoneId zone) {
+        return assignmentMessage(task, superior, zone, task.lineCode());
+    }
+
+    /** @param businessLine 业务线写给人看的文字（名称（编码）），由调用方按编码取好 */
+    static String assignmentMessage(AgentOrgTaskEntity task, AgentDefinitionEntity superior, ZoneId zone, String businessLine) {
         StringBuilder text = new StringBuilder("【上级派发的任务】\n来自你的上级「").append(superior.name()).append("」，按组织关系执行。\n")
-                .append("业务线与环境：").append(task.lineCode()).append('/').append(task.envCode()).append('\n');
+                .append("业务线与环境：").append(businessLine).append('/').append(task.envCode()).append('\n');
         text.append("截止：").append(task.dueAt() == null ? "未设截止"
                 : task.dueAt().atOffset(ZoneOffset.UTC).atZoneSameInstant(zone).format(STAMP)).append('\n');
         text.append("任务：\n").append(task.content()).append("\n完成后在本会话给出结果。");

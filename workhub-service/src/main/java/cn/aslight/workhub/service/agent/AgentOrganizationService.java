@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.agent;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentOrgRelationMapper;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
@@ -33,6 +34,7 @@ import java.time.ZoneOffset;
 import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.function.Function;
 
 /**
  * 数字员工组织关系（REQ-2f35ccc2）：上下级汇报关系的维护、读取与工位指引段，以及两个只读工具的结果。
@@ -72,6 +74,13 @@ public class AgentOrganizationService {
     private final Clock clock;
     /** 组织任务服务按需装配：列表里的近期任务与报告对应的任务标识由它提供，未装配时为空。 */
     private AgentOrgTasks tasks;
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     @Autowired
     public AgentOrganizationService(AgentMapper agents, AgentOrgRelationMapper relations, AgentAccessService access,
@@ -285,11 +294,11 @@ public class AgentOrganizationService {
         StringBuilder text = new StringBuilder(HEADER);
         if (!subordinates.isEmpty()) {
             text.append("你负责以下数字员工的工作：\n");
-            subordinates.forEach(view -> text.append("- ").append(describe(view)).append('\n'));
+            subordinates.forEach(view -> text.append("- ").append(describe(view, businessLineNames::label)).append('\n'));
         }
         if (!superiors.isEmpty()) {
             text.append("你的上级：\n");
-            superiors.forEach(view -> text.append("- ").append(describe(view)).append('\n'));
+            superiors.forEach(view -> text.append("- ").append(describe(view, businessLineNames::label)).append('\n'));
         }
         text.append("遵循要求：\n");
         if (!subordinates.isEmpty()) text.append("- ").append(superiorRule(tools)).append('\n');
@@ -412,6 +421,7 @@ public class AgentOrganizationService {
         item.put("name", view.name());
         item.put("enabled", view.enabled());
         item.put("businessLineCode", view.businessLineCode());
+        item.put("businessLineLabel", view.businessLineCode() == null ? null : businessLineNames.label(view.businessLineCode()));
         item.put("scopes", view.scopes());
         item.put("unrestricted", view.unrestricted());
         item.put("scopeAvailable", view.scopeAvailable());
@@ -419,18 +429,23 @@ public class AgentOrganizationService {
         return item;
     }
 
-    private static String describe(AgentRelationView view) {
+    private static String describe(AgentRelationView view, Function<String, String> businessLine) {
         StringBuilder line = new StringBuilder("「").append(view.name()).append("」");
         if (!view.enabled()) line.append("（已停用）");
-        line.append("：范围 ").append(scopeText(view));
+        line.append("：范围 ").append(scopeText(view, businessLine));
         if (view.duty() != null && !view.duty().isBlank()) line.append("；职责：").append(view.duty());
         return line.toString();
     }
 
     static String scopeText(AgentRelationView view) {
+        return scopeText(view, code -> code);
+    }
+
+    /** @param businessLine 业务线写给人看的文字（名称（编码）），按编码取 */
+    static String scopeText(AgentRelationView view, Function<String, String> businessLine) {
         if (view.unrestricted() && view.businessLineCode() == null) return "未限定（全部启用业务线及其环境）";
-        if (!view.scopeAvailable()) return view.businessLineCode() + "（不在该员工当前授权范围内）";
-        return view.scopes().stream().map(scope -> scope.businessLineCode() + "/" + scope.environmentCode())
+        if (!view.scopeAvailable()) return businessLine.apply(view.businessLineCode()) + "（不在该员工当前授权范围内）";
+        return view.scopes().stream().map(scope -> businessLine.apply(scope.businessLineCode()) + "/" + scope.environmentCode())
                 .collect(Collectors.joining("、"));
     }
 

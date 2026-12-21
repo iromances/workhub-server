@@ -80,7 +80,8 @@ class IntakeControllerTest {
                                 "REQ-001",
                                 "测试用户",
                                 "2026-07-01 10:00:00",
-                                "2026-07-10"
+                                "2026-07-10",
+                                "BL000001"
                         )),
                         List.of(new IntakeDashboardResponse.ProgressReportDemand(
                                 2L,
@@ -94,7 +95,8 @@ class IntakeControllerTest {
                                         new IntakeDashboardResponse.ProgressReportDateItem("开发日期", "2026-07-03"),
                                         new IntakeDashboardResponse.ProgressReportDateItem("预计提测日期", "2026-07-08"),
                                         new IntakeDashboardResponse.ProgressReportDateItem("预计上线日期", "2026-07-15")
-                                )
+                                ),
+                                "BL000002"
                         ))
                 )
         ));

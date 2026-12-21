@@ -319,6 +319,7 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 ## 资源与目标模型
 
 - 资源分 DATABASE 与 SERVER 两类，均可绑定单个或多个业务线；`publicResource` 目标对所有业务线上下文可见。每个资源可配置多个 profile（连接方式），工具按 `targetKey` + `profileKey` 调用。
+- 业务线的展示文字：`list_mcp_targets` 的数据库与服务器目标除 `businessLineCode`、`businessLineCodes` 外，另带 `businessLineLabel`、`businessLineLabels`，写法是「业务线名称（编码）」（全角括号、中间没有空格，例如「保费分期（BL000001）」）；目录里查不到名称时只写编码，公共资源是空串与空列表。`get_agent_organization` 的关系与任务条目、`create_issue` 与 `list_issues` 的工单条目也带 `businessLineLabel`（不限业务线的关系为 `null`）。这些键只给人看：入参匹配、鉴权、审计仍按编码，调用方不要拿它当标识用。写法与后端 `BusinessLineLabels.format` 是同一条规则（独立进程里的实现在 `McpResourceCatalog.businessLineLabel`），由 `workhub-service` 的一则单测核对两边一致（REQ-a4dda753）。
 - SERVER 资源的 `allowedServices` 控制按服务名的状态与 journalctl 查询，`allowedLogPaths` 控制按路径的日志尾读、检索、目录浏览与文件读取；两份白名单相互独立。
 - 环境编码统一大写；非公共资源的环境必须在所属业务线支持环境内（见[现状 · 环境编码](<../../workhub-cache/docs/BL000000-工作台/现状.md>)）。
 - 连接复用：SSH 连接由 `SshConnectionManager` 管理并支持堡垒机隧道（`SshTunnel`）；数据库连接经 `JdbcConnectionLeaseCache` 复用，超时与上限取 profile 配置。

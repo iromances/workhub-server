@@ -1,6 +1,7 @@
 package cn.aslight.workhub.mcp.db;
 
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
+import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog.DatabaseTarget;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog.DatabaseTarget.DatabaseProfile;
 import cn.aslight.workhub.mcp.security.SqlPolicyGuard;
@@ -635,5 +636,23 @@ class DatabaseDiagnosticServiceTest {
                 DatabaseDiagnosticService.characters(Map.of("tables", tables)) + " < " + pretty);
         assertTrue(DatabaseDiagnosticService.characters(Map.of("tables", tables)) <= pretty * 3L);
         assertTrue(pretty >= compact);
+    }
+
+    /** 名称（编码）（REQ-a4dda753）：目录里有名称的业务线，报错里写名称加编码；没有目录或没有名称时仍是编码。 */
+    @Test
+    void describeBusinessSchema_namesTheDeniedBusinessLineAsNameAndCode() {
+        ScriptedMetadata metadata = new ScriptedMetadata();
+        DatabaseTarget target = target("readonly");
+        McpResourceCatalog catalog = new McpResourceCatalog(List.of(
+                new McpResourceCatalog.BusinessLine("BL000001", "保费分期", "scf", List.of(), List.of(), true),
+                new McpResourceCatalog.BusinessLine("BL000002", "账单管理", "ca-assets", List.of(), List.of(), true)),
+                List.of(), List.of(), List.of(), Map.of(), Map.of());
+        DatabaseDiagnosticService named = new DatabaseDiagnosticService(catalog, new SqlPolicyGuard(), null, null, metadata,
+                Clock.fixed(FETCHED_AT, ZoneOffset.UTC));
+
+        IllegalArgumentException denied = assertThrows(IllegalArgumentException.class, () -> named.describeBusinessSchema(
+                new DatabaseDiagnosticService.SchemaRequest(target, null, "BL000002", "PROD", null, null, null, null, null)));
+
+        assertTrue(denied.getMessage().contains("不属于业务线 账单管理（BL000002）"), denied.getMessage());
     }
 }

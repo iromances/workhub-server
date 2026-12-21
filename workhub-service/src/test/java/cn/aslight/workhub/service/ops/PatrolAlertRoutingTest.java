@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.model.ops.NotifyPolicyEntity;
 import cn.aslight.workhub.model.ops.OncallRole;
@@ -10,6 +11,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -17,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -258,5 +261,15 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
         policy.setChannels(String.join(",", channels));
         policy.setSuppressHours(suppressHours);
         return policy;
+    }
+
+    @Test
+    void theAlertWritesTheBusinessLineAsNameAndCodeWhileTheDedupeKeyKeepsTheCode() {
+        routing.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
+
+        routing.alert("run-1", "巡检助手", LINE, ENV, finding, null);
+
+        verify(sender).send(anyString(), contains("业务线：测试业务线（BL000012）  环境：PROD"), eq(List.of("alice")), anyList(), eq(LINE),
+                eq(ENV), eq("PATROL_ALERT:BL000012:PROD:sig-elk:run-1"));
     }
 }

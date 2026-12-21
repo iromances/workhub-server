@@ -439,12 +439,13 @@ public class DatabaseDiagnosticService {
     }
 
     /** 目标必须属于所传的业务线与环境；公共资源不对业务线设限。 */
-    private static void requireOwnership(DatabaseTarget target, String businessLineCode, String environmentCode) {
+    private void requireOwnership(DatabaseTarget target, String businessLineCode, String environmentCode) {
         boolean publicResource = target.publicResource();
         boolean belongsToLine = businessLineCode != null && target.businessLineCodes() != null
                 && target.businessLineCodes().stream().anyMatch(code -> code.equalsIgnoreCase(businessLineCode));
         if (!publicResource && !belongsToLine) {
-            throw new IllegalArgumentException("数据库目标 " + target.key() + " 不属于业务线 " + businessLineCode);
+            throw new IllegalArgumentException("数据库目标 " + target.key() + " 不属于业务线 "
+                    + (catalog == null ? businessLineCode : catalog.businessLineLabel(businessLineCode)));
         }
         if (environmentCode == null || !environmentCode.equalsIgnoreCase(target.environmentCode())) {
             throw new IllegalArgumentException("数据库目标 " + target.key() + " 不属于环境 " + environmentCode);

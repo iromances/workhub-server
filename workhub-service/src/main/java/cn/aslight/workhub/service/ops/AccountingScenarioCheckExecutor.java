@@ -6,6 +6,7 @@ import cn.aslight.workhub.integration.wecom.WecomRobotNotifier;
 import cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity;
 import cn.aslight.workhub.model.ops.AccountingResultEntity;
 import cn.aslight.workhub.model.ops.AccountingRunEntity;
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -298,7 +299,7 @@ public class AccountingScenarioCheckExecutor {
                 > 核对日：%s
                 > 批次：%s（%s / %s）
                 """.formatted(
-                config.businessLineCode(),
+                BusinessLineLabels.format(config.businessLineCode(), config.businessLineName()),
                 config.displayName(),
                 config.systemName(),
                 AccountingScenarioCatalog.typeName(config.scenarioType()),

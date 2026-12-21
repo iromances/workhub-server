@@ -269,4 +269,18 @@ class AccountingScenarioCheckExecutorTest {
         assertTrue(match.find(), name);
         jdbc.execute(match.group());
     }
+
+    /** 名称（编码）（REQ-a4dda753）：告警里「业务线」一行写名称加编码，监测配置的名称留在原位。 */
+    @Test
+    void alertNamesTheBusinessLineAsNameAndCode() {
+        jdbc.update("INSERT INTO pm_business_line(business_line_code, business_line_name, enabled) VALUES ('BL000008', '叉车', 1)");
+        counts.put("OPS_SCN_WITHHOLD_EXPECTED", 100L);
+        counts.put("OPS_SCN_WITHHOLD_ACTUAL", 60L);
+        long configId = insertConfig("OPS_SCN_WITHHOLD_EXPECTED", null, null, "0.0500", 1);
+        long runId = insertRun(configId);
+
+        executor.execute(runId);
+
+        verify(wecom).sendMarkdownMessage(contains("accounting-scenario-"), contains("> 业务线：叉车（BL000008） 批量代扣"));
+    }
 }

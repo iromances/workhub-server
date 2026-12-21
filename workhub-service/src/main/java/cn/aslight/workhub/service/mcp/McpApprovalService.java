@@ -9,6 +9,7 @@ import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.system.SysRoleEntity;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.system.SystemAuditService;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -54,6 +55,14 @@ public class McpApprovalService {
     private final SystemAuditService auditService;
     private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<String, CompletableFuture<McpApprovalRequestEntity>> waiters = new ConcurrentHashMap<>();
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
+
     private volatile FrozenToolExecutor frozenToolExecutor;
 
     @Autowired
@@ -477,7 +486,8 @@ public class McpApprovalService {
                 entity.getExpiresAt(),
                 entity.getCreatedAt(),
                 canApprove,
-                WorkhubWebApprovalNotifier.buildApprovalUrl(baseUrl, entity.getApprovalNo())
+                WorkhubWebApprovalNotifier.buildApprovalUrl(baseUrl, entity.getApprovalNo()),
+                businessLineNames.nameOf(entity.getBusinessLineCode())
         );
     }
 

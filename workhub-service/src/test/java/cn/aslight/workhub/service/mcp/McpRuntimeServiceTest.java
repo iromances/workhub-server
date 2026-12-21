@@ -547,7 +547,7 @@ class McpRuntimeServiceTest {
         // 需求属于另一条业务线：仓库分支会按这个需求来选，直接说明原因
         assertTrue(errorTextOf(callTool(runtime, TROUBLESHOOTING,
                 "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\",\"intakeId\":\"88\"}"))
-                .contains("需求 88 不属于业务线 BL000006"));
+                .contains("需求 88 不属于业务线 物流平台（BL000006）"), "名称（编码）（REQ-a4dda753）");
     }
 
     @Test
@@ -708,7 +708,7 @@ class McpRuntimeServiceTest {
         McpRuntimeService runtime = schemaRuntime(resources, schemaService);
 
         String noTarget = errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"汇浦\",\"environmentCode\":\"prod\"}"));
-        assertTrue(noTarget.contains("该业务线环境没有数据库目标：BL000007 prod"), noTarget);
+        assertTrue(noTarget.contains("该业务线环境没有数据库目标：汇浦（BL000007） prod"), noTarget);
         String ambiguous = errorTextOf(callTool(runtime, SCHEMA_TOOL, "{\"businessLine\":\"物流平台\",\"environmentCode\":\"test\"}"));
         assertTrue(ambiguous.contains("请用 targetKey 指定") && ambiguous.contains("wuliu-db-test")
                 && ambiguous.contains("wuliu-db-2-test") && !ambiguous.contains("wuliu-db-prod"), ambiguous);
@@ -2824,5 +2824,50 @@ class McpRuntimeServiceTest {
                 .filter(message -> message.startsWith("MCP tool call failed.")).findFirst().orElseThrow();
         assertTrue(line.contains("tool=get_business_line_context"), line);
         assertTrue(line.matches(".*resultBytes=0, authorizeMs=0, riskMs=0, executeMs=\\d+, renderMs=0.*"), line);
+    }
+
+    /** 名称（编码）（REQ-a4dda753）：目标清单里的业务线除了编码，另给一份写给人看的文字。 */
+    @Test
+    void listTargetsNamesEachBusinessLineAsNameAndCode() throws Exception {
+        McpResourceService resourceService = resourceService(new McpCatalogResponse(
+                List.of(Map.of("code", "BL000001", "name", "保费分期", "gitlabGroupName", "scf", "involvedSystems", List.of(),
+                        "globalSystems", List.of(), "enabled", true),
+                        Map.of("code", "BL000002", "name", "账单管理", "gitlabGroupName", "ca-assets", "involvedSystems", List.of(),
+                        "globalSystems", List.of(), "enabled", true)),
+                List.of(Map.of("code", "prod", "name", "生产环境", "production", true, "enabled", true)),
+                List.of(databaseTarget("db-prod", "BL000001"), publicDatabaseTarget("public-db", "禅道")),
+                List.of(serverTarget("scf-ssh-prod", "BL000001", "prod", "scf-saps")),
+                Map.of(), Map.of()));
+        McpRuntimeService runtimeService = new McpRuntimeService(resourceService, new FakeIntakeService(), new FakeGitlabRepositoryService());
+
+        JsonNode result = resultOf(callTool(runtimeService, "list_mcp_targets", "{}"));
+
+        JsonNode db = result.path("databaseTargets").get(0);
+        assertEquals("BL000001", db.path("businessLineCode").asText(), "编码照旧");
+        assertEquals("保费分期（BL000001）", db.path("businessLineLabel").asText());
+        assertEquals("保费分期（BL000001）", db.path("businessLineLabels").get(0).asText());
+        JsonNode shared = result.path("databaseTargets").get(1);
+        assertEquals("", shared.path("businessLineLabel").asText(), "公共资源没有业务线");
+        assertEquals(0, shared.path("businessLineLabels").size());
+        assertEquals("保费分期（BL000001）", result.at("/serverTargets/0/businessLineLabel").asText());
+    }
+
+    @Test
+    void aTargetBoundToSeveralLinesListsEveryLabelInTheSameOrder() throws Exception {
+        Map<String, Object> shared = databaseTarget("db-shared", "BL000001");
+        shared.put("businessLineCodes", List.of("BL000001", "BL000002", "BL000014"));
+        McpResourceService resourceService = resourceService(new McpCatalogResponse(
+                List.of(Map.of("code", "BL000001", "name", "保费分期", "gitlabGroupName", "scf", "involvedSystems", List.of(),
+                        "globalSystems", List.of(), "enabled", true),
+                        Map.of("code", "BL000002", "name", "账单管理", "gitlabGroupName", "ca-assets", "involvedSystems", List.of(),
+                        "globalSystems", List.of(), "enabled", true)),
+                List.of(Map.of("code", "prod", "name", "生产环境", "production", true, "enabled", true)),
+                List.of(shared), List.of(), Map.of(), Map.of()));
+        McpRuntimeService runtimeService = new McpRuntimeService(resourceService, new FakeIntakeService(), new FakeGitlabRepositoryService());
+
+        JsonNode target = resultOf(callTool(runtimeService, "list_mcp_targets", "{}")).path("databaseTargets").get(0);
+
+        assertEquals(List.of("保费分期（BL000001）", "账单管理（BL000002）", "BL000014"),
+                objectMapper.convertValue(target.path("businessLineLabels"), List.class), "顺序与 businessLineCodes 一致，没有名称的只写编码");
     }
 }

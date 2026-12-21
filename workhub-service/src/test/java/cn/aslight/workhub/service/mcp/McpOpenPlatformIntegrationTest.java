@@ -51,6 +51,7 @@ import cn.aslight.workhub.service.ops.SystemAlertScopeService;
 import cn.aslight.workhub.service.system.GitlabSettingsService;
 import cn.aslight.workhub.service.system.IntegrationQueryService;
 import cn.aslight.workhub.service.system.SystemAuditService;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.ibatis.mapping.Environment;
@@ -408,7 +409,8 @@ class McpOpenPlatformIntegrationTest {
         // 4. 越界业务线与未授权生产库均被拒
         JsonNode otherBlDenied = callTool("get_business_line_context", Map.of("businessLine", "BL000008"));
         assertTrue(otherBlDenied.path("result").path("isError").asBoolean());
-        assertTrue(otherBlDenied.path("result").path("content").get(0).path("text").asText().contains("无权访问业务线"));
+        assertTrue(otherBlDenied.path("result").path("content").get(0).path("text").asText()
+                .contains("无权访问业务线: 保费分期（BL000008）"), "名称（编码）（REQ-a4dda753）");
 
         JsonNode prodDenied = callTool("run_readonly_query", Map.of(
                 "targetKey", "bl6-prod-db", "profileKey", "readonly", "sql", "SELECT 1"
@@ -830,8 +832,11 @@ class McpOpenPlatformIntegrationTest {
 
         // 模拟 Web 审批线程：清空 MCP CallerContext，放行冻结工具，确认仍按发起人外部身份裁剪生产库，各环境登录凭据原文落库
         SecurityContextHolder.clearContext();
+        approvalService.setBusinessLineNames(BusinessLineNames.fixed(Map.of("BL000006", "物流平台")));
         McpApprovalResponse blApproved = approvalService.approve(blApprovalNo, "dev_li", "Web 端核对放行", "http://10.10.1.9:8080", "127.0.0.1");
         assertEquals("EXECUTED", blApproved.status());
+        assertEquals("BL000006", blApproved.businessLineCode(), "编码照旧");
+        assertEquals("物流平台", blApproved.businessLineName(), "名称（编码）（REQ-a4dda753）：审批页据此显示「物流平台（BL000006）」");
         JsonNode blApprovedEndpoints = objectMapper.readTree(blApproved.resultJson()).path("accessEndpoints");
         assertEquals("SuperSecretPwd123", accessEndpoint(blApprovedEndpoints, "TEST").path("loginPassword").asText());
         assertEquals("ProdSecretPwd456", accessEndpoint(blApprovedEndpoints, "PROD").path("loginPassword").asText());

@@ -10,6 +10,8 @@ import cn.aslight.workhub.model.ops.FuncCallModels.FuncCallSqlItem;
 import cn.aslight.workhub.model.ops.FuncCallModels.FuncCallSqlSaveRequest;
 import cn.aslight.workhub.model.ops.FuncCallAuditEntity;
 import cn.aslight.workhub.model.ops.FuncCallSqlEntity;
+import cn.aslight.workhub.service.project.BusinessLineNames;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -38,6 +40,13 @@ public class FunctionCallSqlService {
     private final FuncCallAuditMapper funcCallAuditMapper;
     private final FuncCallSchemaInitializer schemaInitializer;
     private final FunctionCallService functionCallService;
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     public FunctionCallSqlService(FuncCallSqlMapper funcCallSqlMapper,
                                   FuncCallAuditMapper funcCallAuditMapper,
@@ -143,7 +152,7 @@ public class FunctionCallSqlService {
                 .findPage(trimToNull(sqlCode), normalizedSource, normalizedStatus, from, to,
                         normalizedPageSize, (normalizedPage - 1) * normalizedPageSize)
                 .stream()
-                .map(FunctionCallSqlService::toAuditItem)
+                .map(this::toAuditItem)
                 .toList();
         return new FuncCallAuditPage(total, normalizedPage, normalizedPageSize, items);
     }
@@ -154,13 +163,14 @@ public class FunctionCallSqlService {
         return funcCallAuditMapper.deleteBefore(LocalDateTime.now().minusDays(AUDIT_RETENTION_DAYS));
     }
 
-    private static FuncCallAuditItem toAuditItem(FuncCallAuditEntity entity) {
+    private FuncCallAuditItem toAuditItem(FuncCallAuditEntity entity) {
         return new FuncCallAuditItem(entity.getId(), entity.getSqlCode(), entity.getScenarioCode(),
                 entity.getSource(), entity.getOperator(), entity.getBusinessLineCode(), entity.getEnvironmentCode(),
                 entity.getRenderedSql(), entity.getStatus(), entity.getRowCount(), entity.getDurationMs(),
                 entity.getErrorMessage(),
                 entity.getStartedAt() == null ? null : entity.getStartedAt().toString(),
-                entity.getFinishedAt() == null ? null : entity.getFinishedAt().toString());
+                entity.getFinishedAt() == null ? null : entity.getFinishedAt().toString(),
+                businessLineNames.nameOf(entity.getBusinessLineCode()));
     }
 
     private FuncCallSqlEntity requireExisting(Long id) {

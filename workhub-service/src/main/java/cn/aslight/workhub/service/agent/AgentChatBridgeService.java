@@ -4,6 +4,7 @@ import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentScheduleRequest;
 import cn.aslight.workhub.model.ticket.IterationTicketResponse;
 import cn.aslight.workhub.service.ticket.IterationTicketService;
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -144,6 +145,7 @@ public class AgentChatBridgeService {
         summary.put("status", ticket.status());
         summary.put("statusLabel", ticket.statusLabel());
         summary.put("businessLineCode", ticket.businessLineCode());
+        summary.put("businessLineLabel", BusinessLineLabels.format(ticket.businessLineCode(), ticket.businessLineName()));
         summary.put("environmentCode", ticket.environmentCode());
         summary.put("systemName", ticket.systemName());
         summary.put("devOwner", ticket.devOwner());

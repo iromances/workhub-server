@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.patrol;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.LineReconcile;
@@ -17,6 +18,7 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -356,5 +358,26 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         verify(orgTaskService, never()).platformReport(any(), any(), any(), any(), any(), any());
         // 即时派发的任务有自己的回报，这里不打标：视图里照常能看到
         assertEquals(2, patrolReconcile.view("boss-1", null).lines().getFirst().failedOrOverdue().size());
+    }
+
+    @Test
+    void theReconcileTextTheUrgentReportAndTheDigestNameTheBusinessLineAsNameAndCode() {
+        patrolReconcile.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
+        String label = "测试业务线（" + LINE + "）";
+
+        assertTrue(patrolReconcile.reconcileText("boss-1").contains("业务线 " + label + "/" + ENV + "（下属：巡检员工甲）："));
+
+        failedTask("run-f");
+        assertEquals(new Exceptions(1, 0, 0), patrolReconcile.reportExceptions());
+        verify(orgTaskService).platformReport(eq("boss-1"), eq("agent-1"), eq("rel-1"), eq(LINE), eq("[巡检例外] 下属轮次失败：巡检员工甲"),
+                contains("，业务线 " + label + "/" + ENV + "，没有正常结束。\n原因：通道不可用"));
+
+        patrolTasks.recordScheduled(scheduled(LINE_SCOPE), "run-late");
+        when(agentMapper.findRun("run-late")).thenReturn(run("run-late", "QUEUED"));
+        clock.advance(90 * 60);
+        when(orgTaskMapper.countReportsToSince(eq("boss-1"), eq("[巡检对账]"), any())).thenReturn(0L);
+        assertEquals(new Exceptions(0, 1, 0), patrolReconcile.reportExceptions());
+        verify(orgTaskService).platformReport(eq("boss-1"), eq("agent-1"), eq("rel-1"), eq(LINE), eq("[巡检对账] 超时、缺项与积压"),
+                contains("，业务线 " + label + "/" + ENV + "，状态 QUEUED"));
     }
 }

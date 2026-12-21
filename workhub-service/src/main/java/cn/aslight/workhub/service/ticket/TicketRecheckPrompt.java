@@ -23,11 +23,16 @@ final class TicketRecheckPrompt {
      * @param environment   本轮复查的环境
      */
     static String build(IterationTicketEntity ticket, String triggerStatus, String environment) {
+        return build(ticket, triggerStatus, environment, ticket.getBusinessLineCode());
+    }
+
+    /** @param businessLine 业务线写给人看的文字（名称（编码）），由调用方按编码取好 */
+    static String build(IterationTicketEntity ticket, String triggerStatus, String environment, String businessLine) {
         String trigger = IterationTicketStateRules.label(triggerStatus);
         StringBuilder text = new StringBuilder();
         text.append("【工单复查任务】工单 ").append(ticket.getTicketNo()).append("「").append(ticket.getTitle()).append("」已进入「")
                 .append(trigger).append("」，请复查原问题是否已经解决。\n");
-        text.append("业务线：").append(ticket.getBusinessLineCode()).append(" / 环境：").append(environment)
+        text.append("业务线：").append(businessLine).append(" / 环境：").append(environment)
                 .append(" ｜ 级别：").append(ticket.getSeverity()).append('\n');
         text.append("复查签名：").append(ticket.getSignature()).append('\n');
         text.append("\n原发现：\n");

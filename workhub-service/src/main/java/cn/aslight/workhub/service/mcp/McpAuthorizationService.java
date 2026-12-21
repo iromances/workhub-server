@@ -264,7 +264,7 @@ public class McpAuthorizationService {
             }
         }
         if (StringUtils.hasText(scope.businessLineCode()) && !grant.allowsBusinessLine(scope.businessLineCode())) {
-            throw new AccessDeniedException("当前角色无权访问业务线: " + scope.businessLineCode());
+            throw new AccessDeniedException("当前角色无权访问业务线: " + catalog.businessLineLabel(scope.businessLineCode()));
         }
     }
 

@@ -88,7 +88,7 @@ public class TroubleshootingContextService {
             // 仓库清单已经取到，这里被拒只会是环境不在这条业务线配置的支持范围里；仓库读取的原文不说原因，容易让人去怀疑编码写错。
             String supported = reader.supportedEnvironments(businessLineCode)
                     .map(value -> "，支持的环境：" + value).orElse("");
-            throw new IllegalArgumentException("环境 " + environmentCode + " 不能读取业务线 " + businessLineCode
+            throw new IllegalArgumentException("环境 " + environmentCode + " 不能读取业务线 " + catalog.businessLineLabel(businessLineCode)
                     + " 的代码仓库" + supported + "。请核对环境编码，其余信息可用 get_business_line_context 取。", ex);
         }
         Map<String, Object> section = new LinkedHashMap<>();

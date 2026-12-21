@@ -1691,6 +1691,7 @@ class IntakeServiceTest {
         );
 
         BusinessLineEntity targetBusinessLine = new BusinessLineEntity();
+        targetBusinessLine.setBusinessLineCode("BL000009");
         targetBusinessLine.setBusinessLineName("资产业务");
         targetBusinessLine.setEnabled(true);
         when(businessLineMapper.findByName("资产业务")).thenReturn(targetBusinessLine);
@@ -1738,7 +1739,8 @@ class IntakeServiceTest {
         ArgumentCaptor<IntakeHistoryEntity> historyCaptor = ArgumentCaptor.forClass(IntakeHistoryEntity.class);
         verify(intakeHistoryMapper).insert(historyCaptor.capture());
         assertEquals("修改业务线", historyCaptor.getValue().getActionSummary());
-        assertTrue(historyCaptor.getValue().getDetailText().contains("业务线：供应链科技 -> 资产业务"));
+        // 名称（编码）（REQ-a4dda753）：改后的业务线有编码就带上；改前的旧数据没有编码，只写名称
+        assertTrue(historyCaptor.getValue().getDetailText().contains("业务线：供应链科技 -> 资产业务（BL000009）"));
         assertEquals("资产业务", detail.structuredData().businessLine());
         assertEquals("资产业务", detail.structuredData().projectHint());
     }

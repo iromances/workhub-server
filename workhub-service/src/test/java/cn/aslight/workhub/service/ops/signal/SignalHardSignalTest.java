@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
@@ -7,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -167,5 +169,21 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
                 "每一行流水都记下它落到的事件上");
         verify(notifications, times(2)).createSystemNotification(anyString(), anyString(), contains("状态翻转为 ERROR"),
                 anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void theHardSignalNoticeAndItsRecoveryNameTheBusinessLineAsNameAndCode() {
+        merge.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
+        String label = "测试业务线（" + LINE + "）";
+
+        flip("ERROR", "执行失败：连接超时");
+        merge.ingest();
+        flip("OK", "恢复");
+        merge.ingest();
+
+        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains("状态翻转为 ERROR"),
+                contains("业务线：" + label + "  环境：" + ENV), eq(LINE), eq(ENV), contains(":HARD"));
+        verify(notifications).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
+                contains("业务线：" + label + "  环境：" + ENV), eq(LINE), eq(ENV), contains(":RECOVERED"));
     }
 }

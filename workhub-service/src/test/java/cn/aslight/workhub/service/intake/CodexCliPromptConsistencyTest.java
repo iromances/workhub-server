@@ -17,6 +17,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 校验提示词迁入 AI 任务配置后，模板渲染出的最终提示词与迁移前 buildPrompt 逐字一致。
@@ -535,5 +536,31 @@ class CodexCliPromptConsistencyTest {
         }
         String trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /** 名称（编码）（REQ-a4dda753）：结构化字段带业务线编码时，SQL 草稿提示词里的业务线写名称加编码；没有编码时仍只写名称。 */
+    @Test
+    void sqlDraftPromptNamesTheBusinessLineAsNameAndCodeWhenTheCodeIsKnown() throws Exception {
+        ObjectMapper objectMapper = new ObjectMapper();
+        IntakeRecordEntity entity = new IntakeRecordEntity();
+        entity.setId(1L);
+        entity.setRawContent("导出 4 月支付失败订单");
+        IntakeStructuredData withCode = objectMapper.readValue("""
+                {"approvalCode": "OPS-001", "requirementType": "数据提取/运维", "requirementName": "支付失败订单导出",
+                 "requirementSummary": "需要导出 4 月支付失败订单", "businessLine": "资产业务", "businessLineCode": "BL000002",
+                 "remark": "人工执行", "fields": [], "attachmentSummaries": []}
+                """, IntakeStructuredData.class);
+        IntakeStructuredData withoutCode = objectMapper.readValue("""
+                {"approvalCode": "OPS-001", "requirementType": "数据提取/运维", "requirementName": "支付失败订单导出",
+                 "requirementSummary": "需要导出 4 月支付失败订单", "businessLine": "资产业务",
+                 "remark": "人工执行", "fields": [], "attachmentSummaries": []}
+                """, IntakeStructuredData.class);
+        var generator = new CodexCliSqlDraftGenerator(null, new ObjectMapper());
+
+        String withCodeText = (String) generator.buildVariables(entity, withCode, List.of()).get("structuredData");
+        String withoutCodeText = (String) generator.buildVariables(entity, withoutCode, List.of()).get("structuredData");
+
+        assertTrue(withCodeText.contains("业务线：资产业务（BL000002）"), withCodeText);
+        assertTrue(withoutCodeText.contains("业务线：资产业务\n"), "没有编码的旧数据只写名称：" + withoutCodeText);
     }
 }

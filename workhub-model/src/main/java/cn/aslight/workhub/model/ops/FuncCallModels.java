@@ -33,7 +33,7 @@ public final class FuncCallModels {
     public record FuncCallAuditItem(Long id, String sqlCode, String scenarioCode, String source, String operator,
                                     String businessLineCode, String environmentCode, String renderedSql,
                                     String status, Integer rowCount, Long durationMs, String errorMessage,
-                                    String startedAt, String finishedAt) {
+                                    String startedAt, String finishedAt, String businessLineName) {
     }
 
     public record FuncCallAuditPage(long total, int page, int pageSize, List<FuncCallAuditItem> items) {

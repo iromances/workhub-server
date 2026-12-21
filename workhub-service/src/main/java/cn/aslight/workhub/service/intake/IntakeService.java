@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.model.attachment.AttachmentResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
@@ -1563,7 +1564,8 @@ public class IntakeService {
         recordHistory(id,
                 "UPDATE",
                 "修改业务线",
-                buildBusinessLineHistory(previousBusinessLine, businessLine, previousProjectHint),
+                buildBusinessLineHistory(previousBusinessLine, previousBusinessLineCode, businessLine, businessLineCode,
+                        previousProjectHint),
                 operatorUserName);
         return detail(id, null, false);
     }
@@ -2405,19 +2407,23 @@ public class IntakeService {
         return entity;
     }
 
+    /** 改线记录：业务线写「名称（编码）」，没有编码的旧数据只写名称。 */
     private String buildBusinessLineHistory(String previousBusinessLine,
+                                            String previousBusinessLineCode,
                                             String businessLine,
+                                            String businessLineCode,
                                             String previousProjectHint) {
         StringBuilder builder = new StringBuilder();
+        String line = defaultHistoryValue(BusinessLineLabels.of(businessLineCode, businessLine));
         builder.append("业务线：")
-                .append(defaultHistoryValue(previousBusinessLine))
+                .append(defaultHistoryValue(BusinessLineLabels.of(previousBusinessLineCode, previousBusinessLine)))
                 .append(" -> ")
-                .append(defaultHistoryValue(businessLine));
+                .append(line);
         if (!java.util.Objects.equals(previousProjectHint, businessLine)) {
             builder.append("\n项目提示：")
                     .append(defaultHistoryValue(previousProjectHint))
                     .append(" -> ")
-                    .append(defaultHistoryValue(businessLine));
+                    .append(line);
         }
         return builder.toString();
     }
@@ -3442,7 +3448,8 @@ public class IntakeService {
                 firstNonBlank(record.approvalCode(), "-"),
                 firstNonBlank(firstNonBlank(record.proposerName(), record.senderName()), "-"),
                 formatDashboardDateTime(record.submittedTime(), record.receivedAt()),
-                buildProgressReportDateItems(record)
+                buildProgressReportDateItems(record),
+                trimToNull(record.businessLineCode())
         );
     }
 
@@ -3471,7 +3478,8 @@ public class IntakeService {
                 firstNonBlank(record.approvalCode(), "-"),
                 firstNonBlank(firstNonBlank(record.proposerName(), record.senderName()), "-"),
                 formatDashboardDateTime(record.submittedTime(), record.receivedAt()),
-                formatDashboardDate(record.releasedTime())
+                formatDashboardDate(record.releasedTime()),
+                trimToNull(record.businessLineCode())
         );
     }
 

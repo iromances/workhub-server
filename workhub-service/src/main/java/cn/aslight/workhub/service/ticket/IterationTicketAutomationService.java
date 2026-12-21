@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ticket;
 
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
@@ -186,11 +187,15 @@ public class IterationTicketAutomationService {
         return new LaunchOutcome(agentId, turn.conversationId(), ticket.getBranchName());
     }
 
+    /** 工单业务线写给人看的文字：名称（编码），主数据里查不到时是编码。 */
+    private String businessLineLabel(String businessLineCode) {
+        BusinessLineEntity line = businessLineCode == null ? null : businessLines.findByCode(businessLineCode);
+        return BusinessLineLabels.format(businessLineCode, line == null ? null : line.getBusinessLineName());
+    }
+
     /** 阶段 ② 可选项 1：执行提测 AI 审核（复用 intake.submit-test.review 场景）。 */
     public ReviewOutcome runSubmitTestAiReview(IterationTicketEntity ticket) {
-        BusinessLineEntity line = businessLines.findByCode(ticket.getBusinessLineCode());
-        Map<String, Object> vars = buildReviewVariables(ticket,
-                line != null ? line.getBusinessLineName() : ticket.getBusinessLineCode());
+        Map<String, Object> vars = buildReviewVariables(ticket, businessLineLabel(ticket.getBusinessLineCode()));
         AiGatewayRequest req = AiGatewayRequest.withVariables(
                 SUBMIT_TEST_REVIEW_USE_CASE, vars, null, List.of(), List.of(), REVIEW_OUTPUT_SCHEMA);
         AiGatewayResult result = aiGateway.executeStructured(req);
@@ -360,14 +365,14 @@ public class IterationTicketAutomationService {
         return firstNonBlank(ticket.getEnvironmentCode(), configured, "PROD");
     }
 
-    private String buildDevPrompt(IterationTicketEntity ticket, String branch, String extraInstruction) {
+    String buildDevPrompt(IterationTicketEntity ticket, String branch, String extraInstruction) {
         BusinessLineEntity line = businessLines.findByCode(ticket.getBusinessLineCode());
         var sb = new StringBuilder();
         sb.append("请协助开发修复以下迭代工单，并严格遵循最小改动原则（不重构无关代码、不修改密钥、补齐单测并自测通过）：\n\n");
         sb.append("工单号：").append(ticket.getTicketNo()).append('\n');
         sb.append("标题：【").append(ticket.getSeverity()).append("】").append(ticket.getTitle()).append('\n');
-        sb.append("业务线：").append(ticket.getBusinessLineCode());
-        if (line != null) sb.append("（").append(line.getBusinessLineName()).append("）");
+        sb.append("业务线：").append(line == null ? ticket.getBusinessLineCode()
+                : BusinessLineLabels.format(ticket.getBusinessLineCode(), line.getBusinessLineName()));
         sb.append(" / 环境：").append(ticket.getEnvironmentCode()).append('\n');
         if (line != null && line.getGitlabGroupName() != null) {
             sb.append("GitLab 组：").append(line.getGitlabGroupName()).append('\n');
@@ -395,11 +400,11 @@ public class IterationTicketAutomationService {
         return sb.toString();
     }
 
-    private String buildAcceptancePrompt(IterationTicketEntity ticket, String env, String extraInstruction) {
+    String buildAcceptancePrompt(IterationTicketEntity ticket, String env, String extraInstruction) {
         var sb = new StringBuilder();
         sb.append("请针对以下进入「待验收」阶段的迭代工单，在 ").append(env).append(" 环境执行只读验收核查，输出客观的验收参考结论（不得修改任何数据）：\n\n");
         sb.append("工单号：").append(ticket.getTicketNo()).append(" / 标题：").append(ticket.getTitle()).append('\n');
-        sb.append("业务线：").append(ticket.getBusinessLineCode()).append(" / 测试环境：").append(env).append('\n');
+        sb.append("业务线：").append(businessLineLabel(ticket.getBusinessLineCode())).append(" / 测试环境：").append(env).append('\n');
         if (ticket.getProblemSummary() != null) sb.append("原问题：").append(ticket.getProblemSummary()).append('\n');
         if (ticket.getDevSummary() != null) sb.append("开发说明：").append(ticket.getDevSummary()).append('\n');
         if (ticket.getTestSummary() != null) sb.append("测试说明：").append(ticket.getTestSummary()).append('\n');
@@ -408,11 +413,11 @@ public class IterationTicketAutomationService {
         return sb.toString();
     }
 
-    private String buildPostReleasePrompt(IterationTicketEntity ticket, String env, String extraInstruction) {
+    String buildPostReleasePrompt(IterationTicketEntity ticket, String env, String extraInstruction) {
         var sb = new StringBuilder();
         sb.append("以下迭代工单已确认上线，请在 ").append(env).append(" 环境做一轮只读上线后复查，确认线上错误是否已收敛（不得修改生产数据）：\n\n");
         sb.append("工单号：").append(ticket.getTicketNo()).append(" / 标题：").append(ticket.getTitle()).append('\n');
-        sb.append("业务线：").append(ticket.getBusinessLineCode()).append(" / 上线版本：").append(firstNonBlank(ticket.getReleaseVersion(), "未填写")).append('\n');
+        sb.append("业务线：").append(businessLineLabel(ticket.getBusinessLineCode())).append(" / 上线版本：").append(firstNonBlank(ticket.getReleaseVersion(), "未填写")).append('\n');
         if (ticket.getProblemSummary() != null) sb.append("原问题：").append(ticket.getProblemSummary()).append('\n');
         if (ticket.getReleaseSummary() != null) sb.append("上线说明：").append(ticket.getReleaseSummary()).append('\n');
         if (extraInstruction != null && !extraInstruction.isBlank()) sb.append("补充观察要求：").append(extraInstruction.trim()).append('\n');
