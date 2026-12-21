@@ -1513,3 +1513,91 @@ SELECT t.id, t.ticket_no, t.title, t.status, t.business_line_code, t.dev_owner, 
 - 在 MySQL 上执行失败时：三条语句在一个事务里，失败即回滚，不会删一半。Flyway 通常会在历史表里留一条失败的记录，下次启动因此报错；修正脚本后删掉这条记录（或执行 `flyway repair`）再重启。
 - 命令去掉的回滚：还原 T-31 列出的两个主代码类与它们的测试。
 
+## 20. v1.16：问题驾驶舱移到 Agent团队，改名巡检中心
+
+对应 Proposal §16。新增一条迁移（一个菜单加授权补齐），两个查询接口多接受一个权限码，前端换路由、改名称、去掉两处入口。统计、接口路径与页面布局不变。
+
+### 20.1 现状与证据
+
+2026-12-21 在两仓的主检出（分支 `fix/business-line-label-a4dda753`）只读核对：
+
+- **入口与路由。** 驾驶舱是 `workhub-web` 的隐藏路由 `/demands/tickets/dashboard`（路由名 `demands-ticket-dashboard`，`src/router/index.ts`），`meta.activeMenu` 指向 `/demands/tickets`、权限 `demand:ticket:view`；入口只有工单中心页头的一个按钮（`IterationTicketListView.vue`）。页面是 `src/views/intake/PatrolDashboardView.vue`，页头有「返回工单中心」。
+- **库里没有它的权限点。** `sys_permission` 里只有「工单中心」（`demand:ticket:view`，`/demands/tickets`），驾驶舱沿用它，不占菜单。
+- **接口。** `GET /api/iteration-tickets/dashboard/overview` 与 `/trend`，都是 `@PreAuthorize("hasAuthority('demand:ticket:view')")`（`TicketDashboardController`）。
+- **Agent团队目录的现状。** 数字员工 11、组织关系 12、值班与责任表 13、通报策略 14、信号事件 15、信号配置 16（`V20261219_200000`、`V20261219_210000`）。最新的迁移是 `V20261221_010000`。
+- **侧边栏怎么来的。** 后端按 `sort_order, id` 下发菜单树（`PermissionRules.buildMenus`），前端 `src/layouts/menuTree.ts` 只显示路由表里有对应路径的菜单，目录下没有可见子菜单时整个目录不出现。所以菜单要同时满足三件事：库里有这一行、路由路径对得上、角色有授权。
+- **引用面。** 两仓里提到「问题驾驶舱」或这个地址的只有：页面与它的纯逻辑 `patrolDashboard.ts`（头注释）、工单中心页头的按钮与下钻注释、路由表、后端控制器/服务/模型/Mapper/控制器测试的注释、前端两份文档（`docs/frontend-architecture.md`、`docs/implementation-roadmap.md`）。数字员工的提示词、平台指引与 MCP 工具说明里都没有提到它。
+- **工作区。** 两仓的主检出在 `fix/business-line-label-a4dda753` 上，与 `main` 指向同一个提交（`08e8f51d`），有另一项未提交的工作（REQ-a4dda753，业务线展示统一）。起草时本次要改的文件里只有 `IterationTicketListView.vue` 带着未提交的改动（业务线标签的三处），与本次要改的两行不重叠。那项工作在实施期间还在改：16:40 改了 `PatrolDashboardView.vue`（业务线下拉改用 `businessLineLabel`，两行），17:25 在 `docs/frontend-architecture.md` 末尾加了一节。两边的后端文件没有交集。
+
+### 20.2 设计
+
+| 项 | 值 |
+| --- | --- |
+| 权限码 | `agent:patrol-center:view`（`patrol` 是代码里「巡检」一直用的词） |
+| 菜单 | 类型 `MENU`，名称「巡检中心」，父 `agent-team:view`，可见 |
+| 路由 | `/agents/patrol-center`，路由名 `agent-patrol-center`，写在 `agents/:agentId` 之前 |
+| 排序 | 17（排在「信号配置」之后） |
+| 页面组件 | `src/views/intake/PatrolDashboardView.vue`，留在原处。规格原定移到 `views/agent/AgentPatrolCenterView.vue`，实施时没有挪，原因见下面「页面文件没有挪」 |
+| 迁移 | `V20261221_120000__patrol_center_menu.sql` |
+| 读接口 | `hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')`（写法同 v1.4 的巡检读接口） |
+
+**迁移**：写法沿用 `V20261219_210000`（带条件的定值写入，可重复执行，不改表结构）。三条语句：
+
+1. 新增菜单「巡检中心」（`permission_code` 不存在时才插入）。
+2. 超级管理员授予它。
+3. 授权补齐：拥有 `demand:ticket:view` 的角色都获得它。
+
+**为什么补 `demand:ticket:view` 而不是 `agent-team:view`**：迁移前能看到驾驶舱的是拥有工单中心查看权限的角色，补给他们才没有人失去入口；只有目录权限、没有工单中心权限的角色原本进不去驾驶舱，不给。目录本身不需要授权，菜单树按子菜单决定目录出不出现（`PatrolAgentTeamMenuMigrationTest` 验证过「只有四个菜单授权的账号看得到目录」）。
+
+**前端**：
+
+- 路由表：新增 `agents/patrol-center`（标题与 `activeMenu` 都是它自己，权限 `agent:patrol-center:view`）；原地址 `demands/tickets/dashboard` 改成重定向到 `/agents/patrol-center`（路由表里 `agent-issues`、`ops/jobs` 等旧地址都是这样留的）。
+- 巡检中心页面：标题改成「巡检中心」，去掉「返回工单中心」，加载失败的提示改成「加载巡检中心数据失败」，头注释改写。其余模板、脚本与样式不动。
+- 工单中心：去掉页头的「问题驾驶舱」按钮，下钻的注释改名。接收下钻参数的逻辑不动。
+- `patrolDashboard.ts` 不挪：`severityTone` 被通报策略面板共用，`drillQuery` 是下钻到工单中心的参数，两头都还用；只改头注释。
+- 测试：`tests/menu-tree.test.mjs` 的迁移后菜单树加上「巡检中心」，另加一项：目录下只有巡检中心时照常显示，前端没有这条路由时不显示、目录不留空；`tests/agent-patrol-pages.test.mjs` 增加一项，核对路由（位置、组件、权限码、高亮、排在信号配置之后）、旧地址重定向、工单中心没有旧按钮、页面标题与名称、点卡片仍下钻到工单中心。
+
+**页面文件没有挪（实施时的调整，2026-12-21）**：规格写的是把页面移到 `views/agent/AgentPatrolCenterView.vue`，与 Agent团队下另外四个页面放在一起。实施时发现主检出里另一项未提交的工作在 16:40 刚改过这个文件，之后还在改别的文件；这时把文件挪走，那个会话后续按原路径的修改会落空，它的文件清单也对不上。所以页面留在 `src/views/intake/PatrolDashboardView.vue`，路由指向它，只改了名称、注释与入口。那项工作提交之后再用 `git mv` 挪到 `views/agent/`，路由里改一行路径、`tests/agent-patrol-pages.test.mjs` 改一处。
+
+**发布顺序**：后端先行（迁移建菜单、接口接受新权限），再发布前端；两边一起发也可以。
+
+| 顺序 | 窗口期的表现 |
+| --- | --- |
+| 后端已发布、前端未发布 | 库里多出的菜单没有对应路由，侧边栏不显示；驾驶舱仍从工单中心页头进入，不受影响 |
+| 前端已发布、后端未发布 | 新路由要的权限点还不存在，所有账号进「巡检中心」都落到无权限页，旧地址跳过去也一样；工单中心页头的入口已经去掉，这期间没有人能进驾驶舱 |
+
+开发服务的前端如果读主检出（v1.9 时是这样），改动一落盘就是新代码，落在后端启动（迁移执行）之前，就属于第二种情形：「巡检中心」进不去，驾驶舱也没有入口。
+
+**后端注释**：控制器、服务、模型、Mapper 与控制器测试的注释里，「问题驾驶舱」改成「巡检中心」，控制器那条写明两个权限码。类名、方法名、接口路径不动。
+
+### 20.3 验证
+
+- 后端单测（H2，MODE=MySQL）：
+  - 新增 `PatrolCenterMenuMigrationTest`，写法同 `PatrolAgentTeamMenuMigrationTest`。输入是运行库快照、权限矩阵、Agent团队目录与 v1.4 四个菜单迁移之后的状态。核对：只多一条权限点（`MENU` 30 个）；节点的名称、父、路由、排序 17、可见；Agent团队下的顺序；快照里拥有 `demand:ticket:view` 的角色（按快照文件是 2、17、22）与超级管理员都拿到它，没有角色失去原有编码，其余角色不变；菜单树里只有工单中心查看权限的账号迁移后在 Agent团队下看到「巡检中心」；其他表的行数与表数量不变；再执行一遍结果不变。另一个用例：没有任何角色拥有工单中心查看权限时只授予超级管理员。
+  - `TicketDashboardControllerTest` 的权限断言改成两个权限码。
+  - `TicketDashboardServiceTest` 5 项不改，照常通过（AC-79）。
+- 迁移脚本的解析（实施时补充，v1.9 起的约定）：bootstrap 里新增 `PatrolCenterMenuMigrationParseTest`，用 Flyway 的 MySQL 解析器拆这条迁移，核对是三条带条件的定值插入、只涉及权限点、角色、角色授权三张表，没有改表与删改的语句。
+- 后端全量 `mvn -o -B test -pl workhub-bootstrap -am`：在临时副本里跑，不在主检出里跑。原因同 v1.11、v1.15：迁移文件被资源插件拷进主检出的 `target/classes` 之后，应用下次从那里启动就会执行它，脚本没定稿之前不往里放。
+- 前端：`node --test tests/*.test.mjs`、`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json`；`vite build` 输出到临时目录，不覆盖主检出的 `dist`。
+- 迁移先在临时库上执行一遍：需要连开发库所在的 MySQL，实施方不连库，这一项不做。
+- 页面实测：要等后端启动、迁移在开发库执行之后。实施方不擅自启动或重启服务；没有做就只做静态核对，并写明没有实测。
+
+结果（2026-12-21）：
+
+- 后端定向测试（已执行，通过）：`PatrolCenterMenuMigrationTest` 2 项（新增）、`PatrolCenterMenuMigrationParseTest` 1 项（新增）、`TicketDashboardControllerTest` 3 项、`TicketDashboardServiceTest` 5 项（没有改）、`PatrolAgentTeamMenuMigrationTest` 与 `AgentTeamMenuMigrationTest` 各 2 项（没有改）。
+- 后端全量（已执行，通过）：mcp-server 111、service 1941（跳过 19）、controller 113、bootstrap 102（跳过 50），0 失败，用时 1 分 42 秒。副本的取法与之前几次不同：主检出里另一项未提交的工作还在改，所以没有用 `rsync` 复制工作区，而是 `git archive HEAD`（与 `main` 同一个提交 `08e8f51d`）加上本次的 9 个后端文件，不含那项未提交的工作；两边改的后端文件没有交集。主检出里没有跑 Maven，迁移文件没有进主检出的 `target/classes`。
+- 前端（已执行，通过）：`node --test tests/*.test.mjs` 在 Node 22.24.0 下 206 项通过（在主检出里跑，含另一项未提交工作的用例；本次新增 2 项），`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json` 通过，`vite build` 通过（产物输出到临时目录，主检出的 `dist` 没有动）。
+- 写测试时改过两处，都在测试自己身上：迁移测试的第二个用例在空库里没有插入「数字员工」这一行权限点，目录下的菜单清单对不上（补上这一行）；菜单树的新用例断言「整个侧边栏为空」，而它只收窄了 Agent团队目录（改成断言 Agent团队目录不出现）。迁移脚本和主代码写完一次没有改。
+- 提交前在功能分支的工作树里对要提交的内容重跑了一遍（已执行，通过）：后端全量 mcp-server 111、service 1941（跳过 19）、controller 113、bootstrap 102（跳过 50），0 失败，用时 1 分 51 秒；前端 `node --test tests/*.test.mjs` 201 项（Node 22.24.0，不含另一项工作的用例），`vue-tsc`、`tsc` 与 `vite build` 通过。
+- 没有做的：
+  - 迁移没有在真实 MySQL 或临时库上执行，只在 H2 和 Flyway 的 MySQL 解析器上验证；本机没有 MySQL，实施方不连开发库。语句的形状与 `V20261219_210000` 相同，那一条已由 Flyway 在开发库执行过。
+  - 没有在页面上实测。写完时没有进程监听 8080，也没有读主检出的前端开发服务在跑（9199 上的读的是另一个工作树）；侧边栏、浏览器标签、旧地址跳转与下钻都只有静态测试。
+  - 没有启动或重启后端。提交、合入与推送是随后按需求发起人的指示做的，见 Tasks 元信息里的「v1.16 的提交与合入」。
+
+### 20.4 回滚
+
+- 执行前撤销：开发库还没有执行这条迁移，删掉迁移文件即可，没有任何数据变化。
+- 执行之后不要删迁移文件（Flyway 开着 `validate-on-migrate`）；多出的权限点与授权留着无害。
+- 前端回退：工单中心页头的入口与旧地址恢复，驾驶舱照常打开，后端的两个接口仍接受 `demand:ticket:view`。
+- 只回退后端、前端不回退：库里的权限点还在，页面能打开，但接口又只认 `demand:ticket:view`；授权补齐过的账号不受影响，被单独配成只有「巡检中心」权限的账号页面加载失败。
+
