@@ -299,6 +299,11 @@ public final class SignalFingerprint {
         return fallback == null ? "" : fallback.strip();
     }
 
+    /** 不带归并特例的消息模板，供日志聚类视图按同一口径归并（REQ-a365eca5）；空消息返回空串。 */
+    public static String messageTemplateOf(String rawMessage) {
+        return messageTemplate(rawMessage, List.of());
+    }
+
     /** 消息模板：先执行特例追加的替换（它看到的是原文），再保护带含义的编码，依次替换网址与路径、标识、时间、数字、长单号、过长的引号内容。 */
     static String messageTemplate(String raw, List<MergeRule> mergeRules) {
         if (raw == null || raw.isBlank()) return "";

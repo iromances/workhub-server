@@ -2,12 +2,16 @@ package cn.aslight.workhub.service.ops;
 
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.security.SensitiveDataMasker;
+import cn.aslight.workhub.model.ops.BusinessLogCluster;
+import cn.aslight.workhub.model.ops.BusinessLogClusterResponse;
 import cn.aslight.workhub.model.ops.BusinessLogSearchRequest;
+import cn.aslight.workhub.model.ops.BusinessLogServiceLevelCount;
 import cn.aslight.workhub.model.ops.BusinessLogQueryEvidence;
 import cn.aslight.workhub.model.ops.BusinessLogSearchResponse;
 import cn.aslight.workhub.model.ops.ElkSystemAlertLog;
 import cn.aslight.workhub.model.ops.SystemAlertScopeResponse;
 import cn.aslight.workhub.model.ops.SystemAlertWatchMode;
+import cn.aslight.workhub.service.ops.signal.SignalFingerprint;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -19,6 +23,8 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -34,6 +40,15 @@ public class BusinessLogSearchService {
     private static final int DEFAULT_LIMIT = 50;
     private static final int MAX_LIMIT = 100;
     private static final int MAX_RESPONSE_CHARACTERS = 200_000;
+    private static final String RAW_VIEW = "raw";
+    private static final String CLUSTERED_VIEW = "clustered";
+    private static final int DEFAULT_SAMPLE_LIMIT = 300;
+    private static final int MAX_SAMPLE_LIMIT = 1_000;
+    private static final int MAX_CLUSTERS = 30;
+    private static final int CLUSTER_RESPONSE_CHARACTERS = 60_000;
+    private static final int SAMPLES_PER_CLUSTER = 2;
+    private static final int TRACE_IDS_PER_CLUSTER = 20;
+    private static final int SAMPLE_STACK_LINES = 30;
     private static final Pattern SECRET_VALUE_PATTERN = Pattern.compile(
             "(?i)(password|passwd|pwd|token|access[-_]?token|api[-_]?key|secret|private[-_]?key|authorization|密码|密钥|令牌)(\\s*[:=]\\s*)((?:bearer|basic)\\s+[^,;\\s&}]+|[^,;\\s&}]+)");
     private static final Pattern ACCOUNT_VALUE_PATTERN = Pattern.compile(
@@ -67,6 +82,133 @@ public class BusinessLogSearchService {
     }
 
     public BusinessLogSearchResponse search(BusinessLogSearchRequest request) {
+        Prepared prepared = prepare(request);
+        if (CLUSTERED_VIEW.equals(prepared.view())) {
+            throw new IllegalArgumentException("聚类视图请通过 searchClustered 查询");
+        }
+        long startedAt = System.nanoTime();
+        ElasticsearchSystemAlertClient.LogSearchResult result;
+        try {
+            result = elasticsearchClient.searchLogs(
+                    String.join(",", prepared.scope().indexPatterns()), prepared.services(), prepared.environmentCode(),
+                    prepared.levels(), prepared.from(), prepared.to(), prepared.phrase(), prepared.traceId(),
+                    prepared.requestId(), prepared.limit());
+        } catch (RuntimeException ex) {
+            auditLogger.record(Map.ofEntries(
+                    Map.entry("tool", "search_business_logs"),
+                    Map.entry("businessLineCode", prepared.businessLineCode()),
+                    Map.entry("environmentCode", prepared.environmentCode()),
+                    Map.entry("services", prepared.services()),
+                    Map.entry("levels", prepared.levels()),
+                    Map.entry("from", prepared.from().toString()),
+                    Map.entry("to", prepared.to().toString()),
+                    Map.entry("limit", prepared.limit()),
+                    Map.entry("result", "FAILED"),
+                    Map.entry("failureType", ex.getClass().getSimpleName()),
+                    Map.entry("durationMs", elapsedMillis(startedAt)),
+                    Map.entry("hasPhrase", prepared.phrase() != null),
+                    Map.entry("hasTraceId", prepared.traceId() != null),
+                    Map.entry("hasRequestId", prepared.requestId() != null)
+            ));
+            throw ex;
+        }
+        MaskResult masked = maskAndBound(result.items());
+        boolean truncated = result.truncated() || masked.truncated();
+        auditLogger.record(Map.ofEntries(
+                Map.entry("tool", "search_business_logs"),
+                Map.entry("businessLineCode", prepared.businessLineCode()),
+                Map.entry("environmentCode", prepared.environmentCode()),
+                Map.entry("services", prepared.services()),
+                Map.entry("levels", prepared.levels()),
+                Map.entry("from", prepared.from().toString()),
+                Map.entry("to", prepared.to().toString()),
+                Map.entry("limit", prepared.limit()),
+                Map.entry("returned", masked.items().size()),
+                Map.entry("truncated", truncated),
+                Map.entry("result", "SUCCESS"),
+                Map.entry("durationMs", elapsedMillis(startedAt)),
+                Map.entry("hasPhrase", prepared.phrase() != null),
+                Map.entry("hasTraceId", prepared.traceId() != null),
+                Map.entry("hasRequestId", prepared.requestId() != null)
+        ));
+        BusinessLogQueryEvidence evidence = null;
+        if (result.receipt() != null) {
+            var receipt = result.receipt();
+            var definition = new BusinessLogQueryEvidence.Definition(prepared.scope().id(), prepared.businessLineCode(),
+                    prepared.environmentCode(), prepared.scope().watchMode(), List.copyOf(prepared.scope().indexPatterns()),
+                    prepared.services(), prepared.levels(), digest(prepared.phrase()), digest(prepared.traceId()),
+                    digest(prepared.requestId()), prepared.limit());
+            evidence = new BusinessLogQueryEvidence(1, java.util.UUID.randomUUID().toString(), definition,
+                    AccountingExecutionEvidenceService.hash(new tools.jackson.databind.ObjectMapper().writeValueAsString(definition)),
+                    receipt.targetBindingHash(), receipt.snapshotHash(), receipt.startedAt(), receipt.finishedAt(),
+                    prepared.from(), prepared.to(), !truncated, receipt.activities());
+        }
+        return new BusinessLogSearchResponse(
+                prepared.businessLineCode(), prepared.environmentCode(), prepared.scope().indexPatterns(),
+                prepared.services(), prepared.levels(), prepared.from(), prepared.to(), prepared.limit(),
+                masked.items().size(), truncated, true, masked.items(), evidence);
+    }
+
+    /**
+     * 聚类视图（REQ-a365eca5）：先聚合出精确总数和每个“服务加级别”的条数，再取一批样本按消息模板归并。
+     * 样本覆盖了全部命中时各类条数精确；否则只是样本内的条数，如实标注。聚合被拒绝时没有总数。
+     */
+    public BusinessLogClusterResponse searchClustered(BusinessLogSearchRequest request) {
+        Prepared prepared = prepare(request);
+        if (!CLUSTERED_VIEW.equals(prepared.view())) {
+            throw new IllegalArgumentException("只有 view=clustered 时返回聚类视图");
+        }
+        long startedAt = System.nanoTime();
+        String indexPatterns = String.join(",", prepared.scope().indexPatterns());
+        ElasticsearchSystemAlertClient.LogCountSummary summary = null;
+        String note = null;
+        List<ElkSystemAlertLog> samples = List.of();
+        List<BusinessLogServiceLevelCount> byServiceLevel = List.of();
+        List<BusinessLogCluster> clusters = List.of();
+        boolean truncated = false;
+        String outcome = "SUCCESS";
+        try {
+            try {
+                summary = elasticsearchClient.countLogs(indexPatterns, prepared.services(), prepared.environmentCode(),
+                        prepared.levels(), prepared.from(), prepared.to(), prepared.phrase(), prepared.traceId(),
+                        prepared.requestId(), prepared.errorType());
+            } catch (ElasticsearchSystemAlertClient.LogCountUnavailableException ex) {
+                note = "日志库拒绝了条数聚合，没有总数；下面的条数只是返回样本内的条数";
+            }
+            int wanted = prepared.sampleLimit();
+            if (summary != null) {
+                wanted = (int) Math.min(wanted, summary.totalHits());
+            }
+            if (wanted > 0) {
+                samples = elasticsearchClient.fetchLogSamples(indexPatterns, prepared.services(), prepared.environmentCode(),
+                        prepared.levels(), prepared.from(), prepared.to(), prepared.phrase(), prepared.traceId(),
+                        prepared.requestId(), prepared.errorType(), wanted).items();
+            }
+            ClusterResult clustered = cluster(samples);
+            clusters = clustered.clusters();
+            truncated = clustered.truncated();
+            if (summary != null) {
+                byServiceLevel = summary.byServiceLevel().stream()
+                        .map(item -> new BusinessLogServiceLevelCount(item.service(), item.level(), item.count())).toList();
+            }
+        } catch (RuntimeException ex) {
+            outcome = "FAILED";
+            auditClustered(prepared, null, null, samples.size(), clusters.size(), truncated, startedAt, ex);
+            throw ex;
+        }
+        boolean exact = summary != null && samples.size() >= summary.totalHits();
+        String countKind = exact ? "EXACT" : "SAMPLE";
+        auditClustered(prepared, summary == null ? null : summary.totalHits(), countKind, samples.size(), clusters.size(),
+                truncated, startedAt, null);
+        Double coverage = summary == null || summary.totalHits() == 0 ? null : (double) samples.size() / summary.totalHits();
+        return new BusinessLogClusterResponse(
+                prepared.businessLineCode(), prepared.environmentCode(), prepared.services(), prepared.levels(),
+                prepared.from(), prepared.to(), true, CLUSTERED_VIEW, summary == null ? null : summary.totalHits(),
+                countKind, samples.size(), coverage, byServiceLevel, clusters, clusters.size(), truncated, note);
+    }
+
+    /** 两个视图共用的入参校验，顺序与文案和原来一致。 */
+    private Prepared prepare(BusinessLogSearchRequest request) {
         String businessLineCode = requireText(request.businessLineCode(), "业务线不能为空");
         String environmentCode = requireText(request.environmentCode(), "环境不能为空").toUpperCase(Locale.ROOT);
         SystemAlertScopeResponse scope = resolveScope(businessLineCode, environmentCode);
@@ -84,64 +226,154 @@ public class BusinessLogSearchService {
         String phrase = optionalText(request.phrase(), 500, "检索短语最多500个字符");
         String traceId = optionalText(request.traceId(), 256, "Trace ID最多256个字符");
         String requestId = optionalText(request.requestId(), 256, "请求ID最多256个字符");
+        String view = request.view() == null || request.view().isBlank()
+                ? RAW_VIEW : request.view().trim().toLowerCase(Locale.ROOT);
+        if (!RAW_VIEW.equals(view) && !CLUSTERED_VIEW.equals(view)) {
+            throw new IllegalArgumentException("view 只支持 raw 或 clustered：" + request.view());
+        }
+        String errorType = optionalText(request.errorType(), 255, "异常类型最多255个字符");
+        int sampleLimit = request.sampleLimit() == null ? DEFAULT_SAMPLE_LIMIT : request.sampleLimit();
+        if (sampleLimit < 1 || sampleLimit > MAX_SAMPLE_LIMIT) {
+            throw new IllegalArgumentException("样本条数允许范围为1-" + MAX_SAMPLE_LIMIT);
+        }
+        if (!CLUSTERED_VIEW.equals(view) && (errorType != null || request.sampleLimit() != null)) {
+            throw new IllegalArgumentException("errorType 和 sampleLimit 只在 view=clustered 时可用");
+        }
+        return new Prepared(businessLineCode, environmentCode, scope, services, levels, limit, from, to, phrase,
+                traceId, requestId, view, errorType, sampleLimit);
+    }
 
-        long startedAt = System.nanoTime();
-        ElasticsearchSystemAlertClient.LogSearchResult result;
-        try {
-            result = elasticsearchClient.searchLogs(
-                    String.join(",", scope.indexPatterns()), services, environmentCode, levels,
-                    from, to, phrase, traceId, requestId, limit);
-        } catch (RuntimeException ex) {
-            auditLogger.record(Map.ofEntries(
-                    Map.entry("tool", "search_business_logs"),
-                    Map.entry("businessLineCode", businessLineCode),
-                    Map.entry("environmentCode", environmentCode),
-                    Map.entry("services", services),
-                    Map.entry("levels", levels),
-                    Map.entry("from", from.toString()),
-                    Map.entry("to", to.toString()),
-                    Map.entry("limit", limit),
-                    Map.entry("result", "FAILED"),
-                    Map.entry("failureType", ex.getClass().getSimpleName()),
-                    Map.entry("durationMs", elapsedMillis(startedAt)),
-                    Map.entry("hasPhrase", phrase != null),
-                    Map.entry("hasTraceId", traceId != null),
-                    Map.entry("hasRequestId", requestId != null)
-            ));
-            throw ex;
+    private void auditClustered(Prepared prepared, Long totalHits, String countKind, int sampleSize, int clusterCount,
+                                boolean truncated, long startedAt, RuntimeException failure) {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("tool", "search_business_logs");
+        fields.put("view", CLUSTERED_VIEW);
+        fields.put("businessLineCode", prepared.businessLineCode());
+        fields.put("environmentCode", prepared.environmentCode());
+        fields.put("services", prepared.services());
+        fields.put("levels", prepared.levels());
+        fields.put("from", prepared.from().toString());
+        fields.put("to", prepared.to().toString());
+        fields.put("sampleLimit", prepared.sampleLimit());
+        fields.put("totalHits", totalHits);
+        fields.put("countKind", countKind);
+        fields.put("sampleSize", sampleSize);
+        fields.put("returned", clusterCount);
+        fields.put("truncated", truncated);
+        fields.put("result", failure == null ? "SUCCESS" : "FAILED");
+        if (failure != null) {
+            fields.put("failureType", failure.getClass().getSimpleName());
         }
-        MaskResult masked = maskAndBound(result.items());
-        boolean truncated = result.truncated() || masked.truncated();
-        auditLogger.record(Map.ofEntries(
-                Map.entry("tool", "search_business_logs"),
-                Map.entry("businessLineCode", businessLineCode),
-                Map.entry("environmentCode", environmentCode),
-                Map.entry("services", services),
-                Map.entry("levels", levels),
-                Map.entry("from", from.toString()),
-                Map.entry("to", to.toString()),
-                Map.entry("limit", limit),
-                Map.entry("returned", masked.items().size()),
-                Map.entry("truncated", truncated),
-                Map.entry("result", "SUCCESS"),
-                Map.entry("durationMs", elapsedMillis(startedAt)),
-                Map.entry("hasPhrase", phrase != null),
-                Map.entry("hasTraceId", traceId != null),
-                Map.entry("hasRequestId", requestId != null)
-        ));
-        BusinessLogQueryEvidence evidence = null;
-        if (result.receipt() != null) {
-            var receipt = result.receipt();
-            var definition = new BusinessLogQueryEvidence.Definition(scope.id(), businessLineCode, environmentCode,
-                    scope.watchMode(), List.copyOf(scope.indexPatterns()), services, levels, digest(phrase), digest(traceId), digest(requestId), limit);
-            evidence = new BusinessLogQueryEvidence(1, java.util.UUID.randomUUID().toString(), definition,
-                    AccountingExecutionEvidenceService.hash(new tools.jackson.databind.ObjectMapper().writeValueAsString(definition)),
-                    receipt.targetBindingHash(), receipt.snapshotHash(), receipt.startedAt(), receipt.finishedAt(), from, to,
-                    !truncated, receipt.activities());
+        fields.put("durationMs", elapsedMillis(startedAt));
+        fields.put("hasPhrase", prepared.phrase() != null);
+        fields.put("hasTraceId", prepared.traceId() != null);
+        fields.put("hasRequestId", prepared.requestId() != null);
+        fields.put("hasErrorType", prepared.errorType() != null);
+        auditLogger.record(fields);
+    }
+
+    private record Prepared(String businessLineCode, String environmentCode, SystemAlertScopeResponse scope,
+                            List<String> services, List<String> levels, int limit, Instant from, Instant to,
+                            String phrase, String traceId, String requestId, String view, String errorType,
+                            int sampleLimit) {
+    }
+
+    private record ClusterKey(String service, String level, String messageTemplate) {
+    }
+
+    private record ClusterResult(List<BusinessLogCluster> clusters, boolean truncated) {
+    }
+
+    /** 一类的累计：条数、首末时间、样例和 traceId，都只来自样本。 */
+    private static final class ClusterAccumulator {
+        private String errorType;
+        private int count;
+        private Instant firstAt;
+        private Instant lastAt;
+        private final List<ElkSystemAlertLog> samples = new ArrayList<>(SAMPLES_PER_CLUSTER);
+        private final Set<String> traceIds = new LinkedHashSet<>();
+
+        private void add(ElkSystemAlertLog item) {
+            count++;
+            firstAt = firstAt == null || item.occurredAt().isBefore(firstAt) ? item.occurredAt() : firstAt;
+            lastAt = lastAt == null || item.occurredAt().isAfter(lastAt) ? item.occurredAt() : lastAt;
+            if (errorType == null && item.errorType() != null && !item.errorType().isBlank()) {
+                errorType = item.errorType();
+            }
+            if (samples.size() < SAMPLES_PER_CLUSTER) {
+                samples.add(item);
+            }
+            if (item.traceId() != null && !item.traceId().isBlank() && traceIds.size() < TRACE_IDS_PER_CLUSTER) {
+                traceIds.add(item.traceId());
+            }
         }
-        return new BusinessLogSearchResponse(
-                businessLineCode, environmentCode, scope.indexPatterns(), services, levels,
-                from, to, limit, masked.items().size(), truncated, true, masked.items(), evidence);
+    }
+
+    /** 样本按时间倒序进来；类按样本内条数降序，条数相同时保持首次出现的先后。 */
+    private ClusterResult cluster(List<ElkSystemAlertLog> samples) {
+        Map<ClusterKey, ClusterAccumulator> groups = new LinkedHashMap<>();
+        for (ElkSystemAlertLog item : samples) {
+            groups.computeIfAbsent(new ClusterKey(item.serviceName(), item.level(),
+                    SignalFingerprint.messageTemplateOf(item.message())), ignored -> new ClusterAccumulator()).add(item);
+        }
+        List<Map.Entry<ClusterKey, ClusterAccumulator>> ordered = new ArrayList<>(groups.entrySet());
+        ordered.sort(Map.Entry.comparingByValue(Comparator.comparingInt((ClusterAccumulator acc) -> -acc.count)));
+        List<BusinessLogCluster> clusters = new ArrayList<>();
+        int characters = 0;
+        boolean truncated = ordered.size() > MAX_CLUSTERS;
+        for (Map.Entry<ClusterKey, ClusterAccumulator> entry : ordered) {
+            if (clusters.size() == MAX_CLUSTERS) {
+                break;
+            }
+            ClusterAccumulator acc = entry.getValue();
+            List<ElkSystemAlertLog> maskedSamples = acc.samples.stream().map(this::maskedSample).toList();
+            List<String> traceIds = acc.traceIds.stream().map(this::mask)
+                    .map(value -> truncate(value, 128)).toList();
+            int size = textLength(entry.getKey().messageTemplate()) + textLength(acc.errorType)
+                    + maskedSamples.stream().mapToInt(this::itemCharacters).sum()
+                    + traceIds.stream().mapToInt(this::textLength).sum();
+            if (!clusters.isEmpty() && characters + size > CLUSTER_RESPONSE_CHARACTERS) {
+                truncated = true;
+                break;
+            }
+            characters += size;
+            clusters.add(new BusinessLogCluster(entry.getKey().service(), entry.getKey().level(), acc.errorType,
+                    entry.getKey().messageTemplate(), acc.count, acc.firstAt, acc.lastAt, maskedSamples, traceIds));
+        }
+        return new ClusterResult(List.copyOf(clusters), truncated);
+    }
+
+    /** 样例与默认视图走同一套脱敏和字段截断，堆栈先只留前若干行。 */
+    private ElkSystemAlertLog maskedSample(ElkSystemAlertLog item) {
+        return new ElkSystemAlertLog(
+                item.sourceEventId(),
+                truncate(mask(item.serviceName()), 255),
+                truncate(mask(item.level()), 32),
+                truncate(mask(item.title()), 500),
+                truncate(mask(item.message()), 4_000),
+                truncate(mask(item.errorType()), 255),
+                truncate(mask(firstLines(item.stackTrace(), SAMPLE_STACK_LINES)), 12_000),
+                truncate(mask(item.traceId()), 128),
+                truncate(mask(item.requestId()), 128),
+                item.occurredAt());
+    }
+
+    private static String firstLines(String text, int lines) {
+        if (text == null) {
+            return null;
+        }
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("[^\\r\\n]*(\\r?\\n|$)").matcher(text);
+        StringBuilder kept = new StringBuilder();
+        for (int line = 0; line < lines && matcher.find(); line++) {
+            kept.append(matcher.group());
+        }
+        return kept.isEmpty() ? text : kept.toString();
+    }
+
+    private int itemCharacters(ElkSystemAlertLog item) {
+        return textLength(item.serviceName()) + textLength(item.level()) + textLength(item.title())
+                + textLength(item.message()) + textLength(item.errorType()) + textLength(item.stackTrace())
+                + textLength(item.traceId()) + textLength(item.requestId());
     }
 
     private SystemAlertScopeResponse resolveScope(String businessLineCode, String environmentCode) {

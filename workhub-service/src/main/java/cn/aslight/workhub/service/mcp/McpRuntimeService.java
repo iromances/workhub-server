@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import cn.aslight.workhub.dao.project.BusinessLineAccessConfigMapper;
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
+import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
 import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
 import cn.aslight.workhub.mcp.tool.ToolAnnotations;
@@ -44,10 +45,12 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -99,7 +102,7 @@ public class McpRuntimeService {
     /** 新版 tools/list 的缓存提示（毫秒）。 */
     static final long TOOLS_LIST_TTL_MS = 300_000;
     private static final String SERVER_INSTRUCTIONS = """
-            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，服务器日志作为补充，尤其在生产服务器需要堡垒机时；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
+            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支：开始排查先调 get_troubleshooting_context，一次取得业务线、各仓库的读取分支与提交、库和服务器目标、日志范围；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，要看有哪几类错误、各发生多少次时加 view=clustered，并核对响应里的 view 字段是 clustered、countKind 是 EXACT 还是 SAMPLE；服务器日志作为补充，尤其在生产服务器需要堡垒机时；查库前先调 describe_business_schema 取表清单、列和注释，不要用 SHOW、DESC 或查 information_schema 试探；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
             """.strip();
 
     private final McpResourceService mcpResourceService;
@@ -270,6 +273,21 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setRepositoryBlameService(cn.aslight.workhub.service.intake.RepositoryBlameService repositoryBlameService) {
         this.repositoryBlameService = repositoryBlameService;
+    }
+
+    private TroubleshootingContextService troubleshootingContextService;
+
+    /** REQ-a365eca5：排查上下文工具由服务装配；未装配时 tools/list 不出现 get_troubleshooting_context。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTroubleshootingContextService(TroubleshootingContextService troubleshootingContextService) {
+        this.troubleshootingContextService = troubleshootingContextService;
+    }
+
+    private java.util.function.Function<McpResourceCatalog, DatabaseDiagnosticService> schemaServiceFactory;
+
+    /** 测试用来替换数据字典服务；不设置时按当前目录新建，连接方式与 run_readonly_query 相同。 */
+    void setSchemaServiceFactory(java.util.function.Function<McpResourceCatalog, DatabaseDiagnosticService> schemaServiceFactory) {
+        this.schemaServiceFactory = schemaServiceFactory;
     }
 
     private McpAuthorizationService mcpAuthorizationService;
@@ -617,10 +635,14 @@ public class McpRuntimeService {
         String auditRiskLevel = "LOW";
         String auditFailureDecision = "ERROR";
         long startedAt = System.currentTimeMillis();
+        long authorizedAt = 0;
+        long riskDoneAt = 0;
+        JsonNode arguments = null;
+        boolean executing = false;
         McpAuthorizationService.AuthorizedScope authorizedScope = null;
         try {
             name = requireText(params, "name");
-            JsonNode arguments = params.path("arguments");
+            arguments = params.path("arguments");
             // 列表裁剪不能代替调用校验。外部身份不得凭 turn 取得协作授权。
             var restricted = restrictedTools(caller);
             if (CollaborationTools.PERMISSION.containsKey(name)) {
@@ -641,6 +663,7 @@ public class McpRuntimeService {
                     throw new org.springframework.security.access.AccessDeniedException("外部 MCP 权限服务尚未就绪");
                 }
                 authorizedScope = mcpAuthorizationService.authorizeToolCall(caller, name, arguments, currentCatalog());
+                authorizedAt = System.currentTimeMillis();
                 validateRequiredArguments(name, arguments);
                 if (mcpRiskGovernanceService != null) {
                     String canonicalArgs = McpCryptoSupport.canonicalJson(arguments);
@@ -652,10 +675,14 @@ public class McpRuntimeService {
                             authorizedScope.environmentCode(),
                             canonicalArgs
                     );
+                    riskDoneAt = System.currentTimeMillis();
                     if ("DENY".equals(risk.action())) {
                         String reason = risk.reason() == null ? "调用触发安全风控红线，已被拒绝" : risk.reason();
+                        long finishedAt = System.currentTimeMillis();
+                        CallTiming timing = callTiming(startedAt, authorizedAt, riskDoneAt, 0, finishedAt, false);
                         recordExternalAudit(caller, name, authorizedScope, "DENIED", risk.riskLevel(), null,
-                                "FAILED", System.currentTimeMillis() - startedAt, reason);
+                                "FAILED", finishedAt - startedAt, reason, null, timing, 0);
+                        logToolCall("failed", caller, name, arguments, finishedAt - startedAt, 0, timing);
                         text.put("text", reason);
                         result.put("isError", true);
                         content.add(text);
@@ -688,29 +715,43 @@ public class McpRuntimeService {
                             text.put("text", awaitResult.errorMessage() == null ? "人工二次授权未通过" : awaitResult.errorMessage());
                             result.put("isError", true);
                         }
+                        long finishedAt = System.currentTimeMillis();
+                        // 工具在审批服务里执行，本线程量不到执行耗时，记 -1。
+                        CallTiming timing = callTiming(startedAt, authorizedAt, riskDoneAt, finishedAt, finishedAt, true);
                         recordExternalAudit(caller, name, authorizedScope, awaitResult.status(), risk.riskLevel(),
                                 awaitResult.approvalNo(), accepted ? "SUCCEEDED" : "FAILED",
-                                System.currentTimeMillis() - startedAt, awaitResult.errorMessage());
+                                finishedAt - startedAt, awaitResult.errorMessage(), null, timing, utf8Length(text.path("text").asText()));
+                        logToolCall(executed ? "completed" : "failed", caller, name, arguments, finishedAt - startedAt,
+                                utf8Length(text.path("text").asText()), timing);
                         content.add(text);
                         result.set("content", content);
                         return result;
                     }
                 }
             }
+            executing = true;
             Object outcome = registry().call(name, arguments);
+            long executedAt = System.currentTimeMillis();
             String rendered = renderToolResult(caller, name, outcome);
-            long duration = System.currentTimeMillis() - startedAt;
-            log.info("MCP tool call completed. caller={}, tool={}, argsSize={}, durationMs={}",
-                    caller.userName(), name, arguments == null ? 0 : arguments.size(), duration);
+            long finishedAt = System.currentTimeMillis();
+            long duration = finishedAt - startedAt;
+            long resultBytes = utf8Length(rendered);
+            CallTiming timing = callTiming(startedAt, authorizedAt, riskDoneAt, executedAt, finishedAt, false);
+            logToolCall("completed", caller, name, arguments, duration, resultBytes, timing);
             if (caller.isExternal()) {
-                recordExternalAudit(caller, name, authorizedScope, "ALLOWED", auditRiskLevel, null, "SUCCEEDED", duration, null, revisionOf(outcome));
+                recordExternalAudit(caller, name, authorizedScope, "ALLOWED", auditRiskLevel, null, "SUCCEEDED", duration, null,
+                        revisionOf(outcome), timing, resultBytes);
             }
             text.put("text", rendered);
         } catch (Exception ex) {
-            long duration = System.currentTimeMillis() - startedAt;
+            long finishedAt = System.currentTimeMillis();
+            long duration = finishedAt - startedAt;
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
+            CallTiming timing = callTiming(startedAt, authorizedAt, riskDoneAt, executing ? finishedAt : 0, finishedAt, false);
+            logToolCall("failed", caller, name, arguments, duration, 0, timing);
             if (caller.isExternal()) {
-                recordExternalAudit(caller, name, authorizedScope, auditFailureDecision, auditRiskLevel, null, "FAILED", duration, msg);
+                recordExternalAudit(caller, name, authorizedScope, auditFailureDecision, auditRiskLevel, null, "FAILED", duration, msg,
+                        null, timing, 0);
             }
             text.put("text", msg);
             result.put("isError", true);
@@ -729,7 +770,7 @@ public class McpRuntimeService {
         if (!caller.isExternal() || mcpExternalOutputMasker == null) {
             return rendered;
         }
-        String masked = mcpExternalOutputMasker.maskExternalResult(rendered, releasedOutputPaths(name, outcome));
+        String masked = mcpExternalOutputMasker.maskExternalResult(rendered, releasedOutputPaths(name, outcome, caller));
         if (McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(name) && outcome instanceof Map<?, ?> poll
                 && "EXECUTED".equals(poll.get("status")) && poll.get("toolName") instanceof String approvedName
                 && (McpCapabilityCatalog.isRepositoryRead(approvedName) || mcpApprovalService.hasAttachmentReceipt(poll))) {
@@ -773,7 +814,7 @@ public class McpRuntimeService {
             }
             Object payload = outcome instanceof McpIntakeAttachmentReader.Reply reply ? reply.fields() : outcome;
             return new McpApprovalService.FrozenToolResult(renderText(payload),
-                    releasedOutputPaths(approval.getToolName(), payload));
+                    releasedOutputPaths(approval.getToolName(), payload, requester));
         } finally {
             frozenCallerOverride.remove();
         }
@@ -782,14 +823,16 @@ public class McpRuntimeService {
     /**
      * accessEndpointSummary 在已配置时写入 loginUsername、loginPassword，据此收集可原样返回外部 AI 的字段路径。
      * 审批回查的执行结果是 JSON 字符串，路径要落到这段 JSON 内部。
+     * 排查上下文（REQ-a365eca5）另外放行服务端核验的提交；其中的登录凭据只在调用方同时获授对应工具时放行。
      */
-    private Set<String> releasedOutputPaths(String toolName, Object outcome) {
+    private Set<String> releasedOutputPaths(String toolName, Object outcome, McpCallerContext caller) {
         if (McpCapabilityCatalog.isRepositoryRead(toolName) && revisionOf(outcome) != null) {
             // 只保留服务端核验的 SHA，防止数字片段被当成账号脱敏，文件正文仍按原规则处理。
             return Set.of("/revision/commitSha", "/revision/deploymentSha");
         }
         boolean approvalResult = McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(toolName);
-        if (!approvalResult && !LOGIN_CREDENTIAL_TOOLS.contains(toolName)) {
+        boolean troubleshooting = McpCapabilityCatalog.TROUBLESHOOTING_CONTEXT_TOOL.equals(toolName);
+        if (!approvalResult && !troubleshooting && !LOGIN_CREDENTIAL_TOOLS.contains(toolName)) {
             return Set.of();
         }
         Set<String> released = new HashSet<>();
@@ -808,12 +851,34 @@ public class McpRuntimeService {
                 return released;
             }
         }
-        if (!LOGIN_CREDENTIAL_TOOLS.contains(resultTool)) {
+        if (McpCapabilityCatalog.TROUBLESHOOTING_CONTEXT_TOOL.equals(resultTool)) {
+            // REQ-a365eca5：提交是服务端核验的 SHA，同仓库读取一样原样返回，防止其中的数字串被当成账号脱敏。
+            JsonNode items = root.path("repositories").path("items");
+            for (int index = 0; index < items.size(); index++) {
+                released.add(prefix + "/repositories/items/" + index + "/commitSha");
+                released.add(prefix + "/repositories/items/" + index + "/deploymentSha");
+            }
+            if (grantedTool(caller, "get_requirement_test_context")) {
+                addReleasedLoginCredentials(root.path("requirement").path("testContext").path("accessEndpoints"),
+                        prefix + "/requirement/testContext/accessEndpoints", released);
+            }
+            // 登录凭据只在调用方同时获授 get_business_line_context 时原样返回，新工具不扩大凭据的可见范围。
+            if (!grantedTool(caller, "get_business_line_context")) {
+                return released;
+            }
+        }
+        if (!LOGIN_CREDENTIAL_TOOLS.contains(resultTool) && !McpCapabilityCatalog.TROUBLESHOOTING_CONTEXT_TOOL.equals(resultTool)) {
             return released;
         }
         addReleasedLoginCredentials(root.path("accessEndpoints"), prefix + "/accessEndpoints", released);
         addReleasedLoginCredentials(root.path("testContext").path("accessEndpoints"), prefix + "/testContext/accessEndpoints", released);
         return released;
+    }
+
+    /** 调用方是否获授某工具。内部调用不经过外部脱敏，按获授处理。 */
+    private boolean grantedTool(McpCallerContext caller, String toolName) {
+        return caller == null || !caller.isExternal()
+                || mcpAuthorizationService != null && mcpAuthorizationService.isToolVisible(caller, toolName);
     }
 
     private void addReleasedLoginCredentials(JsonNode accessEndpoints, String path, Set<String> released) {
@@ -895,6 +960,14 @@ public class McpRuntimeService {
     private void recordExternalAudit(McpCallerContext caller, String toolName, McpAuthorizationService.AuthorizedScope scope,
                                      String decision, String riskLevel, String approvalNo, String status,
                                      long durationMillis, String error, McpRepositoryReader.Revision revision) {
+        recordExternalAudit(caller, toolName, scope, decision, riskLevel, approvalNo, status, durationMillis, error, revision, null, 0);
+    }
+
+    /** 带分段耗时与结果体积的审计（REQ-a365eca5）；没有走完整调用链的调用方传 null。 */
+    private void recordExternalAudit(McpCallerContext caller, String toolName, McpAuthorizationService.AuthorizedScope scope,
+                                     String decision, String riskLevel, String approvalNo, String status,
+                                     long durationMillis, String error, McpRepositoryReader.Revision revision,
+                                     CallTiming timing, long resultBytes) {
         try {
             McpAuditLogger logger = this.gatewayAuditLogger;
             if (logger == null) {
@@ -918,6 +991,13 @@ public class McpRuntimeService {
             }
             fields.put("status", status);
             fields.put("durationMillis", durationMillis);
+            if (timing != null) {
+                fields.put("resultBytes", resultBytes);
+                fields.put("authorizeMs", timing.authorizeMs());
+                fields.put("riskMs", timing.riskMs());
+                fields.put("executeMs", timing.executeMs());
+                fields.put("renderMs", timing.renderMs());
+            }
             if (revision != null) fields.put("revision", revision);
             if (error != null) {
                 fields.put("error", error);
@@ -926,6 +1006,34 @@ public class McpRuntimeService {
         } catch (Exception ignored) {
             // 审计落盘失败不阻断工具响应
         }
+    }
+
+    /** 一次工具调用的分段耗时（REQ-a365eca5）：授权、风控、执行、渲染与脱敏；没走到的阶段为 0，量不到的为 -1。 */
+    record CallTiming(long authorizeMs, long riskMs, long executeMs, long renderMs) {
+    }
+
+    /** 没走到的阶段没有时间点，沿用上一个已完成阶段的时间点，所以该段耗时为 0。 */
+    static CallTiming callTiming(long startedAt, long authorizedAt, long riskDoneAt, long executedAt,
+                                         long finishedAt, boolean executeUnknown) {
+        long authorized = authorizedAt == 0 ? startedAt : authorizedAt;
+        long riskDone = riskDoneAt == 0 ? authorized : riskDoneAt;
+        long executed = executedAt == 0 ? riskDone : executedAt;
+        return new CallTiming(authorized - startedAt, riskDone - authorized, executeUnknown ? -1 : executed - riskDone,
+                executedAt == 0 ? 0 : finishedAt - executed);
+    }
+
+    private static long utf8Length(String text) {
+        return text == null ? 0 : text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+
+    private void logToolCall(String outcome, McpCallerContext caller, String name, JsonNode arguments, long duration,
+                             long resultBytes, CallTiming timing) {
+        log.info("MCP tool call {}. caller={}, tool={}, argsSize={}, durationMs={}, callerType={}, userId={}, turnKey={}, "
+                        + "resultBytes={}, authorizeMs={}, riskMs={}, executeMs={}, renderMs={}",
+                outcome, caller.userName(), name, arguments == null ? 0 : arguments.size(), duration,
+                caller.callerType().name(), caller.userId(),
+                cn.aslight.workhub.service.agent.AgentTurnKey.of(turnToken()), resultBytes,
+                timing.authorizeMs(), timing.riskMs(), timing.executeMs(), timing.renderMs());
     }
 
     private record CachedRegistry(McpCatalogResponse source, McpResourceCatalog catalog, McpToolRegistry registry) {
@@ -967,6 +1075,25 @@ public class McpRuntimeService {
                     ToolAnnotations.readOnly(false),
                     args -> mcpApprovalService.pollResultForAi(currentCaller(), requireText(args, "approvalNo"), resolveCurrentBaseUrl()));
         }
+        if (troubleshootingContextService != null) {
+            registry.register(McpCapabilityCatalog.TROUBLESHOOTING_CONTEXT_TOOL,
+                    "Troubleshooting coordinates for one business line in one environment, in a single call: business line, "
+                            + "GitLab and knowledge context, access endpoints, database and server targets, each repository's read "
+                            + "branch and verified remote commit (a repository that cannot be resolved is marked with error, the others "
+                            + "are still returned), the enabled ELK log scopes with their services, and the requirement context when "
+                            + "intakeId is given. Start here instead of calling get_business_line_context, list_mcp_targets and "
+                            + "get_requirement_test_context one by one. repositories.available is false when the caller may not read "
+                            + "repository code, when the line has no readable repository, or when every repository failed for the same "
+                            + "reason (then reason states it once and items only list projectPath; outside production pass intakeId or "
+                            + "ask for the requirement instead of retrying each repository). commitSha is the remote branch head at checkedAt; compare it with deploymentSha or read "
+                            + "matchesDeployment. environmentCode must be an enabled environment of the business line. logScopeNote explains when search_business_logs "
+                            + "would refuse (several or no enabled ELK scopes). requirement is returned only for callers who may call get_requirement_test_context, "
+                            + "and the requirement must belong to the requested business line.",
+                    typedSchema().requiredText("businessLine").requiredText("environmentCode").optionalInteger("intakeId", 1, null).build(),
+                    ToolAnnotations.readOnly(true),
+                    args -> troubleshootingContext(args, catalog));
+        }
+        registerSchemaTool(registry, catalog);
         registerIntakeTools(registry, catalog);
         registerGitlabTools(registry);
         registerBusinessLogTools(registry, catalog);
@@ -1281,11 +1408,16 @@ public class McpRuntimeService {
         if (businessLogSearchService == null) {
             return;
         }
-        registry.register("search_business_logs", "Preferred production log query. Search the controlled live ELK scope for one business line and environment. serviceNames and levels are comma-separated; no raw index or DSL is accepted.",
+        registry.register("search_business_logs", "Preferred production log query. Search the controlled live ELK scope for one business line and environment. serviceNames and levels are comma-separated; no raw index or DSL is accepted. "
+                        + "Without view it returns raw lines newest first. Add view=clustered to get counts in one call instead: totalHits, exact counts per service and level, and up to 30 message clusters "
+                        + "sorted by count, each with count, first/last time, up to two samples and traceIds. Always check view (must be clustered), countKind (EXACT = the sample covers every hit, so cluster counts are real totals; "
+                        + "SAMPLE = cluster counts are only within the returned sample, see coverage) and note (why a total is missing). errorType filters by exception type and sampleLimit (1-1000, default 300) "
+                        + "sizes the clustered sample; both are rejected unless view=clustered. The clustered view has no query receipt: keep the raw view where a receipt is required.",
                 typedSchema().requiredText("businessLine").requiredText("environmentCode")
                         .optionalText("serviceNames").optionalText("levels").optionalText("from").optionalText("to")
                         .optionalText("phrase").optionalText("traceId").optionalText("requestId")
-                        .optionalInteger("limit", 1, 100).build(),
+                        .optionalInteger("limit", 1, 100)
+                        .optionalText("view").optionalText("errorType").optionalInteger("sampleLimit", 1, 1000).build(),
                 ToolAnnotations.readOnly(true),
                 args -> searchBusinessLogs(args, catalog));
     }
@@ -1296,7 +1428,8 @@ public class McpRuntimeService {
         if (matched == null) {
             throw new IllegalArgumentException("业务线不存在：" + businessLine);
         }
-        return businessLogSearchService.search(new BusinessLogSearchRequest(
+        // 聚类视图专用的两个参数未传时必须留空：服务层不允许原始视图带它们。
+        BusinessLogSearchRequest request = new BusinessLogSearchRequest(
                 matched.code(),
                 requireText(args, "environmentCode"),
                 optionalCsv(args, "serviceNames"),
@@ -1306,8 +1439,14 @@ public class McpRuntimeService {
                 optionalText(args, "phrase"),
                 optionalText(args, "traceId"),
                 optionalText(args, "requestId"),
-                optionalInt(args, "limit", 50, 1, 100)
-        ));
+                optionalInt(args, "limit", 50, 1, 100),
+                optionalText(args, "view"),
+                optionalText(args, "errorType"),
+                args.hasNonNull("sampleLimit") ? optionalInt(args, "sampleLimit", 300, 1, 1000) : null
+        );
+        return "clustered".equalsIgnoreCase(request.view())
+                ? businessLogSearchService.searchClustered(request)
+                : businessLogSearchService.search(request);
     }
 
     /** 数字员工唯一的企微出口：webhook 服务端配置，AI 只提供 markdown 内容。 */
@@ -1642,13 +1781,102 @@ public class McpRuntimeService {
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("businessLine", businessLineSummary(matched));
         if (args.path("includeRepositories").asBoolean(false)) {
-            if (repositoryReader == null || repositoryFileService == null || !repositoryFileService.enabled()
-                    || (caller.isExternal() && (mcpAuthorizationService == null
-                    || mcpAuthorizationService.grantFor(caller).allowedTools().stream().noneMatch(McpCapabilityCatalog::isRepositoryRead)))) {
+            if (repositoryDiscoveryDenial(caller) != null) {
                 throw new org.springframework.security.access.AccessDeniedException("未授权仓库发现");
             }
             context.put("projectPaths", repositoryReader.projectPaths(matched.code()));
         }
+        putSharedContext(context, effective, matched);
+        return context;
+    }
+
+    /** REQ-a365eca5：数据字典。只执行服务端固定的元数据语句，连接方式与 run_readonly_query 相同。 */
+    private void registerSchemaTool(McpToolRegistry registry, McpResourceCatalog catalog) {
+        DatabaseDiagnosticService schemaService = schemaServiceFactory != null ? schemaServiceFactory.apply(catalog)
+                : new DatabaseDiagnosticService(catalog, new cn.aslight.workhub.mcp.security.SqlPolicyGuard(),
+                new cn.aslight.workhub.mcp.security.SecretResolver(), McpAuditLogger.defaultLogger(objectMapper));
+        registry.register(McpCapabilityCatalog.BUSINESS_SCHEMA_TOOL,
+                "Data dictionary of a business line's database: list tables with schema, comment, estimated rows and column count "
+                        + "(keyword filters names and comments, paged by offset/limit), or pass tables (up to 20, optionally schema.table) "
+                        + "to get each table's columns and declared foreign keys in the same call. Use it before writing SQL instead of "
+                        + "SHOW/DESC or information_schema queries. Results are cached for 24 hours (cached=true means no query ran); "
+                        + "fetchedAt is when the metadata was read. rowEstimate is the storage engine's estimate and is null for views; "
+                        + "foreignKeys only covers relationships declared in the database. Without targetKey the business line's single database target in that "
+                        + "environment is used; pass targetKey when the error lists several. profileKey defaults to readonly. Without schema all non-system schemas "
+                        + "are listed; rowEstimate is null for views. The tool never accepts caller SQL.",
+                typedSchema().requiredText("businessLine").requiredText("environmentCode").optionalText("targetKey")
+                        .optionalText("profileKey").optionalText("schema").optionalText("keyword").optionalText("tables")
+                        .optionalInteger("offset", 0, null).optionalInteger("limit", 1, 500).build(),
+                ToolAnnotations.readOnly(true),
+                args -> describeBusinessSchema(args, catalog, schemaService));
+    }
+
+    /** 目标只从调用方可见的目录里选；缺省目标不唯一时列出让调用方指定，归属在库里再核一遍。 */
+    private Map<String, Object> describeBusinessSchema(JsonNode args, McpResourceCatalog catalog,
+                                                       DatabaseDiagnosticService schemaService) {
+        McpCallerContext caller = currentCaller();
+        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
+                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
+                : catalog;
+        String businessLine = requireText(args, "businessLine");
+        McpResourceCatalog.BusinessLine matched = findBusinessLine(effective, businessLine);
+        if (matched == null) {
+            throw new IllegalArgumentException("业务线不存在或无权访问：" + businessLine);
+        }
+        String environmentCode = requireText(args, "environmentCode");
+        // 参数都是本地的校验，先于目标选择：参数写错时不管目标是否唯一都能先报出来。
+        String targetKey = optionalText(args, "targetKey");
+        String profileKey = optionalText(args, "profileKey");
+        String schema = optionalText(args, "schema");
+        String keyword = optionalText(args, "keyword");
+        List<String> tables = optionalCsv(args, "tables");
+        Integer offset = args.hasNonNull("offset") ? optionalInt(args, "offset", 0, 0, Integer.MAX_VALUE) : null;
+        Integer limit = args.hasNonNull("limit") ? optionalInt(args, "limit", 200, 1, 500) : null;
+        List<McpResourceCatalog.DatabaseTarget> candidates = effective.databaseTargets().stream()
+                .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
+                .filter(target -> environmentCode.equalsIgnoreCase(target.environmentCode()))
+                .toList();
+        McpResourceCatalog.DatabaseTarget target;
+        if (targetKey != null) {
+            target = candidates.stream().filter(item -> item.key().equals(targetKey)).findFirst().orElse(null);
+            if (target == null) {
+                throw new IllegalArgumentException("数据库目标不存在或不属于该业务线与环境：" + targetKey);
+            }
+        } else if (candidates.isEmpty()) {
+            throw new IllegalArgumentException("该业务线环境没有数据库目标：" + matched.code() + " " + environmentCode);
+        } else if (candidates.size() > 1) {
+            throw new IllegalArgumentException("该业务线环境有多个数据库目标，请用 targetKey 指定："
+                    + candidates.stream().map(item -> item.key() + "（" + item.name() + "）").toList());
+        } else {
+            target = candidates.getFirst();
+        }
+        return schemaService.describeBusinessSchema(new DatabaseDiagnosticService.SchemaRequest(
+                target,
+                profileKey,
+                matched.code(),
+                environmentCode,
+                schema,
+                keyword,
+                tables.isEmpty() ? null : tables,
+                offset,
+                limit));
+    }
+
+    /** 仓库发现的前置条件；返回不可用的原因，可用时返回 null。 */
+    private String repositoryDiscoveryDenial(McpCallerContext caller) {
+        if (repositoryReader == null || repositoryFileService == null || !repositoryFileService.enabled()) {
+            return "仓库读取功能未启用";
+        }
+        if (caller.isExternal() && (mcpAuthorizationService == null
+                || mcpAuthorizationService.grantFor(caller).allowedTools().stream().noneMatch(McpCapabilityCatalog::isRepositoryRead))) {
+            return "当前角色未获授代码仓库读取工具";
+        }
+        return null;
+    }
+
+    /** 业务线的访问地址、GitLab、知识库、库目标和服务器目标；get_business_line_context 与排查上下文共用。 */
+    private void putSharedContext(Map<String, Object> context, McpResourceCatalog effective,
+                                  McpResourceCatalog.BusinessLine matched) {
         context.put("accessEndpoints", accessEndpointSummaries(matched.code(), null));
         context.put("gitlab", gitlabContext(effective, matched));
         context.put("knowledge", knowledgeContext(effective, matched));
@@ -1660,7 +1888,84 @@ public class McpRuntimeService {
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .map(this::serverTargetSummary)
                 .toList());
+    }
+
+    /** REQ-a365eca5：排查上下文。目录过滤、业务线匹配和共用信息与 get_business_line_context 走同一段代码。 */
+    private Map<String, Object> troubleshootingContext(JsonNode args, McpResourceCatalog catalog) {
+        McpCallerContext caller = currentCaller();
+        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
+                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
+                : catalog;
+        String businessLine = requireText(args, "businessLine");
+        McpResourceCatalog.BusinessLine matched = findBusinessLine(effective, businessLine);
+        if (matched == null) {
+            throw new IllegalArgumentException("业务线不存在或无权访问：" + businessLine);
+        }
+        String environmentCode = requireText(args, "environmentCode").toUpperCase(Locale.ROOT);
+        McpResourceCatalog.Environment environment = effective.environments().stream()
+                .filter(item -> environmentCode.equalsIgnoreCase(item.code()))
+                .findFirst().orElse(null);
+        if (environment == null || !environment.enabled()) {
+            throw new IllegalArgumentException("环境不存在或无权访问：" + requireText(args, "environmentCode"));
+        }
+        Long intakeId = null;
+        if (args.hasNonNull("intakeId")) {
+            intakeId = requireLong(args, "intakeId");
+            if (intakeId < 1) {
+                throw new IllegalArgumentException("intakeId 必须是正整数");
+            }
+        }
+        Map<String, Object> requirement = null;
+        if (intakeId != null) {
+            // 需求段与 get_requirement_test_context 同源；没有该工具授权的调用方不能借这里读到需求内容。
+            if (caller.isExternal() && (mcpAuthorizationService == null
+                    || !mcpAuthorizationService.isToolVisible(caller, "get_requirement_test_context"))) {
+                throw new org.springframework.security.access.AccessDeniedException("当前角色未获授 get_requirement_test_context，无法附带需求上下文");
+            }
+            requirement = requirementSection(intakeId, requireText(args, "environmentCode"), catalog);
+            // 仓库的分支要按这个需求来选；需求不属于这条业务线时每个仓库都会失败，不如直接说明原因。
+            // 需求可能只登记了业务线名称，判定口径与需求测试上下文相同：编码优先，其次名称。
+            Map<?, ?> summary = requirement.get("requirement") instanceof Map<?, ?> details ? details : Map.of();
+            McpResourceCatalog.BusinessLine owner = findBusinessLine(catalog, firstNonBlank(
+                    summary.get("businessLineCode") == null ? null : summary.get("businessLineCode").toString(),
+                    summary.get("businessLine") == null ? null : summary.get("businessLine").toString()));
+            if (owner != null && !owner.code().equalsIgnoreCase(matched.code())) {
+                throw new IllegalArgumentException("需求 " + intakeId + " 不属于业务线 " + matched.code() + "，请核对 businessLine 与 intakeId");
+            }
+        }
+
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("businessLine", businessLineSummary(matched));
+        putSharedContext(context, effective, matched);
+        context.put("environmentCode", environment.code().toUpperCase(Locale.ROOT));
+        String denial = repositoryDiscoveryDenial(caller);
+        if (denial == null) {
+            context.put("repositories", troubleshootingContextService.repositories(catalog, matched.code(), environmentCode, intakeId));
+        } else {
+            Map<String, Object> section = new LinkedHashMap<>();
+            section.put("available", false);
+            section.put("reason", denial);
+            section.put("items", List.of());
+            context.put("repositories", section);
+        }
+        TroubleshootingContextService.LogScopes logScopes = troubleshootingContextService.logScopes(matched.code(), environmentCode);
+        context.put("logScopes", logScopes.items());
+        if (logScopes.note() != null) {
+            context.put("logScopeNote", logScopes.note());
+        }
+        if (requirement != null) {
+            context.put("requirement", requirement);
+        }
+        context.put("generatedAt", Instant.now().toString());
         return context;
+    }
+
+    /** 与调用 get_requirement_test_context（只传 intakeId 和 environmentCode）的结果相同。 */
+    private Map<String, Object> requirementSection(long intakeId, String environmentCode, McpResourceCatalog catalog) {
+        ObjectNode requirementArgs = objectMapper.createObjectNode();
+        requirementArgs.put("intakeId", Long.toString(intakeId));
+        requirementArgs.put("environmentCode", environmentCode);
+        return requirementTestContext(requirementArgs, catalog);
     }
 
     private List<IntakeSummaryResponse> searchIntakeCandidates(String approvalCode,

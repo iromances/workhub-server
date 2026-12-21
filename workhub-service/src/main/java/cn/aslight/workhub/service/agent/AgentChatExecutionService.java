@@ -259,6 +259,9 @@ public class AgentChatExecutionService {
                     directory, resumeSessionId, message, mcpUrl(run.toolToken()), mcpToken(), events);
             conversation = (ChatConversation) launch.conversation();
             store.beginNative(runId, owner, attempt, hostName());
+            // 轮次与工具调用日志的对应关系（REQ-a365eca5）：本轮的每次 MCP 调用都带同一个 turnKey，事后按它聚合。
+            log.info("Agent chat turn started. runId={}, agentId={}, turnKey={}", runId, run.agentId(),
+                    AgentTurnKey.of(run.toolToken()));
             intentSaved = true;
             process = launch.builder().start();
             String startedAt = process.info().startInstant().map(Instant::toString)
