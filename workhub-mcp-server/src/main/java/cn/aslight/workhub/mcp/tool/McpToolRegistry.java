@@ -189,10 +189,10 @@ public class McpToolRegistry {
                 "businessLines", catalog.businessLines(),
                 "environments", catalog.environments(),
                 "databaseTargets", catalog.databaseTargets().stream()
-                        .map(this::databaseTargetSummary)
+                        .map(target -> databaseTargetSummary(catalog, target))
                         .toList(),
                 "serverTargets", catalog.serverTargets().stream()
-                        .map(this::serverTargetSummary)
+                        .map(target -> serverTargetSummary(catalog, target))
                         .toList(),
                 "knowledge", catalog.knowledge(),
                 "gitlab", catalog.gitlab()
@@ -207,11 +207,11 @@ public class McpToolRegistry {
         context.put("knowledge", knowledgeContext(catalog, matched.code()));
         context.put("databaseTargets", catalog.databaseTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
-                .map(this::databaseTargetSummary)
+                .map(target -> databaseTargetSummary(catalog, target))
                 .toList());
         context.put("serverTargets", catalog.serverTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
-                .map(this::serverTargetSummary)
+                .map(target -> serverTargetSummary(catalog, target))
                 .toList());
         return context;
     }
@@ -274,13 +274,15 @@ public class McpToolRegistry {
         return summary;
     }
 
-    private Map<String, Object> databaseTargetSummary(McpResourceCatalog.DatabaseTarget target) {
+    private Map<String, Object> databaseTargetSummary(McpResourceCatalog catalog, McpResourceCatalog.DatabaseTarget target) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("key", target.key());
         summary.put("publicResource", target.publicResource());
         summary.put("featureTags", target.featureTags());
         summary.put("businessLineCode", target.businessLineCode());
         summary.put("businessLineCodes", target.businessLineCodes());
+        summary.put("businessLineLabel", catalog.businessLineLabel(target.businessLineCode()));
+        summary.put("businessLineLabels", catalog.businessLineLabels(target.businessLineCodes()));
         summary.put("environmentCode", target.environmentCode());
         summary.put("name", target.name());
         summary.put("systemName", target.systemName());
@@ -290,13 +292,15 @@ public class McpToolRegistry {
         return summary;
     }
 
-    private Map<String, Object> serverTargetSummary(McpResourceCatalog.ServerTarget target) {
+    private Map<String, Object> serverTargetSummary(McpResourceCatalog catalog, McpResourceCatalog.ServerTarget target) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("key", target.key());
         summary.put("publicResource", target.publicResource());
         summary.put("featureTags", target.featureTags());
         summary.put("businessLineCode", target.businessLineCode());
         summary.put("businessLineCodes", target.businessLineCodes());
+        summary.put("businessLineLabel", catalog.businessLineLabel(target.businessLineCode()));
+        summary.put("businessLineLabels", catalog.businessLineLabels(target.businessLineCodes()));
         summary.put("environmentCode", target.environmentCode());
         summary.put("name", target.name());
         summary.put("systemName", target.systemName());

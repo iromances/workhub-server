@@ -31,6 +31,7 @@ import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.ops.BusinessLogSearchService;
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -1762,8 +1763,8 @@ public class McpRuntimeService {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("businessLines", effective.businessLines().stream().map(this::businessLineSummary).toList());
         result.put("environments", effective.environments());
-        result.put("databaseTargets", effective.databaseTargets().stream().map(this::databaseTargetSummary).toList());
-        result.put("serverTargets", effective.serverTargets().stream().map(this::serverTargetSummary).toList());
+        result.put("databaseTargets", effective.databaseTargets().stream().map(target -> databaseTargetSummary(effective, target)).toList());
+        result.put("serverTargets", effective.serverTargets().stream().map(target -> serverTargetSummary(effective, target)).toList());
         result.put("knowledge", effective.knowledge());
         result.put("gitlab", effective.gitlab());
         return result;
@@ -1843,7 +1844,8 @@ public class McpRuntimeService {
                 throw new IllegalArgumentException("数据库目标不存在或不属于该业务线与环境：" + targetKey);
             }
         } else if (candidates.isEmpty()) {
-            throw new IllegalArgumentException("该业务线环境没有数据库目标：" + matched.code() + " " + environmentCode);
+            throw new IllegalArgumentException("该业务线环境没有数据库目标：" + BusinessLineLabels.format(matched.code(), matched.name())
+                    + " " + environmentCode);
         } else if (candidates.size() > 1) {
             throw new IllegalArgumentException("该业务线环境有多个数据库目标，请用 targetKey 指定："
                     + candidates.stream().map(item -> item.key() + "（" + item.name() + "）").toList());
@@ -1882,11 +1884,11 @@ public class McpRuntimeService {
         context.put("knowledge", knowledgeContext(effective, matched));
         context.put("databaseTargets", effective.databaseTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
-                .map(this::databaseTargetSummary)
+                .map(target -> databaseTargetSummary(effective, target))
                 .toList());
         context.put("serverTargets", effective.serverTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
-                .map(this::serverTargetSummary)
+                .map(target -> serverTargetSummary(effective, target))
                 .toList());
     }
 
@@ -1930,7 +1932,8 @@ public class McpRuntimeService {
                     summary.get("businessLineCode") == null ? null : summary.get("businessLineCode").toString(),
                     summary.get("businessLine") == null ? null : summary.get("businessLine").toString()));
             if (owner != null && !owner.code().equalsIgnoreCase(matched.code())) {
-                throw new IllegalArgumentException("需求 " + intakeId + " 不属于业务线 " + matched.code() + "，请核对 businessLine 与 intakeId");
+                throw new IllegalArgumentException("需求 " + intakeId + " 不属于业务线 "
+                        + BusinessLineLabels.format(matched.code(), matched.name()) + "，请核对 businessLine 与 intakeId");
             }
         }
 
@@ -2038,13 +2041,13 @@ public class McpRuntimeService {
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .filter(target -> matchesEnvironment(target.environmentCode(), environmentCode))
                 .filter(target -> matchesSystems(target.systemNames(), requestedSystems))
-                .map(this::databaseTargetSummary)
+                .map(target -> databaseTargetSummary(effectiveCatalog, target))
                 .toList());
         context.put("serverTargets", effectiveCatalog.serverTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .filter(target -> matchesEnvironment(target.environmentCode(), environmentCode))
                 .filter(target -> matchesSystems(target.systemNames(), requestedSystems))
-                .map(this::serverTargetSummary)
+                .map(target -> serverTargetSummary(effectiveCatalog, target))
                 .toList());
         return context;
     }
@@ -2151,13 +2154,15 @@ public class McpRuntimeService {
         return context;
     }
 
-    private Map<String, Object> databaseTargetSummary(McpResourceCatalog.DatabaseTarget target) {
+    private Map<String, Object> databaseTargetSummary(McpResourceCatalog catalog, McpResourceCatalog.DatabaseTarget target) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("key", target.key());
         summary.put("publicResource", target.publicResource());
         summary.put("featureTags", target.featureTags());
         summary.put("businessLineCode", target.businessLineCode());
         summary.put("businessLineCodes", target.businessLineCodes());
+        summary.put("businessLineLabel", catalog.businessLineLabel(target.businessLineCode()));
+        summary.put("businessLineLabels", catalog.businessLineLabels(target.businessLineCodes()));
         summary.put("environmentCode", target.environmentCode());
         summary.put("name", target.name());
         summary.put("systemName", target.systemName());
@@ -2167,13 +2172,15 @@ public class McpRuntimeService {
         return summary;
     }
 
-    private Map<String, Object> serverTargetSummary(McpResourceCatalog.ServerTarget target) {
+    private Map<String, Object> serverTargetSummary(McpResourceCatalog catalog, McpResourceCatalog.ServerTarget target) {
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("key", target.key());
         summary.put("publicResource", target.publicResource());
         summary.put("featureTags", target.featureTags());
         summary.put("businessLineCode", target.businessLineCode());
         summary.put("businessLineCodes", target.businessLineCodes());
+        summary.put("businessLineLabel", catalog.businessLineLabel(target.businessLineCode()));
+        summary.put("businessLineLabels", catalog.businessLineLabels(target.businessLineCodes()));
         summary.put("environmentCode", target.environmentCode());
         summary.put("name", target.name());
         summary.put("systemName", target.systemName());

@@ -19,19 +19,26 @@ final class SignalTurnPrompt {
     private SignalTurnPrompt() {
     }
 
-    static String title(String businessLineCode, String environmentCode, long batchId) {
-        return "信号核实 " + businessLineCode + " " + environmentCode + " #" + batchId;
+    /** @param businessLine 业务线写给人看的文字（名称（编码）），由调用方按编码取好 */
+    static String title(String businessLine, String environmentCode, long batchId) {
+        return "信号核实 " + businessLine + " " + environmentCode + " #" + batchId;
     }
 
     static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled) {
-        return build(batch, incidents, subagentsEnabled, "");
+        return build(batch, incidents, subagentsEnabled, "", batch.getBusinessLineCode());
     }
 
     /**
      * @param checklist 附在事件清单之后的应检清单（REQ-8537152e 阶段 3），先给它留出位置，剩下的再按事件数均摊
      */
     static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled, String checklist) {
-        String line = batch.getBusinessLineCode();
+        return build(batch, incidents, subagentsEnabled, checklist, batch.getBusinessLineCode());
+    }
+
+    /** @param businessLine 业务线写给人看的文字（名称（编码）），由调用方按编码取好 */
+    static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled, String checklist,
+                        String businessLine) {
+        String line = businessLine;
         String environment = batch.getEnvironmentCode();
         StringBuilder text = new StringBuilder();
         text.append("【信号核实任务】业务线 ").append(line).append("，环境 ").append(environment).append("，批次 #").append(batch.getId())

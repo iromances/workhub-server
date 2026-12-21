@@ -578,4 +578,13 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         assertNull(off.backflow(orphan.getId(), null), "开关关闭时不自动回流");
         assertNotNull(off.backflow(orphan.getId(), "bob"), "人手动发起不受开关限制");
     }
+
+    @Test
+    void recheckPromptNamesTheBusinessLineAsGivenByTheCaller() {
+        IterationTicketEntity ticket = patrolTicket(IterationTicketStateRules.PENDING_RELEASE);
+
+        String prompt = TicketRecheckPrompt.build(ticket, IterationTicketStateRules.PENDING_RELEASE, "TEST", "测试业务线（" + LINE + "）");
+
+        assertTrue(prompt.contains("业务线：测试业务线（" + LINE + "） / 环境：TEST"));
+    }
 }

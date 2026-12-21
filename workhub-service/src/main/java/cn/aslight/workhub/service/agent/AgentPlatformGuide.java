@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.agent;
 
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity;
 import cn.aslight.workhub.service.ops.AccountingMonitorService;
@@ -64,7 +65,8 @@ public class AgentPlatformGuide {
                 if (!line.getKey().equals(config.businessLineCode()) || !line.getValue().contains(config.environmentCode())) continue;
                 boolean integrity = "ACCOUNTING_INTEGRITY".equals(config.scenarioType());
                 guide.append("\n业务监测配置 ").append(config.id()).append(" / ").append(config.displayName())
-                        .append(" / ").append(config.businessLineCode()).append('/').append(config.environmentCode())
+                        .append(" / ").append(BusinessLineLabels.format(config.businessLineCode(), config.businessLineName()))
+                        .append('/').append(config.environmentCode())
                         .append(" / 类型=").append(config.scenarioType()).append(" / 启用=").append(config.enabled())
                         .append(integrity ? " / 仅手动核验 / " + integrityRuleSummary(config) : " / 流程计数场景");
             }

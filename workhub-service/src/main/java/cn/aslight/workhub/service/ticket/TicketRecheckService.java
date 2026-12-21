@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ticket;
 
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentOrgRelationMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
@@ -226,7 +227,8 @@ public class TicketRecheckService {
         AgentDefinitionEntity agent = agents.findAgent(agentId);
         try {
             var turn = conversations.startPatrolTurn(agentId, AgentConversationEntity.TICKET_RECHECK, String.valueOf(ticket.getId()),
-                    TicketRecheckPrompt.title(ticket), TicketRecheckPrompt.build(ticket, recheck.getTriggerStatus(), environment),
+                    TicketRecheckPrompt.title(ticket),
+                    TicketRecheckPrompt.build(ticket, recheck.getTriggerStatus(), environment, businessLineLabel(ticket)),
                     agent.ownerName(), new AgentScope(ticket.getBusinessLineCode(), environment));
             rechecks.bind(recheck.getId(), turn.run().id(), agentId, turn.conversationId(), now);
             record(ticket.getId(), "进入「" + IterationTicketStateRules.label(recheck.getTriggerStatus()) + "」，已起第 " + ordinal(recheck)
@@ -245,6 +247,12 @@ public class TicketRecheckService {
      * 待上线时修复还在测试环境里，先在测试环境复核；已上线时到工单所在环境确认线上已消除。
      * 工单没填测试环境时，取这条业务线支持的、除工单所在环境外的第一个环境。
      */
+    /** 工单业务线写给人看的文字：名称（编码），主数据里查不到时是编码。 */
+    private String businessLineLabel(IterationTicketEntity ticket) {
+        BusinessLineEntity line = businessLines.findByCode(ticket.getBusinessLineCode());
+        return BusinessLineLabels.format(ticket.getBusinessLineCode(), line == null ? null : line.getBusinessLineName());
+    }
+
     String environmentOf(IterationTicketEntity ticket, String triggerStatus) {
         if (!IterationTicketStateRules.PENDING_RELEASE.equals(triggerStatus)) return ticket.getEnvironmentCode();
         if (!isBlank(ticket.getTestEnvCode())) return ticket.getTestEnvCode().strip().toUpperCase(Locale.ROOT);

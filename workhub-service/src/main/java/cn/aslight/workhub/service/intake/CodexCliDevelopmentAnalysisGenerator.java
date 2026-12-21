@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.model.intake.DevelopmentAnalysisDraft;
 import cn.aslight.workhub.model.intake.DevelopmentWorkItemDraft;
 import cn.aslight.workhub.model.intake.IntakeAttachmentSummary;
@@ -268,7 +269,7 @@ public class CodexCliDevelopmentAnalysisGenerator {
                                        String knowledgeBaseContext) {
         Map<String, Object> variables = new LinkedHashMap<>();
         variables.put("projectInfo", "- 项目：" + project.name()
-                + "\n- 业务线：" + project.businessLine()
+                + "\n- 业务线：" + BusinessLineLabels.of(project.businessLineCode(), project.businessLine())
                 + "\n- 负责人：" + project.ownerUserName());
         variables.put("developers", formatDevelopers(developers));
         variables.put("systemTags", formatAvailableSystemTags(repositoryBundle));
@@ -276,7 +277,7 @@ public class CodexCliDevelopmentAnalysisGenerator {
         variables.put("intakeInfo", "- 审批编号：" + value(structuredData.approvalCode())
                 + "\n- 需求名称：" + value(structuredData.requirementNameOrTitle())
                 + "\n- 需求描述：" + value(structuredData.requirementSummary())
-                + "\n- 业务线：" + value(structuredData.businessLine())
+                + "\n- 业务线：" + BusinessLineLabels.of(structuredData.businessLineCode(), value(structuredData.businessLine()))
                 + "\n- 备注：" + value(structuredData.remark()));
         variables.put("structuredFields", formatStructuredFields(structuredData.fields()));
         variables.put("attachmentSummaries", formatAttachmentSummaries(structuredData.attachmentSummaries()));

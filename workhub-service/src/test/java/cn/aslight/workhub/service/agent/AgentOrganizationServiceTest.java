@@ -6,6 +6,7 @@ import cn.aslight.workhub.model.agent.AgentDefinitionResponse;
 import cn.aslight.workhub.model.agent.AgentOrgRelationEntity;
 import cn.aslight.workhub.model.agent.AgentRelationView;
 import cn.aslight.workhub.model.agent.AgentSubordinateRequest;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -413,13 +414,14 @@ class AgentOrganizationServiceTest extends AgentOrgTestBase {
         assertEquals(1, subordinates.size());
         var subordinate = (Map<?, ?>) subordinates.getFirst();
         // 视图只含关系字段，不带对方员工的描述等配置
-        assertEquals(Set.of("relationId", "agentId", "name", "enabled", "businessLineCode", "scopes", "unrestricted", "scopeAvailable", "duty"),
-                subordinate.keySet());
+        assertEquals(Set.of("relationId", "agentId", "name", "enabled", "businessLineCode", "businessLineLabel", "scopes",
+                "unrestricted", "scopeAvailable", "duty"), subordinate.keySet());
         assertEquals(relation.relationId(), subordinate.get("relationId"));
         assertEquals(worker.id(), subordinate.get("agentId"));
         assertEquals("保费巡检员", subordinate.get("name"));
         assertEquals(true, subordinate.get("enabled"));
         assertEquals("BL000012", subordinate.get("businessLineCode"));
+        assertEquals("BL000012", subordinate.get("businessLineLabel"), "不知道名称时展示文字就是编码");
         assertEquals(List.of(test, prod), subordinate.get("scopes"));
         assertEquals(false, subordinate.get("unrestricted"));
         assertEquals(true, subordinate.get("scopeAvailable"));
@@ -532,5 +534,19 @@ class AgentOrganizationServiceTest extends AgentOrgTestBase {
 
     private static List<String> titles(Object items) {
         return ((List<?>) items).stream().map(item -> ((ObjectNode) ((Map<?, ?>) item).get("report")).path("title").asText()).toList();
+    }
+
+    @Test
+    void theGuideAndTheReadToolNameTheBusinessLineAsNameAndCodeWhenItsNameIsKnown() {
+        add(lead, worker, "BL000012", null, "admin");
+        organization.setBusinessLineNames(BusinessLineNames.fixed(Map.of("BL000012", "测试业务线")));
+
+        assertTrue(organization.guideSection(lead.id(), null, MCP)
+                .contains("- 「保费巡检员」：范围 测试业务线（BL000012）/TEST、测试业务线（BL000012）/PROD"));
+
+        useToken(startTurn(lead, "admin"));
+        var subordinate = (Map<?, ?>) ((List<?>) organization.readForChatTurn().get("subordinates")).getFirst();
+        assertEquals("测试业务线（BL000012）", subordinate.get("businessLineLabel"));
+        assertEquals("BL000012", subordinate.get("businessLineCode"), "编码照旧，工具的入参与匹配仍用它");
     }
 }

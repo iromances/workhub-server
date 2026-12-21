@@ -7,11 +7,13 @@ import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.MissingCheck;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.RequiredCheck;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.service.ops.signal.PatrolSignalTestBase;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -330,5 +332,14 @@ class PatrolTaskServiceTest extends PatrolSignalTestBase {
         assertEquals(PatrolTaskService.FAILED, stored.getStatus());
         assertEquals(T0.plusSeconds(1), stored.getEndedAt(), "终态与结束时间是别处写的，不改动");
         assertEquals(List.of(new MissingCheck("A", "检查 A", "MISSING")), PatrolCheckJson.missing(stored.getMissingJson(), json));
+    }
+
+    @Test
+    void theChecklistNamesTheBusinessLineAsNameAndCode() {
+        requiredCheck(LINE, ENV, "XXL_JOB_FAILED", true, "{\"job\":\"settle\"}", "截图执行器日志");
+        patrolTasks.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
+
+        assertTrue(patrolTasks.checklistText(LINE, ENV)
+                .contains("应检清单：业务线 测试业务线（" + LINE + "） 在 " + ENV + " 必须检查下面这些项"));
     }
 }

@@ -37,6 +37,23 @@ public record McpResourceCatalog(List<BusinessLine> businessLines,
         return gitlab == null ? Map.of() : gitlab;
     }
 
+    /**
+     * 业务线写给人看的文字：名称（编码），如「保费分期（BL000001）」；目录里没有这条业务线或没有名称时是编码本身。
+     * 与 workhub-model 的 BusinessLineLabels.format 是同一条规则（本模块不依赖它），两边的用例由 workhub-service 的单测对照。
+     */
+    public String businessLineLabel(String code) {
+        if (code == null || code.isBlank()) return code;
+        if ("*".equals(code)) return "全部业务线";
+        BusinessLine line = businessLines().stream().filter(item -> code.equals(item.code())).findFirst().orElse(null);
+        String name = line == null || line.name() == null ? "" : line.name().strip();
+        return name.isEmpty() || name.equals(code) ? code : name + "（" + code + "）";
+    }
+
+    /** {@link #businessLineLabel(String)} 逐个作用于一组编码，顺序不变；入参为空时是空列表。 */
+    public List<String> businessLineLabels(List<String> codes) {
+        return codes == null ? List.of() : codes.stream().map(this::businessLineLabel).toList();
+    }
+
     public DatabaseTarget requireDatabaseTarget(String targetKey) {
         return databaseTargets().stream()
                 .filter(target -> target.key().equals(targetKey))

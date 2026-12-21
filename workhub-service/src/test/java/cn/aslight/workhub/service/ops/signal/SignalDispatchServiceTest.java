@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
@@ -16,6 +17,7 @@ import org.mockito.ArgumentCaptor;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -456,5 +458,22 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
         batch.setCreatedAt(T0);
         batch.setUpdatedAt(T0);
         return batch;
+    }
+
+    @Test
+    void theTurnAndTheBacklogNoticeNameTheBusinessLineAsNameAndCode() {
+        dispatch.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
+        String label = "测试业务线（" + LINE + "）";
+        deliverToOncall();
+        pendingIncidents(51);
+
+        assertEquals(1, dispatch.dispatch().batches(), "凑满一批立即发出");
+
+        String[] turn = lastTurn();
+        assertEquals("信号核实 " + label + " " + ENV + " #" + unfinishedBatch().getId(), turn[1]);
+        assertTrue(turn[2].startsWith("【信号核实任务】业务线 " + label + "，环境 " + ENV + "，批次 #" + unfinishedBatch().getId()), turn[2]);
+        verify(notifications).createSystemNotification(eq("member-a"), anyString(), contains("巡检积压"),
+                contains("业务线 " + label + "在 " + ENV + " 有 51 个事件等待核实"), eq(LINE), eq(ENV),
+                startsWith("SIGNAL_BACKLOG:" + LINE + ":" + ENV + ":"));
     }
 }

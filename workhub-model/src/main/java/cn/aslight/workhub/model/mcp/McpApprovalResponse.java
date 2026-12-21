@@ -34,6 +34,7 @@ public record McpApprovalResponse(
         LocalDateTime expiresAt,
         LocalDateTime createdAt,
         boolean canApprove,
-        String approvalUrl
+        String approvalUrl,
+        String businessLineName
 ) {
 }

@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.MissingCheck;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.service.ops.patrol.PatrolCheckJson;
@@ -14,6 +15,7 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -425,5 +427,19 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
 
         verify(audit, never()).operation(anyString(), anyString(), eq("SIGNAL_BATCH_FINISH"), anyString(), anyString(),
                 any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void theFallbackNoticeNamesTheBusinessLineAsNameAndCode() {
+        batchService.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
+        String label = "测试业务线（" + LINE + "）";
+        SignalBatchEntity batch = dispatchedBatch(2);
+        when(agentMapper.findRun("run-1")).thenReturn(failedRun("run-1", "员工通道不可用"));
+
+        batchService.afterTurn("run-1");
+
+        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains(FALLBACK_TITLE),
+                contains("业务线 " + label + "在 " + ENV + " 的信号核实批次 #" + batch.getId() + " 需要人工处理：员工通道不可用"), eq(LINE), eq(ENV),
+                eq("BATCH_FALLBACK:" + batch.getId()));
     }
 }

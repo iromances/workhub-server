@@ -136,6 +136,9 @@ class IntakeServiceListFilterTest {
                         .map(IntakeDashboardResponse.ProgressReportDemand::id)
                         .toList()
         );
+        // 名称（编码）（REQ-a4dda753）：进度报告里的需求带上业务线编码，导出的报告图片才能写「名称（编码）」
+        assertTrue(response.progressReport().pendingReleaseDemands().stream()
+                .allMatch(demand -> "BL000001".equals(demand.businessLineCode())));
     }
 
     @Test

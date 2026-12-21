@@ -71,8 +71,9 @@ public class McpXxlJobDatabaseQueryClient implements XxlJobDatabaseQueryClient {
     private McpResourceCatalog.DatabaseTarget resolveDatabaseTarget(McpResourceCatalog catalog, String businessLineCode, String environmentCode) {
         var matches = catalog.databaseTargets().stream().filter(target -> target.businessLineCodes().contains(businessLineCode))
                 .filter(target -> environmentCode.equals(target.environmentCode())).toList();
-        if (matches.isEmpty()) throw new IllegalArgumentException("未配置业务线环境对应的 MCP 数据库目标：" + businessLineCode + "." + environmentCode);
-        if (matches.size() > 1) throw new IllegalArgumentException("业务线环境存在多个 MCP 数据库目标，无法自动定位 DBServer：" + businessLineCode + "." + environmentCode);
+        String businessLine = catalog.businessLineLabel(businessLineCode);
+        if (matches.isEmpty()) throw new IllegalArgumentException("未配置业务线环境对应的 MCP 数据库目标：" + businessLine + "." + environmentCode);
+        if (matches.size() > 1) throw new IllegalArgumentException("业务线环境存在多个 MCP 数据库目标，无法自动定位 DBServer：" + businessLine + "." + environmentCode);
         return matches.getFirst();
     }
 }

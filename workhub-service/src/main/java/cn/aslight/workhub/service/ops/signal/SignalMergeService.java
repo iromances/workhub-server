@@ -17,6 +17,7 @@ import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.model.ops.signal.SignalRowEntity;
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import cn.aslight.workhub.service.ops.PatrolAlertRouting;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Input;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.MergeRule;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Parts;
@@ -80,6 +81,14 @@ public class SignalMergeService {
     private final ObjectMapper json;
     private final Clock clock;
     private final TransactionTemplate tx;
+
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     @Autowired
     public SignalMergeService(SignalRowMapper rows, MonitorStatusTransitionMapper transitions, SignalFingerprintMapper dictionary,
@@ -545,7 +554,7 @@ public class SignalMergeService {
     private void directNotify(Context context, SignalIncidentEntity incident, MonitorStatusTransitionEntity transition) {
         if (!context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()).directNotifyEnabled()) return;
         String title = "[巡检通报]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态翻转为 ERROR";
-        String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + incident.getBusinessLineCode()
+        String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + businessLineNames.label(incident.getBusinessLineCode())
                 + "  环境：" + incident.getEnvironmentCode() + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）\n"
                 + "上一次状态：" + (transition.getFromStatus() == null ? "无" : transition.getFromStatus()) + "\n"
                 + "监测信息：" + Objects.requireNonNullElse(SignalSupport.blankToNull(transition.getMessage()), "无")
@@ -561,7 +570,7 @@ public class SignalMergeService {
         if (context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()) == null
                 || !context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()).directNotifyEnabled()) return;
         String title = "[巡检恢复]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态恢复正常";
-        String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + incident.getBusinessLineCode()
+        String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + businessLineNames.label(incident.getBusinessLineCode())
                 + "  环境：" + incident.getEnvironmentCode() + "\n当前状态：" + transition.getToStatus()
                 + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）";
         PatrolAlertRouting.Result result = notifier.notice(title, content, incident.getBusinessLineCode(), incident.getEnvironmentCode(),

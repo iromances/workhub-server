@@ -105,4 +105,27 @@ class McpToolRegistryTest {
         assertTrue(registry.contains("read_server_file"));
         assertFalse(registry.contains("no_such_tool"));
     }
+
+    /** 名称（编码）（REQ-a4dda753）：旧协议的目标清单同样带 businessLineLabel(s)，与现用协议一致。 */
+    @Test
+    void listTargetsNamesEachBusinessLineAsNameAndCode() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        var catalog = mapper.convertValue(Map.of(
+                "businessLines", List.of(Map.of("code", "BL000001", "name", "保费分期", "gitlabGroupName", "scf")),
+                "environments", List.of(),
+                "databaseTargets", List.of(Map.of("key", "db-prod", "businessLineCode", "BL000001",
+                        "businessLineCodes", List.of("BL000001", "BL000002"), "environmentCode", "PROD", "name", "生产库",
+                        "host", "127.0.0.1", "port", 3306, "username", "reader", "password", "secret",
+                        "profiles", List.of(Map.of("key", "readonly")))),
+                "serverTargets", List.of(),
+                "knowledge", Map.of(), "gitlab", Map.of()), McpResourceCatalog.class);
+        McpToolRegistry registry = McpToolRegistry.firstVersion(catalog, mapper);
+
+        JsonNode result = mapper.valueToTree(registry.call("list_mcp_targets", mapper.readTree("{}")));
+
+        assertEquals("BL000001", result.at("/databaseTargets/0/businessLineCode").asText(), "编码照旧");
+        assertEquals("保费分期（BL000001）", result.at("/databaseTargets/0/businessLineLabel").asText());
+        assertEquals("保费分期（BL000001）", result.at("/databaseTargets/0/businessLineLabels/0").asText());
+        assertEquals("BL000002", result.at("/databaseTargets/0/businessLineLabels/1").asText(), "目录里没有名称的只写编码");
+    }
 }

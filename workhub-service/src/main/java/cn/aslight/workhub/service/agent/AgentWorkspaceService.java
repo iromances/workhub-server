@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.agent;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
@@ -55,6 +56,12 @@ public class AgentWorkspaceService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     public void setOrganization(AgentOrganizationService organization) { this.organization = organization; }
+
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) { this.businessLineNames = businessLineNames; }
 
     /** 员工工位根目录（{root}/{agentId}）；不存在时重建，含 work/、storage/、logs/ 三个子目录。 */
     public Path ensureWorkspace(String agentId) {
@@ -192,7 +199,7 @@ public class AgentWorkspaceService {
         if (scopes.isEmpty()) return "本轮没有可用的业务线与环境";
         if (allEnabled) return "未限定（全部启用业务线及其环境）";
         return scopes.stream()
-                .map(scope -> scope.businessLineCode() + "/" + scope.environmentCode())
+                .map(scope -> businessLineNames.label(scope.businessLineCode()) + "/" + scope.environmentCode())
                 .collect(Collectors.joining("、"));
     }
 

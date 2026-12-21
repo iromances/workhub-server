@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ops.signal;
 
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -291,5 +293,16 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
                 isNull(), isNull(), eq("FAILURE"), contains("Check constraint"), isNull());
         jdbc.execute("ALTER TABLE ops_signal_incident DROP CONSTRAINT reject_all");
         assertEquals("rows=1, transitions=0, incidents=1, batches=0", runner.runOnce(), "水位没前进，下一轮重读这一行");
+    }
+
+    @Test
+    void theTitleAndThePromptTakeTheBusinessLineTextFromTheCaller() {
+        String label = "测试业务线（" + LINE + "）";
+
+        assertEquals("信号核实 " + label + " " + ENV + " #7", SignalTurnPrompt.title(label, ENV, 7));
+
+        String prompt = SignalTurnPrompt.build(batch(7), List.of(logIncident(1, null, null, null, 0)), true, "", label);
+
+        assertTrue(prompt.startsWith("【信号核实任务】业务线 " + label + "，环境 " + ENV + "，批次 #7，共 1 个事件。\n"), prompt);
     }
 }

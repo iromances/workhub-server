@@ -25,6 +25,7 @@ import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
 import cn.aslight.workhub.service.agent.AgentOrgTasks;
 import cn.aslight.workhub.service.agent.AgentReportService;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ops.signal.SignalConfigService;
 import cn.aslight.workhub.service.ops.signal.SignalDefaults;
 import org.slf4j.Logger;
@@ -84,6 +85,14 @@ public class PatrolReconcileService {
     private final Clock clock;
     /** 对账窗口（小时）：非紧急的例外在一个窗口里至多回报一次。 */
     private int windowHours = 24;
+
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    public void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     /** 给负责人开回报轮次与让它立刻执行的两个入口：延迟注入，避免与数字员工侧的依赖成环。 */
     @Autowired(required = false)
@@ -180,7 +189,7 @@ public class PatrolReconcileService {
         StringBuilder text = new StringBuilder("\n\n【巡检对账】平台按最近 ").append(view.windowHours()).append(" 小时算好的事实，供你判断。")
                 .append("缺项、超时或失败需要补查时用 assign_subordinate_task 派发，查不了的升级给人。\n");
         for (LineReconcile line : view.lines()) {
-            text.append("- 业务线 ").append(line.businessLineCode()).append('/').append(line.environmentCode())
+            text.append("- 业务线 ").append(businessLineNames.label(line.businessLineCode())).append('/').append(line.environmentCode())
                     .append("（下属：").append(line.subordinateName()).append("）：");
             text.append("应交检查 ").append(line.requiredChecks().size()).append(" 项；");
             if (!line.schedule().isBlank()) text.append("定时：").append(line.schedule()).append("；");
@@ -383,7 +392,7 @@ public class PatrolReconcileService {
             else error = run.errorMessage() == null ? "轮次状态 " + run.status() : run.errorMessage();
             return new Reason(" 下属轮次" + (cancelled ? "被取消" : "失败") + "：" + agentName(task.getAgentId()),
                     "下属 " + agentName(task.getAgentId()) + " 的" + trigger(task.getTriggerType()) + "任务 " + task.getTaskNo()
-                            + "（业务线 " + scope(task) + "）没有正常结束。\n原因：" + cut(error, 600)
+                            + "，业务线 " + scope(task) + "，没有正常结束。\n原因：" + cut(error, 600)
                             + "\n请判断是否需要重新派发或升级给人；需要补查用 assign_subordinate_task。");
         }
         AgentRunEntity run = task.getRunId() == null ? null : agents.findRun(task.getRunId());
@@ -394,7 +403,7 @@ public class PatrolReconcileService {
             if ("P0".equals(finding.path("severity").asText()) && !"RESOLVED".equals(finding.path("disposition").asText())) {
                 return new Reason(" P0 发现：" + cut(finding.path("title").asText(), 80),
                         "下属 " + agentName(task.getAgentId()) + " 的" + trigger(task.getTriggerType()) + "任务 " + task.getTaskNo()
-                                + "（业务线 " + scope(task) + "）报告里有 P0 发现，平台已按通报策略通报值班人并自动建单。\n发现："
+                                + "，业务线 " + scope(task) + "，报告里有 P0 发现，平台已按通报策略通报值班人并自动建单。\n发现："
                                 + cut(finding.path("title").asText(), 300) + "\n签名：" + finding.path("signature").asText()
                                 + "\n请判断影响范围与是否需要立即处置。");
             }
@@ -420,7 +429,7 @@ public class PatrolReconcileService {
             text.append('\n');
         }
         for (AgentScope scope : backlog) {
-            text.append("- 业务线 ").append(scope.businessLineCode()).append('/').append(scope.environmentCode()).append(" 有 ")
+            text.append("- 业务线 ").append(businessLineNames.label(scope.businessLineCode())).append('/').append(scope.environmentCode()).append(" 有 ")
                     .append(incidents.countPending(scope.businessLineCode(), scope.environmentCode()))
                     .append(" 个事件等待核实，超过积压阈值。请检查该线的巡检员工是否可用，或临时调大每线会话位。\n");
         }
@@ -472,8 +481,9 @@ public class PatrolReconcileService {
         return agent == null ? String.valueOf(agentId) : agent.name();
     }
 
-    private static String scope(PatrolTaskEntity task) {
-        return "*".equals(task.getBusinessLineCode()) ? "全部授权范围" : task.getBusinessLineCode() + "/" + task.getEnvironmentCode();
+    /** 任务的范围：全部授权范围，或「业务线名称（编码）/环境」。 */
+    private String scope(PatrolTaskEntity task) {
+        return "*".equals(task.getBusinessLineCode()) ? "全部授权范围" : businessLineNames.label(task.getBusinessLineCode()) + "/" + task.getEnvironmentCode();
     }
 
     /** 截到 max 个字符以内：省略号也算在长度里。 */

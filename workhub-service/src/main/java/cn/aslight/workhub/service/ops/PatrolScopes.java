@@ -1,5 +1,7 @@
 package cn.aslight.workhub.service.ops;
 
+import cn.aslight.workhub.model.project.BusinessLineLabels;
+
 import java.util.LinkedHashSet;
 import java.util.List;
 
@@ -9,9 +11,9 @@ import java.util.List;
  */
 public final class PatrolScopes {
     /** 表示「全部业务线」的业务线编码。 */
-    public static final String ALL_BUSINESS_LINES = "*";
+    public static final String ALL_BUSINESS_LINES = BusinessLineLabels.ALL_BUSINESS_LINES;
     /** 「全部业务线」在列表与下拉里显示的名称。 */
-    public static final String ALL_BUSINESS_LINES_NAME = "全部业务线";
+    public static final String ALL_BUSINESS_LINES_NAME = BusinessLineLabels.ALL_BUSINESS_LINES_NAME;
 
     /** 一个配置范围：业务线编码（可为 {@link #ALL_BUSINESS_LINES}）与环境编码（空串表示全部环境）。 */
     public record Scope(String line, String environment) {

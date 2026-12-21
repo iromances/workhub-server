@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.model.intake.IntakeAttachmentSummary;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeSqlDraft;
@@ -173,7 +174,7 @@ public class CodexCliSqlDraftGenerator {
             appendLine(structuredDataText, "需求名称", structuredData.requirementName());
             appendLine(structuredDataText, "需求摘要", structuredData.requirementDigest());
             appendLine(structuredDataText, "需求描述", structuredData.requirementSummary());
-            appendLine(structuredDataText, "业务线", structuredData.businessLine());
+            appendLine(structuredDataText, "业务线", BusinessLineLabels.of(structuredData.businessLineCode(), structuredData.businessLine()));
             appendLine(structuredDataText, "备注", structuredData.remark());
         }
 

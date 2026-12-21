@@ -18,6 +18,7 @@ import cn.aslight.workhub.service.agent.AgentConversationService;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
 import cn.aslight.workhub.service.ops.PatrolAlertRouting;
 import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -70,6 +71,14 @@ public class SignalDispatchService {
     private final PatrolTaskService patrolTasks;
     private final TransactionTemplate tx;
     private final Clock clock;
+
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     /** 起轮次用的会话服务与执行协调器：延迟注入，避免与数字员工侧的依赖成环。 */
     @Autowired(required = false)
@@ -232,8 +241,9 @@ public class SignalDispatchService {
             AgentDefinitionEntity agent = agents.findAgent(batch.getAgentId());
             if (agent == null) throw new IllegalStateException("巡检员工不存在");
             owner = agent.ownerName();
-            title = SignalTurnPrompt.title(batch.getBusinessLineCode(), batch.getEnvironmentCode(), batch.getId());
-            content = SignalTurnPrompt.build(batch, members, defaults.subagentEnabled(), checklist(batch));
+            String businessLine = businessLineNames.label(batch.getBusinessLineCode());
+            title = SignalTurnPrompt.title(businessLine, batch.getEnvironmentCode(), batch.getId());
+            content = SignalTurnPrompt.build(batch, members, defaults.subagentEnabled(), checklist(batch), businessLine);
         } catch (RuntimeException ex) {
             batchService.fail(batch.getId(), ex.getMessage());
             return;
@@ -322,7 +332,8 @@ public class SignalDispatchService {
     }
 
     private void backlogNotice(String line, String environment, long waiting, LocalDateTime now) {
-        PatrolAlertRouting.Result result = notifier.notice("[巡检]巡检积压", "业务线 " + line + "（" + environment + "）有 " + waiting
+        PatrolAlertRouting.Result result = notifier.notice("[巡检]巡检积压", "业务线 " + businessLineNames.label(line)
+                        + (environment == null || environment.isBlank() ? " " : "在 " + environment + " ") + "有 " + waiting
                         + " 个事件等待核实，超过了积压阈值。请检查巡检员工是否可用，或临时调大每线会话位。", line, environment, "P2",
                 "SIGNAL_BACKLOG:" + line + ":" + environment + ":" + now.format(DateTimeFormatter.ofPattern("yyyyMMddHH")));
         notifier.audit("SIGNAL_BACKLOG_NOTIFY", "SIGNAL_CONFIG", line + ":" + environment,

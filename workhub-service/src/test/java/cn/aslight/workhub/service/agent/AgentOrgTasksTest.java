@@ -12,6 +12,7 @@ import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.agent.AgentSubordinateRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import org.junit.jupiter.api.function.Executable;
 import org.springframework.security.access.AccessDeniedException;
@@ -862,5 +863,17 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
         assertEquals(1, payload.path("deletedOrgTasks").asInt());
         // 上级的指引里不再有这名下属
         assertFalse(organization.guideSection(lead.id(), leadTurn.id(), AgentPlatformGuide.Channel.CLI_WITH_MCP).contains("保费巡检员"));
+    }
+
+    @Test
+    void assignmentNamesTheBusinessLineAsNameAndCodeWhenItsNameIsKnown() {
+        orgTasks.setBusinessLineNames(BusinessLineNames.fixed(Map.of("BL000012", "测试业务线")));
+
+        var result = orgTasks.assignForChatTurn(worker.id(), "BL000012", "PROD",
+                "复查昨夜对账差异，给出处理建议", "复查对账差异", 30, null);
+
+        assertTrue(messageTexts(task(result.get("taskId").toString()).conversationId()).get(0)
+                .contains("业务线与环境：测试业务线（BL000012）/PROD\n"));
+        assertEquals(prod, result.get("scope"), "范围仍是编码与环境");
     }
 }

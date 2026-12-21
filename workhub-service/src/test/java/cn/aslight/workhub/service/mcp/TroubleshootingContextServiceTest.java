@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.mcp;
 
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
+import cn.aslight.workhub.mcp.config.McpResourceCatalog.BusinessLine;
 import cn.aslight.workhub.model.ops.SystemAlertScopeResponse;
 import cn.aslight.workhub.model.ops.SystemAlertScopeServiceResponse;
 import cn.aslight.workhub.service.agent.AgentGitLabClient;
@@ -331,5 +332,21 @@ class TroubleshootingContextServiceTest {
         when(scopes.list("BL1", "PROD", true)).thenReturn(List.of(scope(1L, "SELECTED", List.of("scf-payment-*"), List.of())));
         TroubleshootingContextService.LogScopes one = service(Duration.ofSeconds(20)).logScopes("BL1", "PROD");
         assertNull(one.note());
+    }
+
+    /** 名称（编码）（REQ-a4dda753）：目录里有名称时，拒绝原因里的业务线写名称加编码。 */
+    @Test
+    void namesTheBusinessLineAsNameAndCodeWhenTheCatalogKnowsIt() {
+        McpResourceCatalog named = new McpResourceCatalog(
+                List.of(new BusinessLine("BL1", "测试业务线", null, List.of(), List.of(), true)),
+                List.of(), List.of(), List.of(), Map.of(), Map.of());
+        when(reader.projectPaths("BL1")).thenReturn(List.of("team/a"));
+        when(reader.productionRead(named, "BL1", "UAT")).thenThrow(new AccessDeniedException("仓库或环境不存在或无权访问"));
+
+        IllegalArgumentException rejected = assertThrows(IllegalArgumentException.class,
+                () -> service(Duration.ofSeconds(20)).repositories(named, "BL1", "UAT", null));
+
+        assertEquals("环境 UAT 不能读取业务线 测试业务线（BL1） 的代码仓库。请核对环境编码，其余信息可用 get_business_line_context 取。",
+                rejected.getMessage());
     }
 }

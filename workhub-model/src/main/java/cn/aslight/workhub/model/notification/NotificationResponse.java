@@ -11,5 +11,6 @@ public record NotificationResponse(Long id,
                                    String environmentCode,
                                    Boolean readFlag,
                                    LocalDateTime readAt,
-                                   LocalDateTime createdAt) {
+                                   LocalDateTime createdAt,
+                                   String businessLineName) {
 }

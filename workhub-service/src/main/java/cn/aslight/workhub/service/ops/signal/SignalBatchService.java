@@ -17,6 +17,7 @@ import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import cn.aslight.workhub.service.agent.AgentReportService;
 import cn.aslight.workhub.service.ops.PatrolAlertRouting;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import tools.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,6 +68,14 @@ public class SignalBatchService {
     private final SignalNotifier notifier;
     private final TransactionTemplate tx;
     private final Clock clock;
+
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     @Autowired
     public SignalBatchService(SignalBatchMapper batches, SignalIncidentMapper incidents, SignalFingerprintMapper dictionary,
@@ -254,8 +263,11 @@ public class SignalBatchService {
         if (batches.markFallback(batch.getId(), now, SignalSupport.abbreviate(reason, 255)) != 1) return;
         List<SignalIncidentEntity> members = incidents.listByBatch(batch.getId());
         StringBuilder content = new StringBuilder();
-        content.append("业务线 ").append(batch.getBusinessLineCode()).append("（").append(batch.getEnvironmentCode())
-                .append("）的信号核实批次 #").append(batch.getId()).append(" 需要人工处理：").append(reason).append('\n');
+        content.append("业务线 ").append(businessLineNames.label(batch.getBusinessLineCode()));
+        if (batch.getEnvironmentCode() != null && !batch.getEnvironmentCode().isBlank()) {
+            content.append("在 ").append(batch.getEnvironmentCode()).append(' ');
+        }
+        content.append("的信号核实批次 #").append(batch.getId()).append(" 需要人工处理：").append(reason).append('\n');
         content.append("事件要点：\n");
         int shown = 0;
         for (SignalIncidentEntity incident : members) {
@@ -276,7 +288,7 @@ public class SignalBatchService {
     /** 一个事件核实多次仍没有结论：不再自动派，发一次站内信请人看。 */
     private void giveUp(SignalBatchEntity batch, SignalIncidentEntity incident, LocalDateTime now) {
         PatrolAlertRouting.Result result = notifier.notice("[巡检]事件核实多次仍无结论",
-                "业务线 " + incident.getBusinessLineCode() + " 的服务 " + incident.getServiceName() + " 有一个事件已派给巡检员工核实 "
+                "业务线 " + businessLineNames.label(incident.getBusinessLineCode()) + " 的服务 " + incident.getServiceName() + " 有一个事件已派给巡检员工核实 "
                         + incident.getDispatchCount() + " 次仍没有结论，平台不再自动派发，请人工看一下。\n指纹：" + incident.getFingerprint()
                         + "\n" + SignalSupport.abbreviate(firstLine(incident.getRepresentativeMessage()), 300),
                 incident.getBusinessLineCode(), incident.getEnvironmentCode(), "P2", "SIGNAL_UNVERIFIED:" + incident.getId());

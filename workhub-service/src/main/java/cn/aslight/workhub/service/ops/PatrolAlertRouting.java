@@ -6,6 +6,7 @@ import cn.aslight.workhub.model.ops.NotifyPolicyEntity;
 import cn.aslight.workhub.model.ops.OncallRole;
 import cn.aslight.workhub.model.ops.PatrolAlertStateEntity;
 import cn.aslight.workhub.model.system.UserOptionResponse;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -53,6 +54,13 @@ public class PatrolAlertRouting {
     private final PatrolNoticeSender sender;
     private final UserMapper users;
     private final Clock clock;
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     @Autowired
     public PatrolAlertRouting(ClosedLoopSwitches switches, NotifyPolicyService policies, OncallRosterService roster,
@@ -98,7 +106,7 @@ public class PatrolAlertRouting {
             return new Result(false, 0, "SKIPPED", null);
         }
         String title = "[巡检通报]【" + severity + "】" + abbreviate(finding.path("title").asText(""), 60);
-        String content = alertContent(agentName, severity, finding, state, businessLineCode, env);
+        String content = alertContent(agentName, severity, finding, state, businessLineNames.label(businessLineCode), env);
         Recipients recipients = resolveRecipients(businessLineCode, env, severity);
         PatrolNoticeSender.Outcome outcome = sender.send(title, content, recipients.names(),
                 NotifyPolicyService.channels(policy), businessLineCode, env,
@@ -228,7 +236,7 @@ public class PatrolAlertRouting {
     }
 
     private static String alertContent(String agentName, String severity, JsonNode finding,
-                                       PatrolAlertStateEntity state, String businessLineCode, String environmentCode) {
+                                       PatrolAlertStateEntity state, String businessLine, String environmentCode) {
         var text = new StringBuilder();
         text.append("数字员工「").append(agentName).append("」巡检发现：\n");
         text.append("【").append(severity).append("】").append(finding.path("title").asText("")).append('\n');
@@ -236,7 +244,7 @@ public class PatrolAlertRouting {
         if (!analysis.isBlank()) text.append("分析：").append(abbreviate(analysis, 300)).append('\n');
         String recommendation = finding.path("recommendation").asText("");
         if (!recommendation.isBlank()) text.append("建议：").append(abbreviate(recommendation, 200)).append('\n');
-        text.append("业务线：").append(businessLineCode).append("  环境：").append(environmentCode.isEmpty() ? "全部" : environmentCode);
+        text.append("业务线：").append(businessLine).append("  环境：").append(environmentCode.isEmpty() ? "全部" : environmentCode);
         if (state != null) {
             text.append("\n该问题此前已通报 ").append(state.getAlertCount() == null ? 1 : state.getAlertCount())
                     .append(" 次，最近一次通报：").append(state.getLastAlertedAt()).append("（UTC）");

@@ -69,7 +69,8 @@ public record IntakeDashboardResponse(String demandType,
                                        String approvalCode,
                                        String proposerName,
                                        String receivedAt,
-                                       List<ProgressReportDateItem> dateItems) {
+                                       List<ProgressReportDateItem> dateItems,
+                                       String businessLineCode) {
     }
 
     public record ProgressReportDateItem(String label,
@@ -84,6 +85,7 @@ public record IntakeDashboardResponse(String demandType,
                                                String approvalCode,
                                                String proposerName,
                                                String receivedAt,
-                                               String releasedTime) {
+                                               String releasedTime,
+                                               String businessLineCode) {
     }
 }

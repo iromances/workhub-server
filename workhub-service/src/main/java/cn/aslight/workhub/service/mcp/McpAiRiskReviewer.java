@@ -5,6 +5,7 @@ import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiGatewayRequest;
 import cn.aslight.workhub.service.ai.AiGatewayResult;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -34,6 +35,13 @@ public class McpAiRiskReviewer {
     private final AiGatewayClient aiGatewayClient;
     private final McpGovernanceConfigService governanceConfigService;
     private final ObjectMapper objectMapper;
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     @Autowired
     public McpAiRiskReviewer(@Autowired(required = false) AiGatewayClient aiGatewayClient,
@@ -65,7 +73,7 @@ public class McpAiRiskReviewer {
         variables.put("clientTier", caller == null ? "INTERNAL_CLIENT" : caller.clientTier().name());
         variables.put("toolName", toolName);
         variables.put("capabilityGroup", capabilityGroup == null ? "" : capabilityGroup);
-        variables.put("businessLine", businessLineCode == null ? "未指定" : businessLineCode);
+        variables.put("businessLine", businessLineCode == null ? "未指定" : businessLineNames.label(businessLineCode));
         variables.put("environment", environmentCode == null ? "未指定" : environmentCode);
         variables.put("argumentsJson", truncate(argumentsJson, 4000));
         variables.put("customPolicy", StringUtils.hasText(config.getAiRiskReviewPolicy())

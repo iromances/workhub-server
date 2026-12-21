@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.notification;
 import cn.aslight.workhub.dao.notification.NotificationMapper;
 import cn.aslight.workhub.model.notification.NotificationEntity;
 import cn.aslight.workhub.model.notification.NotificationResponse;
+import cn.aslight.workhub.service.project.BusinessLineNames;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -13,6 +15,13 @@ public class NotificationService {
 
     private final NotificationMapper notificationMapper;
     private final NotificationSchemaInitializer schemaInitializer;
+    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
+    private BusinessLineNames businessLineNames = BusinessLineNames.none();
+
+    @Autowired(required = false)
+    void setBusinessLineNames(BusinessLineNames businessLineNames) {
+        this.businessLineNames = businessLineNames;
+    }
 
     public NotificationService(NotificationMapper notificationMapper,
                                NotificationSchemaInitializer schemaInitializer) {
@@ -73,7 +82,8 @@ public class NotificationService {
                 entity.getEnvironmentCode(),
                 entity.getReadFlag(),
                 entity.getReadAt(),
-                entity.getCreatedAt()
+                entity.getCreatedAt(),
+                businessLineNames.nameOf(entity.getBusinessLineCode())
         );
     }
 

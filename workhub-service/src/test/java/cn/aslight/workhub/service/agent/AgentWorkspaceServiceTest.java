@@ -5,6 +5,7 @@ import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.ops.AccountingMonitorConfigEntity;
+import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
 import cn.aslight.workhub.service.ops.AccountingMonitorService;
 import cn.aslight.workhub.service.ops.AccountingRuleInitializer;
@@ -19,6 +20,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -204,5 +206,23 @@ class AgentWorkspaceServiceTest {
         assertEquals("已删除", service.deleteWorkspace(agent.id()));
         assertFalse(Files.exists(workspace));
         assertEquals("目录不存在，无需清理", service.deleteWorkspace(agent.id()));
+    }
+
+    @Test
+    void theScopeSummaryAndTheMonitorLinesNameTheBusinessLineAsNameAndCode() throws Exception {
+        service.setBusinessLineNames(BusinessLineNames.fixed(Map.of("BL000012", "测试业务线")));
+        var monitors = mock(AccountingMonitorService.class);
+        guide.setMonitors(monitors);
+        var context = new AgentToolContext("run", agent.id(), "owner",
+                json.readValue(agent.configurationJson(), AgentConfiguration.class),
+                new AgentRunSpec("巡检", List.of(new AgentScope("BL000012", "TEST"))));
+        when(monitors.listConfigs("BL000012", false)).thenReturn(List.of(
+                new AccountingMonitorConfigEntity(5L, "BL000012", "叉车", "TEST", null, "场景5", "ACCOUNTING_INTEGRITY",
+                        null, null, null, null, null, null, null, false, true, null, null, null)));
+
+        String rendered = service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.CLI_WITH_MCP);
+
+        assertTrue(rendered.contains("测试业务线（BL000012）/TEST"), rendered);
+        assertTrue(rendered.contains("业务监测配置 5 / 场景5 / 叉车（BL000012）/TEST / 类型=ACCOUNTING_INTEGRITY"), rendered);
     }
 }
