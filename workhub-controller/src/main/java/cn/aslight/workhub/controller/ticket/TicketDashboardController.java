@@ -10,7 +10,10 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-/** 问题驾驶舱（REQ-8537152e）：统计口径是迭代工单，沿用工单的查看权限。 */
+/**
+ * 巡检中心（REQ-8537152e，v1.16 前叫问题驾驶舱）：统计口径是迭代工单。
+ * 读接口在工单中心的查看权限之外，另接受「Agent团队」下「巡检中心」菜单的权限码（v1.16）。
+ */
 @RestController
 @RequestMapping("/api/iteration-tickets/dashboard")
 public class TicketDashboardController {
@@ -22,7 +25,7 @@ public class TicketDashboardController {
 
     /** 当前未关闭工单按级别的数量与超时数量；includeReleased=true 时把已上线的工单也算作未关闭。 */
     @GetMapping("/overview")
-    @PreAuthorize("hasAuthority('demand:ticket:view')")
+    @PreAuthorize("hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')")
     public ApiResponse<TicketDashboardOverview> overview(
             @RequestParam(required = false) String businessLineCode,
             @RequestParam(required = false) String environmentCode,
@@ -33,7 +36,7 @@ public class TicketDashboardController {
 
     /** 近 N 天（默认 30，最多 90）每日新增、关闭、日末未关闭的工单数。 */
     @GetMapping("/trend")
-    @PreAuthorize("hasAuthority('demand:ticket:view')")
+    @PreAuthorize("hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')")
     public ApiResponse<TicketDashboardTrend> trend(
             @RequestParam(defaultValue = "30") int days,
             @RequestParam(required = false) String businessLineCode,

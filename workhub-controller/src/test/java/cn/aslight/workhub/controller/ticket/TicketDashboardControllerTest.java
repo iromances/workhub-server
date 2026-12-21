@@ -22,7 +22,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-/** 问题驾驶舱控制器契约与权限注解（REQ-8537152e）。 */
+/** 巡检中心控制器契约与权限注解（REQ-8537152e）：读接口用工单中心的查看权限或「Agent团队」下「巡检中心」菜单的权限码（v1.16）。 */
 class TicketDashboardControllerTest {
     private TicketDashboardService service;
     private MockMvc mockMvc;
@@ -80,10 +80,10 @@ class TicketDashboardControllerTest {
     }
 
     @Test
-    void endpointsDeclareDemandTicketView() throws Exception {
-        assertPermission("overview", "hasAuthority('demand:ticket:view')",
+    void endpointsAcceptTicketViewOrPatrolCenterView() throws Exception {
+        assertPermission("overview", "hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')",
                 String.class, String.class, String.class, boolean.class);
-        assertPermission("trend", "hasAuthority('demand:ticket:view')",
+        assertPermission("trend", "hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')",
                 int.class, String.class, String.class, String.class);
     }
 
