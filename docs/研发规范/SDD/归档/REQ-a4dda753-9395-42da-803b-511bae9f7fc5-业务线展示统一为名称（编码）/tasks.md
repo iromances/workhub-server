@@ -366,15 +366,16 @@
 **提交。** 功能分支 `fix/business-line-label-a4dda753`（两个仓库各一个，基线都是当时的 `main`：`workhub-server` f251d256、`workhub-web` e939068）：
 
 - `workhub-web`：`242ebab`（代码与测试，38 个文件）、`a2aa5f9`（`docs/frontend-architecture.md`）。
-- `workhub-server`：`63256e8b`（代码、测试与 `docs/研发规范/mcp-server.md`，67 个文件），以及收录本目录三份规格的归档提交。
+- `workhub-server`：`63256e8b`（代码、测试与 `docs/研发规范/mcp-server.md`，67 个文件）、`075a7818`（本目录三份规格的归档与 `README.md` 登记）。
 
 **合入与推送。**
 
 - `workhub-web`：`main` 在分支建立后前进过（登录页修正与 v1.16），分支已经包含这些提交，合并后的文件树与分支相同（都是 `a2aa5f9` 的内容），所以没有另跑回归。在主检出用 `--no-ff` 合入 `main`，合并提交 `07f7d17`，合并信息「merge: 合入 业务线展示统一为名称（编码）（REQ-a4dda753）」。2026-12-21 17:58 推送 `e939068..07f7d17`，推送后本地 `main` 与 `origin/main` 一致。
-- `workhub-server`：见本节末尾的补记。
+- `workhub-server`：`main` 在分支建立后前进过（v1.16 的代码与归档），分支已经包含这些提交；合并后的文件树与分支相同（都是 `075a7818` 的内容），合入前的回归就跑在这份代码上，所以没有另跑。在主检出用 `--no-ff` 合入 `main`，合并提交 `6405c016`，合并信息「merge: 合入 业务线展示统一为名称（编码）：文本、MCP 返回、响应补字段与规格归档（REQ-a4dda753）」。2026-12-21 18:02 推送 `f251d256..6405c016`（71 个文件），推送后本地 `main` 与 `origin/main` 一致。
+- 这段补记本身所在的提交随后的合入与推送（`workhub-server` 的 `main`）不再另记。
 - 功能分支没有推送到远端，与这两个仓库以往的做法一致（远端只有 `main`）。
 
-**归档。** 按本仓库归档指引的规则（需求合入 `main` 时复制到这里），把本目录的三份规格复制到 `workhub-server` 的 `docs/研发规范/SDD/归档/REQ-a4dda753-9395-42da-803b-511bae9f7fc5-业务线展示统一为名称（编码）/`，并在该目录的 `README.md` 登记，作为 `workhub-server` 的 `main` 上的一个提交（提交说明以「docs(sdd): 归档」开头）。页面核对的两张截图只留在会话产物里，不进 Git。
+**归档。** 按本仓库归档指引的规则（需求合入 `main` 时复制到这里），把本目录的三份规格复制到 `workhub-server` 的 `docs/研发规范/SDD/归档/REQ-a4dda753-9395-42da-803b-511bae9f7fc5-业务线展示统一为名称（编码）/`，并在该目录的 `README.md` 登记，作为 `workhub-server` 的 `main` 上的一个提交 `075a7818`（提交说明以「docs(sdd): 归档」开头）。页面核对的两张截图只留在会话产物里，不进 Git。
 
 **没有做的。**
 
