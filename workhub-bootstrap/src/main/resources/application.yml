@@ -107,13 +107,13 @@ workhub:
   # 数字员工巡检团队问题发现与通报闭环（REQ-8537152e），默认全部关闭，关闭时各链路行为与现状一致
   patrol:
     notify-routing:
-      enabled: false
+      enabled: true
     ticket-sla:
-      enabled: false
+      enabled: true
     signal:
-      enabled: false
+      enabled: true
       # 信号核实轮次是否允许开子代理；放开前先小范围实测
-      subagent-enabled: false
+      subagent-enabled: true
       # 单个服务 10 分钟内新出现的指纹数超过它就降级归并（T-00 回放的峰值是 74）
       cardinality-limit: 200
       # 归并任务单次最多处理的信号行数
@@ -145,7 +145,7 @@ workhub:
     reconcile:
       window-hours: 24
     recheck:
-      enabled: false
+      enabled: true
     sla:
       platform-owner: admin
       default-suppress-hours: 24

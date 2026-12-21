@@ -1,0 +1,1015 @@
+<!doctype html>
+<html lang="zh-CN" data-zcode-design data-view="A">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkHub 登录页 · 设计稿</title>
+<script>
+  /* 打开时按地址栏里的 #A / #B / #compare 决定先显示哪个视图；被并排对比嵌进去时隐藏顶栏 */
+  (function () {
+    var hash = (location.hash || '').replace('#', '');
+    var view = hash === 'compare' ? 'compare' : (hash.toUpperCase() === 'B' ? 'B' : 'A');
+    document.documentElement.dataset.view = view;
+    if (window.parent !== window) document.documentElement.classList.add('embedded');
+  })();
+</script>
+<style>
+/* ========== 可调参数：内置浏览器设计模式里可以直接改这些数值 ========== */
+:root {
+  /* 字体：全部用设备已有的字体，不加载外部字体 */
+  --font-display: "Avenir Next", "SF Pro Display", "Helvetica Neue", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-body: "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+
+  /* 强调色：沿用品牌青绿，每屏最多两处（枢纽中心 + 主按钮） */
+  --accent: #0f766e;
+  --accent-hover: #0b5d57;
+  --accent-bright: #2dd4bf;
+  --on-accent: #ffffff;
+
+  /* 字号：展示字号 + 两档界面字号 */
+  --type-display-a: clamp(56px, 7.2vw, 124px);
+  --type-ui: 18px;
+  --type-small: 14px;
+
+  /* 间距 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --space-8: 64px;
+  --page-pad: clamp(20px, 3.9vw, 56px);
+  --control-h: clamp(44px, 5.8vh, 52px);
+
+  /* 动效：只用于状态确认 */
+  --motion-fast: 100ms;
+  --motion-state: 150ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* 语义色与设计稿顶栏 */
+  --danger: #b42318;
+  --chrome-h: 64px;
+  --chrome-bg: #1b1b1b;
+  --chrome-fg: #f0f0f0;
+  --chrome-muted: #c9cecc;
+}
+
+/* 方向 A「夜航枢纽」：深色舞台 + 浅色表单区，柔和圆角 */
+[data-variant="A"] {
+  --stage-bg: #0f1a18;
+  --stage-fg: #edf3f1;
+  --stage-line: rgba(237, 243, 241, 0.21);
+  --stage-accent: var(--accent-bright);
+
+  --bg: #f3f6f5;
+  --surface: #f3f6f5;
+  --fg: #13201d;
+  --muted: #566662;
+  --border: #74857f;
+  --field: #ffffff;
+  --wash: rgba(19, 32, 29, 0.07);
+  --radius: 12px;
+}
+
+/* 方向 B「晨光刊头」：纸面 + 墨线，印刷感直角 */
+[data-variant="B"] {
+  --stage-bg: #f4f3ee;
+  --stage-fg: #18211f;
+  --stage-line: rgba(24, 33, 31, 0.24);
+  --stage-accent: var(--accent);
+
+  --bg: #f4f3ee;
+  --surface: #fffdf8;
+  --fg: #18211f;
+  --muted: #5a625f;
+  --border: #6f7773;
+  --field: #ffffff;
+  --sheet-border: rgba(24, 33, 31, 0.36);
+  --wash: rgba(24, 33, 31, 0.07);
+  --radius: 2px;
+}
+
+/* ========== 基础 ========== */
+*, *::before, *::after { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--chrome-bg);
+  color: var(--chrome-fg);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input { font: inherit; color: inherit; }
+
+[hidden] { display: none !important; }
+
+/* ========== 设计稿顶栏 ========== */
+.chrome {
+  position: relative;
+  z-index: 10;
+  min-height: var(--chrome-h);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3) var(--space-5);
+  padding: var(--space-2) var(--space-5);
+  background: var(--chrome-bg);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.chrome__title {
+  margin: 0;
+  font: 600 var(--type-small)/1.4 var(--font-body);
+  letter-spacing: 0.02em;
+  color: var(--chrome-muted);
+}
+
+.seg {
+  display: flex;
+  padding: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 999px;
+}
+
+.seg__btn {
+  min-height: 36px;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chrome-fg);
+  font: 500 var(--type-small)/1.4 var(--font-body);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease);
+}
+
+.seg__btn:hover { background: rgba(255, 255, 255, 0.13); }
+
+.seg__btn[aria-pressed="true"] { background: var(--chrome-fg); color: var(--chrome-bg); }
+
+.seg__btn:focus-visible { outline: 2px solid var(--chrome-fg); outline-offset: 2px; }
+
+html.embedded .chrome { display: none; }
+
+/* ========== 视图切换 ========== */
+html[data-view="A"] [data-variant="B"],
+html[data-view="A"] .compare,
+html[data-view="B"] [data-variant="A"],
+html[data-view="B"] .compare,
+html[data-view="compare"] [data-variant] { display: none; }
+
+.viewport { min-height: calc(100vh - var(--chrome-h)); }
+html.embedded .viewport { min-height: 100vh; }
+
+/* ========== 登录页公共 ========== */
+.login { min-height: calc(100vh - var(--chrome-h)); background: var(--bg); color: var(--fg); }
+html.embedded .login { min-height: 100vh; }
+
+/* ========== 方向 A：夜航枢纽 ========== */
+.login--a {
+  display: grid;
+  grid-template-columns: minmax(0, 58fr) minmax(440px, 42fr);
+}
+
+.stage {
+  position: sticky;
+  top: 0;
+  height: calc(100vh - var(--chrome-h));
+  overflow: hidden;
+  background: var(--stage-bg);
+  color: var(--stage-fg);
+}
+html.embedded .stage { height: 100vh; }
+
+.stage__word {
+  position: absolute;
+  left: var(--space-8);
+  bottom: var(--space-7);
+  margin: 0;
+  font: 600 var(--type-display-a)/1 var(--font-display);
+  letter-spacing: 0.06em;
+  color: var(--stage-fg);
+  white-space: nowrap;
+}
+
+.hub--a {
+  position: absolute;
+  left: 62%;
+  top: 44%;
+  width: min(96vh, 112%);
+  aspect-ratio: 1 / 1;
+  transform: translate(-50%, -50%);
+}
+
+.side {
+  display: grid;
+  place-items: center;
+  padding: var(--space-7);
+}
+
+/* ========== 方向 B：晨光刊头 ========== */
+.login--b {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(8px, 2.4vh, 26px);
+  padding: clamp(6px, 1.2vh, 20px) var(--page-pad) clamp(10px, 2vh, 24px);
+  overflow: hidden auto;
+}
+
+.masthead { margin: 0; }
+
+.masthead svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.masthead text {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  fill: var(--fg);
+}
+
+.sheet-row {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(320px, 400px) minmax(0, 1fr);
+  gap: clamp(24px, 4.4vw, 64px);
+  align-items: center;
+  padding-top: clamp(12px, 3.2vh, 40px);
+  border-top: 1px solid var(--stage-line);
+}
+
+.sheet {
+  padding: clamp(16px, 2.8vh, 32px);
+  border: 1px solid var(--sheet-border);
+  border-radius: 2px;
+  background: var(--surface);
+}
+
+.dial-wrap {
+  position: relative;
+  align-self: stretch;
+  min-height: 360px;
+}
+
+.hub--b {
+  position: absolute;
+  left: 22%;
+  top: 68%;
+  width: min(80vh, 740px);
+  aspect-ratio: 1 / 1;
+  transform: translateY(-50%);
+}
+
+/* ========== 表单 ========== */
+.form { width: min(360px, 100%); margin: 0; }
+
+.form__title {
+  margin: 0 0 clamp(16px, 3.2vh, 32px);
+  font: 600 var(--type-ui)/1.3 var(--font-body);
+  letter-spacing: 0;
+  color: var(--fg);
+}
+
+.field__label {
+  display: block;
+  margin-bottom: var(--space-2);
+  font: 500 var(--type-small)/1.5 var(--font-body);
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.field__shell {
+  display: flex;
+  align-items: center;
+  height: var(--control-h);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--field);
+  transition: border-color var(--motion-fast) var(--ease), box-shadow var(--motion-fast) var(--ease);
+}
+
+/* 焦点环用前景色而不是强调色，给强调色留额度 */
+.field__shell:focus-within {
+  border-color: var(--fg);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--fg);
+}
+
+.field__shell:has([aria-invalid="true"]) { border-color: var(--danger); }
+
+.field__icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-left: var(--space-4);
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: stroke var(--motion-fast) var(--ease);
+}
+
+.field__shell:focus-within .field__icon { stroke: var(--fg); }
+
+.field__input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  font: 400 var(--type-ui)/1.2 var(--font-body);
+  color: var(--fg);
+}
+
+/* 焦点环画在外层的 field__shell 上 */
+.field__input:focus { outline: none; }
+
+.field__input::placeholder { color: var(--muted); opacity: 1; }
+
+.field__input:-webkit-autofill {
+  -webkit-text-fill-color: var(--fg);
+  box-shadow: 0 0 0 1000px var(--field) inset;
+}
+
+.field__toggle {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-right: var(--space-1);
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease);
+}
+
+.field__toggle:hover { color: var(--fg); }
+
+.field__toggle:focus-visible { outline: 2px solid var(--fg); outline-offset: -2px; }
+
+.field__toggle svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.field__toggle .icon-eye-off,
+.field__toggle.is-on .icon-eye { display: none; }
+
+.field__toggle.is-on .icon-eye-off { display: block; }
+
+/* 错误与大写锁定提示共用一个预留行，出现时不把按钮顶下去 */
+.field__note {
+  min-height: 21px;
+  margin: var(--space-1) 0 clamp(4px, 0.9vh, 8px);
+  font: 400 var(--type-small)/1.5 var(--font-body);
+  letter-spacing: 0.01em;
+  color: var(--muted);
+}
+
+.field__error { margin: 0; color: var(--danger); font-weight: 500; }
+
+.field__hint { margin: 0; }
+
+.btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-h);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius);
+  font: 600 var(--type-ui)/1 var(--font-body);
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease), border-color var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease), transform var(--motion-fast) var(--ease);
+}
+
+.btn:focus-visible { outline: 2px solid var(--fg); outline-offset: 3px; }
+
+.btn:active { transform: translateY(1px); }
+
+.btn svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.btn--primary {
+  position: relative;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn--primary:hover { border-color: var(--accent-hover); background: var(--accent-hover); }
+
+.btn--primary:disabled { cursor: progress; }
+
+/* 回车键可直接登录，是页面已有的行为 */
+.btn__kbd {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  padding: 5px var(--space-2);
+  border: 1px solid var(--on-accent);
+  border-radius: calc(var(--radius) * 0.6 + 2px);
+  font: 500 var(--type-small)/1.3 var(--font-body);
+  letter-spacing: 0.02em;
+  transform: translateY(-50%);
+}
+
+.btn--secondary {
+  margin-top: clamp(6px, 1.3vh, 12px);
+  border: 1px solid var(--fg);
+  background: transparent;
+  color: var(--fg);
+}
+
+.btn--secondary:hover { background: var(--wash); }
+
+.form__status {
+  margin: clamp(8px, 1.8vh, 16px) 0 0;
+  font: 400 var(--type-small)/1.5 var(--font-body);
+  color: var(--muted);
+}
+
+.form__status[data-tone="ok"] { color: var(--fg); font-weight: 500; }
+
+/* ========== 枢纽图：项目与工作项接入同一个中心 ========== */
+.hub { display: block; overflow: visible; }
+
+.hub circle,
+.hub line {
+  fill: none;
+  stroke: var(--stage-line);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.hub__cross line { opacity: 0.75; }
+
+.hub__nodes circle { fill: var(--stage-bg); stroke: var(--stage-fg); opacity: 0.92; }
+
+.hub__leaves circle { fill: var(--stage-fg); stroke: none; opacity: 0.5; }
+
+.hub__core circle { stroke: var(--stage-fg); opacity: 0.5; }
+
+.hub .hub__core-dot { fill: var(--stage-accent); stroke: none; opacity: 1; }
+
+.hub .hub__you { fill: var(--stage-bg); stroke: var(--stage-fg); opacity: 1; }
+
+.hub .hub__you-halo { stroke: var(--stage-accent); opacity: 0; transition: opacity var(--motion-state) var(--ease); }
+
+.hub .hub__link { transition: stroke var(--motion-state) var(--ease); }
+
+/* 表单填好：这条接入线亮起 */
+.login.is-ready .hub__link--you { stroke: var(--stage-accent); }
+
+.login.is-ready .hub__you { fill: var(--stage-accent); stroke: var(--stage-accent); }
+
+.login.is-ready .hub__you-halo { opacity: 0.6; }
+
+/* ========== 并排对比 ========== */
+.compare {
+  min-height: calc(100vh - var(--chrome-h));
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  gap: var(--space-5);
+  padding: var(--space-5);
+}
+
+.compare__hint {
+  grid-column: 1 / -1;
+  margin: 0;
+  font: 400 var(--type-small)/1.6 var(--font-body);
+  letter-spacing: 0.01em;
+  color: var(--chrome-muted);
+}
+
+.slot__title {
+  margin: 0 0 var(--space-2);
+  font: 600 var(--type-ui)/1.4 var(--font-body);
+  color: var(--chrome-fg);
+}
+
+.frame {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--chrome-fg);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
+}
+
+.frame iframe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1440px;
+  height: 900px;
+  border: 0;
+  transform-origin: 0 0;
+  transform: scale(var(--s, 0.47));
+}
+
+/* ========== 窄屏 ========== */
+@media (max-width: 1023px) {
+  .login--a { grid-template-columns: 1fr; }
+
+  .stage { position: relative; height: auto; min-height: 340px; }
+
+  .hub--a { left: 80%; top: 48%; width: 560px; }
+
+  .stage__word { left: var(--space-5); bottom: var(--space-5); }
+
+  .side { padding: var(--space-6) var(--space-5); }
+
+  .sheet-row { grid-template-columns: 1fr; }
+
+  .dial-wrap { display: none; }
+}
+
+@media (max-width: 719px) {
+  .stage { min-height: 252px; }
+
+  .hub--a { left: 92%; width: 420px; }
+
+  .side { padding: var(--space-6) var(--space-4); }
+
+  .compare { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 480px) {
+  :root { --type-display-a: 48px; }
+
+  .chrome { justify-content: space-between; }
+
+  .seg__sub { display: none; }
+
+  .seg__btn { padding: 0 var(--space-3); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+</style>
+</head>
+<body>
+<header class="chrome">
+  <p class="chrome__title">WorkHub 登录页 · 设计稿</p>
+  <nav class="seg" aria-label="切换设计方向">
+    <button type="button" class="seg__btn" data-view="A" aria-pressed="true">方向 A<span class="seg__sub"> · 夜航枢纽</span></button>
+    <button type="button" class="seg__btn" data-view="B" aria-pressed="false">方向 B<span class="seg__sub"> · 晨光刊头</span></button>
+    <button type="button" class="seg__btn" data-view="compare" aria-pressed="false">并排对比</button>
+  </nav>
+</header>
+
+<main class="viewport">
+
+<!-- 方向 A：夜航枢纽 -->
+<section class="login login--a" data-variant="A" aria-labelledby="a-word">
+  <div class="stage" data-od-id="stage" data-full-bleed>
+    <div class="hub--a" data-hub aria-hidden="true"></div>
+    <h1 class="stage__word" id="a-word">WORKHUB</h1>
+  </div>
+
+  <div class="side">
+    <form class="form" data-od-id="form">
+      <h2 class="form__title">登录工作台</h2>
+
+      <div class="field">
+        <label class="field__label" for="a-username">用户名</label>
+        <div class="field__shell">
+          <svg class="field__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="8" r="3.6"/>
+            <path d="M5.2 19.4c0.7-3.7 3.5-5.6 6.8-5.6s6.1 1.9 6.8 5.6"/>
+          </svg>
+          <input class="field__input" id="a-username" name="username" type="text" autocomplete="username" placeholder="请输入用户名" required aria-describedby="a-username-error">
+        </div>
+        <div class="field__note">
+          <p class="field__error" id="a-username-error" role="alert" hidden>请输入用户名</p>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field__label" for="a-password">密码</label>
+        <div class="field__shell">
+          <svg class="field__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/>
+            <path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>
+          </svg>
+          <input class="field__input" id="a-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required aria-describedby="a-password-error a-password-caps" data-password>
+          <button type="button" class="field__toggle" aria-label="显示密码" aria-pressed="false" aria-controls="a-password">
+            <svg class="icon-eye" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M2.8 12s3.4-6 9.2-6 9.2 6 9.2 6-3.4 6-9.2 6-9.2-6-9.2-6z"/>
+              <circle cx="12" cy="12" r="2.6"/>
+            </svg>
+            <svg class="icon-eye-off" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M2.8 12s3.4-6 9.2-6 9.2 6 9.2 6-3.4 6-9.2 6-9.2-6-9.2-6z"/>
+              <circle cx="12" cy="12" r="2.6"/>
+              <path d="M4.5 19.5l15-15"/>
+            </svg>
+          </button>
+        </div>
+        <div class="field__note">
+          <p class="field__error" id="a-password-error" role="alert" hidden>请输入密码</p>
+          <p class="field__hint" id="a-password-caps" role="status" data-caps hidden>大写锁定已开启</p>
+        </div>
+      </div>
+
+      <button type="submit" class="btn btn--primary">
+        <span class="btn__label">登录</span>
+        <kbd class="btn__kbd">Enter</kbd>
+      </button>
+      <button type="button" class="btn btn--secondary">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/>
+          <path d="M4 12h16"/>
+        </svg>
+        企业微信扫码登录
+      </button>
+      <p class="form__status" role="status"></p>
+    </form>
+  </div>
+</section>
+
+<!-- 方向 B：晨光刊头 -->
+<section class="login login--b" data-variant="B" aria-labelledby="b-word">
+  <h1 class="masthead" id="b-word" data-od-id="masthead">
+    <svg viewBox="0 0 1328 174" role="img" aria-label="WORKHUB" focusable="false" preserveAspectRatio="xMinYMin meet" text-rendering="geometricPrecision">
+      <text x="0" y="164" font-size="200" textLength="1328" lengthAdjust="spacing">WORKHUB</text>
+    </svg>
+  </h1>
+
+  <div class="sheet-row">
+    <form class="form sheet" data-od-id="form">
+      <h2 class="form__title">登录工作台</h2>
+
+      <div class="field">
+        <label class="field__label" for="b-username">用户名</label>
+        <div class="field__shell">
+          <svg class="field__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="8" r="3.6"/>
+            <path d="M5.2 19.4c0.7-3.7 3.5-5.6 6.8-5.6s6.1 1.9 6.8 5.6"/>
+          </svg>
+          <input class="field__input" id="b-username" name="username" type="text" autocomplete="username" placeholder="请输入用户名" required aria-describedby="b-username-error">
+        </div>
+        <div class="field__note">
+          <p class="field__error" id="b-username-error" role="alert" hidden>请输入用户名</p>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field__label" for="b-password">密码</label>
+        <div class="field__shell">
+          <svg class="field__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/>
+            <path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>
+          </svg>
+          <input class="field__input" id="b-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required aria-describedby="b-password-error b-password-caps" data-password>
+          <button type="button" class="field__toggle" aria-label="显示密码" aria-pressed="false" aria-controls="b-password">
+            <svg class="icon-eye" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M2.8 12s3.4-6 9.2-6 9.2 6 9.2 6-3.4 6-9.2 6-9.2-6-9.2-6z"/>
+              <circle cx="12" cy="12" r="2.6"/>
+            </svg>
+            <svg class="icon-eye-off" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M2.8 12s3.4-6 9.2-6 9.2 6 9.2 6-3.4 6-9.2 6-9.2-6-9.2-6z"/>
+              <circle cx="12" cy="12" r="2.6"/>
+              <path d="M4.5 19.5l15-15"/>
+            </svg>
+          </button>
+        </div>
+        <div class="field__note">
+          <p class="field__error" id="b-password-error" role="alert" hidden>请输入密码</p>
+          <p class="field__hint" id="b-password-caps" role="status" data-caps hidden>大写锁定已开启</p>
+        </div>
+      </div>
+
+      <button type="submit" class="btn btn--primary">
+        <span class="btn__label">登录</span>
+        <kbd class="btn__kbd">Enter</kbd>
+      </button>
+      <button type="button" class="btn btn--secondary">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/>
+          <path d="M4 12h16"/>
+        </svg>
+        企业微信扫码登录
+      </button>
+      <p class="form__status" role="status"></p>
+    </form>
+
+    <div class="dial-wrap" data-od-id="dial" data-full-bleed>
+      <div class="hub--b" data-hub aria-hidden="true"></div>
+    </div>
+  </div>
+</section>
+
+<!-- 并排对比：两个方向各装进一个按比例缩小的框 -->
+<section class="compare" aria-label="两个方向并排对比">
+  <div class="slot">
+    <h2 class="slot__title">方向 A · 夜航枢纽</h2>
+    <div class="frame"><iframe title="方向 A 夜航枢纽 登录页" data-frame="A"></iframe></div>
+  </div>
+  <div class="slot">
+    <h2 class="slot__title">方向 B · 晨光刊头</h2>
+    <div class="frame"><iframe title="方向 B 晨光刊头 登录页" data-frame="B"></iframe></div>
+  </div>
+  <p class="compare__hint">两个框里的表单都可以直接操作；点上方「方向 A」「方向 B」可看 100% 大图。</p>
+</section>
+
+</main>
+
+<!-- 枢纽图模板：两个方向共用，脚本会把它克隆进各自的位置 -->
+<template id="hub-tpl">
+  <svg class="hub" viewBox="0 0 1000 1000" aria-hidden="true" focusable="false">
+    <g class="hub__rings">
+      <circle cx="500" cy="500" r="130"/>
+      <circle cx="500" cy="500" r="250"/>
+      <circle cx="500" cy="500" r="370"/>
+      <circle cx="500" cy="500" r="490"/>
+    </g>
+    <g class="hub__ticks">
+      <line x1="500" y1="258" x2="500" y2="242"/>
+      <line x1="621" y1="290.4" x2="629" y2="276.6"/>
+      <line x1="709.6" y1="379" x2="723.4" y2="371"/>
+      <line x1="742" y1="500" x2="758" y2="500"/>
+      <line x1="709.6" y1="621" x2="723.4" y2="629"/>
+      <line x1="621" y1="709.6" x2="629" y2="723.4"/>
+      <line x1="500" y1="742" x2="500" y2="758"/>
+      <line x1="379" y1="709.6" x2="371" y2="723.4"/>
+      <line x1="290.4" y1="621" x2="276.6" y2="629"/>
+      <line x1="258" y1="500" x2="242" y2="500"/>
+      <line x1="290.4" y1="379" x2="276.6" y2="371"/>
+      <line x1="379" y1="290.4" x2="371" y2="276.6"/>
+    </g>
+    <g class="hub__links">
+      <line class="hub__link" x1="500" y1="500" x2="500" y2="370"/>
+      <line class="hub__link" x1="500" y1="500" x2="716.5" y2="375"/>
+      <line class="hub__link" x1="500" y1="500" x2="625" y2="716.5"/>
+      <line class="hub__link" x1="500" y1="500" x2="179.6" y2="685"/>
+      <line class="hub__link" x1="500" y1="500" x2="152.3" y2="373.5"/>
+      <line class="hub__link" x1="500" y1="500" x2="622.2" y2="544.5"/>
+      <line class="hub__link hub__link--you" x1="500" y1="500" x2="308.5" y2="660.7"/>
+    </g>
+    <g class="hub__leaves">
+      <line x1="716.5" y1="375" x2="760" y2="356"/>
+      <circle cx="764" cy="354" r="3.5"/>
+      <line x1="716.5" y1="375" x2="762" y2="390"/>
+      <circle cx="766" cy="392" r="3.5"/>
+      <line x1="179.6" y1="685" x2="150" y2="722"/>
+      <circle cx="147.5" cy="725.5" r="3.5"/>
+      <line x1="179.6" y1="685" x2="196" y2="729"/>
+      <circle cx="197.5" cy="733" r="3.5"/>
+      <line x1="179.6" y1="685" x2="136" y2="676"/>
+      <circle cx="132" cy="675" r="3.5"/>
+      <line x1="625" y1="716.5" x2="668" y2="738"/>
+      <circle cx="672" cy="740" r="3.5"/>
+      <line x1="625" y1="716.5" x2="636" y2="763"/>
+      <circle cx="637.5" cy="767.5" r="3.5"/>
+      <line x1="308.5" y1="660.7" x2="272" y2="694"/>
+      <circle cx="269" cy="696.6" r="3.5"/>
+      <line x1="308.5" y1="660.7" x2="322" y2="707"/>
+      <circle cx="323.3" cy="711.5" r="3.5"/>
+    </g>
+    <g class="hub__cross">
+      <line x1="152.3" y1="373.5" x2="500" y2="370" stroke-dasharray="4 8"/>
+      <line x1="625" y1="716.5" x2="308.5" y2="660.7" stroke-dasharray="4 8"/>
+    </g>
+    <g class="hub__nodes">
+      <circle cx="500" cy="370" r="6"/>
+      <circle cx="716.5" cy="375" r="6"/>
+      <circle cx="625" cy="716.5" r="6"/>
+      <circle cx="179.6" cy="685" r="6"/>
+      <circle cx="152.3" cy="373.5" r="6"/>
+      <circle cx="622.2" cy="544.5" r="6"/>
+      <circle class="hub__you-halo" cx="308.5" cy="660.7" r="16"/>
+      <circle class="hub__you" cx="308.5" cy="660.7" r="8"/>
+    </g>
+    <g class="hub__core">
+      <circle cx="500" cy="500" r="44"/>
+      <circle cx="500" cy="500" r="24"/>
+      <circle class="hub__core-dot" cx="500" cy="500" r="9"/>
+    </g>
+  </svg>
+</template>
+
+<script>
+(function () {
+  'use strict';
+
+  var root = document.documentElement;
+  var embedded = root.classList.contains('embedded');
+  var VIEWS = ['A', 'B', 'compare'];
+
+  /* ---------- 视图切换 ---------- */
+  var segButtons = Array.prototype.slice.call(document.querySelectorAll('.seg__btn'));
+  var framesMounted = false;
+
+  function fitFrames() {
+    Array.prototype.forEach.call(document.querySelectorAll('.frame'), function (frame) {
+      frame.style.setProperty('--s', String(frame.clientWidth / 1440));
+    });
+  }
+
+  function mountFrames() {
+    if (framesMounted) return;
+    framesMounted = true;
+    var base = location.href.split('#')[0];
+    Array.prototype.forEach.call(document.querySelectorAll('.frame iframe'), function (frame) {
+      frame.src = base + '#' + frame.dataset.frame;
+    });
+    fitFrames();
+  }
+
+  function setView(view, updateUrl) {
+    if (VIEWS.indexOf(view) < 0) view = 'A';
+    root.dataset.view = view;
+    segButtons.forEach(function (btn) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.view === view));
+    });
+    if (view === 'compare') mountFrames();
+    if (updateUrl && !embedded) {
+      try { history.replaceState(null, '', '#' + view); } catch (e) { /* file:// 下个别浏览器不允许改地址，忽略 */ }
+    }
+  }
+
+  segButtons.forEach(function (btn) {
+    btn.addEventListener('click', function () { setView(btn.dataset.view, true); });
+  });
+  window.addEventListener('resize', fitFrames);
+  setView(root.dataset.view, false);
+
+  /* ---------- 枢纽图：从模板克隆，两个方向共用同一张 ---------- */
+  var tpl = document.getElementById('hub-tpl');
+  Array.prototype.forEach.call(document.querySelectorAll('[data-hub]'), function (slot) {
+    slot.appendChild(tpl.content.firstElementChild.cloneNode(true));
+  });
+
+  /* ---------- 刊头：让 WORKHUB 正好铺满整行（各系统字体宽度不同，按实际字宽算字号） ---------- */
+  function fitMasthead(svg) {
+    var text = svg.querySelector('text');
+    var target = 1328;   // 与 viewBox 宽度一致
+    var track = 0.06;    // 全大写的字距
+    var ctx = document.createElement('canvas').getContext('2d');
+    if (!ctx) return;
+    var family = getComputedStyle(root).getPropertyValue('--font-display');
+    var probe = 100;
+    ctx.font = '600 ' + probe + 'px ' + family;
+    var advance = ctx.measureText('WORKHUB').width / probe;   // 每一 em 的字宽（不含字距）
+    if (!advance) return;
+    var size = target / (advance + 6 * track);
+    ctx.font = '600 ' + size + 'px ' + family;
+    var m = ctx.measureText('WORKHUB');
+    var ascent = m.actualBoundingBoxAscent || size * 0.72;
+    var descent = m.actualBoundingBoxDescent || 0;
+    var pad = Math.round(size * 0.04);
+    text.removeAttribute('textLength');
+    text.removeAttribute('lengthAdjust');
+    text.setAttribute('font-size', String(size));
+    text.setAttribute('y', String(Math.round(ascent + pad)));
+    svg.setAttribute('viewBox', '0 0 ' + target + ' ' + Math.ceil(ascent + descent + pad * 2));
+  }
+
+  var masthead = document.querySelector('.masthead svg');
+  if (masthead) fitMasthead(masthead);
+
+  /* ---------- 表单 ---------- */
+  Array.prototype.forEach.call(document.querySelectorAll('.form'), function (form) {
+    var login = form.closest('.login');
+    var fields = Array.prototype.slice.call(form.querySelectorAll('.field'));
+    var status = form.querySelector('.form__status');
+    var primary = form.querySelector('.btn--primary');
+    var primaryLabel = primary.querySelector('.btn__label');
+    var submitting = false;
+    var capsOn = false;
+
+    form.noValidate = true;   // 没跑脚本时仍保留浏览器的原生校验
+
+    function validate(field) {
+      var input = field.querySelector('input');
+      var error = field.querySelector('.field__error');
+      var hint = field.querySelector('[data-caps]');
+      var missing = input.value.trim() === '';
+      field.dataset.invalid = String(missing);
+      input.setAttribute('aria-invalid', String(missing));
+      error.hidden = !missing;
+      if (hint) hint.hidden = missing || !capsOn;
+      return !missing;
+    }
+
+    function refreshReady() {
+      var complete = fields.every(function (field) {
+        return field.querySelector('input').value.trim() !== '';
+      });
+      login.classList.toggle('is-ready', complete);
+    }
+
+    fields.forEach(function (field) {
+      var input = field.querySelector('input');
+      var edited = false;
+      input.addEventListener('input', function () {
+        edited = true;
+        if (field.dataset.invalid === 'true') validate(field);
+        refreshReady();
+      });
+      input.addEventListener('change', function () {
+        edited = true;
+        if (field.dataset.invalid === 'true') validate(field);
+        refreshReady();
+      });
+      input.addEventListener('blur', function () {
+        if (edited) validate(field);
+      });
+    });
+
+    /* 显示 / 隐藏密码 */
+    var password = form.querySelector('[data-password]');
+    var toggle = form.querySelector('.field__toggle');
+    var capsHint = form.querySelector('[data-caps]');
+    toggle.addEventListener('click', function () {
+      var show = password.type === 'password';
+      password.type = show ? 'text' : 'password';
+      toggle.setAttribute('aria-pressed', String(show));
+      toggle.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+      toggle.classList.toggle('is-on', show);
+      password.focus();
+    });
+
+    /* 大写锁定提示 */
+    function trackCapsLock(event) {
+      if (typeof event.getModifierState !== 'function') return;
+      capsOn = event.getModifierState('CapsLock');
+      capsHint.hidden = !capsOn || password.closest('.field').dataset.invalid === 'true';
+    }
+    password.addEventListener('keydown', trackCapsLock);
+    password.addEventListener('keyup', trackCapsLock);
+    password.addEventListener('blur', function () {
+      capsOn = false;
+      capsHint.hidden = true;
+    });
+
+    /* 提交：设计稿没有后端，成功只做演示 */
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      if (submitting) return;
+      var firstInvalid = null;
+      fields.forEach(function (field) {
+        if (!validate(field) && !firstInvalid) firstInvalid = field;
+      });
+      if (firstInvalid) {
+        firstInvalid.querySelector('input').focus();
+        return;
+      }
+      submitting = true;
+      primary.disabled = true;
+      primaryLabel.textContent = '正在登录…';
+      status.dataset.tone = '';
+      status.textContent = '';
+      window.setTimeout(function () {
+        submitting = false;
+        primary.disabled = false;
+        primaryLabel.textContent = '登录';
+        status.dataset.tone = 'ok';
+        status.textContent = '设计稿演示：真实页面在这里跳转到工作台首页。';
+      }, 900);
+    });
+  });
+})();
+</script>
+</body>
+</html>
