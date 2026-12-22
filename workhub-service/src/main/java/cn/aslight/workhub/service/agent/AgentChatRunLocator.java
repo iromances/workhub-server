@@ -50,6 +50,13 @@ final class AgentChatRunLocator {
         return run;
     }
 
+    /** 对记忆和本轮产出拒绝重复的 turn 参数，不允许从中任选一项。 */
+    static String singleTurnToken() {
+        if (!(RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes servlet)) return null;
+        String[] tokens = servlet.getRequest().getParameterValues(TURN_PARAMETER);
+        return tokens != null && tokens.length == 1 ? tokens[0] : null;
+    }
+
     /** 当前 MCP 请求携带的轮次令牌（地址参数 turn）；不在请求线程中时返回 null。 */
     static String currentTurnToken() {
         RequestAttributes attributes = RequestContextHolder.getRequestAttributes();

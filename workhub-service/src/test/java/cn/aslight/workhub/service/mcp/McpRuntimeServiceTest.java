@@ -2690,6 +2690,34 @@ class McpRuntimeServiceTest {
     }
 
     @Test
+    void memoryToolsAreInternalOnlyAndReturnStagedReceiptsWithoutIdentityOverrides() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+        var memory = mock(cn.aslight.workhub.service.agent.AgentMemoryService.class);
+        runtime.setAgentMemoryService(memory);
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+                .at("/result/tools");
+        for (String name : List.of("memory_save", "memory_delete")) {
+            assertTrue(new McpCapabilityCatalog().isInternalOnly(name));
+            assertTrue(toolNamed(tools, name).path("description").asText().contains("STAGED"));
+            assertFalse(toolNamed(tools, name).at("/inputSchema/additionalProperties").asBoolean(true));
+        }
+        assertTrue(errorTextOf(callTool(runtime, "memory_save",
+                "{\"name\":\"a\",\"content\":\"test\",\"scope\":\"*\"}")).contains("INVALID_ENTRY"));
+        assertTrue(errorTextOf(callTool(runtime, "memory_delete",
+                "{\"name\":\"a\",\"agentId\":\"b\"}")).contains("INVALID_ENTRY"));
+        verifyNoInteractions(memory);
+        Map<String, Object> receipt = Map.of("name", "a", "status", "STAGED", "operationId", "op");
+        when(memory.saveForChatRun("a", null, null, " test\n")).thenReturn(receipt);
+        when(memory.deleteForChatRun("b")).thenReturn(receipt);
+        var result = resultOf(callTool(runtime, "memory_save", "{\"name\":\"a\",\"content\":\" test\\n\"}"));
+        assertEquals("STAGED", result.path("status").asText());
+        assertFalse(result.has("saved"));
+        assertEquals("op", resultOf(callTool(runtime, "memory_delete", "{\"name\":\"b\"}")).path("operationId").asText());
+        when(memory.deleteForChatRun("z")).thenThrow(new IllegalArgumentException("SCOPE_DENIED"));
+        assertTrue(errorTextOf(callTool(runtime, "memory_delete", "{\"name\":\"z\"}")).contains("SCOPE_DENIED"));
+    }
+
+    @Test
     void organizationTools_areInternalFollowTurnTokensAndAreHiddenInReportConversations() throws Exception {
         McpRuntimeService runtime = legacyRuntime();
         var organization = mock(cn.aslight.workhub.service.agent.AgentOrganizationService.class);

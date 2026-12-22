@@ -1,144 +1,18 @@
 package cn.aslight.workhub.service.agent;
 
-import cn.aslight.workhub.dao.agent.AgentMapper;
-import cn.aslight.workhub.model.agent.AgentConfiguration;
-import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentMemoryEntryResponse;
-import cn.aslight.workhub.model.agent.AgentScope;
-import org.apache.ibatis.session.Configuration;
-import org.h2.jdbcx.JdbcDataSource;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-import org.mybatis.spring.SqlSessionFactoryBean;
-import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.security.access.AccessDeniedException;
-import tools.jackson.databind.ObjectMapper;
-
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.sql.Connection;
-import java.time.Clock;
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.UUID;
-import java.util.stream.Stream;
-
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.*;
 
-/** REQ-5e0a9e11 T-06：平台级记忆——slug 推导与兜底扫描、索引维护、上限与非法输入、进行中轮次拦截（UI 路径）、注入组装。 */
-class AgentMemoryServiceTest {
-    private final ObjectMapper json = new ObjectMapper();
-    private final Clock clock = Clock.fixed(Instant.parse("2026-11-28T09:00:00Z"), ZoneOffset.UTC);
-    @TempDir
-    Path root;
-    private Connection keepAlive;
-    private AgentMapper mapper;
-    private AgentMemoryService service;
-    private AgentDefinitionEntity agent;
-    private AgentDefinitionEntity otherAgent;
-
-    @BeforeEach
-    void setUp() throws Exception {
-        var dataSource = new JdbcDataSource();
-        dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000");
-        keepAlive = dataSource.getConnection();
-        var jdbc = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
-        jdbc.execute("CREATE TABLE pm_agent_definition(id VARCHAR(36) PRIMARY KEY,name VARCHAR(200),configuration_json TEXT,enabled BIT,owner_name VARCHAR(100),version BIGINT,created_at DATETIME(6),updated_at DATETIME(6),"
-                // REQ-c051a911：定时挂在员工上，预警企微机器人地址也在员工表
-                + "schedule_mode VARCHAR(16),cron_expression VARCHAR(120),zone_id VARCHAR(60),misfire_policy VARCHAR(16),schedule_enabled BIT,"
-                + "next_run_at DATETIME(6),schedule_instruction TEXT,last_scheduled_at DATETIME(6),schedule_version BIGINT,alert_webhook VARCHAR(700))");
-        jdbc.execute("CREATE TABLE pm_agent_run(id VARCHAR(36) PRIMARY KEY,agent_id VARCHAR(36),trigger_key VARCHAR(128),requested_by VARCHAR(100),"
-                + "configuration_json TEXT,specification_json TEXT,provider_binding_json TEXT,status VARCHAR(32),step_count INT,elapsed_millis BIGINT,"
-                + "cancel_requested BIT,owner_token VARCHAR(64),lease_until DATETIME(6),external_handle TEXT,result_text TEXT,error_message TEXT,"
-                + "version BIGINT,created_at DATETIME(6),updated_at DATETIME(6),conversation_id VARCHAR(36),message_id VARCHAR(36),tool_token VARCHAR(64))");
-        jdbc.execute("CREATE TABLE pm_agent_audit(id VARCHAR(36) PRIMARY KEY,object_type VARCHAR(50),object_id VARCHAR(64),action VARCHAR(50),actor VARCHAR(100),payload_json TEXT,created_at DATETIME(6))");
-        var configuration = new Configuration();
-        configuration.setMapUnderscoreToCamelCase(true);
-        configuration.addMapper(AgentMapper.class);
-        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
-        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
-        var factory = new SqlSessionFactoryBean();
-        factory.setDataSource(dataSource);
-        factory.setConfiguration(configuration);
-        var sessions = new SqlSessionTemplate(factory.getObject());
-        mapper = sessions.getMapper(AgentMapper.class);
-        var permissions = mock(cn.aslight.workhub.service.auth.PermissionContextService.class);
-        when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
-            var user = new cn.aslight.workhub.model.system.SysUserEntity();
-            user.setId("owner".equals(invocation.getArgument(0)) ? 1L : 2L);
-            user.setUserName(invocation.getArgument(0));
-            return user;
-        });
-        when(permissions.permissionCodes(anyLong())).thenAnswer(invocation ->
-                invocation.getArgument(0).equals(1L)
-                        ? List.of("agent:view", "agent:manage", "agent:task:view")
-                        : List.of("agent:view", "agent:task:view"));
-        var lines = mock(cn.aslight.workhub.dao.project.BusinessLineMapper.class);
-        var access = new AgentAccessService(permissions, lines, mapper, json);
-        var configs = mock(cn.aslight.workhub.service.system.SysConfigService.class);
-        when(configs.findPlainValue(any(), any())).thenReturn(null);
-        var workspaces = new AgentWorkspaceService(cn.aslight.workhub.service.ai.TestPromptTemplates.stubEnabledConfigService(),
-                new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, json, root.toString());
-        service = new AgentMemoryService(mapper, access, workspaces, json, clock);
-        agent = agent("agent-1", "owner");
-        otherAgent = agent("agent-2", "other");
-    }
-
-    @AfterEach
-    void close() throws Exception {
-        keepAlive.close();
-    }
-
-    private AgentDefinitionEntity agent(String id, String owner) {
-        var entity = new AgentDefinitionEntity(id, "叉车运维员", json.writeValueAsString(
-                new AgentConfiguration("叉车运维员", "按职责回答", 1L, "model", List.of(new AgentScope("BL000012", "TEST")), null)),
-                true, owner, 0, LocalDateTime.of(2026, 11, 28, 9, 0), LocalDateTime.of(2026, 11, 28, 9, 0));
-        mapper.insertAgent(entity);
-        return entity;
-    }
-
-    /** 平台写入的记忆目录（slug 推导）。 */
-    private Path memoryDirectory(String agentId) throws Exception {
-        try (Stream<Path> projects = Files.list(root.resolve(agentId).resolve("storage/cli/memories/projects"))) {
-            return projects.findFirst().orElseThrow().resolve("memory");
-        }
-    }
-
-    private int auditCount(String action) throws Exception {
-        try (var statement = keepAlive.createStatement(); var result = statement.executeQuery(
-                "SELECT COUNT(*) FROM pm_agent_audit WHERE object_type='MEMORY' AND action='" + action + "'")) {
-            result.next();
-            return result.getInt(1);
-        }
-    }
-
-    private String auditPayload(String action) throws Exception {
-        try (var statement = keepAlive.createStatement(); var result = statement.executeQuery(
-                "SELECT payload_json FROM pm_agent_audit WHERE object_type='MEMORY' AND action='" + action + "'")) {
-            result.next();
-            return result.getString(1);
-        }
-    }
-
-    private void chatRunRow(String runId, String agentId, String status) throws Exception {
-        try (var statement = keepAlive.createStatement()) {
-            statement.executeUpdate("INSERT INTO pm_agent_run(id,agent_id,status,step_count,elapsed_millis,cancel_requested,version) VALUES ('"
-                    + runId + "','" + agentId + "','" + status + "',0,0,0,0)");
-        }
-    }
-
+/** 正式版本、索引、旧目录隔离和管理操作。 */
+class AgentMemoryServiceTest extends AgentMemoryFixture {
     @Test
     void slugMatchesZcodeRuleOfWorkDirectoryNamePlusLowercasedPathHashPrefix() {
         Path work = root.resolve("agent-1").resolve("work").toAbsolutePath().normalize();
@@ -151,10 +25,10 @@ class AgentMemoryServiceTest {
         } catch (Exception ex) {
             throw new IllegalStateException(ex);
         }
-        assertEquals(expected, AgentMemoryService.slug(work));
+        assertEquals(expected, AgentMemoryFiles.slug(work));
         // 不同员工的绝对路径不同 → slug 不同（记忆隔离）
-        assertNotEquals(AgentMemoryService.slug(work),
-                AgentMemoryService.slug(root.resolve("agent-2").resolve("work").toAbsolutePath().normalize()));
+        assertNotEquals(AgentMemoryFiles.slug(work),
+                AgentMemoryFiles.slug(root.resolve("agent-2").resolve("work").toAbsolutePath().normalize()));
     }
 
     @Test
@@ -220,23 +94,23 @@ class AgentMemoryServiceTest {
     }
 
     @Test
-    void activeChatRunBlocksUiWritesButNotMcpToolWrites() throws Exception {
+    void activeChatRunBlocksUiWritesAndTokenlessTools() throws Exception {
         service.create(agent.id(), new AgentMemoryEntryResponse.CreateRequest("first", "d", "t", "c"), "owner");
         // 有进行中的对话轮次：UI 写操作拒绝（中文原因）
         chatRunRow("run-active", agent.id(), "RUNNING");
-        var blocked = assertThrows(IllegalStateException.class, () -> service.create(agent.id(),
+        var blocked = assertThrows(AgentMemoryException.class, () -> service.create(agent.id(),
                 new AgentMemoryEntryResponse.CreateRequest("second", "d", "t", "c"), "owner"));
         assertTrue(blocked.getMessage().contains("对话"));
-        assertThrows(IllegalStateException.class, () -> service.update(agent.id(), "first",
+        assertThrows(AgentMemoryException.class, () -> service.update(agent.id(), "first",
                 new AgentMemoryEntryResponse.UpdateRequest("d", "t", "c2"), "owner"));
-        assertThrows(IllegalStateException.class, () -> service.delete(agent.id(), "first", "owner"));
+        assertThrows(AgentMemoryException.class, () -> service.delete(agent.id(), "first", "owner"));
         // 读不受限
         assertEquals(1, service.list(agent.id(), "owner").size());
-        // MCP 工具路径不拦截（工具就在该轮内执行），定位到当前对话中的员工
-        var saved = service.saveForChatRun("mcp-note", "MCP 写入", null, "由 CLI 写入");
-        assertEquals(agent.id(), saved.get("agentId"));
-        assertTrue(service.list(agent.id(), "owner").stream().anyMatch(entry -> entry.name().equals("mcp-note")));
-        assertEquals("mcp-note", service.deleteForChatRun("mcp-note").get("name"));
+        // 即使只有一个员工活跃，也必须提供有效令牌和匹配的执行实例。
+        assertEquals(409, blocked.status());
+        assertThrows(IllegalArgumentException.class, () -> service.saveForChatRun("mcp-note", "", null, "由 CLI 写入"));
+        assertThrows(IllegalArgumentException.class, () -> service.deleteForChatRun("first"));
+        assertEquals(1, service.list(agent.id(), "owner").size());
         // 多个员工同时在对话中：共享 MCP 令牌无法区分归属，明确拒绝
         chatRunRow("run-other", otherAgent.id(), "RUNNING");
         assertThrows(IllegalArgumentException.class, () -> service.saveForChatRun("x", "d", "t", "c"));
@@ -259,38 +133,35 @@ class AgentMemoryServiceTest {
         assertEquals(1, service.list(agent.id(), "owner").size());
         // 员工间记忆隔离：另一员工的记忆互不可见
         assertTrue(service.list(agent.id(), "owner").stream().noneMatch(entry -> entry.content().contains("私有内容")));
-        assertTrue(service.injectionSection(agent.id()).contains("管理员写入"));
-        assertFalse(service.injectionSection(agent.id()).contains("私有内容"));
+        assertTrue(select("small").contains("管理员写入"));
+        assertFalse(select("small").contains("私有内容"));
     }
 
     @Test
-    void injectionSectionIncludesEntriesUnderBudgetAndIndexOnlyAbove() {
-        assertEquals("", service.injectionSection(agent.id()), "无记忆时不注入");
+    void recallsRelevantContentOverBudget() {
+        assertEquals("", select("small"), "无记忆时不注入");
         service.create(agent.id(), new AgentMemoryEntryResponse.CreateRequest("small", "小条目", "reference", "内容A"), "owner");
-        String section = service.injectionSection(agent.id());
+        String section = select("small");
         assertTrue(section.startsWith("## 长期记忆"));
-        assertTrue(section.contains("# Memory Index"));
+        assertFalse(section.contains("# Memory Index"));
         assertTrue(section.contains("内容A"), "预算内注入条目正文");
-        // 超预算：只注入索引并注明可按需读文件
         service.create(agent.id(), new AgentMemoryEntryResponse.CreateRequest("big", "大条目", "reference", "B".repeat(20_000)), "owner");
-        String capped = service.injectionSection(agent.id());
-        assertTrue(capped.contains("仅注入索引"), capped);
-        assertFalse(capped.contains("内容A"), "超预算不注入正文");
+        String capped = select("small");
+        assertTrue(capped.contains("内容A"));
+        assertFalse(capped.contains("仅注入索引"));
         assertFalse(capped.contains("BBBB"));
     }
 
     @Test
-    void fallbackScanReadsCliWrittenDirectoryWhenSlugMismatches() throws Exception {
-        // CLI 在另一 slug 目录写入记忆（模拟哈希推导与实际不一致）：列表与注入走兜底扫描
+    void unclassifiedLegacyFilesCannotReappearInNewVersion() throws Exception {
         Path cliDirectory = root.resolve("agent-1/storage/cli/memories/projects/work-deadbeefdeadbeef/memory");
         Files.createDirectories(cliDirectory);
         Files.writeString(cliDirectory.resolve("cli-written.md"),
                 "---\nname: cli-written\ndescription: CLI 写入\nmetadata:\n  node_type: memory\n  type: fact\n---\n\nCLI 记忆内容", StandardCharsets.UTF_8);
         Files.writeString(cliDirectory.resolve("MEMORY.md"), "# Memory Index\n\n- [CLI 写入](cli-written.md) — CLI 写入\n", StandardCharsets.UTF_8);
         var entries = service.list(agent.id(), "owner");
-        assertEquals(1, entries.size());
-        assertEquals("cli-written", entries.getFirst().name());
-        assertEquals("fact", entries.getFirst().type());
-        assertTrue(service.injectionSection(agent.id()).contains("CLI 记忆内容"));
+        assertTrue(entries.isEmpty());
+        assertEquals("", select("cli-written"));
+        assertTrue(Files.exists(cliDirectory.resolve("cli-written.md")));
     }
 }

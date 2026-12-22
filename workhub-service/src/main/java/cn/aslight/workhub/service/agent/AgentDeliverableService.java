@@ -9,9 +9,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -43,36 +40,28 @@ public class AgentDeliverableService {
     private static final int MAX_PER_RUN = 10;
 
     private final AgentMapper mapper;
-    private final AgentWorkspaceService workspaces;
+    private final AgentMemoryRuntime memory;
     private final ObjectMapper json;
     private final Clock clock;
 
     @org.springframework.beans.factory.annotation.Autowired
-    public AgentDeliverableService(AgentMapper mapper, AgentWorkspaceService workspaces, ObjectMapper json) {
-        this(mapper, workspaces, json, Clock.systemUTC());
+    public AgentDeliverableService(AgentMapper mapper, AgentMemoryRuntime memory, ObjectMapper json) {
+        this(mapper, memory, json, Clock.systemUTC());
     }
 
-    AgentDeliverableService(AgentMapper mapper, AgentWorkspaceService workspaces, ObjectMapper json, Clock clock) {
+    AgentDeliverableService(AgentMapper mapper, AgentMemoryRuntime memory, ObjectMapper json, Clock clock) {
         this.mapper = mapper;
-        this.workspaces = workspaces;
+        this.memory = memory;
         this.json = json;
         this.clock = clock;
     }
 
     /** MCP 工具 submit_deliverable：把工位目录内当前轮次生成的文件校验入库并交付给用户。 */
-    @Transactional
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public Map<String, Object> submitForChatRun(String path, String filename, String description) {
-        var run = AgentChatRunLocator.requireRun(mapper, "submit_deliverable");
-        if (path == null || path.isBlank()) throw new IllegalArgumentException("交付路径不能为空");
-        Path workspace = workspaces.workspaceRoot(run.agentId()).toAbsolutePath().normalize();
-        Path file = workspace.resolve(path.trim()).toAbsolutePath().normalize();
-        if (!file.startsWith(workspace)) {
-            throw new IllegalArgumentException("交付路径不在当前数字员工的工位目录内: " + path);
-        }
-        // 只收普通文件：不存在、目录、符号链接与其他特殊文件一律拒绝（NOFOLLOW 不穿透符号链接）。
-        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IllegalArgumentException("交付物必须是工位目录内的普通文件（拒绝符号链接、目录或不存在的路径）: " + path);
-        }
+        var output = memory.requireTool("submit_deliverable");
+        var run = output.run();
+        Path file = output.resolve(path);
         String sourceName = file.getFileName().toString();
         requireAllowedExtension(sourceName);
         String safeFilename = filename == null || filename.isBlank() ? sourceName : filename.trim();
@@ -80,24 +69,10 @@ public class AgentDeliverableService {
         requireAllowedExtension(safeFilename);
         String safeDescription = description == null ? "" : description.strip();
         if (safeDescription.length() > 500) throw new IllegalArgumentException("交付说明超过 500 字符上限");
-        long size;
-        try {
-            size = Files.size(file);
-        } catch (IOException ex) {
-            throw new IllegalStateException("无法读取交付物: " + sourceName, ex);
-        }
-        if (size > MAX_FILE_BYTES) {
-            throw new IllegalArgumentException("交付物超过 10 MB 上限: " + sourceName + "（" + size + " 字节）");
-        }
         if (mapper.countDeliverablesByRun(run.id()) >= MAX_PER_RUN) {
             throw new IllegalArgumentException("本轮交付物已达上限（" + MAX_PER_RUN + " 个），请合并文件或精简交付");
         }
-        byte[] content;
-        try {
-            content = Files.readAllBytes(file);
-        } catch (IOException ex) {
-            throw new IllegalStateException("无法读取交付物: " + sourceName, ex);
-        }
+        byte[] content = output.read(file, (int) MAX_FILE_BYTES, "10 MB");
         String sha256 = sha256(content);
         var entity = new AgentDeliverableEntity(UUID.randomUUID().toString(), run.agentId(), run.id(), null,
                 safeFilename, contentType(safeFilename), content.length, sha256, safeDescription, content,
@@ -108,7 +83,7 @@ public class AgentDeliverableService {
                 json.writeValueAsString(Map.of("agentId", run.agentId(), "runId", run.id(),
                         "initiatedBy", run.requestedBy(), "filename", safeFilename,
                         "contentType", entity.contentType(), "sizeBytes", content.length, "sha256", sha256,
-                        "sourcePath", workspace.relativize(file).toString().replace('\\', '/'))), now());
+                        "sourcePath", "work/" + output.work().relativize(file).toString().replace('\\', '/'))), now());
         log.info("Agent chat deliverable submitted. runId={}, deliverableId={}, filename={}, sizeBytes={}",
                 run.id(), entity.id(), safeFilename, content.length);
         Map<String, Object> result = new LinkedHashMap<>();

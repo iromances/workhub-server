@@ -71,6 +71,8 @@ public class AgentRunStore {
             var agent = mapper.lockAgent(initial.agentId());
             var run = mapper.lockRun(id);
             if (agent == null || !agent.enabled() || !"QUEUED".equals(run.status()) || run.ownerToken() != null || run.externalHandle() != null) continue;
+            var memory = mapper.memoryHead(agent.id());
+            if (memory != null && "MIGRATING".equals(memory.state()) && mapper.memoryContext(id) != null) continue;
             String token = UUID.randomUUID().toString();
             changed(mapper.claimRun(id, token, UUID.randomUUID().toString(), now.plusSeconds(LEASE_SECONDS), now));
             append(id, "claim:" + token, "RUNNING", Map.of("recoveredStepCount", run.stepCount(), "elapsedMillis", run.elapsedMillis()));
@@ -191,6 +193,13 @@ public class AgentRunStore {
         requireProvider(run);
     }
 
+    /** 仅交给本轮受控出口，不对 CLI 或会话返回接入凭据。 */
+    String cliApiKey(String runId) {
+        var provider = requireProvider(get(runId));
+        if (!"CLI".equals(provider.getChannelType()) || provider.getApiKey() == null) throw AgentMemoryException.isolation();
+        return providers.resolveApiKey(provider.getId());
+    }
+
     public AiProviderConfigEntity requireProvider(AgentRunEntity run) {
         var binding = json.readValue(run.providerBindingJson(), AgentProviderBinding.class);
         var provider = providers.getEnabledById(binding.providerConfigId());
@@ -307,7 +316,8 @@ public class AgentRunStore {
         bindConversation(run, nativeSessionId, cliType);
         if (usageJson != null && !usageJson.isBlank()) append(runId, "chat:usage:" + owner, "CHAT_USAGE", json.readTree(usageJson));
         if (run.stepCount() > 0) append(runId, "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", "COMPLETED"));
-        append(runId, "finish:" + owner, "COMPLETED", Map.of("result", safeText, "reason", ""));
+        // 回复保存在受控的消息和运行结果中，避免将可能引用的记忆正文复制到过程事件。
+        append(runId, "finish:" + owner, "COMPLETED", Map.of("resultCharacters", safeText.length(), "reason", ""));
         changed(mapper.finishRun(runId, owner, "COMPLETED", safeText, null, elapsed, now()));
     }
 

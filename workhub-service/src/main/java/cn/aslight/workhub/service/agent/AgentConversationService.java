@@ -87,7 +87,13 @@ public class AgentConversationService {
         var conversation = new AgentConversationEntity(id(), agentId, title, null, null, 0,
                 actor.name(), 0, now(), now(), AgentConversationEntity.USER, null,
                 selection.model(), selection.reasoningLevel());
+        AgentScope scope = request == null ? null : request.memoryScope();
+        if (scope != null) {
+            if (!agent.ownerName().equals(actor.name())) throw new AccessDeniedException("只有归属人可绑定记忆范围");
+            access.requireMemoryScope(agent, scope);
+        }
         mapper.insertConversation(conversation);
+        AgentMemoryPolicy.bind(mapper, conversation, scope);
         audit("CONVERSATION", conversation.id(), "CREATE", actor.name(), Map.of("title", title));
         return detail(agentId, conversation.id(), null, 20, user);
     }
@@ -172,6 +178,9 @@ public class AgentConversationService {
         reports.deleteConversation(conversationId);
         // 组织任务随它的会话删除，任务的会话与轮次引用因此不会悬空。
         if (orgTasks != null) orgTasks.deleteByConversation(conversationId);
+        mapper.deleteConversationMemoryContexts(conversationId);
+        mapper.deleteConversationMemoryBinding(conversationId);
+        workbench.cleanupMemory(agentId, conversationId, actor.name());
         mapper.deleteDeliverablesByConversation(conversationId);
         mapper.deleteEventsByConversation(conversationId);
         mapper.deleteRunsByConversation(conversationId);
@@ -281,6 +290,12 @@ public class AgentConversationService {
         if (normalizedTitle.length() > 200) throw new IllegalArgumentException("会话标题过长");
         var conversation = AgentConversationEntity.SCHEDULE.equals(source) ? null
                 : mapper.findConversationBySource(agentId, source, sourceRef);
+        // 同一工单待上线与已上线的环境可以不同，不能沿用上一次复查的范围和原生会话。
+        if (conversation != null && scope != null && (AgentConversationEntity.TICKET_RECHECK.equals(source)
+                || AgentConversationEntity.SIGNAL.equals(source))) {
+            var binding = mapper.memoryBinding(conversation.id());
+            if (binding == null || !scope.equals(binding.scope())) conversation = null;
+        }
         if (conversation == null) {
             conversation = new AgentConversationEntity(id(), agentId, normalizedTitle, null, null, 0, requestedBy, 0, now(), now(),
                     source, sourceRef);

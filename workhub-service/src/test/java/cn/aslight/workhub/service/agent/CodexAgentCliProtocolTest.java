@@ -36,9 +36,9 @@ class CodexAgentCliProtocolTest {
     void firstTurnAndBlankSessionUsePlainExecAndProviderDefault() throws IOException {
         var launch = prepare(null, null, null, null);
         var command = launch.builder().command();
-        assertEquals(List.of("exec", "--skip-git-repo-check", "--sandbox", "danger-full-access",
+        assertEquals(List.of("exec", "--skip-git-repo-check", "--sandbox", "workspace-write",
                 "--json", "--color", "never", "-C", WORKSPACE.resolve("work").toString(), "--model", "CaseModel",
-                "-c", "approval_policy=\"never\"", "-c", "web_search=\"live\"",
+                "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"",
                 "-c", "model_reasoning_effort=\"medium\"", "-"), command.subList(1, command.size()));
         assertEquals(command, prepare("  ", " ", null, null).builder().command());
         assertFalse(launch.builder().environment().containsKey("WORKHUB_AGENT_RUN_TOKEN"));
