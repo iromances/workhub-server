@@ -59,6 +59,16 @@ public class AgentChatStreamService {
 
     /** 鉴权、可见性与轮次定位；通过 wire 发 snapshot 并按需订阅广播与心跳；无进行中轮次时立即结束。测试经此注入记录型 wire。 */
     boolean prepare(String agentId, String conversationId, String runId, String user, Wire wire) {
+        var run = authorizedRun(agentId, conversationId, runId, user);
+        if (run == null) {
+            wire.complete();
+            return false;
+        }
+        connect(wire, run, () -> authorizedRun(agentId, conversationId, run.id(), user));
+        return true;
+    }
+
+    AgentRunEntity authorizedRun(String agentId, String conversationId, String runId, String user) {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         AgentDefinitionEntity agent = mapper.findAgent(agentId);
@@ -67,12 +77,15 @@ public class AgentChatStreamService {
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireConversationAccess(actor, agent, conversation);
         AgentRunEntity run = resolveRun(conversationId, runId);
-        if (run == null) {
-            wire.complete();
-            return false;
+        if (run != null) {
+            var message = mapper.findMessage(conversationId, run.messageId());
+            if (!agentId.equals(run.agentId()) || message == null || !agentId.equals(message.agentId())
+                    || !"ASSISTANT".equals(message.role()) || !run.id().equals(message.runId())) {
+                throw new AccessDeniedException("消息与轮次不匹配");
+            }
+            if (!conversation.isSystem()) access.requireProcessScope(agent, run);
         }
-        connect(wire, run);
-        return true;
+        return run;
     }
 
     private AgentRunEntity resolveRun(String conversationId, String runId) {
@@ -88,7 +101,11 @@ public class AgentChatStreamService {
     }
 
     Connection connect(Wire wire, AgentRunEntity run) {
-        Connection connection = new Connection(wire, run.id());
+        return connect(wire, run, () -> { });
+    }
+
+    private Connection connect(Wire wire, AgentRunEntity run, Runnable checkAccess) {
+        Connection connection = new Connection(wire, run.id(), checkAccess);
         // snapshot 先行：终态直接 done 收尾；进行中则订阅内存广播并启心跳。
         if (!connection.sendSnapshot() || connection.sendDoneFromDatabaseIfTerminal(false)) {
             connection.close();
@@ -109,11 +126,11 @@ public class AgentChatStreamService {
         void complete();
     }
 
-    private static final class SseEmitterWire implements Wire {
+    static final class SseEmitterWire implements Wire {
         private final SseEmitter emitter;
         private final Object lock = new Object();
 
-        private SseEmitterWire(SseEmitter emitter) {
+        SseEmitterWire(SseEmitter emitter) {
             this.emitter = emitter;
         }
 
@@ -150,14 +167,31 @@ public class AgentChatStreamService {
     final class Connection {
         private final Wire wire;
         private final String runId;
-        private boolean closed;
-        private boolean doneSent;
+        private final Runnable checkAccess;
+        private volatile boolean closed;
+        private volatile boolean doneSent;
         private volatile AgentRunEventBroadcaster.Subscription subscription;
         private volatile ScheduledFuture<?> pulse;
 
-        private Connection(Wire wire, String runId) {
+        private Connection(Wire wire, String runId, Runnable checkAccess) {
             this.wire = wire;
             this.runId = runId;
+            this.checkAccess = checkAccess;
+        }
+
+        private boolean allowed() {
+            if (closed) return false;
+            try {
+                checkAccess.run();
+                return true;
+            } catch (AccessDeniedException | IllegalArgumentException denied) {
+                wire.event("error", Map.of("code", "ACCESS_REVOKED", "message", "当前会话不可访问"));
+            } catch (RuntimeException unavailable) {
+                log.warn("会话鉴权暂不可用 runId={}", runId);
+            }
+            close();
+            wire.complete();
+            return false;
         }
 
         /** 连接建立时的员工消息当前文本、思维链、状态与已发生的活动（执行中优先读本实例实时快照，结束后回落落库事件）。 */
@@ -181,6 +215,8 @@ public class AgentChatStreamService {
 
         private void onEvent(AgentRunEventBroadcaster.ChatEvent event) {
             if (closed) return;
+            if ("stepReady".equals(event.name()) || "phase".equals(event.name())) return;
+            if (("activity".equals(event.name()) || "thinking".equals(event.name())) && !allowed()) return;
             if ("done".equals(event.name())) doneSent = true;
             if (!wire.event(event.name(), event.payload())) {
                 close();
@@ -196,7 +232,7 @@ public class AgentChatStreamService {
 
         /** 心跳：每 15 秒一条「: ping」注释行；终态且本实例无发布者时由 DB 数据合成 done 并结束（跨实例兜底）。 */
         void heartbeat() {
-            if (closed) return;
+            if (!allowed()) return;
             if (!wire.comment("ping")) {
                 close();
                 return;
@@ -259,13 +295,14 @@ public class AgentChatStreamService {
 
     private record ThinkingSnapshot(String text, long durationMs) { }
 
-    /** 已落库的思维链（CHAT_THINKING 事件，多条取最后一条）。 */
+    /** 兼容读取 CHAT_THINKING 中已明确公开的摘要，多条取最后一条。 */
     private ThinkingSnapshot persistedThinking(AgentRunEntity run) {
         String text = "";
         long durationMs = 0L;
         for (var event : mapper.listEvents(run.id())) {
             if (!"CHAT_THINKING".equals(event.kind())) continue;
             JsonNode payload = parse(event.payloadJson());
+            if (!payload.path("publicSummary").asBoolean(false)) continue;
             String value = payload.path("text").asText("");
             if (!value.isBlank()) {
                 text = value;

@@ -374,10 +374,18 @@ public class AgentWorkbenchService {
     public AgentRunDetailResponse runDetail(String agentId, String runId, String user) {
         var actor = access.actor(user);
         actor.require("agent:task:view");
-        access.requireAgent(actor, mapper.findAgent(agentId));
+        var agent = mapper.findAgent(agentId);
+        access.requireAgent(actor, agent);
         var run = requireRun(agentId, runId, false);
+        if (run.conversationId() != null) {
+            var conversation = mapper.findConversation(run.conversationId());
+            if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
+            if (!conversation.isSystem()) access.requireProcessScope(agent, run);
+        }
+        var events = mapper.listEvents(runId).stream()
+                .filter(event -> !"CHAT_THINKING".equals(event.kind())).toList();
         return new AgentRunDetailResponse(response(run), configuration(run.configurationJson()),
-                json.readValue(run.specificationJson(), AgentRunSpec.class), json.readValue(run.providerBindingJson(), AgentProviderBinding.class), mapper.listEvents(runId));
+                json.readValue(run.specificationJson(), AgentRunSpec.class), json.readValue(run.providerBindingJson(), AgentProviderBinding.class), events);
     }
 
     /** 请求停止：排队中的轮次直接取消，执行中的置为取消中，由执行器确认 CLI 进程树停止后收尾。 */

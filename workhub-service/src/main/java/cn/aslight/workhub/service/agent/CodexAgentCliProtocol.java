@@ -78,7 +78,6 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
     static final class CodexChatConversation implements ChatConversation {
         private final String message;
         private final ChatConversation.Listener listener;
-        private final StringBuilder thinkingText = new StringBuilder();
         private volatile String sessionId;
         private volatile String finalText;
 
@@ -104,23 +103,50 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
             // 兼容 thread_id / threadId 两种字段形态。
             String thread = event.path("thread_id").asText(event.path("threadId").asText(""));
             if (!thread.isBlank() && sessionId == null) sessionId = thread;
-            if ("item.completed".equals(type)) {
+            if ("item.completed".equals(type) || "item.started".equals(type) || "item.updated".equals(type)) {
                 var item = event.path("item");
                 String itemType = item.path("type").asText();
+                boolean completed = "item.completed".equals(type);
+                String id = item.path("id").asText("");
                 if ("agent_message".equals(itemType)) {
-                    finalText = item.path("text").asText();
-                    return null;
-                }
-                if ("reasoning".equals(itemType)) {
-                    String text = item.path("text").asText("");
-                    if (!text.isBlank()) {
-                        if (!thinkingText.isEmpty()) thinkingText.append("\n\n");
-                        thinkingText.append(text);
-                        if (listener != null) listener.thinking(thinkingText.toString(), 0L);
+                    if (!completed) return null;
+                    String phase = item.path("phase").asText("");
+                    if ("commentary".equals(phase)) {
+                        if (listener != null) listener.publicSummary(id, item.path("text").asText(""));
+                    } else if ("partial_answer".equals(phase)) {
+                        if (listener != null) listener.delta(item.path("text").asText(""));
+                    } else if (phase.isBlank() || "final_answer".equals(phase)) {
+                        finalText = item.path("text").asText();
                     }
                     return null;
                 }
-                if (listener != null) listener.activity("TOOL", itemType.isBlank() ? type : itemType, "");
+                if ("reasoning".equals(itemType)) {
+                    if (!completed) return null;
+                    String text = item.path("text").asText("");
+                    if (!text.isBlank()) {
+                        // Codex SDK ReasoningItem.text 是公开摘要，拒绝其他推理字段。
+                        if (listener != null) listener.publicSummary(id, text);
+                    }
+                    return null;
+                }
+                if (listener == null) return null;
+                if (!java.util.Set.of("command_execution", "mcp_tool_call", "file_change", "web_search",
+                        "collab_tool_call").contains(itemType)) return null;
+                if (completed) listener.activity("TOOL", itemType, "");
+                String server = item.path("server").asText("");
+                if ("mcp_tool_call".equals(itemType) && (server.isBlank() || "workhub_task".equals(server))) return null;
+                String status = item.path("status").asText("");
+                String state = !completed ? "RUNNING" : switch (status) {
+                    case "failed", "error", "declined" -> "FAILED";
+                    case "interrupted", "cancelled" -> "CANCELLED";
+                    default -> {
+                        if (item.hasNonNull("error") || item.path("result").path("isError").asBoolean(false)
+                                || item.path("exit_code").asInt(0) != 0) yield "FAILED";
+                        yield "completed".equals(status) || "web_search".equals(itemType)
+                                || item.hasNonNull("exit_code") ? "SUCCEEDED" : "UNKNOWN";
+                    }
+                };
+                listener.operation(id, item.path("parent_id").asText(""), itemType, state);
             }
             return null;
         }

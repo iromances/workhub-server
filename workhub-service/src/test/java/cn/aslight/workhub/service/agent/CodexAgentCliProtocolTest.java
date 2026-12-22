@@ -78,6 +78,36 @@ class CodexAgentCliProtocolTest {
         assertThrows(IllegalStateException.class, chat::resultText);
     }
 
+    @Test
+    void publicItemsSeparateProgressFromFinalAnswerAndIgnoreDuplicateWorkhubTools() {
+        var received = new java.util.ArrayList<String>();
+        var chat = new CodexAgentCliProtocol.CodexChatConversation("test", new ChatConversation.Listener() {
+            @Override public void delta(String text) { received.add("body:" + text); }
+            @Override public void activity(String kind, String label, String detail) { }
+            @Override public void publicSummary(String id, String text) { received.add(id + ":" + text); }
+            @Override public void operation(String id, String parent, String name, String state) {
+                received.add(id + ":" + parent + ":" + name + ":" + state);
+            }
+        });
+        for (String line : """
+                {"type":"item.updated","item":{"id":"s","type":"reasoning","text":"private"}}
+                {"type":"item.completed","item":{"id":"s","type":"reasoning","text":"核实口径","content":"private"}}
+                {"type":"item.started","item":{"id":"a","type":"command_execution","command":"private"}}
+                {"type":"item.completed","item":{"id":"b","type":"web_search","parent_id":"a","query":"private"}}
+                {"type":"item.completed","item":{"id":"c","type":"mcp_tool_call","server":"workhub_task"}}
+                {"type":"item.completed","item":{"id":"a","type":"command_execution","exit_code":1,"aggregated_output":"private"}}
+                {"type":"item.completed","item":{"type":"agent_message","phase":"commentary","id":"m","text":"已取得范围"}}
+                {"type":"item.completed","item":{"type":"agent_message","phase":"partial_answer","text":"先说结论"}}
+                """.lines().toList()) chat.accept(json.readTree(line));
+        assertThrows(IllegalStateException.class, chat::resultText);
+        chat.accept(json.readTree("""
+                {"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"完整回复"}}
+                """));
+        assertEquals(List.of("s:核实口径", "a::command_execution:RUNNING", "b:a:web_search:SUCCEEDED",
+                "a::command_execution:FAILED", "m:已取得范围", "body:先说结论"), received);
+        assertEquals("完整回复", chat.resultText());
+    }
+
     private static void assertStdin(CliTaskLaunch launch) throws IOException {
         assertEquals(WORKSPACE.resolve("work").toFile(), launch.builder().directory());
         assertEquals(ProcessBuilder.Redirect.DISCARD, launch.builder().redirectError());

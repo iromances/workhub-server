@@ -8,6 +8,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -91,6 +92,42 @@ public class AgentRunStore {
     }
 
     public List<AgentEventEntity> events(String runId) { return mapper.listEvents(runId); }
+
+    /** 与 finish 共用运行行锁，只在独立短事务中写展示事件。返回后才通知订阅者。 */
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 2)
+    public AgentEventEntity recordProgress(String runId, String owner, String attempt, AgentProcessEvent update) {
+        var run = owned(mapper.lockRun(runId), owner, true);
+        if (attempt != null) requireHandle(run, "CLI", attempt);
+        var conversation = mapper.findConversation(run.conversationId());
+        if (conversation == null || conversation.isSystem() || !run.agentId().equals(conversation.agentId())) return null;
+        var message = mapper.findMessage(run.conversationId(), run.messageId());
+        if (message == null || !runId.equals(message.runId()) || !"ASSISTANT".equals(message.role())
+                || !run.agentId().equals(message.agentId())) return null;
+        var agent = mapper.findAgent(run.agentId());
+        if (agent == null || !agent.enabled()) return null;
+        access.requireProcessScope(agent, run);
+        String prefix = "proc:" + update.stepId() + ":";
+        boolean running = "RUNNING".equals(update.status());
+        var first = mapper.findEventByKey(runId, prefix + "start");
+        if ((running && first != null) || mapper.findEventByKey(runId, prefix + "ok") != null
+                || mapper.findEventByKey(runId, prefix + "issue") != null
+                || mapper.findEventByKey(runId, prefix + "denied") != null) return null;
+        boolean ok = "SUCCEEDED".equals(update.status()) && !("TOOL".equals(update.kind()) && update.truncated());
+        String key = prefix + (running ? "start" : ok ? "ok" : "DENIED".equals(update.status()) ? "denied" : "issue");
+        if (first != null) {
+            update = update.ordered(first.ordinal());
+        } else if ("incomplete".equals(update.stepId()) || mapper.processCount(runId) >= AgentProcessEvent.LIMIT) {
+            if (mapper.findEventByKey(runId, AgentProcessEvent.INCOMPLETE) != null) return null;
+            key = AgentProcessEvent.INCOMPLETE;
+            update = AgentProcessEvent.incomplete();
+        }
+        String payload = json.writeValueAsString(update);
+        if (payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096) {
+            throw new IllegalArgumentException("过程摘要过长");
+        }
+        return insertWithOrdinal(new AgentEventEntity(UUID.randomUUID().toString(), runId, key, 0,
+                AgentProcessEvent.KIND, payload, "agent-runtime", now()));
+    }
 
     /** 对话内工具在自身事务内留痕（事件键幂等）：须在工具的事务中调用；同键事件已存在时返回它。 */
     public AgentEventEntity recordToolEvent(String runId, String key, String kind, Object payload) {

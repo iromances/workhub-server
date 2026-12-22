@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.mcp;
 
 import cn.aslight.workhub.mcp.runtime.WorkhubPaths;
+import cn.aslight.workhub.service.agent.AgentChatProgress;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -633,6 +634,24 @@ public class McpRuntimeService {
         return List.copyOf(names);
     }
 
+    private AgentChatProgress chatProgress;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setChatProgress(@org.springframework.context.annotation.Lazy AgentChatProgress progress) {
+        chatProgress = progress;
+    }
+
+    /** 过程服务不可用时，调用方仍收到原工具的结果或错误。 */
+    private AgentChatProgress.Call observeStart(String name) {
+        if (chatProgress == null || turnToken() == null) return null;
+        try {
+            return chatProgress.startMcp(name, turnToken());
+        } catch (RuntimeException unavailable) {
+            log.warn("MCP 会话过程暂不可用");
+            return null;
+        }
+    }
+
     private ObjectNode toolsCallResult(JsonNode params, boolean modern) {
         ObjectNode result = modern ? modernResult() : objectMapper.createObjectNode();
         ArrayNode content = objectMapper.createArrayNode();
@@ -647,6 +666,8 @@ public class McpRuntimeService {
         long riskDoneAt = 0;
         JsonNode arguments = null;
         boolean executing = false;
+        AgentChatProgress.Call observed = null;
+        boolean returned = false;
         McpAuthorizationService.AuthorizedScope authorizedScope = null;
         try {
             name = requireText(params, "name");
@@ -737,20 +758,18 @@ public class McpRuntimeService {
                     }
                 }
             }
-            executing = true;
-            Object outcome;
-            if (employeeDatabaseCall(caller, name)) {
-                // 旧共享令牌携带 turn 时不得降级为普通数据库访问。也不接受请求参数自选调用身份或保护级别。
-                if (!caller.isEmployee() || agentDatabases == null || turnToken() == null) {
-                    throw new AgentQueryException(AgentQueryException.Reason.AGENT_ACCESS_DENIED);
-                }
-                outcome = "run_readonly_query".equals(name)
-                        ? agentDatabases.execute(caller, turnToken(), this::currentCatalog,
-                                requireText(arguments, "targetKey"), requireText(arguments, "profileKey"), requireText(arguments, "sql"))
-                        : registry().call(name, arguments);
-            } else {
-                outcome = registry().call(name, arguments);
+            boolean employeeDatabase = employeeDatabaseCall(caller, name);
+            // 旧共享令牌携带 turn 不能降级到普通数据库访问，也不能写入员工的执行过程。
+            if (employeeDatabase && (!caller.isEmployee() || agentDatabases == null || turnToken() == null)) {
+                throw new AgentQueryException(AgentQueryException.Reason.AGENT_ACCESS_DENIED);
             }
+            if (!caller.isExternal()) observed = observeStart(name);
+            executing = true;
+            Object outcome = employeeDatabase && "run_readonly_query".equals(name)
+                    ? agentDatabases.execute(caller, turnToken(), this::currentCatalog,
+                            requireText(arguments, "targetKey"), requireText(arguments, "profileKey"), requireText(arguments, "sql"))
+                    : registry().call(name, arguments);
+            returned = true;
             long executedAt = System.currentTimeMillis();
             String rendered = renderToolResult(caller, name, outcome);
             long finishedAt = System.currentTimeMillis();
@@ -763,7 +782,16 @@ public class McpRuntimeService {
                         revisionOf(outcome), timing, resultBytes);
             }
             text.put("text", rendered);
+            if (observed != null) {
+                try { observed.completed(outcome); }
+                catch (RuntimeException unavailable) { log.warn("MCP 会话过程结果未记录"); }
+            }
         } catch (Exception ex) {
+            try {
+                if (observed != null) observed.failed(ex, returned);
+                else if (!executing && !caller.isExternal() && ex instanceof AccessDeniedException
+                        && chatProgress != null && turnToken() != null) chatProgress.deniedMcp(name, turnToken());
+            } catch (RuntimeException unavailable) { log.warn("MCP 会话过程错误未记录"); }
             long finishedAt = System.currentTimeMillis();
             long duration = finishedAt - startedAt;
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();

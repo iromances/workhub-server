@@ -70,6 +70,16 @@ public final class FakeZCodeChatCliProcess {
                                 Map.of("assistantMessageId", "m1", "delta", "再汇总差异结论", "done", false, "kind", "reasoning_delta")));
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
                                 Map.of("assistantMessageId", "m1", "delta", "", "done", true, "kind", "reasoning_end")));
+                        if ("public".equals(mode)) {
+                            out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
+                                    Map.of("summaryId", "s1", "text", "已核对规则范围", "visibility", "public", "done", true, "kind", "reasoning_summary")));
+                            out.write(event(++seq, SESSION_ID, turnId, inputId, "tool.updated",
+                                    Map.of("toolName", "Read", "kind", "started", "toolCallId", "native-1")));
+                            out.write(event(++seq, SESSION_ID, turnId, inputId, "tool.updated",
+                                    Map.of("toolName", "Read", "kind", "completed", "toolCallId", "native-1")));
+                            out.write(event(++seq, SESSION_ID, turnId, inputId, "tool.updated",
+                                    Map.of("kind", "completed", "toolCallId", "mcp-no-name")));
+                        }
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
                                 Map.of("assistantMessageId", "m1", "delta", "已核", "done", false, "kind", "text_delta")));
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",

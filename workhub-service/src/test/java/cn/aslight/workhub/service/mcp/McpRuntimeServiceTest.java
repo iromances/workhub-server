@@ -7,6 +7,7 @@ import cn.aslight.workhub.integration.wecom.WecomRobotSendResult;
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
+import cn.aslight.workhub.service.agent.AgentChatProgress;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
 import cn.aslight.workhub.model.mcp.McpGovernanceConfigEntity;
 import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
@@ -2247,6 +2248,54 @@ class McpRuntimeServiceTest {
 
     private McpRuntimeService legacyRuntime() {
         return new McpRuntimeService(emptyResourceService(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+    }
+
+    @Test
+    void onlyInternalTurnsObserveToolExecutionAndProgressFailuresDoNotChangeTheResult() throws Exception {
+        var runtime = legacyRuntime();
+        attachCollaboration(runtime, mock(CollaborationTools.class));
+        var progress = mock(AgentChatProgress.class);
+        var call = mock(AgentChatProgress.Call.class);
+        var request = new MockHttpServletRequest();
+        var previous = RequestContextHolder.getRequestAttributes();
+        var security = SecurityContextHolder.getContext();
+        String name = "list_mcp_targets";
+        try {
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+            var baseline = resultOf(callTool(runtime, name, "{}"));
+            runtime.setChatProgress(progress);
+            assertEquals(baseline, resultOf(callTool(runtime, name, "{}")));
+            verifyNoInteractions(progress);
+            request.setParameter("turn", "turn-fixture");
+            when(progress.startMcp(name, "turn-fixture")).thenReturn(call)
+                    .thenThrow(new IllegalStateException("observer unavailable"));
+            org.mockito.Mockito.doThrow(new IllegalStateException("write failed")).when(call).completed(any());
+            var response = modern(runtime, "tools/call", "\"name\":\"list_mcp_targets\",\"arguments\":{}", name);
+            assertEquals(200, response.status());
+            assertFalse(objectMapper.readTree(response.body()).at("/result/isError").asBoolean());
+            verify(call).completed(any());
+            verify(call, never()).failed(any(), org.mockito.ArgumentMatchers.anyBoolean());
+            assertEquals(baseline, resultOf(callTool(runtime, name, "{}")));
+
+            var failed = mock(AgentChatProgress.Call.class);
+            when(progress.startMcp("get_business_line_context", "turn-fixture")).thenReturn(failed);
+            assertTrue(callTool(runtime, "get_business_line_context", "{}").at("/result/isError").asBoolean());
+            verify(failed).failed(any(), eq(false));
+            assertTrue(callTool(runtime, "list_collaboration_inbox", "{}").at("/result/isError").asBoolean());
+            verify(progress).deniedMcp("list_collaboration_inbox", "turn-fixture");
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            var auth = UsernamePasswordAuthenticationToken.authenticated("reader", null, List.of());
+            auth.setDetails(new McpCallerContext(McpCallerContext.CallerType.EXTERNAL_PAT, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                    42L, "reader", "Reader", List.of(), List.of(), "client", "Client", null));
+            SecurityContextHolder.getContext().setAuthentication(auth);
+            request.setParameter("turn", "external");
+            callTool(runtime, name, "{}");
+            verify(progress, never()).startMcp(any(), eq("external"));
+            verify(progress, never()).deniedMcp(any(), eq("external"));
+        } finally {
+            SecurityContextHolder.setContext(security);
+            RequestContextHolder.setRequestAttributes(previous);
+        }
     }
 
     /** 按新版协议的形状发请求；paramsBody 是 params 花括号里的内容。 */

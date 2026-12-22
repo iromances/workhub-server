@@ -3,6 +3,7 @@ package cn.aslight.workhub.controller.agent;
 import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.service.agent.AgentConversationService;
+import cn.aslight.workhub.service.agent.AgentProcessStream;
 import jakarta.validation.Valid;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
@@ -13,11 +14,13 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/agents/{agentId}/conversations")
 public class AgentConversationController {
     private final AgentConversationService service;
+    private final AgentProcessStream process;
     private final cn.aslight.workhub.service.agent.AgentChatStreamService streams;
 
-    public AgentConversationController(AgentConversationService service,
+    public AgentConversationController(AgentConversationService service, AgentProcessStream process,
                                        cn.aslight.workhub.service.agent.AgentChatStreamService streams) {
         this.service = service;
+        this.process = process;
         this.streams = streams;
     }
 
@@ -78,7 +81,17 @@ public class AgentConversationController {
     @GetMapping("/{id}/stream")
     @PreAuthorize("hasAuthority('agent:task:view')")
     public org.springframework.web.servlet.mvc.method.annotation.SseEmitter stream(@PathVariable String agentId,
-            @PathVariable String id, Authentication auth, @RequestParam(required = false) String runId) {
+            @PathVariable String id, Authentication auth, @RequestParam(required = false) String runId,
+            @RequestParam(defaultValue = "1") int processVersion, @RequestParam(defaultValue = "0") long after) {
+        if (processVersion == 2) return process.stream(agentId, id, runId, auth.getName(), after);
         return streams.stream(agentId, id, runId, auth.getName());
+    }
+
+    @GetMapping("/{id}/process")
+    @PreAuthorize("hasAuthority('agent:task:view')")
+    public ApiResponse<AgentChatProcess.Page> process(@PathVariable String agentId, @PathVariable String id,
+            Authentication auth, @RequestParam String runId, @RequestParam(defaultValue = "0") long after,
+            @RequestParam(defaultValue = "50") int limit, @RequestParam(required = false) Long through) {
+        return ApiResponse.success(process.page(agentId, id, runId, auth.getName(), after, limit, through));
     }
 }

@@ -12,6 +12,7 @@ import cn.aslight.workhub.model.mcp.McpCallerContext;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
 import cn.aslight.workhub.model.mcp.McpGovernanceConfigEntity;
 import cn.aslight.workhub.service.agent.AgentAccessService;
+import cn.aslight.workhub.service.agent.AgentChatProgress;
 import cn.aslight.workhub.service.agent.AgentMcpAuthentication;
 import cn.aslight.workhub.service.agent.AgentRunStore;
 import cn.aslight.workhub.service.agent.AgentToolContext;
@@ -344,6 +345,27 @@ class AgentDatabaseGatewayTest {
         assertEquals(1, usernames.size());
         assertTrue(Files.readString(directory.resolve("audit.jsonl")).contains("AGENT_ACCESS_DENIED"));
         noSensitiveValues(Files.readString(directory.resolve("audit.jsonl")));
+    }
+
+    @Test
+    void chatObservationUsesTheMaskedReceiptWithoutRunningTheQueryTwice() throws Exception {
+        var progress = mock(AgentChatProgress.class);
+        var call = mock(AgentChatProgress.Call.class);
+        runtime.setChatProgress(progress);
+        when(progress.startMcp(QUERY, TURN)).thenReturn(call);
+        var reply = result(query("select mobile from business_demo.event_record where event_id=10001", true));
+        assertTrue(reply.at("/result/dataMasked").asBoolean());
+        assertEquals(1, reply.at("/result/rows").size());
+        var receipt = org.mockito.ArgumentCaptor.forClass(Object.class);
+        verify(call).completed(receipt.capture());
+        var text = assertInstanceOf(String.class, receipt.getValue());
+        noSensitiveValues(text);
+        assertEquals(reply, JSON.readTree(text));
+        assertEquals(1, usernames.size());
+        as(McpCallerContext.internalService());
+        failed(query("select 1", false), "AGENT_ACCESS_DENIED");
+        verify(progress, times(1)).startMcp(QUERY, TURN);
+        assertEquals(1, usernames.size());
     }
 
     @Test

@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /** 数字员工的访问口径（REQ-c051a911 统一为对话口径，不再区分任务与对话）。 */
 @Service
@@ -62,6 +63,44 @@ public class AgentAccessService {
                 throw new IllegalArgumentException("业务线未配置环境: " + scope.businessLineCode() + "/" + scope.environmentCode());
             }
         }
+    }
+
+    /** 历史输出不能沿用已经收缩的授权范围。读取不额外要求任务执行权限。 */
+    void requireProcessScope(AgentDefinitionEntity agent, AgentRunEntity run) {
+        if (!processVisibility(agent).test(run.specificationJson())) {
+            throw new AccessDeniedException("本轮过程超出当前员工的业务范围");
+        }
+    }
+
+    /** 单次请求内复用同一范围的检查结果，下一页、重连或继续发送时重新核对。 */
+    Predicate<String> processVisibility(AgentDefinitionEntity agent) {
+        var current = json.readValue(agent.configurationJson(), AgentConfiguration.class);
+        return new Predicate<>() {
+            private Set<AgentScope> enabled;
+            private AgentScope single;
+            private boolean valid;
+
+            @Override public boolean test(String specification) {
+                if (specification == null) return false;
+                var scopes = json.readValue(specification, AgentRunSpec.class).scopes();
+                if (scopes.isEmpty()) return true;
+                if (!scopes.stream().allMatch(current::allowsScope)) return false;
+                // 不限业务线的员工可能有数十个环境。每次发送至多取一份当前启用范围，避免逐项查询。
+                if (enabled == null && (scopes.size() > 1 || single != null && !single.equals(scopes.getFirst()))) {
+                    enabled = Set.copyOf(allEnabledScopes());
+                }
+                if (enabled != null) return enabled.containsAll(scopes);
+                if (single != null) return valid;
+                single = scopes.getFirst();
+                try {
+                    validateScopes(scopes);
+                    valid = true;
+                } catch (IllegalArgumentException removed) {
+                    valid = false;
+                }
+                return valid;
+            }
+        };
     }
 
     /** 未限定范围的员工默认执行范围：全部启用业务线及其已配置环境，与 /api/agents/options 的 scopes 同口径。 */

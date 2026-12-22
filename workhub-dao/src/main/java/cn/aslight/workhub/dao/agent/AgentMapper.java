@@ -212,8 +212,47 @@ public interface AgentMapper {
 
     // ---- 事件与审计 ----
 
-    @Select("SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at FROM pm_agent_event WHERE run_id=#{runId} ORDER BY ordinal LIMIT 5000")
+    @Select("SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at FROM pm_agent_event WHERE run_id=#{runId} AND kind!='CHAT_STEP' ORDER BY ordinal LIMIT 5000")
     List<AgentEventEntity> listEvents(String runId);
+
+    // 过程游标使用本轮 ordinal，跳过内部事件。历史核验的 5000 条配额与此处隔离。
+    @Select("""
+            SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at FROM pm_agent_event
+            WHERE run_id=#{runId} AND kind='CHAT_STEP' AND ordinal>#{after} AND ordinal<=#{through}
+            ORDER BY ordinal LIMIT #{limit}
+            """)
+    List<AgentEventEntity> listProcessSteps(@Param("runId") String runId, @Param("after") long after,
+                                           @Param("through") long through, @Param("limit") int limit);
+
+    @Select("SELECT COALESCE(MAX(ordinal),0) FROM pm_agent_event WHERE run_id=#{runId} AND kind='CHAT_STEP'")
+    long processThrough(String runId);
+
+    @Select("SELECT COUNT(DISTINCT SUBSTRING(event_key,6,33)) FROM pm_agent_event WHERE run_id=#{runId} AND kind='CHAT_STEP'")
+    int processCount(String runId);
+
+    /** proc: 后是 33 位步骤标识。终态可以单独到达，故按标识计数，不解析消息列表的全部 JSON。 */
+    @Select("""
+            <script>
+            SELECT r.id AS run_id,
+             COUNT(DISTINCT CASE WHEN e.event_key LIKE 'proc:t%' THEN SUBSTRING(e.event_key,6,33) END)
+               - SUM(CASE WHEN e.event_key LIKE 'proc:t%:denied' THEN 1 ELSE 0 END) AS tool_count,
+             SUM(CASE WHEN e.event_key LIKE 'proc:s%' THEN 1 ELSE 0 END) AS summary_count,
+             CASE WHEN MAX(CASE WHEN e.event_key LIKE 'proc:%:issue' OR e.event_key LIKE 'proc:%:denied' THEN 1 ELSE 0 END)=1
+                  OR (r.status NOT IN ('QUEUED','RUNNING','CANCELLING')
+                    AND COUNT(DISTINCT CASE WHEN e.event_key LIKE 'proc:t%' THEN SUBSTRING(e.event_key,6,33) END)
+                      > SUM(CASE WHEN e.event_key LIKE 'proc:t%:ok' THEN 1 ELSE 0 END))
+                  THEN 1 ELSE 0 END AS has_issues,
+             MAX(CASE WHEN e.event_key='proc:incomplete' THEN 1 ELSE 0 END) AS incomplete,
+             COALESCE(r.elapsed_millis,0) AS elapsed_millis,
+             MAX(CASE WHEN e.kind='BUSINESS_MONITOR_RESULT' THEN 1 ELSE 0 END) AS has_monitor
+            FROM pm_agent_event e JOIN pm_agent_run r ON r.id=e.run_id
+            WHERE e.kind IN ('CHAT_STEP','BUSINESS_MONITOR_RESULT') AND e.run_id IN
+            <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            GROUP BY r.id,r.status,r.elapsed_millis
+            HAVING MAX(CASE WHEN e.kind='CHAT_STEP' THEN 1 ELSE 0 END)=1
+            </script>
+            """)
+    List<cn.aslight.workhub.model.agent.AgentChatProcess.Summary> processSummaries(@Param("ids") List<String> ids);
 
     /** 批量取多轮的思维链持久化事件（REQ-a94537c5，免迁移）：会话详情分页一次回填。 */
     @Select("""
@@ -356,7 +395,9 @@ public interface AgentMapper {
     @Select("""
             SELECT m.id, m.conversation_id, m.agent_id, m.ordinal, m.role, m.content, m.run_id, m.request_key, m.created_by, m.created_at,
               r.status AS run_status, r.error_message AS run_error_message,
-              (SELECT COUNT(*) FROM pm_agent_report rp WHERE rp.run_id=m.run_id) AS run_report_available
+              (SELECT COUNT(*) FROM pm_agent_report rp WHERE rp.run_id=m.run_id) AS run_report_available,
+              CASE WHEN r.agent_id=m.agent_id AND r.conversation_id=m.conversation_id AND r.message_id=m.id
+                AND m.role='ASSISTANT' THEN r.specification_json END AS process_specification
             FROM pm_agent_message m LEFT JOIN pm_agent_run r ON r.id=m.run_id
             WHERE m.conversation_id=#{conversationId} AND (#{beforeOrdinal} IS NULL OR m.ordinal < #{beforeOrdinal})
             ORDER BY m.ordinal DESC LIMIT #{limit}
@@ -489,6 +530,7 @@ public interface AgentMapper {
     /** 消息行（run_* 为关联轮次字段，员工消息状态按轮次合成；run_report_available>0 表示本轮有正式报告）。 */
     record MessageRow(String id, String conversationId, String agentId, int ordinal, String role,
                       String content, String runId, String requestKey, String createdBy,
-                      LocalDateTime createdAt, String runStatus, String runErrorMessage, long runReportAvailable) {
+                      LocalDateTime createdAt, String runStatus, String runErrorMessage, long runReportAvailable,
+                      String processSpecification) {
     }
 }
