@@ -32,6 +32,9 @@ import java.util.stream.Collectors;
  */
 @Service
 public class AgentWorkspaceService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolGradingSettings grading;
+
     private static final Logger log = LoggerFactory.getLogger(AgentWorkspaceService.class);
     private final AiUseCaseConfigService aiUseCaseConfigService;
     private final AiPromptTemplateRenderer promptRenderer;
@@ -144,6 +147,12 @@ public class AgentWorkspaceService {
         // REQ-2f35ccc2：组织关系段在模板渲染之后追加，不放进管理员可改的模板；没有关系时为空，输出与原来逐字一致。
         String relations = organization == null ? "" : organization.guideSection(agentId, runId, channel);
         if (!relations.isBlank()) rendered = rendered + "\n\n" + relations.stripTrailing();
+        if (grading != null && grading.useV3(scopes) && channel == AgentPlatformGuide.Channel.CLI_WITH_MCP) {
+            rendered += "\n\n本轮巡检报告使用 .workhub/report-v3.schema.json，显式填写 schemaVersion=3。"
+                    + "每项发现填写 risk 的业务线、环境及本项证据键，区分实际影响和潜在后果。"
+                    + "员工建议可选 P0 至 P3 或 UNASSESSED。未知事实留空，强制升级线索由平台核实。"
+                    + "非巡检报告和裸报告沿用 v2。";
+        }
         // 管理员模板可列出全部工具。最后明确本轮的实际能力，不改动持久化模板。
         return switch (channel) {
             case CLI_WITH_MCP -> rendered;
@@ -174,6 +183,12 @@ public class AgentWorkspaceService {
         Path target = directory.resolve("report-schema.json");
         try {
             Files.createDirectories(directory);
+            if (grading != null && grading.mode() == cn.aslight.workhub.service.ops.grading.PatrolGradingSettings.Mode.LIVE) {
+                Path v3 = directory.resolve("report-v3.schema.json");
+                if (!Files.isRegularFile(v3) || !AgentReportContract.SCHEMA_V3.equals(Files.readString(v3))) {
+                    Files.writeString(v3, AgentReportContract.SCHEMA_V3, StandardCharsets.UTF_8);
+                }
+            }
             if (Files.isRegularFile(target) && AgentReportContract.SCHEMA.equals(Files.readString(target, StandardCharsets.UTF_8))) {
                 return target;
             }

@@ -36,10 +36,24 @@ public class IterationTicketController {
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) String devOwner,
             @RequestParam(required = false) Boolean devUnassigned,
+            @RequestParam(defaultValue = "false") boolean openOnly,
+            @RequestParam(defaultValue = "false") boolean includeReleased,
+            @RequestParam(required = false) String nature,
+            @RequestParam(required = false) String handlingStatus,
+            @RequestParam(defaultValue = "false") boolean overdue,
+            @RequestParam(required = false) java.time.LocalDateTime asOf,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int pageSize) {
-        return ApiResponse.success(service.list(status, businessLineCode, environmentCode, systemName, severity,
-                sourceType, owner, keyword, devOwner, Boolean.TRUE.equals(devUnassigned), page, pageSize));
+        var filter = new IterationTicketFilter(businessLineCode, environmentCode, systemName, severity, sourceType,
+                owner, keyword, devOwner, Boolean.TRUE.equals(devUnassigned), openOnly, includeReleased)
+                .withHandling(nature, handlingStatus, overdue, asOf);
+        return ApiResponse.success(service.list(status, filter, page, pageSize));
+    }
+
+    @GetMapping("/dashboard/options")
+    @PreAuthorize("hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')")
+    public ApiResponse<TicketDashboardOptions> dashboardOptions() {
+        return ApiResponse.success(service.dashboardOptions());
     }
 
     @GetMapping("/options")
@@ -81,11 +95,12 @@ public class IterationTicketController {
     @PostMapping("/{id}/acknowledge")
     @PreAuthorize("hasAuthority('demand:ticket:operate')")
     public ApiResponse<IterationTicketResponse> acknowledge(@PathVariable Long id,
-                                                            @RequestBody Map<String, Long> body,
+                                                            @Valid @RequestBody TicketAcknowledgementRequest body,
                                                             Authentication auth) {
-        Long version = body == null ? null : body.get("expectedVersion");
-        if (version == null) throw new IllegalArgumentException("版本号不能为空");
-        return ApiResponse.success(service.acknowledge(id, version, auth.getName()));
+        if (body.assessmentVersion() == null && body.requestId() == null && body.nextAction() == null && body.nextUpdateAt() == null) {
+            return ApiResponse.success(service.acknowledge(id, body.expectedVersion().longValue(), auth.getName()));
+        }
+        return ApiResponse.success(service.acknowledgeManaged(id, body, auth.getName()));
     }
 
     @PostMapping("/{id}/submit-test/review")

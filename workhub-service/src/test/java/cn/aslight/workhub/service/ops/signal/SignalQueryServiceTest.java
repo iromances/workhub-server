@@ -90,7 +90,7 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void dismissingMarksTheFingerprintAsNoiseOnEveryLineAndAudits() {
+    void dismissingOnlyMarksTheBoundScopeAsNoiseAndAudits() {
         distinctSignal(0, "订单 1 扣款失败");
         signal(OTHER_LINE, SERVICE, "cn.demo.Logger0", "订单 1 扣款失败", stackOf(0), null);
         merge.ingest();
@@ -101,9 +101,10 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
         assertEquals(SignalSupport.DISMISSED, dismissed.status());
         assertEquals("ops", dismissed.dismissedBy());
         assertEquals("业务校验报错，不是故障", dismissed.dismissReason());
-        assertEquals(2, dictionaryMapper.count(null, null, SignalSupport.CATEGORY_NOISE, null), "两条线的同指纹字典都归为噪声");
+        assertEquals(1, dictionaryMapper.count(null, null, SignalSupport.CATEGORY_NOISE, null), "仅当前线标噪声");
+        assertEquals(1, dictionaryMapper.count(OTHER_LINE, ENV, SignalSupport.CATEGORY_UNKNOWN, null));
         assertEquals(0, incidentMapper.listPending(nowUtc().plusYears(1), 10).size(), "待派的事件一并关闭");
-        assertEquals(SignalSupport.DISMISSED, incidentMapper.list(OTHER_LINE, ENV, null, null, null, null, 10, 0).getFirst().getStatus());
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.list(OTHER_LINE, ENV, null, null, null, null, 10, 0).getFirst().getStatus());
         verify(audit).operation(eq("ops"), eq("ops:system-alert:manage"), eq("DISMISS"), eq("SIGNAL_INCIDENT"), eq(String.valueOf(mine.getId())),
                 anyString(), contains("业务校验报错"), eq("SUCCESS"), isNull(), isNull());
 

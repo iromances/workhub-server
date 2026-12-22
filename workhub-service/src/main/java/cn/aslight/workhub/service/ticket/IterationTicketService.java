@@ -8,6 +8,8 @@ import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.agent.AgentConfiguration;
+import cn.aslight.workhub.model.agent.AgentConversationEntity;
+import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentEventEntity;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
@@ -16,7 +18,9 @@ import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.project.ProjectInvolvedSystemEntity;
 import cn.aslight.workhub.model.ticket.*;
 import cn.aslight.workhub.service.agent.AgentJenkinsPolicy;
-import cn.aslight.workhub.service.agent.AgentReportContract;
+import cn.aslight.workhub.service.agent.FindingDecision;
+import cn.aslight.workhub.service.agent.PatrolReportAction;
+import cn.aslight.workhub.service.ops.signal.SignalBinding;
 import cn.aslight.workhub.service.agent.AgentReportService;
 import cn.aslight.workhub.service.intake.RepositoryBlameService;
 import cn.aslight.workhub.service.notification.NotificationService;
@@ -54,11 +58,20 @@ public class IterationTicketService {
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private TicketSlaService slaService;
+    @Autowired
+    private SignalBinding signalBinding;
+    @Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolReportIntake grading;
+    @Autowired
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.grading.PatrolHandlingService handling;
+    @Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolSecurityAudit patrolAudit;
     private static final Logger log = LoggerFactory.getLogger(IterationTicketService.class);
     private static final DateTimeFormatter NO_DATE = DateTimeFormatter.BASIC_ISO_DATE;
-    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
+    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2", "P3");
     /** 轮次事件键：同一轮次的巡检报告只自动建单一次。 */
-    static final String INGEST_EVENT_KEY = "report:tickets-ingested";
+    static final String INGEST_EVENT_KEY = PatrolReportAction.EVENT_KEY;
     static final String SOURCE_PATROL = "AGENT_PATROL";
 
     private final IterationTicketMapper tickets;
@@ -142,46 +155,55 @@ public class IterationTicketService {
                                             String systemName, String severity, String sourceType, String owner, String keyword,
                                             String devOwner, boolean devUnassigned,
                                             int page, int pageSize) {
+        return list(status, new IterationTicketFilter(businessLineCode, environmentCode, systemName, severity,
+                sourceType, owner, keyword, devOwner, devUnassigned, false, false), page, pageSize);
+    }
+
+    public IterationTicketPageResponse list(String status, IterationTicketFilter filter, int page, int pageSize) {
         int safePage = Math.max(page, 1);
         int safeSize = Math.min(Math.max(pageSize, 1), 100);
         String st = trimToNull(status);
-        String bl = trimToNull(businessLineCode);
-        String env = upperOrNull(environmentCode);
-        String sys = trimToNull(systemName);
-        String sev = upperOrNull(severity);
-        String src = upperOrNull(sourceType);
-        String own = trimToNull(owner);
-        String kw = trimToNull(keyword);
-        String dev = trimToNull(devOwner);
-        boolean unassigned = devUnassigned && dev == null;
-
-        long total = tickets.count(st, bl, env, sys, sev, src, own, kw, dev, unassigned);
+        filter = filter.at(now());
+        long total = tickets.count(st, filter);
         List<IterationTicketEntity> rows = total == 0 ? List.of()
-                : tickets.list(st, bl, env, sys, sev, src, own, kw, dev, unassigned, (safePage - 1) * safeSize, safeSize);
+                : tickets.list(st, filter, (long) (safePage - 1) * safeSize, safeSize);
         Map<String, String> lineNames = businessLineNameMap();
-        List<IterationTicketResponse> items = rows.stream().map(row -> toResponse(row, lineNames, List.of())).toList();
+        var finished = finishedAssessments(rows);
+        List<IterationTicketResponse> items = rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished)).toList();
 
         Map<String, Long> statusCounts = new LinkedHashMap<>();
         for (String code : IterationTicketStateRules.ALL_STATUSES) {
             statusCounts.put(code, 0L);
         }
         long allCount = 0L;
-        for (IterationTicketMapper.StatusCount entry : tickets.countByStatus(bl, env, sys, sev, src, own, kw, dev, unassigned)) {
+        for (IterationTicketMapper.StatusCount entry : tickets.countByStatus(filter)) {
             if (entry == null || entry.status() == null) continue;
             statusCounts.put(entry.status(), entry.cnt());
             allCount += entry.cnt();
         }
         statusCounts.put("ALL", allCount);
-        return new IterationTicketPageResponse(total, safePage, safeSize, items, statusCounts);
+        return new IterationTicketPageResponse(total, safePage, safeSize, items, statusCounts,
+                filter.asOf(), IterationTicketFilter.ZONE, IterationTicketFilter.SCOPE_VERSION);
     }
 
-    /** 页面下拉选项：业务线（含环境）、启用涉及系统（含中台）、活跃用户、启用数字员工、已配置 Jenkins 测试构建绑定。 */
-    public IterationTicketOptionsResponse options() {
-        List<IterationTicketOptionsResponse.BusinessLineOption> lineOptions = businessLines.findAll(null).stream()
+    /** 巡检中心的筛选项只需业务线和环境，不读取用户、员工和构建配置。 */
+    public TicketDashboardOptions dashboardOptions() {
+        var lines = businessLines.findAll(null).stream()
                 .filter(bl -> Boolean.TRUE.equals(bl.getEnabled()))
-                .map(bl -> new IterationTicketOptionsResponse.BusinessLineOption(
-                        bl.getBusinessLineCode(), bl.getBusinessLineName(), parseEnvironments(bl.getSupportedEnvironments())))
-                .toList();
+                .map(bl -> {
+                    var environments = parseEnvironments(bl.getSupportedEnvironments());
+                    var enabled = environments.stream().filter(env -> grading != null && grading.live(bl.getBusinessLineCode(), env)).toList();
+                    return new IterationTicketOptionsResponse.BusinessLineOption(
+                            bl.getBusinessLineCode(), bl.getBusinessLineName(), environments, enabled);
+                }).toList();
+        boolean managed = grading != null && lines.stream().anyMatch(line -> line.environments().stream()
+                .anyMatch(env -> grading.managed(line.code(), env)));
+        return new TicketDashboardOptions(lines, managed);
+    }
+
+    /** 工单页面另需涉及系统、用户、数字员工和 Jenkins 构建绑定。 */
+    public IterationTicketOptionsResponse options() {
+        var lineOptions = dashboardOptions().businessLines();
         List<IterationTicketOptionsResponse.UserOption> userOptions = users.findActiveUsers().stream()
                 .map(u -> new IterationTicketOptionsResponse.UserOption(u.userName(), u.displayName()))
                 .toList();
@@ -228,7 +250,13 @@ public class IterationTicketService {
     public IterationTicketResponse detail(Long id) {
         IterationTicketEntity entity = requireTicket(id);
         List<IterationTicketLogEntity> ticketLogs = logs.listByTicketId(id);
-        return toResponse(entity, businessLineNameMap(), ticketLogs);
+        return toResponse(entity, businessLineNameMap(), ticketLogs, finishedAssessments(List.of(entity)));
+    }
+
+    private void requireWritableLevel(String severity, String line, String env) {
+        if ("P3".equals(severity) && (grading == null || !grading.live(line, env))) {
+            throw new IllegalArgumentException("当前业务线和环境尚未启用 P3，不能新增或迁入该级别工单");
+        }
     }
 
     /** 页面手工新建迭代工单。 */
@@ -237,6 +265,7 @@ public class IterationTicketService {
         BusinessLineEntity line = requireEnabledBusinessLine(request.businessLineCode());
         String severity = normalizeSeverity(request.severity(), "P1");
         String env = normalizeEnvironment(request.environmentCode(), line);
+        requireWritableLevel(severity, line.getBusinessLineCode(), env);
         LocalDateTime now = now();
 
         IterationTicketEntity entity = new IterationTicketEntity();
@@ -288,6 +317,7 @@ public class IterationTicketService {
         String resolvedBl = resolveChatBusinessLine(businessLineCode, spec);
         BusinessLineEntity line = requireEnabledBusinessLine(resolvedBl);
         String resolvedEnv = resolveChatEnvironment(environmentCode, resolvedBl, spec, line);
+        requireWritableLevel(safeSeverity, resolvedBl, resolvedEnv);
         String resolvedSystem = resolveChatSystemName(systemName, repoName, resolvedBl);
 
         String effectiveSig = trimToNull(signature);
@@ -297,7 +327,7 @@ public class IterationTicketService {
             effectiveSig = effectiveSig.substring(0, 200);
         }
 
-        IterationTicketEntity existing = tickets.findActiveBySignature(resolvedBl, effectiveSig);
+        IterationTicketEntity existing = tickets.findActiveBySignature(resolvedBl, resolvedEnv, effectiveSig);
         if (existing != null) {
             return new ChatCreateResult(false, detail(existing.getId()));
         }
@@ -338,111 +368,238 @@ public class IterationTicketService {
     /** 巡检自动建单的处理计数：新建 / 累加到未完结工单 / 命中人工关闭未重建 / 不符合建单条件。 */
     public record IngestResult(int created, int merged, int skipped, int ignored) { }
 
-    /**
-     * 巡检报告自动建单（v2.2）：轮次完成后，把报告里符合 {@link AgentReportContract#ticketable} 的问题建成迭代工单
-     * （来源「巡检自动」）。同业务线同签名按最近一张工单去重：未完结的只累加发现次数；人工关闭的不再重建；
-     * 已上线后再次出现才新建。问题引入人经 GitLab 复核并对上账号时指派研发负责人、发站内信。同一轮次只摄取一次。
-     */
+    private record Candidate(JsonNode finding, AgentScope scope, String signature, FindingDecision decision,
+                             LocalDateTime firstSeenAt, String firstSeenSource, LocalDateTime lastSeenAt,
+                             SignalBinding.Target signal) {
+        String key() { return finding.path("key").asText(); }
+        String severity() { return finding.path("severity").asText(); }
+        PatrolReportAction action(Long ticketId) {
+            return new PatrolReportAction(key(), scope, signature, decision.outcome(), severity(), ticketId,
+                    signal == null ? null : signal.incidentId(), lastSeenAt);
+        }
+    }
+
+    /** 同一轮次只受理一次。先保存工单及允许路由的决定，事务提交后由轮次钩子触发通报。 */
     @Transactional
     public IngestResult ingestReport(String runId) {
         IngestResult none = new IngestResult(0, 0, 0, 0);
         if (runId == null || runId.isBlank() || reportService == null) return none;
-        AgentRunEntity run = agents.findRun(runId);
+        AgentRunEntity run = agents.lockRun(runId);
         if (run == null || !"COMPLETED".equals(run.status())) return none;
         if (agents.findEventByKey(runId, INGEST_EVENT_KEY) != null) return none;
+        var conversation = agents.findConversation(run.conversationId());
+        if (conversation == null || AgentConversationEntity.TICKET_RECHECK.equals(conversation.source())) return none;
         JsonNode report = reportService.findings(runId);
         if (report == null || !"INSPECTION".equals(report.path("reportType").asText())) return none;
-
-        List<JsonNode> candidates = new ArrayList<>();
-        for (JsonNode finding : report.path("findings")) {
-            if (finding.isObject() && AgentReportContract.ticketable(finding) && (patrolEvidence == null || patrolEvidence.permits(runId, finding.path("key").asText(), "TICKET"))) candidates.add(finding);
-        }
-        if (candidates.isEmpty()) return none;
-
-        // 业务线与环境取本轮授权范围的首项；业务线未启用时整份报告跳过
-        AgentRunSpec spec = parseRunSpec(run);
-        String scopeLine = spec.scopes().isEmpty() ? null : trimToNull(spec.scopes().getFirst().businessLineCode());
-        BusinessLineEntity line = scopeLine == null ? null : businessLines.findByCode(scopeLine);
-        if (line == null || !Boolean.TRUE.equals(line.getEnabled())) {
-            log.warn("Inspection tickets skipped: business line of the run scope is missing or disabled. runId={}, businessLineCode={}",
-                    runId, scopeLine);
-            return new IngestResult(0, 0, 0, candidates.size());
-        }
-        String environment = spec.scopes().isEmpty() ? null : upperOrNull(spec.scopes().getFirst().environmentCode());
-        if (environment == null) environment = "PROD";
-
+        var stored = reports.find(runId);
+        String reportId = stored == null ? null : stored.id();
         LocalDateTime now = now();
-        agents.insertEvent(new AgentEventEntity(UUID.randomUUID().toString(), runId, INGEST_EVENT_KEY, agents.nextEventOrdinal(runId),
-                "REPORT_TICKETS_INGESTED", json.writeValueAsString(Map.of("candidates", candidates.size())), "agent-runtime", now));
+        LocalDateTime submittedAt = stored == null || stored.createdAt() == null ? now : stored.createdAt();
+        if (grading != null && grading.route(run, conversation, report, parseRunSpec(run).scopes(), submittedAt, now)) {
+            agents.insertEvent(new AgentEventEntity(UUID.randomUUID().toString(), runId, INGEST_EVENT_KEY,
+                    agents.nextEventOrdinalForUpdate(runId), "REPORT_TICKETS_INGESTED",
+                    json.writeValueAsString(Map.of("managed", true, "actions", List.of())), "agent-runtime", now));
+            return none;
+        }
+        // v3 必须经过事实判级，绝不使用建议值回退到 v2 的自动动作。
+        if (report.path("schemaVersion").asInt(2) != 2) return none;
+        var candidates = candidates(run, conversation, report, submittedAt, now);
+        if (candidates.isEmpty()) return none;
 
         var agent = agents.findAgent(run.agentId());
         String agentName = agent != null ? agent.name() : run.agentId();
-        String reportId = findLatestReportId(runId);
-        int created = 0;
-        int merged = 0;
-        int skipped = 0;
-        for (JsonNode finding : candidates) {
-            String signature = abbreviate(finding.path("signature").asText().trim(), 200);
-            IterationTicketEntity latest = tickets.findLatestBySignature(line.getBusinessLineCode(), signature);
-            if (latest != null) {
-                if (IterationTicketStateRules.CLOSED.equals(latest.getStatus())) {
-                    // 尊重人工关闭的结论：同一问题不再自动重建
-                    if (patrolEvidence!=null) patrolEvidence.receipt(runId,finding.path("key").asText(),"TICKET","CLOSED",latest.getId());
-                    skipped++;
-                    continue;
-                }
-                if (!IterationTicketStateRules.RELEASED.equals(latest.getStatus())) {
-                    tickets.bumpOccurrence(latest.getId(), now, runId, reportId);
-                    if (patrolEvidence!=null) patrolEvidence.receipt(runId,finding.path("key").asText(),"TICKET","MERGED",latest.getId());
-                    merged++;
-                    continue;
-                }
-            }
-            boolean seenAfterRelease = latest != null;
-            IterationTicketIntroducerResponse introducer = resolveAttribution(line.getBusinessLineCode(), finding.path("introducer"));
-
-            IterationTicketEntity entity = new IterationTicketEntity();
-            entity.setTitle(requireTitle(finding.path("title").asText()));
-            entity.setSeverity(finding.path("severity").asText().toUpperCase(Locale.ROOT));
-            entity.setStatus(IterationTicketStateRules.PENDING_DEV);
-            entity.setBusinessLineCode(line.getBusinessLineCode());
-            entity.setEnvironmentCode(environment);
-            entity.setSourceType(SOURCE_PATROL);
-            entity.setSourceAgentId(run.agentId());
-            entity.setSourceAgentName(agentName);
-            entity.setSourceConversationId(run.conversationId());
-            entity.setSourceRunId(run.id());
-            entity.setSourceReportId(reportId);
-            entity.setSignature(signature);
-            entity.setProblemSummary(abbreviate(trimToNull(finding.path("trigger").asText()), 4000));
-            entity.setEvidenceSummary(abbreviate(trimToNull(evidenceOf(report, finding.path("key").asText())), 12000));
-            entity.setRootCause(abbreviate(trimToNull(finding.path("analysis").asText()), 4000));
-            entity.setFixSuggestion(abbreviate(trimToNull(finding.path("recommendation").asText()), 4000));
-            entity.setOccurrenceCount(1);
-            entity.setLastSeenAt(now);
-            entity.setIntroducerJson(introducer == null ? null : json.writeValueAsString(introducer));
-            entity.setDevOwner(introducer == null ? null : introducer.matchedUserName());
-            entity.setRepoName(abbreviate(introducer == null ? null : introducer.repository(), 200));
-            entity.setSystemName(resolveChatSystemName(null, entity.getRepoName(), line.getBusinessLineCode()));
-            entity.setCreatedBy(run.requestedBy());
-            entity.setVersion(0L);
-            entity.setCreatedAt(now);
-            entity.setUpdatedAt(now);
-
-            insertWithGeneratedTicketNo(entity);
-            recordLog(entity.getId(), "CREATE", null, entity.getStatus(), run.requestedBy(),
-                    "数字员工「" + agentName + "」巡检报告自动建单" + (seenAfterRelease ? "（上线后再次发现）" : "")
-                            + attributionNote(introducer), now);
-            if (patrolEvidence!=null) patrolEvidence.receipt(runId,finding.path("key").asText(),"TICKET","CREATED",entity.getId());
-            created++;
-            if (introducer != null && introducer.matchedUserName() != null) {
-                notifyAssignee(introducer.matchedUserName(), run.requestedBy(), entity, "巡检自动建单并指派给你",
-                        "数字员工「" + agentName + "」巡检发现的问题已自动建单，疑似由你提交的代码引入，请及时跟进。");
-            }
+        var actions = new ArrayList<PatrolReportAction>();
+        int created = 0, merged = 0, skipped = 0, ignored = 0;
+        // v2 的独立报告至多一个明确范围，信号批次也只属于一个业务线与环境。
+        var scope = candidates.getFirst().scope();
+        var line = businessLines.findByCode(scope.businessLineCode());
+        if (line == null || !Boolean.TRUE.equals(line.getEnabled())
+                || !parseEnvironments(line.getSupportedEnvironments()).contains(scope.environmentCode())) {
+            return new IngestResult(0, 0, 0, candidates.size());
         }
-        log.info("Inspection tickets ingested. runId={}, businessLineCode={}, created={}, merged={}, skipped={}",
-                runId, line.getBusinessLineCode(), created, merged, skipped);
-        return new IngestResult(created, merged, skipped, 0);
+        boolean lineLocked = false;
+        for (var candidate : candidates) {
+            if (!scope.equals(candidate.scope())) {
+                ignored++;
+                continue;
+            }
+            boolean alert = patrolEvidence == null || patrolEvidence.permits(runId, candidate.key(), "ALERT");
+            if (candidate.decision().outcome() == FindingDecision.Outcome.RESOLVED
+                    || patrolEvidence != null && !patrolEvidence.permits(runId, candidate.key(), "TICKET")) {
+                if (alert) actions.add(candidate.action(null));
+                continue;
+            }
+            if (!lineLocked) {
+                businessLines.lockIdByCode(scope.businessLineCode());
+                lineLocked = true;
+            }
+            IterationTicketEntity latest = tickets.lockPatrolBySignature(scope.businessLineCode(), scope.environmentCode(),
+                    candidate.signature());
+            if (latest != null && latest.getAssessmentId() != null) {
+                ignored++;
+                continue;
+            }
+            if (latest != null && IterationTicketStateRules.CLOSED.equals(latest.getStatus())) {
+                receipt(runId, candidate, "CLOSED", latest.getId());
+                skipped++;
+                if (alert) actions.add(candidate.action(null));
+                continue;
+            }
+            if (latest != null && latest.getLastSeenAt() != null && candidate.lastSeenAt().isBefore(latest.getLastSeenAt())) {
+                receipt(runId, candidate, "MERGED", latest.getId());
+                ignored++;
+                continue;
+            }
+            if (latest != null && !IterationTicketStateRules.RELEASED.equals(latest.getStatus())) {
+                mergePatrol(latest, candidate, report, runId, reportId, now);
+                receipt(runId, candidate, "MERGED", latest.getId());
+                merged++;
+                if (alert && latest.getSeverity().equals(candidate.severity())) actions.add(candidate.action(latest.getId()));
+                continue;
+            }
+            var ticket = createPatrolTicket(run, line, report, reportId, candidate, agentName, latest != null, now);
+            receipt(runId, candidate, "CREATED", ticket.getId());
+            if (alert) actions.add(candidate.action(ticket.getId()));
+            created++;
+        }
+        agents.insertEvent(new AgentEventEntity(UUID.randomUUID().toString(), runId, INGEST_EVENT_KEY,
+                agents.nextEventOrdinalForUpdate(runId), "REPORT_TICKETS_INGESTED",
+                json.writeValueAsString(Map.of("candidates", candidates.size(), "actions", actions)), "agent-runtime", now));
+        log.info("Inspection tickets ingested. runId={}, created={}, merged={}, skipped={}, ignored={}",
+                runId, created, merged, skipped, ignored);
+        return new IngestResult(created, merged, skipped, ignored);
+    }
+
+    private List<Candidate> candidates(AgentRunEntity run, AgentConversationEntity conversation, JsonNode report,
+                                       LocalDateTime submittedAt, LocalDateTime now) {
+        List<AgentScope> scopes = parseRunSpec(run).scopes().stream().distinct().toList();
+        boolean signal = AgentConversationEntity.SIGNAL.equals(conversation.source());
+        Map<String, SignalBinding.Target> targets = signal ? signalBinding.targets(run) : Map.of();
+        List<Candidate> result = new ArrayList<>();
+        for (var finding : report.path("findings")) {
+            String key = finding.path("key").asText("");
+            var target = targets.get(key);
+            AgentScope scope = signal ? (target == null ? null : target.scope()) : scopes.size() == 1 ? scopes.getFirst() : null;
+            String signature = finding.path("signature").asText("").strip();
+            if (scope == null || !scopes.contains(scope)) {
+                agents.insertAudit(UUID.randomUUID().toString(), "RUN", run.id(), "PATROL_SCOPE_UNVERIFIED",
+                        "agent-runtime", json.writeValueAsString(Map.of("key", key)), now);
+                continue;
+            }
+            var decision = signal ? target.classify(report, finding, now)
+                    : FindingDecision.classify(report, finding, scope, signature, null, now);
+            if (decision.outcome() == FindingDecision.Outcome.UNVERIFIED) continue;
+            boolean fromSignal = target != null && target.firstSeenAt() != null;
+            LocalDateTime first = fromSignal ? target.firstSeenAt() : decision.firstObservation();
+            LocalDateTime last = decision.lastObservation() == null ? submittedAt : decision.lastObservation();
+            if (first == null) first = submittedAt;
+            if (first.isAfter(last) || last.isAfter(now)) continue;
+            result.add(new Candidate(finding, scope, signature, decision, first,
+                    fromSignal ? "SIGNAL" : "REPORT", last, target));
+        }
+        return result;
+    }
+
+    private void receipt(String runId, Candidate candidate, String status, Long ticketId) {
+        if (patrolEvidence != null) patrolEvidence.receipt(runId, candidate.key(), "TICKET", status, ticketId);
+    }
+
+    private void mergePatrol(IterationTicketEntity ticket, Candidate candidate, JsonNode report, String runId,
+                             String reportId, LocalDateTime now) {
+        String before = ticket.getSeverity();
+        if (ticket.getFirstSeenAt() == null) {
+            ticket.setFirstSeenAt(ticket.getCreatedAt());
+            ticket.setFirstSeenSource("CREATED_AT");
+        }
+        boolean earlier = candidate.firstSeenAt().isBefore(ticket.getFirstSeenAt());
+        if (earlier) {
+            ticket.setFirstSeenAt(candidate.firstSeenAt());
+            ticket.setFirstSeenSource(candidate.firstSeenSource());
+        }
+        boolean upgraded = candidate.severity().compareTo(before) < 0;
+        if (upgraded) ticket.setSeverity(candidate.severity());
+        updatePeak(ticket);
+        if (earlier || upgraded) applyDueTimes(ticket, ticket.getFirstSeenAt());
+        ticket.setSourceRunId(runId);
+        ticket.setSourceReportId(reportId);
+        ticket.setLastSeenAt(candidate.lastSeenAt());
+        ticket.setEvidenceSummary(abbreviate(evidenceOf(report, candidate.key()), 12000));
+        ticket.setUpdatedAt(now);
+        // 信号入库时已关联并计数，核实报告只能补证。
+        boolean counted = candidate.signal() != null && ticket.getId().equals(candidate.signal().relatedTicketId());
+        if (tickets.mergePatrolFinding(ticket, counted ? 0 : 1) != 1) {
+            throw new IllegalStateException("巡检工单已被更新，请重试");
+        }
+        if (upgraded) {
+            if (baselineGuard != null) baselineGuard.invalidate(ticket);
+            recordLog(ticket.getId(), "SEVERITY_UP", ticket.getStatus(), ticket.getStatus(), "system",
+                    upgradeNote(ticket, before, now) + "，轮次 " + runId + "，发现 " + candidate.key(), now);
+        }
+    }
+
+    private static void updatePeak(IterationTicketEntity ticket) {
+        if (ticket.getPeakSeverity() == null || ticket.getSeverity().compareTo(ticket.getPeakSeverity()) < 0) {
+            ticket.setPeakSeverity(ticket.getSeverity());
+        }
+    }
+
+    private static String upgradeNote(IterationTicketEntity ticket, String before, LocalDateTime now) {
+        boolean late = ticket.getAcknowledgedAt() == null && ticket.getRespondDueAt() != null
+                && !ticket.getRespondDueAt().isAfter(now)
+                || ticket.getResolveDueAt() != null && !ticket.getResolveDueAt().isAfter(now);
+        return "巡检工单升档 " + before + " → " + ticket.getSeverity() + (late ? "（升级时已超窗）" : "");
+    }
+
+    private IterationTicketEntity createPatrolTicket(AgentRunEntity run, BusinessLineEntity line, JsonNode report,
+                                                       String reportId, Candidate candidate, String agentName,
+                                                       boolean seenAfterRelease, LocalDateTime now) {
+        JsonNode finding = candidate.finding();
+        String runId = run.id();
+        String signature = candidate.signature();
+        String environment = candidate.scope().environmentCode();
+        IterationTicketIntroducerResponse introducer = resolveAttribution(line.getBusinessLineCode(), finding.path("introducer"));
+
+        IterationTicketEntity entity = new IterationTicketEntity();
+        entity.setTitle(requireTitle(finding.path("title").asText()));
+        entity.setSeverity(finding.path("severity").asText().toUpperCase(Locale.ROOT));
+        entity.setStatus(IterationTicketStateRules.PENDING_DEV);
+        entity.setBusinessLineCode(line.getBusinessLineCode());
+        entity.setEnvironmentCode(environment);
+        entity.setSourceType(SOURCE_PATROL);
+        entity.setSourceAgentId(run.agentId());
+        entity.setSourceAgentName(agentName);
+        entity.setSourceConversationId(run.conversationId());
+        entity.setSourceRunId(run.id());
+        entity.setSourceReportId(reportId);
+        entity.setSignature(signature);
+        entity.setProblemSummary(abbreviate(trimToNull(finding.path("trigger").asText()), 4000));
+        entity.setEvidenceSummary(abbreviate(trimToNull(evidenceOf(report, finding.path("key").asText())), 12000));
+        entity.setRootCause(abbreviate(trimToNull(finding.path("analysis").asText()), 4000));
+        entity.setFixSuggestion(abbreviate(trimToNull(finding.path("recommendation").asText()), 4000));
+        entity.setOccurrenceCount(1);
+        entity.setFirstSeenAt(candidate.firstSeenAt());
+        entity.setFirstSeenSource(candidate.firstSeenSource());
+        entity.setInitialSeverity(entity.getSeverity());
+        entity.setPeakSeverity(entity.getSeverity());
+        entity.setLastSeenAt(candidate.lastSeenAt());
+        entity.setIntroducerJson(introducer == null ? null : json.writeValueAsString(introducer));
+        entity.setDevOwner(introducer == null ? null : introducer.matchedUserName());
+        entity.setRepoName(abbreviate(introducer == null ? null : introducer.repository(), 200));
+        entity.setSystemName(resolveChatSystemName(null, entity.getRepoName(), line.getBusinessLineCode()));
+        entity.setCreatedBy(run.requestedBy());
+        entity.setVersion(0L);
+        entity.setCreatedAt(now);
+        entity.setUpdatedAt(now);
+
+        insertWithGeneratedTicketNo(entity);
+        recordLog(entity.getId(), "CREATE", null, entity.getStatus(), run.requestedBy(),
+                "数字员工「" + agentName + "」巡检报告自动建单" + (seenAfterRelease ? "（上线后再次发现）" : "")
+                        + attributionNote(introducer), now);
+        if (introducer != null && introducer.matchedUserName() != null) {
+            afterCommit(() -> notifyAssignee(introducer.matchedUserName(), run.requestedBy(), entity, "巡检自动建单并指派给你",
+                    "数字员工「" + agentName + "」巡检发现的问题已自动建单，疑似由你提交的代码引入，请及时跟进。"));
+        }
+        return entity;
     }
 
     /**
@@ -538,7 +695,8 @@ public class IterationTicketService {
             default -> tickets.listForAgent(run.agentId(), null, null, st, 50);
         };
         Map<String, String> lineNames = businessLineNameMap();
-        return rows.stream().map(row -> toResponse(row, lineNames, List.of())).toList();
+        var finished = finishedAssessments(rows);
+        return rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished)).toList();
     }
 
     /** 编辑工单基础信息、问题分析与各阶段协作字段（乐观锁校验）。 */
@@ -547,6 +705,12 @@ public class IterationTicketService {
         IterationTicketEntity ticket = requireLockedTicket(id, req.expectedVersion());
         if (IterationTicketStateRules.isTerminal(ticket.getStatus())) {
             throw new IllegalArgumentException("已上线工单为终态，不允许修改");
+        }
+        if (ticket.getAssessmentId() != null && (req.severity() != null && !req.severity().equals(ticket.getSeverity())
+                || req.environmentCode() != null && !req.environmentCode().equalsIgnoreCase(ticket.getEnvironmentCode())
+                || req.evidenceSummary() != null && !Objects.equals(trimToNull(req.evidenceSummary()), ticket.getEvidenceSummary()))) {
+            if (patrolAudit != null) patrolAudit.denied(operator, "EDIT", ticket.getAssessmentId(), "demand:ticket:operate");
+            throw new org.springframework.security.access.AccessDeniedException("受管工单的等级、范围及证据须通过处置动作修改");
         }
         String previousSeverity = ticket.getSeverity();
         String previousEnvironment = ticket.getEnvironmentCode();
@@ -576,13 +740,31 @@ public class IterationTicketService {
         if (req.releaseSummary() != null) ticket.setReleaseSummary(trimToNull(req.releaseSummary()));
 
         LocalDateTime now = now();
-        // REQ-8537152e：级别或环境变了，时限按新级别、新环境的策略从修改时刻起重算
-        if (!previousSeverity.equals(ticket.getSeverity()) || !previousEnvironment.equals(ticket.getEnvironmentCode())) {
+        boolean changeLevel = !previousSeverity.equals(ticket.getSeverity());
+        boolean changeEnvironment = !Objects.equals(previousEnvironment, ticket.getEnvironmentCode());
+        boolean patrol = ticket.trackedPatrol();
+        if (patrol && changeLevel && ticket.getSeverity().compareTo(previousSeverity) > 0) {
+            throw new IllegalArgumentException("巡检工单降级需要复核，不能直接修改");
+        }
+        if (patrol && changeEnvironment) {
+            var line = requireEnabledBusinessLine(ticket.getBusinessLineCode());
+            if (!parseEnvironments(line.getSupportedEnvironments()).contains(ticket.getEnvironmentCode())) {
+                throw new IllegalArgumentException("业务线不支持所选环境");
+            }
+            var other = tickets.lockPatrolBySignature(ticket.getBusinessLineCode(), ticket.getEnvironmentCode(), ticket.getSignature());
+            if (other != null && !Set.of(IterationTicketStateRules.RELEASED, IterationTicketStateRules.CLOSED).contains(other.getStatus())) {
+                throw new IllegalArgumentException("目标环境已有同签名活动巡检工单");
+            }
+        }
+        if (patrol && changeLevel) updatePeak(ticket);
+        if (changeLevel || changeEnvironment) {
+            requireWritableLevel(ticket.getSeverity(), ticket.getBusinessLineCode(), ticket.getEnvironmentCode());
             applyDueTimes(ticket, now);
         }
         ticket.setUpdatedAt(now);
         persistUpdated(ticket);
-        recordLog(ticket.getId(), "UPDATE", ticket.getStatus(), ticket.getStatus(), operator, "更新工单信息", now);
+        recordLog(ticket.getId(), patrol && changeLevel ? "SEVERITY_UP" : "UPDATE", ticket.getStatus(), ticket.getStatus(),
+                operator, patrol && changeLevel ? upgradeNote(ticket, previousSeverity, now) : "更新工单信息", now);
         return detail(ticket.getId());
     }
 
@@ -606,12 +788,28 @@ public class IterationTicketService {
         return detail(ticket.getId());
     }
 
+    /** 交付独立流转。只有处置已经结束，才允许另行关闭无需发布的交付单。误关重开仍须在处置侧复核。 */
+    private Set<Long> finishedAssessments(List<IterationTicketEntity> rows) {
+        var ids = rows.stream().filter(row -> row.getAssessmentId() != null).map(IterationTicketEntity::getId).toList();
+        return ids.isEmpty() ? Set.of() : Set.copyOf(tickets.finishedAssessments(ids));
+    }
+
+    private static boolean allowedForAssessment(IterationTicketEntity ticket, String action, Set<Long> finished) {
+        return ticket.getAssessmentId() == null || !"REOPEN".equals(action)
+                && (!"CLOSE".equals(action) || finished.contains(ticket.getId()));
+    }
+
     /** 统一阶段流转（开发/测试/验收/上线 + 回退/打回/关闭/重开；所有自动开关默认关闭）。 */
     @Transactional
     public IterationTicketResponse transition(Long id, IterationTicketTransitionRequest req, String operator) {
         IterationTicketEntity ticket = requireLockedTicket(id, req.expectedVersion());
         String fromStatus = ticket.getStatus();
         String action = req.action().trim().toUpperCase(Locale.ROOT);
+        if (ticket.getAssessmentId() != null && ("REOPEN".equals(action)
+                || "CLOSE".equals(action) && !allowedForAssessment(ticket, action, finishedAssessments(List.of(ticket))))) {
+            if (patrolAudit != null) patrolAudit.denied(operator, action, ticket.getAssessmentId(), "demand:ticket:operate");
+            throw new org.springframework.security.access.AccessDeniedException("受管工单请通过巡检处置结案或重开");
+        }
         String nextStatus = IterationTicketStateRules.resolveNextStatus(
                 fromStatus, action, req.targetStatus(), ticket.getDevCompletedAt() != null);
         LocalDateTime now = now();
@@ -770,8 +968,15 @@ public class IterationTicketService {
             case IterationTicketStateRules.ACTION_REOPEN -> {
                 ticket.setClosedReason(null);
                 ticket.setClosedAt(null);
-                ticket.setAcknowledgedAt(null);
-                ticket.setAcknowledgedBy(null);
+                if (ticket.trackedPatrol()) {
+                    var current = tickets.lockPatrolBySignature(ticket.getBusinessLineCode(), ticket.getEnvironmentCode(), ticket.getSignature());
+                    if (current != null && !current.getId().equals(ticket.getId()) && !Set.of(IterationTicketStateRules.RELEASED, IterationTicketStateRules.CLOSED).contains(current.getStatus())) {
+                        throw new IllegalArgumentException("已有同签名活动巡检工单，不能重复打开");
+                    }
+                } else {
+                    ticket.setAcknowledgedAt(null);
+                    ticket.setAcknowledgedBy(null);
+                }
                 applyDueTimes(ticket, now);
                 logAction = "REOPEN";
                 logNote.append("重新打开工单");
@@ -785,7 +990,7 @@ public class IterationTicketService {
         ticket.setStatus(nextStatus);
         ticket.setUpdatedAt(now);
         persistUpdated(ticket);
-        if (IterationTicketStateRules.ACTION_REOPEN.equals(action)) tickets.resetEscalation(ticket.getId());
+        if (IterationTicketStateRules.ACTION_REOPEN.equals(action) && !ticket.trackedPatrol()) tickets.resetEscalation(ticket.getId());
         recordLog(ticket.getId(), logAction, fromStatus, nextStatus, operator, logNote.toString(), now);
         notifyStageTransition(ticket, action, nextStatus, operator);
         // REQ-8537152e：进入待上线、已上线起复查，关闭后起草应检项的提议。等流转提交之后再做，起不来也不影响这次流转
@@ -829,8 +1034,20 @@ public class IterationTicketService {
      * 重复确认或工单已关闭时直接返回当前详情。
      */
     @Transactional
+    public IterationTicketResponse acknowledgeManaged(Long id, TicketAcknowledgementRequest body, String operator) {
+        var ticket = requireTicket(id);
+        if (ticket.getAssessmentId() == null) return acknowledge(id, body.expectedVersion(), operator);
+        var command = json.createObjectNode().put("action", "ACK").put("requestId", body.requestId())
+                .put("ticketVersion", body.expectedVersion()).put("expectedVersion", body.assessmentVersion())
+                .put("nextAction", body.nextAction()).put("nextUpdateAt", body.nextUpdateAt() == null ? null : body.nextUpdateAt().toString());
+        handling.executeForTicket(ticket.getAssessmentId(), id, cn.aslight.workhub.service.ops.grading.PatrolAction.parse(command), operator);
+        return detail(id);
+    }
+
+    @Transactional
     public IterationTicketResponse acknowledge(Long id, long expectedVersion, String operator) {
         IterationTicketEntity ticket = requireLockedTicket(id, expectedVersion);
+        if (ticket.getAssessmentId() != null) throw new IllegalArgumentException("受管工单须同时填写下一步和更新时间");
         if (ticket.getAcknowledgedAt() != null || IterationTicketStateRules.CLOSED.equals(ticket.getStatus())) {
             return detail(ticket.getId());
         }
@@ -911,7 +1128,11 @@ public class IterationTicketService {
     private void insertWithGeneratedTicketNo(IterationTicketEntity entity) {
         // 三个建单入口共用这里：建单时按通报策略写到期时间
         if (entity.getCreatedAt() != null) applyDueTimes(entity, entity.getCreatedAt());
-        String prefix = "TK-" + LocalDate.now(clock).format(NO_DATE) + "-";
+        insertWithNumber(tickets, entity, LocalDate.now(clock));
+    }
+
+    static void insertWithNumber(IterationTicketMapper tickets, IterationTicketEntity entity, LocalDate date) {
+        String prefix = "TK-" + date.format(NO_DATE) + "-";
         for (int attempt = 0; attempt < 5; attempt++) {
             String maxNo = tickets.findMaxTicketNoByPrefix(prefix);
             int nextSeq = 1;
@@ -920,7 +1141,8 @@ public class IterationTicketService {
                     nextSeq = Integer.parseInt(maxNo.substring(prefix.length())) + 1;
                 } catch (NumberFormatException ignored) { }
             }
-            entity.setTicketNo(prefix + String.format("%03d", nextSeq));
+            // 同一事务快照中冲突后仍可能看到相同的 MAX，逐次尝试后续编号。
+            entity.setTicketNo(prefix + String.format("%03d", nextSeq + attempt));
             try {
                 tickets.insert(entity);
                 return;
@@ -978,16 +1200,14 @@ public class IterationTicketService {
 
     private String resolveChatEnvironment(String requested, String blCode, AgentRunSpec spec, BusinessLineEntity line) {
         String req = upperOrNull(requested);
-        if (req != null) return req;
-        if (spec != null && spec.scopes() != null) {
-            var envs = spec.scopes().stream()
-                    .filter(s -> blCode.equals(s.businessLineCode()))
-                    .map(s -> s.environmentCode())
-                    .distinct().toList();
-            if (envs.size() == 1) return envs.getFirst().toUpperCase(Locale.ROOT);
+        var envs = spec.scopes().stream().filter(s -> blCode.equals(s.businessLineCode()))
+                .map(s -> upperOrNull(s.environmentCode())).filter(Objects::nonNull).distinct().toList();
+        if (req == null && envs.size() == 1) req = envs.getFirst();
+        if (req == null) throw new IllegalArgumentException("请明确指定本轮授权的 environmentCode");
+        if (!envs.contains(req) || !parseEnvironments(line.getSupportedEnvironments()).contains(req)) {
+            throw new IllegalArgumentException("所选环境不在本轮该业务线的授权范围内");
         }
-        List<String> supported = parseEnvironments(line.getSupportedEnvironments());
-        return supported.contains("PROD") ? "PROD" : (supported.isEmpty() ? "PROD" : supported.getFirst());
+        return req;
     }
 
     private String resolveChatSystemName(String requestedSystem, String repoName, String blCode) {
@@ -1074,7 +1294,8 @@ public class IterationTicketService {
         return map;
     }
 
-    private IterationTicketResponse toResponse(IterationTicketEntity e, Map<String, String> lineNames, List<IterationTicketLogEntity> logEntities) {
+    private IterationTicketResponse toResponse(IterationTicketEntity e, Map<String, String> lineNames,
+                                               List<IterationTicketLogEntity> logEntities, Set<Long> finished) {
         List<IterationTicketResponse.LogItem> logItems = logEntities.stream()
                 .map(l -> new IterationTicketResponse.LogItem(l.id(), l.actionType(), l.fromStatus(), l.toStatus(),
                         l.operatorUserName(), l.note(), l.createdAt()))
@@ -1099,9 +1320,13 @@ public class IterationTicketService {
                 e.getReleaseCheckAgentId(), e.getReleaseCheckConversationId(),
                 e.getClosedReason(), e.getCreatedBy(), e.getVersion(), e.getCreatedAt(), e.getUpdatedAt(),
                 e.getOccurrenceCount(), e.getLastSeenAt(), toIntroducer(e.getIntroducerJson()),
-                IterationTicketStateRules.allowedActions(e.getStatus()), logItems,
+                IterationTicketStateRules.allowedActions(e.getStatus()).stream()
+                        .filter(action -> allowedForAssessment(e, action, finished)).toList(), logItems,
                 new TicketSlaInfo(e.getAcknowledgedAt(), e.getAcknowledgedBy(), e.getRespondDueAt(), e.getResolveDueAt(),
-                        e.getEscalationLevel(), e.getLastEscalatedAt(), e.getClosedAt()));
+                        e.getEscalationLevel(), e.getLastEscalatedAt(), e.getClosedAt(),
+                        e.trackedPatrol() && e.getFirstSeenAt() == null ? e.getCreatedAt() : e.getFirstSeenAt(),
+                        e.trackedPatrol() && e.getFirstSeenAt() == null ? "CREATED_AT" : e.getFirstSeenSource(),
+                        e.getInitialSeverity(), e.trackedPatrol() && e.getPeakSeverity() == null ? e.getSeverity() : e.getPeakSeverity(), e.getAssessmentId()));
     }
 
     private IterationTicketIntroducerResponse toIntroducer(String stored) {
@@ -1128,7 +1353,7 @@ public class IterationTicketService {
         String normalized = upperOrNull(severity);
         if (normalized == null) normalized = fallback;
         if (normalized == null || !SEVERITIES.contains(normalized)) {
-            throw new IllegalArgumentException("严重级别必须为 P0、P1 或 P2");
+            throw new IllegalArgumentException("严重级别必须为 P0 至 P3");
         }
         return normalized;
     }

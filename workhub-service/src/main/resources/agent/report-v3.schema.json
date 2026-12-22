@@ -1,0 +1,809 @@
+{
+  "description": "WorkHub 数字员工正式报告契约（report-v3）。填写内容须面向人类阅读，使用简明中文，不使用冗长比喻；先写结论与关键数字，再写依据与细节；完整保留事实、风险与适用边界，不得截断或省略不确定性。",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "description": "契约版本号，固定填 3。",
+      "type": "integer",
+      "enum": [
+        3
+      ]
+    },
+    "type": {
+      "description": "本轮输出类型：正常提交报告填 RESULT；需人工先补充信息才能继续时填 NEEDS_INPUT。",
+      "type": "string",
+      "enum": [
+        "RESULT",
+        "NEEDS_INPUT"
+      ]
+    },
+    "report": {
+      "description": "正式报告主体。前端会按「总体结论 → 重点问题 → 后续行动 → 检查项 → 未验证事项 → 检查范围 → 证据索引」自动排版，无需在字段内拼 HTML 标记。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reportType": {
+          "description": "报告类型：日常或专项巡检填 INSPECTION，代码审查填 CODE_REVIEW，其他正式报告填 GENERAL。",
+          "type": "string",
+          "enum": [
+            "INSPECTION",
+            "CODE_REVIEW",
+            "GENERAL"
+          ]
+        },
+        "title": {
+          "description": "报告标题：一句话写明对象、环境与日期，例如「智能柜业务线 PROD 巡检报告（2026-12-14）」。",
+          "type": "string",
+          "minLength": 1
+        },
+        "conclusion": {
+          "description": "总体结论：第一句给出总体判断，随后按「重点问题」「待核实事项」分行分点列出（每件事单独一条并用序号分开，带级别与关键数字），最后写明需要人工决定的事项；不把多件事挤成一整段，也不重复检查明细或证据全文。",
+          "type": "string",
+          "minLength": 1
+        },
+        "assessment": {
+          "description": "总体评估：检查项全部通过/不适用、无未验证边界且无未解决问题时才能填 NORMAL；存在需关注或处理的问题填 ISSUES_FOUND；受限于盲区或证据不足无法下结论时填 INCONCLUSIVE。",
+          "type": "string",
+          "enum": [
+            "NORMAL",
+            "ISSUES_FOUND",
+            "INCONCLUSIVE"
+          ]
+        },
+        "scope": {
+          "description": "检查范围与时间口径。",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "businessLines": {
+              "description": "覆盖的业务线编码列表（如 BL000005）；不涉及具体业务线时填空数组。",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "environments": {
+              "description": "覆盖的环境编码列表（如 PROD、TEST）；不适用时填空数组。",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "window": {
+              "description": "本次分析的数据时间窗口与统计口径。",
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "to": {
+                  "description": "窗口结束时间，优先用带时区的 ISO 8601（如 2026-12-14T09:00:00+08:00）；全量分析无统一截止时间时填 null。",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "basis": {
+                  "description": "统计口径与各来源实际覆盖范围；全量分析且 from/to 为 null 时，明确写出「FULL 全量分析，不限制时间范围」并分行列出各来源覆盖情况，不能把执行时刻或局部抽样窗口写成整体数据范围。",
+                  "type": "string"
+                },
+                "from": {
+                  "description": "窗口起始时间，优先用带时区的 ISO 8601（如 2026-12-13T09:00:00+08:00）；全量分析无统一起始时间时填 null。",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "basis"
+              ]
+            },
+            "repositories": {
+              "description": "涉及的代码仓库清单；巡检未涉代码时填空数组。",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "branch": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "commit": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "baseline": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "branch",
+                  "commit",
+                  "baseline"
+                ]
+              }
+            },
+            "included": {
+              "description": "本次纳入检查的数据源、系统或场景，每项一条。",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "excluded": {
+              "description": "本次明确未纳入检查的范围及原因，每项一条。",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "businessLines",
+            "environments",
+            "window",
+            "repositories",
+            "included",
+            "excluded"
+          ]
+        },
+        "checks": {
+          "description": "逐项检查记录，展示每个检查维度的核验结论。",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "description": "简短唯一的检查项编号，建议使用 C1、C2 等。",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "category": {
+                "description": "清晰的中文检查类别（如「系统预警」「服务监测」「业务监测」「日志巡检」），用于前端标签分组展示。",
+                "type": "string"
+              },
+              "title": {
+                "description": "一句话写明检查了什么。",
+                "type": "string",
+                "minLength": 1
+              },
+              "outcome": {
+                "description": "核验结论：通过 PASS / 未通过 FAIL / 部分完成 PARTIAL / 未验证 NOT_VERIFIED / 不适用 NOT_APPLICABLE。",
+                "type": "string",
+                "enum": [
+                  "PASS",
+                  "FAIL",
+                  "PARTIAL",
+                  "NOT_VERIFIED",
+                  "NOT_APPLICABLE"
+                ]
+              },
+              "result": {
+                "description": "检查结果：先写关键数字和结论，再补必要细节；多个子项独立换行或用序号分开，不堆砌成一整段。",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "category",
+              "title",
+              "outcome",
+              "result"
+            ]
+          }
+        },
+        "findings": {
+          "description": "发现的问题清单，按严重程度从高到低排列（P0 → P1 → P2 → P3）。",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "description": "简短唯一的问题编号，建议使用 F1、F2 等。",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "title": {
+                "description": "一句话说清哪里出了什么问题以及关键数字，不把处理动作写进标题。",
+                "type": "string",
+                "minLength": 1
+              },
+              "severity": {
+                "description": "严重程度：P0（立即处理）/ P1（优先处理）/ P2（计划闭环）/ P3（轻微或改进）/ UNASSESSED（未定级）。",
+                "type": "string",
+                "enum": [
+                  "P0",
+                  "P1",
+                  "P2",
+                  "P3",
+                  "UNASSESSED"
+                ]
+              },
+              "verificationStatus": {
+                "description": "核验状态：实际数据证实填 VERIFIED，间接推断填 INFERRED，尚待人工核实填 UNVERIFIED。",
+                "type": "string",
+                "enum": [
+                  "VERIFIED",
+                  "INFERRED",
+                  "UNVERIFIED"
+                ]
+              },
+              "disposition": {
+                "description": "处置状态：待处理 OPEN / 部分处理 PARTIAL / 已解决 RESOLVED / 未知 UNKNOWN。",
+                "type": "string",
+                "enum": [
+                  "OPEN",
+                  "PARTIAL",
+                  "RESOLVED",
+                  "UNKNOWN"
+                ]
+              },
+              "category": {
+                "description": "清晰的问题分类（如「资金一致性」「调度与任务」「系统预警」「平台稳定性」）。",
+                "type": "string"
+              },
+              "trigger": {
+                "description": "触发信号或异常来源（如具体批次号与规则名、监测配置、告警记录）。",
+                "type": "string"
+              },
+              "analysis": {
+                "description": "发生了什么与原因分析：写明关键单号、数字与根因，多项事实分条用序号列出。",
+                "type": "string"
+              },
+              "impact": {
+                "description": "业务或系统影响：按单一口径说明影响范围，不同规则的异常数或差额可能重叠时明确说明不跨规则相加。",
+                "type": "string"
+              },
+              "recommendation": {
+                "description": "可执行的下一步处理建议，多项动作独立分条。",
+                "type": "string"
+              },
+              "signature": {
+                "description": "用于工单去重的稳定问题签名（巡检中可建单问题必填，同根因跨轮次保持一致）；不适用填 null。",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 200
+              },
+              "domain": {
+                "description": "问题所属监测域（SYSTEM_ALERT / BUSINESS_MONITOR / ACCOUNTING），供巡检工单归类；不适用填 null。",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "SYSTEM_ALERT",
+                  "BUSINESS_MONITOR",
+                  "ACCOUNTING",
+                  null
+                ]
+              },
+              "introducer": {
+                "description": "问题引入人线索（只对已核实的问题填写）：这个问题是哪次代码提交、哪位开发引入的。提交作者与提交时间用 repository_blame 核实，关联需求用需求检索工具核实；确实查不到的字段填 null，不要猜测或编造；没有任何线索时整个字段填 null 或不填。",
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "repository": {
+                    "description": "引入问题的仓库（系统名或仓库路径）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 200
+                  },
+                  "file": {
+                    "description": "引入问题的文件路径（仓库内相对路径）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 500
+                  },
+                  "line": {
+                    "description": "文件里的行号（从 1 开始，与 file 配合）；未知填 null。",
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  },
+                  "commit": {
+                    "description": "引入问题的提交哈希（repository_blame 返回的完整哈希，或 git 提交哈希）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9a-fA-F]{7,40}$"
+                  },
+                  "committedAt": {
+                    "description": "该提交的提交时间（ISO 8601，如 2026-11-28T17:42:10+08:00）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 40
+                  },
+                  "authorName": {
+                    "description": "该提交的作者名（git 作者名）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 128
+                  },
+                  "authorEmail": {
+                    "description": "该提交的作者邮箱；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 128
+                  },
+                  "relatedRequirement": {
+                    "description": "关联需求（需求审批编号与名称，如 202612030003 某功能）；未知填 null。",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 200
+                  },
+                  "basis": {
+                    "description": "判定依据（如 repository_blame 结果摘要、需求或禅道记录）。",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "basis"
+                ]
+              },
+              "risk": {
+                "description": "仅填有依据的事实，证据键须指向本发现。业务线和环境成对提供。失效时刻与容量推算二选一，预测必须给出处置、验证、安全余量三项分钟数。缺失字段请省略。",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "businessLineCode": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "environmentCode": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "nature": {
+                    "type": "string",
+                    "enum": [
+                      "FAULT",
+                      "RISK",
+                      "IMPROVEMENT"
+                    ]
+                  },
+                  "actualImpact": {
+                    "type": "string",
+                    "enum": [
+                      "CATASTROPHIC",
+                      "SEVERE",
+                      "MODERATE",
+                      "MINOR"
+                    ]
+                  },
+                  "potentialImpact": {
+                    "type": "string",
+                    "enum": [
+                      "CATASTROPHIC",
+                      "SEVERE",
+                      "MODERATE",
+                      "MINOR"
+                    ]
+                  },
+                  "likelihood30d": {
+                    "type": "string",
+                    "enum": [
+                      "EXTREME",
+                      "HIGH",
+                      "MEDIUM",
+                      "LOW"
+                    ]
+                  },
+                  "protection": {
+                    "type": "string",
+                    "enum": [
+                      "NONE",
+                      "PENDING",
+                      "VERIFIED",
+                      "FAILED"
+                    ]
+                  },
+                  "failureAt": {
+                    "type": "string",
+                    "description": "有时区的 ISO 8601 时间",
+                    "format": "date-time"
+                  },
+                  "capacity": {
+                    "description": "剩余量和一个完整采样窗口内的净增量使用同一单位。须同时提供 validUntil。",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "remaining": {
+                        "type": "number"
+                      },
+                      "netGrowth": {
+                        "type": "number"
+                      },
+                      "unit": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 16
+                      },
+                      "windowSeconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 31536000
+                      },
+                      "sampledAt": {
+                        "type": "string",
+                        "description": "有时区的 ISO 8601 时间",
+                        "format": "date-time"
+                      }
+                    },
+                    "required": [
+                      "remaining",
+                      "netGrowth",
+                      "unit",
+                      "windowSeconds",
+                      "sampledAt"
+                    ]
+                  },
+                  "actionMinutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 525600
+                  },
+                  "validationMinutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 525600
+                  },
+                  "bufferMinutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 525600
+                  },
+                  "validUntil": {
+                    "type": "string",
+                    "description": "有时区的 ISO 8601 时间",
+                    "format": "date-time"
+                  },
+                  "firstImpactAt": {
+                    "type": "string",
+                    "description": "有时区的 ISO 8601 时间",
+                    "format": "date-time"
+                  },
+                  "forcedFacts": {
+                    "type": "array",
+                    "items": {
+                      "description": "仅为线索，强制事实由平台核实。",
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CORE_OUTAGE_NO_ALTERNATIVE",
+                            "REPEATED_DEBIT_ONGOING",
+                            "IRREVERSIBLE_DATA_LOSS",
+                            "LARGE_LEAK_ONGOING",
+                            "FUND_LOSS",
+                            "ACCOUNTING_ERROR",
+                            "SENSITIVE_LEAK",
+                            "REDUNDANCY_LOST",
+                            "RECOVERY_POINT_EXCEEDED"
+                          ]
+                        },
+                        "evidenceKey": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "evidenceKey"
+                      ]
+                    },
+                    "maxItems": 100
+                  },
+                  "imminentEvidenceKey": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "evidenceKeys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "maxItems": 100,
+                    "uniqueItems": true
+                  },
+                  "normal": {
+                    "description": "仅用于已核实无损失且无失效路径的正常观察。",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "noLoss": {
+                        "type": "boolean"
+                      },
+                      "noFailurePath": {
+                        "type": "boolean"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 500
+                      },
+                      "from": {
+                        "type": "string",
+                        "description": "有时区的 ISO 8601 时间",
+                        "format": "date-time"
+                      },
+                      "to": {
+                        "type": "string",
+                        "description": "有时区的 ISO 8601 时间",
+                        "format": "date-time"
+                      }
+                    },
+                    "required": [
+                      "noLoss",
+                      "noFailurePath",
+                      "reason",
+                      "from",
+                      "to"
+                    ]
+                  }
+                },
+                "required": []
+              }
+            },
+            "required": [
+              "key",
+              "title",
+              "severity",
+              "verificationStatus",
+              "disposition",
+              "category",
+              "trigger",
+              "analysis",
+              "impact",
+              "recommendation"
+            ]
+          }
+        },
+        "evidence": {
+          "description": "支撑报告、检查项与问题的原始核验依据。每个问题尽量至少有一条 targetType=\"FINDING\" 的直接证据关联到该问题的 key，避免问题详情显示未直接挂证据。",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "description": "简短唯一的证据编号，建议使用 E1、E2 等。",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "targetType": {
+                "description": "关联目标类型：挂问题填 FINDING，挂检查项填 CHECK，挂整份报告填 REPORT。",
+                "type": "string",
+                "enum": [
+                  "REPORT",
+                  "CHECK",
+                  "FINDING"
+                ]
+              },
+              "targetKey": {
+                "description": "关联的 findings[].key 或 checks[].key；targetType 为 REPORT 时必须为 null。",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "description": "证据类型：数据库查询 QUERY / 日志检索 LOG / 代码核查 CODE / 测试执行 TEST / 文档 DOCUMENT / 其他 OTHER。",
+                "type": "string",
+                "enum": [
+                  "CODE",
+                  "QUERY",
+                  "LOG",
+                  "TEST",
+                  "DOCUMENT",
+                  "OTHER"
+                ]
+              },
+              "source": {
+                "description": "数据来源与目标名（如工具名、库表名、日志索引或仓库名）。",
+                "type": "string"
+              },
+              "locator": {
+                "description": "可复现的具体定位（SQL、查询条件、批次号或文件路径:行号）。",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "observedAt": {
+                "description": "观测时间，优先使用带时区的 ISO 8601（如 2026-12-14T09:05:00+08:00）。",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "environment": {
+                "description": "观测所属环境编码（如 PROD、TEST）。",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "verificationMethod": {
+                "description": "简明写明如何获取与核验该证据（如只读 SQL 查询、平台正式监测批次、受控 ELK 检索）。",
+                "type": "string"
+              },
+              "result": {
+                "description": "完整关键输出与样本，不截断关键事实。",
+                "type": "string"
+              },
+              "limitations": {
+                "description": "该条证据不能证明什么（如抽样条数上限、仅覆盖部分索引或单次快照）。",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "targetType",
+              "targetKey",
+              "type",
+              "source",
+              "locator",
+              "observedAt",
+              "environment",
+              "verificationMethod",
+              "result",
+              "limitations"
+            ]
+          }
+        },
+        "actions": {
+          "description": "后续待办行动清单，按优先级从高到低排列，与发现的问题对应。",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "description": "简短唯一的行动编号，建议使用 A1、A2 等。",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "findingKey": {
+                "description": "关联的问题编号（findings[].key），无对应问题时填 null。",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "priority": {
+                "description": "行动优先级：P0 / P1 / P2 / P3 / UNASSESSED。",
+                "type": "string",
+                "enum": [
+                  "P0",
+                  "P1",
+                  "P2",
+                  "P3",
+                  "UNASSESSED"
+                ]
+              },
+              "description": {
+                "description": "具体可执行的行动步骤，写明由谁做什么、核什么。",
+                "type": "string",
+                "minLength": 1
+              },
+              "acceptanceCriteria": {
+                "description": "可验证的完成或复验标准（如某规则复验通过、告警量降至阈值以下）。",
+                "type": "string"
+              },
+              "prerequisite": {
+                "description": "执行前需要的权限、排期或依赖；没有前置条件填「无」。",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "findingKey",
+              "priority",
+              "description",
+              "acceptanceCriteria",
+              "prerequisite"
+            ]
+          }
+        },
+        "limitations": {
+          "description": "整份报告的未验证事项、抽样限制与适用边界，每条一项，如实说明未覆盖之处。",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "reportType",
+        "title",
+        "conclusion",
+        "assessment",
+        "scope",
+        "checks",
+        "findings",
+        "evidence",
+        "actions",
+        "limitations"
+      ]
+    },
+    "deliveries": {
+      "description": "代码交付清单（可选，仅涉及代码分支交付时填写）。",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectPath": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          }
+        },
+        "required": [
+          "projectPath",
+          "branch",
+          "commit"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "type",
+    "report"
+  ]
+}

@@ -1,6 +1,7 @@
 package cn.aslight.workhub.controller.ticket;
 
 import cn.aslight.workhub.common.api.ApiResponse;
+import cn.aslight.workhub.model.ticket.IterationTicketFilter;
 import cn.aslight.workhub.model.ticket.TicketDashboardOverview;
 import cn.aslight.workhub.model.ticket.TicketDashboardTrend;
 import cn.aslight.workhub.service.ticket.TicketDashboardService;
@@ -30,8 +31,14 @@ public class TicketDashboardController {
             @RequestParam(required = false) String businessLineCode,
             @RequestParam(required = false) String environmentCode,
             @RequestParam(required = false) String sourceType,
-            @RequestParam(defaultValue = "false") boolean includeReleased) {
-        return ApiResponse.success(service.overview(businessLineCode, environmentCode, sourceType, includeReleased));
+            @RequestParam(defaultValue = "false") boolean includeReleased,
+            @RequestParam(required = false) String nature,
+            @RequestParam(required = false) String handlingStatus,
+            @RequestParam(defaultValue = "false") boolean overdue,
+            @RequestParam(required = false) java.time.LocalDateTime asOf) {
+        return ApiResponse.success(service.overview(IterationTicketFilter
+                .dashboard(businessLineCode, environmentCode, sourceType, true, includeReleased)
+                .withHandling(nature, handlingStatus, overdue, asOf)));
     }
 
     /** 近 N 天（默认 30，最多 90）每日新增、关闭、日末未关闭的工单数。 */
@@ -41,7 +48,14 @@ public class TicketDashboardController {
             @RequestParam(defaultValue = "30") int days,
             @RequestParam(required = false) String businessLineCode,
             @RequestParam(required = false) String environmentCode,
-            @RequestParam(required = false) String sourceType) {
-        return ApiResponse.success(service.trend(days, businessLineCode, environmentCode, sourceType));
+            @RequestParam(required = false) String sourceType,
+            @RequestParam(defaultValue = "true") boolean includeReleased,
+            @RequestParam(required = false) String nature,
+            @RequestParam(required = false) String handlingStatus,
+            @RequestParam(defaultValue = "false") boolean overdue,
+            @RequestParam(required = false) java.time.LocalDateTime asOf) {
+        return ApiResponse.success(service.trend(days, IterationTicketFilter
+                .dashboard(businessLineCode, environmentCode, sourceType, false, includeReleased)
+                .withHandling(nature, handlingStatus, overdue, asOf)));
     }
 }

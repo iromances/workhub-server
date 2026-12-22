@@ -18,13 +18,15 @@ import java.util.UUID;
 
 /**
  * MCP 工具 submit_report（REQ-c051a911）：模型把正式报告写成 JSON（结构见工位 .workhub/report-schema.json）后提交，
- * 平台读取工位目录内的文件、按 report-v2 校验后存档。每轮一份，重复提交内容相同则视为已提交，内容不同则拒绝。
+ * 平台读取工位目录内的文件、按 report-v2 / report-v3 校验后存档。每轮一份，重复提交内容相同则视为已提交，内容不同则拒绝。
  * 存档后：报告卡片显示在回复下方；轮次结束时按报告走巡检通报，已核实、未解决的 P0–P2 监测域问题自动建单（REQ-2c66af44 v2.2）。
  */
 @Service
 public class AgentReportToolService {
     /** 报告文件大小上限：结构化报告远小于此，超限说明文件内容不是报告。 */
     private static final long MAX_REPORT_BYTES = 2L * 1024 * 1024;
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolReportIntake grading;
     private final AgentMapper mapper;
     private final AgentRunStore store;
     private final AgentReportService reports;
@@ -45,7 +47,7 @@ public class AgentReportToolService {
         var run = AgentChatRunLocator.requireRun(mapper, "submit_report");
         store.toolContext(run.id());
         if (path == null || path.isBlank()) throw new IllegalArgumentException("报告文件路径不能为空");
-        JsonNode result = read(run.agentId(), path.trim());
+        JsonNode result = read(run.agentId(), path.trim(), grading != null && grading.usesV3(run));
         boolean created = reports.save(run, result, null);
         var report = result.path("report");
         var payload = new LinkedHashMap<String, Object>();
@@ -79,8 +81,8 @@ public class AgentReportToolService {
                 : "本轮已提交过相同内容的报告，未重复存档。";
     }
 
-    /** 读取并规范化：文件可以是完整的 report-v2 文档（含 schemaVersion），也可以只写 report 对象（平台补外层）。 */
-    private JsonNode read(String agentId, String path) {
+    /** 读取并规范化：文件可以是完整的 report-v2 / report-v3 文档（含 schemaVersion），也可以只写 report 对象（平台补外层）。 */
+    private JsonNode read(String agentId, String path, boolean useV3) {
         Path workspace = workspaces.workspaceRoot(agentId).toAbsolutePath().normalize();
         Path file = workspace.resolve(path).toAbsolutePath().normalize();
         if (!file.startsWith(workspace)) {
@@ -105,9 +107,9 @@ public class AgentReportToolService {
             throw new IllegalArgumentException("报告文件不是合法的 JSON（结构见工位 .workhub/report-schema.json）", ex);
         }
         if (!parsed.isObject()) throw new IllegalArgumentException("报告必须是 JSON 对象（结构见工位 .workhub/report-schema.json）");
-        if (parsed.has("report")) return parsed;
+        if (parsed.has("report") || parsed.has("schemaVersion")) return parsed;
         var wrapped = json.createObjectNode();
-        wrapped.put("schemaVersion", 2).put("type", "RESULT");
+        wrapped.put("schemaVersion", useV3 ? 3 : 2).put("type", "RESULT");
         wrapped.set("report", parsed);
         return wrapped;
     }

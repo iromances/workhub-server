@@ -2,6 +2,9 @@ package cn.aslight.workhub.service.ops.patrol;
 
 import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentEventEntity;
+import cn.aslight.workhub.service.agent.FindingDecision;
+import cn.aslight.workhub.service.agent.PatrolReportAction;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.LineReconcile;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.PatrolReconcileView;
@@ -198,10 +201,12 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         patrolTasks.recordScheduled(scheduled(LINE_SCOPE), "run-p0");
         when(agentMapper.findRun("run-p0")).thenReturn(run("run-p0", "COMPLETED"));
         when(reportService.findings("run-p0")).thenReturn(findings("支付网关全部超时", "P0", "OPEN", "sig-1"));
+        commitFinding("run-p0", ENV, "P0", "sig-1");
         patrolTasks.settle("run-p0");
         patrolTasks.recordScheduled(scheduled(LINE_SCOPE), "run-p1");
         when(agentMapper.findRun("run-p1")).thenReturn(run("run-p1", "COMPLETED"));
         when(reportService.findings("run-p1")).thenReturn(findings("某接口偶发超时", "P1", "OPEN", "sig-2"));
+        commitFinding("run-p1", ENV, "P1", "sig-2");
         patrolTasks.settle("run-p1");
         patrolTasks.recordScheduled(scheduled(LINE_SCOPE), "run-old");
         when(agentMapper.findRun("run-old")).thenReturn(run("run-old", "COMPLETED"));
@@ -211,7 +216,7 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         assertEquals(new Exceptions(1, 0, 0), patrolReconcile.reportExceptions());
 
         verify(orgTaskService).platformReport(eq("boss-1"), eq("agent-1"), eq("rel-1"), eq(LINE), eq("[巡检例外] P0 发现：支付网关全部超时"),
-                contains("平台已按通报策略通报值班人并自动建单。\n发现：支付网关全部超时\n签名：sig-1"));
+                contains("请核对值班通知回执和关联工单。\n发现：支付网关全部超时\n签名：sig-1"));
         // 检查过、无需回报的任务打的是「已检查」，不是「已回报」：之后不再每轮重查它的报告，页面上也不会显示成已回报
         assertEquals(T0, taskMapper.listByRun("run-p0").getFirst().getExceptionReportedAt(), "有 P0 的任务回报了");
         for (String runId : List.of("run-p1", "run-old")) {
@@ -238,9 +243,33 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
         assertEquals(0, taskMapper.listUnhandled(T0.plusYears(1), 500).size());
     }
 
+    @Test
+    void uncommittedPendingOrOtherEnvironmentP0CannotReachTheSupervisor() {
+        for (var id : List.of("pending", "unknown", "other", "missing")) {
+            patrolTasks.recordScheduled(scheduled(LINE_SCOPE), id);
+            when(agentMapper.findRun(id)).thenReturn(run(id, "COMPLETED"));
+            var report = findings("待核实", "P0", "unknown".equals(id) ? "UNKNOWN" : "OPEN", "sig-1");
+            if ("pending".equals(id)) ((ObjectNode) report.path("findings").get(0)).put("verificationStatus", "UNVERIFIED");
+            when(reportService.findings(id)).thenReturn(report);
+            if (!"missing".equals(id)) commitFinding(id, "other".equals(id) ? "SIT" : ENV, "P0", "sig-1");
+            patrolTasks.settle(id);
+        }
+        assertEquals(new Exceptions(0, 0, 0), patrolReconcile.reportExceptions());
+        verify(orgTaskService, never()).platformReport(any(), any(), any(), any(), any(), any());
+    }
+
+    private void commitFinding(String id, String env, String severity, String signature) {
+        var action = new PatrolReportAction("f1", new AgentScope(LINE, env), signature, FindingDecision.Outcome.OPEN,
+                severity, 1L, null, T0);
+        when(agentMapper.findEventByKey(id, PatrolReportAction.EVENT_KEY)).thenReturn(new AgentEventEntity("event", id,
+                PatrolReportAction.EVENT_KEY, 1, "REPORT_TICKETS_INGESTED",
+                json.writeValueAsString(Map.of("actions", List.of(action))), "agent-runtime", T0));
+    }
+
     private ObjectNode findings(String title, String severity, String disposition, String signature) {
         ObjectNode report = json.createObjectNode();
-        report.putArray("findings").addObject().put("title", title).put("severity", severity).put("disposition", disposition)
+        report.putArray("findings").addObject().put("domain", "SYSTEM_ALERT")
+                .put("key", "f1").put("verificationStatus", "VERIFIED").put("title", title).put("severity", severity).put("disposition", disposition)
                 .put("signature", signature);
         return report;
     }

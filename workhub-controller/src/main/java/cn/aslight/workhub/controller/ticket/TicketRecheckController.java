@@ -2,7 +2,6 @@ package cn.aslight.workhub.controller.ticket;
 
 import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
-import cn.aslight.workhub.model.ticket.TicketRecheckEntity;
 import cn.aslight.workhub.model.ticket.TicketRecheckModels.RecheckView;
 import cn.aslight.workhub.model.ticket.TicketRecheckModels.TriggerRequest;
 import cn.aslight.workhub.service.ticket.TicketRecheckService;
@@ -38,7 +37,11 @@ public class TicketRecheckController {
     /** 手动发起一轮复查：上一回因为没有可用的巡检员工没起来的，配好之后可以再试；其余情况同一触发点只起一次。 */
     @PostMapping("/{id}/rechecks")
     @PreAuthorize("hasAuthority('demand:ticket:operate')")
-    public ApiResponse<TicketRecheckEntity> trigger(@PathVariable Long id, @RequestBody(required = false) TriggerRequest request) {
+    public ApiResponse<?> trigger(@PathVariable Long id, @RequestBody(required = false) TriggerRequest request,
+                                  Authentication auth) {
+        if (request != null && request.expectedVersion() != null) {
+            return ApiResponse.success(service.triggerManaged(id, request, auth.getName()));
+        }
         return ApiResponse.success(service.triggerManually(id, request));
     }
 

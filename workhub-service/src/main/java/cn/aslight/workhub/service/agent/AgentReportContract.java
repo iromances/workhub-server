@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.agent;
 
+import cn.aslight.workhub.model.ops.grading.PatrolRisk;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
@@ -9,14 +10,15 @@ import java.util.regex.Pattern;
 /** A single contract for generation, validation and persistence. No model calls during parsing. */
 public final class AgentReportContract {
     private static final ObjectMapper JSON = new ObjectMapper();
-    public static final String SCHEMA;
-    private static final JsonNode CONTRACT;
+    public static final String SCHEMA = schema(2);
+    public static final String SCHEMA_V3 = schema(3);
+    private static final JsonNode CONTRACT = JSON.readTree(SCHEMA);
+    private static final JsonNode CONTRACT_V3 = JSON.readTree(SCHEMA_V3);
     private static final Pattern FENCE = Pattern.compile("(?m)^\\s*```(?:json)?[ \\t]*\\R([\\s\\S]*?)^\\s*```[ \\t]*$");
-    static {
-        try (var input = AgentReportContract.class.getResourceAsStream("/agent/report-v2.schema.json")) {
+    private static String schema(int version) {
+        try (var input = AgentReportContract.class.getResourceAsStream("/agent/report-v" + version + ".schema.json")) {
             if (input == null) throw new IllegalStateException("报告契约资源缺失");
-            SCHEMA = new String(input.readAllBytes(), StandardCharsets.UTF_8);
-            CONTRACT = JSON.readTree(SCHEMA);
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
         } catch (java.io.IOException e) { throw new ExceptionInInitializerError(e); }
     }
     private AgentReportContract() {}
@@ -37,12 +39,12 @@ public final class AgentReportContract {
     private static JsonNode read(String text) {
         return JSON.reader().with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(text);
     }
-    public static boolean isV2(JsonNode result) { return result.has("schemaVersion") || result.has("report"); }
+    public static boolean isStructured(JsonNode result) { return result.has("schemaVersion") || result.has("report"); }
     public static String summary(JsonNode result) {
-        return isV2(result) ? result.path("report").path("conclusion").asText() : result.path("summary").asText();
+        return isStructured(result) ? result.path("report").path("conclusion").asText() : result.path("summary").asText();
     }
     public static void validate(JsonNode result) {
-        if (!isV2(result)) {
+        if (!isStructured(result)) {
             if (!result.isObject() || result.properties().stream().anyMatch(e -> !Set.of("type", "summary", "deliveries", "problems").contains(e.getKey()))
                     || (result.has("problems") && !result.path("problems").isArray())
                     || (result.has("deliveries") && !result.path("deliveries").isArray())
@@ -51,7 +53,8 @@ public final class AgentReportContract {
                 throw invalid("$", "旧版结果缺少有效 type/summary");
             return;
         }
-        validateNode(result, CONTRACT, "$");
+        boolean v3 = result.path("schemaVersion").asInt(0) == 3;
+        validateNode(result, v3 ? CONTRACT_V3 : CONTRACT, "$");
         var report = result.path("report");
         var checks = keys(report.path("checks"), "checks");
         var findings = keys(report.path("findings"), "findings");
@@ -62,6 +65,7 @@ public final class AgentReportContract {
                     : !("CHECK".equals(type) ? checks : findings).contains(e.path("targetKey").asText()))
                 throw invalid("$.report.evidence." + e.path("key").asText(), "证据引用不属于本报告");
         }
+        if (v3) validateRisk(report);
         for (var a : report.path("actions")) if (!a.path("findingKey").isNull() && !findings.contains(a.path("findingKey").asText()))
             throw invalid("$.report.actions." + a.path("key").asText(), "问题引用不存在");
         if ("NORMAL".equals(report.path("assessment").asText())) {
@@ -73,8 +77,53 @@ public final class AgentReportContract {
                 throw invalid("$.report.assessment", "存在未解决或未核实问题，不能认定正常");
         }
     }
+    public static PatrolRisk risk(JsonNode value) {
+        validateNode(value, CONTRACT_V3.at("/properties/report/properties/findings/items/properties/risk"), "$.risk");
+        try { return JSON.treeToValue(value, PatrolRisk.class); }
+        catch (RuntimeException ex) { throw invalid("$.risk", "事实组合、时刻、耗时、范围或证据引用不合法"); }
+    }
+
+    private static void validateRisk(JsonNode report) {
+        Map<String, Map<String, String>> evidence = new HashMap<>();
+        for (var item : report.path("evidence")) {
+            if (!"FINDING".equals(item.path("targetType").asText())) continue;
+            String time = item.path("observedAt").asText("");
+            if (!time.isBlank()) {
+                try { java.time.OffsetDateTime.parse(time); }
+                catch (java.time.DateTimeException ex) { throw invalid("$.report.evidence", "观察时间须带时区"); }
+            }
+            evidence.computeIfAbsent(item.path("targetKey").asText(), key -> new HashMap<>())
+                    .put(item.path("key").asText(), item.path("environment").asText(""));
+        }
+        for (var item : report.path("findings")) {
+            if (!item.has("risk")) continue;
+            String key = item.path("key").asText();
+            String path = "$.report.findings." + key + ".risk";
+            PatrolRisk risk;
+            try { risk = JSON.treeToValue(item.path("risk"), PatrolRisk.class); }
+            catch (RuntimeException ex) { throw invalid(path, "事实组合、时刻、耗时、范围或证据引用不合法"); }
+            Map<String, String> own = evidence.getOrDefault(key, Map.of());
+            for (String ref : risk.evidenceKeys()) {
+                String env = own.get(ref);
+                if (env == null || !env.isBlank() && risk.environmentCode() != null && !env.equalsIgnoreCase(risk.environmentCode())) {
+                    throw invalid(path, "证据不属于本发现或环境不匹配");
+                }
+            }
+            if (!inScope(report.path("scope").path("businessLines"), risk.businessLineCode())
+                    || !inScope(report.path("scope").path("environments"), risk.environmentCode())) {
+                throw invalid(path, "风险范围超出报告范围");
+            }
+        }
+    }
+
+    private static boolean inScope(JsonNode values, String target) {
+        if (target == null || values.isEmpty()) return true;
+        for (var value : values) if (target.equalsIgnoreCase(value.asText(""))) return true;
+        return false;
+    }
+
     public static JsonNode problems(JsonNode result) {
-        if (!isV2(result)) return result.path("problems");
+        if (!isStructured(result)) return result.path("problems");
         if (!"INSPECTION".equals(result.path("report").path("reportType").asText())) return tools.jackson.databind.node.MissingNode.getInstance();
         var problems = JSON.createArrayNode();
         for (var f : result.path("report").path("findings")) {
@@ -95,11 +144,13 @@ public final class AgentReportContract {
     }
     /** 巡检可建单问题的统一门槛（REQ-2c66af44 v2.2）：监测域、签名非空、已核实、未解决、级别 P0–P2。 */
     public static boolean ticketable(JsonNode finding) {
-        return Set.of("SYSTEM_ALERT", "BUSINESS_MONITOR", "ACCOUNTING").contains(finding.path("domain").asText())
-                && !finding.path("signature").asText().isBlank() && !"RESOLVED".equals(finding.path("disposition").asText())
-                && "VERIFIED".equals(finding.path("verificationStatus").asText())
-                && Set.of("P0", "P1", "P2").contains(finding.path("severity").asText());
+        return FindingDecision.outcomeOf(finding) == FindingDecision.Outcome.OPEN;
     }
+    /** v3 允许员工未定级，是否能产生动作还须经过后端判级和逐项授权。 */
+    public static boolean patrolCandidate(JsonNode finding) {
+        return FindingDecision.outcomeOf(finding, true) == FindingDecision.Outcome.OPEN;
+    }
+
     private static Set<String> keys(JsonNode items, String field) {
         var keys = new HashSet<String>();
         for (var item : items) if (!keys.add(item.path("key").asText())) throw invalid("$.report." + field, "key 重复");
@@ -119,6 +170,9 @@ public final class AgentReportContract {
             if (schema.has("maxLength") && value.asText().length() > schema.path("maxLength").asInt()) throw invalid(path, "标识长度超限");
             if (schema.has("pattern") && !value.asText().matches(schema.path("pattern").asText())) throw invalid(path, "格式错误");
         }
+        if (value.isIntegralNumber() && (schema.has("minimum") && value.longValue() < schema.path("minimum").asLong()
+                || schema.has("maximum") && value.longValue() > schema.path("maximum").asLong())) throw invalid(path, "数值超出范围");
+        if (value.isArray() && schema.has("maxItems") && value.size() > schema.path("maxItems").asInt()) throw invalid(path, "条目过多");
         if (value.isObject()) {
             for (var required : schema.path("required")) if (!value.has(required.asText())) throw invalid(path + "." + required.asText(), "缺少字段");
             for (var field : value.properties()) {
@@ -132,6 +186,7 @@ public final class AgentReportContract {
     private static boolean type(JsonNode v, String type) {
         return switch (type) {
             case "object" -> v.isObject(); case "array" -> v.isArray(); case "string" -> v.isString();
+            case "number" -> v.isNumber(); case "boolean" -> v.isBoolean();
             case "integer" -> v.isIntegralNumber(); case "null" -> v.isNull(); default -> false;
         };
     }

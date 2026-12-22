@@ -46,6 +46,26 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void firstSeenUsesEarliestReceivedSignalNotScanTimeOrPreviousOccurrence() {
+        enableLine(LINE, ENV, "agent-1", false);
+        var local = LocalDateTime.ofInstant(clock.instant(), java.time.ZoneId.systemDefault());
+        for (int minutes : List.of(3, 18, 10)) {
+            signal(LINE, ENV, SERVICE, "log", "同一错误", STACK, null, "ELK", local.minusMinutes(minutes));
+        }
+        merge.ingest();
+        var fp = fingerprint("log", "同一错误", STACK);
+        var first = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals(nowUtc().minusMinutes(18), first.getFirstSeenAt());
+        incidentMapper.stop(first.getId(), nowUtc());
+        clock.advance(120);
+        signal(LINE, SERVICE, "log", "同一错误", STACK, null);
+        merge.ingest();
+        var recurrence = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals(first.getId(), recurrence.getPreviousIncidentId());
+        assertEquals(nowUtc(), recurrence.getFirstSeenAt());
+    }
+
+    @Test
     void newFingerprintCreatesOneIncidentMarksItPendingAndWritesTheFingerprintBack() {
         enableLine(LINE, ENV, "agent-1", false);
         long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);

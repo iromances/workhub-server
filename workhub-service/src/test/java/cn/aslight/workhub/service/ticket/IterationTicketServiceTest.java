@@ -160,6 +160,8 @@ class IterationTicketServiceTest {
                   resolve_due_at TIMESTAMP,
                   escalation_level INT NOT NULL DEFAULT 0,
                   last_escalated_at TIMESTAMP,
+                  first_seen_at TIMESTAMP, first_seen_source VARCHAR(16),
+                  initial_severity VARCHAR(16), peak_severity VARCHAR(16), assessment_id BIGINT,
                   closed_at TIMESTAMP,
                   created_by VARCHAR(64) NOT NULL,
                   version BIGINT NOT NULL DEFAULT 0,
@@ -172,6 +174,8 @@ class IterationTicketServiceTest {
                   id BIGINT AUTO_INCREMENT PRIMARY KEY,
                   ticket_id BIGINT NOT NULL,
                   action_type VARCHAR(32) NOT NULL,
+                  severity_snapshot VARCHAR(16),
+                  status_snapshot VARCHAR(32),
                   from_status VARCHAR(32),
                   to_status VARCHAR(32),
                   operator_user_name VARCHAR(64) NOT NULL,
@@ -233,6 +237,25 @@ class IterationTicketServiceTest {
     @AfterEach
     void tearDown() throws Exception {
         keepAlive.close();
+    }
+
+    @Test
+    void newP3WritesNeedALiveScopeButExistingP3RemainsReadableOnRollback() {
+        var request = new IterationTicketCreateRequest("改进归档监控", "P3", "BL000000", "PROD", "补充指标",
+                null, null, null, "dev1", null, null, null, null, null, null);
+        assertFalse(service.dashboardOptions().queueDefault());
+        assertThrows(IllegalArgumentException.class, () -> service.createManual(request, "admin"));
+        var grading = mock(cn.aslight.workhub.service.ops.grading.PatrolReportIntake.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "grading", grading);
+        when(grading.live("BL000000", "PROD")).thenReturn(true);
+        when(grading.managed("BL000000", "PROD")).thenReturn(true);
+        assertTrue(service.dashboardOptions().queueDefault());
+        assertEquals(List.of("PROD"), service.dashboardOptions().businessLines().getFirst().p3Environments());
+        var created = service.createManual(request, "admin");
+        assertEquals("P3", created.severity());
+        when(grading.live("BL000000", "PROD")).thenReturn(false);
+        assertThrows(IllegalArgumentException.class, () -> service.createManual(request, "admin"));
+        assertEquals("P3", service.detail(created.id()).severity());
     }
 
     @Test
@@ -664,6 +687,8 @@ class IterationTicketServiceTest {
         assertEquals(1, service.detail(first.getId()).logs().size());
         verifyNoInteractions(notifications);
 
+        // 后续轮次从此刻继续，不能把时钟拨回到 run-2 之前。
+        service = newService(later);
         // 人工关闭后：同一问题不再自动重建
         var closed = service.transition(first.getId(), txWithNote(ticketBySignature("sig-repeat").getVersion(), "CLOSE", "按业务确认非问题"), "admin");
         assertEquals("CLOSED", closed.status());
@@ -808,10 +833,70 @@ class IterationTicketServiceTest {
         assertEquals(0L, service.list(null, null, null, null, "P2", "AGENT_PATROL", null, null, null, true, 1, 20).total());
     }
 
+    @Test
+    void patrolUpgradePreservesOwnerAndClockEvenWhenReopened() {
+        patrolRun("low", "COMPLETED", "BL000001", "c1");
+        when(reportService.findings("low")).thenReturn(report(
+                finding("a", "P2", "VERIFIED", "OPEN", "SYSTEM_ALERT", "disk", null)));
+        service.ingestReport("low");
+        var first = ticketBySignature("disk");
+        service.acknowledge(first.getId(), first.getVersion(), "bob");
+        patrolRun("high", "COMPLETED", "BL000001", "c2");
+        when(reportService.findings("high")).thenReturn(report(
+                finding("b", "P0", "VERIFIED", "PARTIAL", "SYSTEM_ALERT", "disk", null)));
+        var later = newService(Clock.offset(clock, Duration.ofMinutes(18)));
+        assertEquals(1, later.ingestReport("high").merged());
+        var upgraded = ticketBySignature("disk");
+        assertEquals(first.getId(), upgraded.getId());
+        assertEquals("P0", upgraded.getSeverity());
+        assertTrue(upgraded.getVersion() > first.getVersion());
+        assertThrows(IllegalArgumentException.class, () -> later.update(upgraded.getId(),
+                infoUpdate(upgraded.getVersion(), "P2", null, null), "bob"));
+        var closed = later.transition(first.getId(), txWithNote(upgraded.getVersion(), "CLOSE", "误关"), "bob");
+        var reopened = later.transition(first.getId(), tx(closed.version(), "REOPEN"), "bob");
+        assertEquals("bob", reopened.sla().acknowledgedBy());
+        assertEquals(LocalDateTime.now(clock), reopened.sla().acknowledgedAt());
+    }
+
+    @Test
+    void olderReportArrivingLateCannotReplaceTheLatestObservation() {
+        patrolRun("new", "COMPLETED", "BL000001", "c1");
+        patrolRun("stale", "COMPLETED", "BL000001", "c2");
+        when(reportService.findings("new")).thenReturn(report(
+                finding("a", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "disk", null)));
+        var stale = report(finding("b", "P0", "VERIFIED", "OPEN", "SYSTEM_ALERT", "disk", null));
+        ((tools.jackson.databind.node.ObjectNode) stale.path("evidence").get(0))
+                .put("observedAt", clock.instant().minusSeconds(60).toString());
+        when(reportService.findings("stale")).thenReturn(stale);
+        service.ingestReport("new");
+        assertEquals(new IterationTicketService.IngestResult(0, 0, 0, 1), service.ingestReport("stale"));
+        var ticket = ticketBySignature("disk");
+        assertEquals("P1", ticket.getSeverity());
+        assertEquals("new", ticket.getSourceRunId());
+        assertEquals(1, ticket.getOccurrenceCount());
+        assertEquals(LocalDateTime.now(clock), ticket.getLastSeenAt());
+    }
+
+    @Test
+    void uncertainEvidenceOrDispositionCannotCreateTickets() {
+        patrolRun("mixed", "COMPLETED", "BL000001", "c1");
+        var report = report(finding("unknown", "P1", "VERIFIED", "UNKNOWN", "SYSTEM_ALERT", "s1", null),
+                finding("other", "P2", "VERIFIED", "OPEN", "ACCOUNTING", "s2", null),
+                finding("good", "P1", "VERIFIED", "PARTIAL", "ACCOUNTING", "s3", null));
+        ((tools.jackson.databind.node.ObjectNode) report.path("evidence").get(1)).put("environment", "TEST");
+        when(reportService.findings("mixed")).thenReturn(report);
+        assertEquals(1, service.ingestReport("mixed").created());
+        assertNotNull(ticketBySignature("s3"));
+        assertNull(ticketBySignature("s1"));
+        assertNull(ticketBySignature("s2"));
+    }
+
     private void patrolRun(String runId, String status, String businessLineCode, String conversationId) {
         var now = LocalDateTime.now(clock);
         var specJson = json.writeValueAsString(new AgentRunSpec("巡检", List.of(new AgentScope(businessLineCode, "PROD"))));
-        when(agentMapper.findRun(runId)).thenReturn(new AgentRunEntity(runId, "agent-patrol", "trigger", "admin", "{}", specJson, "{}",
+        when(agentMapper.findConversation(conversationId)).thenReturn(new AgentConversationEntity(conversationId,
+                "agent-patrol", "巡检", null, null, 0, "admin", 0, now, now, AgentConversationEntity.SCHEDULE, null));
+        when(agentMapper.lockRun(runId)).thenReturn(new AgentRunEntity(runId, "agent-patrol", "trigger", "admin", "{}", specJson, "{}",
                 status, 1, 100, false, null, null, null, null, null, 0, now, now, conversationId, runId + "-msg", null));
     }
 
@@ -841,7 +926,7 @@ class IterationTicketServiceTest {
     }
 
     private IterationTicketEntity ticketBySignature(String signature) {
-        return ticketMapper.findLatestBySignature("BL000001", signature);
+        return ticketMapper.findLatestBySignature("BL000001", "PROD", signature);
     }
 
     private static ProjectInvolvedSystemEntity systemEntity(String scope, String blCode, String blName, String name) {

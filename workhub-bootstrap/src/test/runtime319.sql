@@ -250,6 +250,7 @@ ALTER TABLE pm_agent_conversation
     ADD COLUMN reasoning_level VARCHAR(32) NULL;
 -- V20261214_110000__inspection_auto_tickets.sql
 ALTER TABLE pm_agent_report_finding ADD COLUMN introducer_json LONGTEXT NULL;
+ALTER TABLE pm_agent_report_finding ADD COLUMN risk_json LONGTEXT NULL;
 CREATE TABLE IF NOT EXISTS `pm_iteration_ticket` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `ticket_no` VARCHAR(32) NOT NULL,
@@ -331,6 +332,8 @@ CREATE TABLE IF NOT EXISTS `pm_iteration_ticket` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS `pm_iteration_ticket_log` (
+  severity_snapshot VARCHAR(16),
+  status_snapshot VARCHAR(32),
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `ticket_id` BIGINT NOT NULL,
   `action_type` VARCHAR(32) NOT NULL,

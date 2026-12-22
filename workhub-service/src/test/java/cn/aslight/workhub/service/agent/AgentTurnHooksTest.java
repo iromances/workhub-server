@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.Mockito.*;
 
 /**
- * 轮次结束钩子（REQ-c051a911，REQ-2c66af44）：有正式报告的轮次先预警、再把巡检报告自动建成迭代工单（v2.2）；
+ * 轮次结束钩子（REQ-c051a911，REQ-2c66af44）：有正式报告的轮次先受理巡检工单、再按已提交的决定通报（v2.2）；
  * TICKET_DEV 会话按交付核验推进工单至开发完成。REQ-8537152e：信号核实的批次收口之后，巡检任务按报告算缺项并收口。
  */
 class AgentTurnHooksTest {
@@ -34,15 +34,15 @@ class AgentTurnHooksTest {
     }
 
     @Test
-    void completedTurnWithReportNotifiesThenIngestsInspectionTickets() {
+    void completedTurnIngestsTicketsBeforeNotifying() {
         turn("COMPLETED", AgentConversationEntity.USER);
         when(reports.count("run-1")).thenReturn(2L);
 
         hooks.afterTurn("run-1");
 
         var order = inOrder(notifier, tickets);
-        order.verify(notifier).notifyCompletion("run-1");
         order.verify(tickets).ingestReport("run-1");
+        order.verify(notifier).notifyCompletion("run-1");
         verifyNoInteractions(ticketAutomation);
     }
 
@@ -97,14 +97,14 @@ class AgentTurnHooksTest {
     }
 
     @Test
-    void ingestFailureIsRetriedIndependentlyOfNotification() {
+    void ingestFailurePreventsUncommittedNotifications() {
         turn("COMPLETED", AgentConversationEntity.SCHEDULE);
         when(reports.count("run-1")).thenReturn(1L);
         doThrow(new IllegalStateException("GitLab 访问失败")).when(tickets).ingestReport("run-1");
 
         assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
 
-        verify(notifier).notifyCompletion("run-1");
+        verifyNoInteractions(notifier);
         verify(tickets, times(3)).ingestReport("run-1");
     }
 
@@ -141,8 +141,8 @@ class AgentTurnHooksTest {
         hooks.afterTurn("run-1");
 
         var order = inOrder(notifier, tickets, signalBatches, patrolTasks);
-        order.verify(notifier).notifyCompletion("run-1");
         order.verify(tickets).ingestReport("run-1");
+        order.verify(notifier).notifyCompletion("run-1");
         order.verify(signalBatches).afterTurn("run-1");
         order.verify(patrolTasks).settle("run-1");
     }
@@ -162,8 +162,8 @@ class AgentTurnHooksTest {
     }
 
     @Test
-    void ticketRecheckTurnsWriteTheirConclusionBackAfterTicketIngest() {
-        // REQ-8537152e：工单复查的轮次结束后把结论回写；排在自动建单之后，已上线后仍未解决的这时已经建了新工单
+    void ticketRechecksOnlyWriteBackToTheOriginalTicket() {
+        // REQ-8537152e：工单复查结果仅回写原单，不走普通巡检通报和建单路径
         turn("COMPLETED", AgentConversationEntity.TICKET_RECHECK);
         when(reports.count("run-1")).thenReturn(1L);
         var ticketRecheck = mock(cn.aslight.workhub.service.ticket.TicketRecheckService.class);
@@ -171,10 +171,8 @@ class AgentTurnHooksTest {
 
         hooks.afterTurn("run-1");
 
-        var order = inOrder(tickets, ticketRecheck);
-        order.verify(tickets).ingestReport("run-1");
-        order.verify(ticketRecheck).afterTurn("run-1");
-        verifyNoInteractions(ticketAutomation);
+        verify(ticketRecheck).afterTurn("run-1");
+        verifyNoInteractions(notifier, tickets, ticketAutomation);
 
         // 复查的轮次失败也要回写；回写失败重试后吞掉，不影响同一轮里的其他钩子
         turn("FAILED", AgentConversationEntity.TICKET_RECHECK);

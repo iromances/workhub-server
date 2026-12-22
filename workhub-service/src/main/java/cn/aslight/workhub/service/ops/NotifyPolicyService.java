@@ -28,7 +28,7 @@ import java.util.stream.Collectors;
  */
 @Service
 public class NotifyPolicyService {
-    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
+    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2", "P3");
     private static final Set<String> CHANNELS = Set.of("INBOX", "WECOM");
 
     private static final String TARGET = "NOTIFY_POLICY";
@@ -63,7 +63,7 @@ public class NotifyPolicyService {
         String lineCode = requireScopeLine(request.businessLineCode());
         String severity = requireSeverity(request.severity());
         String environmentCode = OncallRosterService.normalizeEnvironment(request.environmentCode());
-        String channels = requireChannels(request.channels());
+        String channels = requireChannels(severity, request.channels());
         requireMinutes(request.respondMinutes(), "响应时限");
         requireMinutes(request.resolveMinutes(), "解决时限");
         requireHours(request.suppressHours());
@@ -77,6 +77,7 @@ public class NotifyPolicyService {
         entity.setRespondMinutes(request.respondMinutes());
         entity.setResolveMinutes(request.resolveMinutes());
         entity.setSuppressHours(request.suppressHours());
+        applyTargets(entity, request);
         entity.setCreatedBy(operator);
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
@@ -105,10 +106,11 @@ public class NotifyPolicyService {
         entity.setBusinessLineCode(lineCode);
         entity.setEnvironmentCode(environmentCode);
         entity.setSeverity(severity);
-        entity.setChannels(requireChannels(request.channels()));
+        entity.setChannels(requireChannels(severity, request.channels()));
         entity.setRespondMinutes(request.respondMinutes());
         entity.setResolveMinutes(request.resolveMinutes());
         entity.setSuppressHours(request.suppressHours());
+        applyTargets(entity, request);
         entity.setUpdatedAt(now());
         if (policies.update(entity) != 1) {
             throw new IllegalArgumentException("通报策略已被删除，请刷新后重试");
@@ -168,7 +170,8 @@ public class NotifyPolicyService {
                 PatrolScopes.displayName(entity.getBusinessLineCode(), lineNames.get(entity.getBusinessLineCode())),
                 entity.getEnvironmentCode(), entity.getSeverity(), channels(entity),
                 entity.getRespondMinutes(), entity.getResolveMinutes(), entity.getSuppressHours(),
-                entity.getCreatedBy(), entity.getCreatedAt(), entity.getUpdatedAt());
+                entity.getCreatedBy(), entity.getCreatedAt(), entity.getUpdatedAt(),
+                entity.getTargetType(), entity.getProgressMinutes(), entity.getCalendarVersion(), entity.getPolicyVersion());
     }
 
     /** 配置可以用的业务线编码：「全部业务线」，或一条存在且启用的业务线。 */
@@ -199,11 +202,11 @@ public class NotifyPolicyService {
 
     private static String requireSeverity(String severity) {
         String normalized = severity == null ? "" : severity.trim().toUpperCase(Locale.ROOT);
-        if (!SEVERITIES.contains(normalized)) throw new IllegalArgumentException("级别只能是 P0、P1、P2");
+        if (!SEVERITIES.contains(normalized)) throw new IllegalArgumentException("级别只能是 P0 至 P3");
         return normalized;
     }
 
-    private static String requireChannels(List<String> requested) {
+    private static String requireChannels(String severity, List<String> requested) {
         if (requested == null || requested.isEmpty()) throw new IllegalArgumentException("通报渠道不能为空");
         Set<String> accepted = new LinkedHashSet<>();
         for (String channel : requested) {
@@ -211,7 +214,25 @@ public class NotifyPolicyService {
             if (!CHANNELS.contains(normalized)) throw new IllegalArgumentException("不支持的通报渠道: " + channel);
             accepted.add(normalized);
         }
+        if ("P3".equals(severity) && !accepted.contains("INBOX")) {
+            throw new IllegalArgumentException("P3 改进需选择站内信");
+        }
         return String.join(",", accepted);
+    }
+
+    private static void applyTargets(NotifyPolicyEntity entity, NotifyPolicyRequest request) {
+        if (request.targetType() != null && !Set.of("CONTROL", "FIX", "SUBMIT", "PLAN").contains(request.targetType())) {
+            throw new IllegalArgumentException("目标类型不合法");
+        }
+        if (request.progressMinutes() != null && (request.progressMinutes() < 1 || request.progressMinutes() > 1440)) {
+            throw new IllegalArgumentException("进度周期应在 1 至 1440 分钟之间");
+        }
+        if (request.calendarVersion() != null && !"CN-2026".equals(request.calendarVersion())) {
+            throw new IllegalArgumentException("工作日历未确认");
+        }
+        entity.setTargetType(request.targetType());
+        entity.setProgressMinutes(request.progressMinutes());
+        entity.setCalendarVersion(request.calendarVersion());
     }
 
     private static void requireMinutes(Integer minutes, String label) {

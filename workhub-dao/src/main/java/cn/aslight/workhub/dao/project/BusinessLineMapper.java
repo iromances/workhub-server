@@ -80,6 +80,10 @@ public interface BusinessLineMapper {
             """)
     BusinessLineEntity findByCode(String businessLineCode);
 
+    /** 巡检首次建单时工单行尚不存在，锁定所属业务线后再用当前读查重。 */
+    @Select("SELECT id FROM pm_business_line WHERE business_line_code = #{code} FOR UPDATE")
+    Long lockIdByCode(String code);
+
     /**
      * 查询当前最大自动流水编码。
      *

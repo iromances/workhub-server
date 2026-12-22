@@ -16,7 +16,7 @@ import java.util.List;
 public interface NotifyPolicyMapper {
     String COLUMNS = """
             id, business_line_code, environment_code, severity, channels,
-            respond_minutes, resolve_minutes, suppress_hours, created_by, created_at, updated_at
+            respond_minutes, resolve_minutes, suppress_hours, target_type, progress_minutes, calendar_version, policy_version, created_by, created_at, updated_at
             """;
 
     @Select("<script>SELECT " + COLUMNS + """
@@ -25,7 +25,7 @@ public interface NotifyPolicyMapper {
               <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
              </where>
              ORDER BY business_line_code, environment_code,
-                      CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END
+                      CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END
             </script>
             """)
     List<NotifyPolicyEntity> list(@Param("businessLineCode") String businessLineCode);
@@ -47,10 +47,10 @@ public interface NotifyPolicyMapper {
     @Insert("""
             INSERT INTO ops_patrol_notify_policy(
               business_line_code, environment_code, severity, channels,
-              respond_minutes, resolve_minutes, suppress_hours, created_by, created_at, updated_at
+              respond_minutes, resolve_minutes, suppress_hours, target_type, progress_minutes, calendar_version, policy_version, created_by, created_at, updated_at
             ) VALUES (
               #{businessLineCode}, #{environmentCode}, #{severity}, #{channels},
-              #{respondMinutes}, #{resolveMinutes}, #{suppressHours}, #{createdBy}, #{createdAt}, #{updatedAt}
+              #{respondMinutes}, #{resolveMinutes}, #{suppressHours}, #{targetType}, #{progressMinutes}, #{calendarVersion}, 1, #{createdBy}, #{createdAt}, #{updatedAt}
             )
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
@@ -66,6 +66,8 @@ public interface NotifyPolicyMapper {
                    respond_minutes = #{respondMinutes},
                    resolve_minutes = #{resolveMinutes},
                    suppress_hours = #{suppressHours},
+                   target_type = #{targetType}, progress_minutes = #{progressMinutes},
+                   calendar_version = #{calendarVersion}, policy_version = COALESCE(policy_version, 0) + 1,
                    updated_at = #{updatedAt}
              WHERE id = #{id}
             """)

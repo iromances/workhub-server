@@ -59,11 +59,12 @@ public class AgentTurnHooks {
         if (run == null) return;
         if (patrolEvidence != null) patrolEvidence.finish(run);
         if (orgTasks != null) bestEffort("org task settlement", runId, orgTasks::afterTurn);
-        if ("COMPLETED".equals(run.status()) && reports.count(runId) > 0) {
-            bestEffort("report notification", runId, notifier::notifyCompletion);
-            bestEffort("inspection ticket ingest", runId, tickets::ingestReport);
-        }
         var conversation = mapper.findConversation(run.conversationId());
+        boolean recheck = conversation != null && AgentConversationEntity.TICKET_RECHECK.equals(conversation.source());
+        if (!recheck && "COMPLETED".equals(run.status()) && reports.count(runId) > 0
+                && bestEffort("inspection ticket ingest", runId, tickets::ingestReport)) {
+            bestEffort("report notification", runId, notifier::notifyCompletion);
+        }
         if (conversation != null && AgentConversationEntity.TICKET_DEV.equals(conversation.source())) {
             bestEffort("iteration ticket dev transition", runId, ticketAutomation::settleDevTurn);
         }
@@ -73,24 +74,24 @@ public class AgentTurnHooks {
         }
         // REQ-8537152e：定时、即时派发、信号核实的轮次结束后，按报告对照应检清单算缺项并收口任务；没有任务的轮次什么都不做
         if (patrolTasks != null) bestEffort("patrol task settlement", runId, patrolTasks::settle);
-        // REQ-8537152e：工单复查的轮次结束后把结论回写工单；在自动建单之后，已上线后仍未解决的这时已经建了新工单
-        if (conversation != null && AgentConversationEntity.TICKET_RECHECK.equals(conversation.source()) && ticketRecheck != null) {
+        // 复查结果只回写原工单。测试环境的发现不能给生产建单或发送恢复通知。
+        if (recheck && ticketRecheck != null) {
             bestEffort("ticket recheck settlement", runId, ticketRecheck::afterTurn);
         }
     }
 
     private interface Attempt { void run(String runId); }
 
-    private void bestEffort(String what, String runId, Attempt step) {
+    private boolean bestEffort(String what, String runId, Attempt step) {
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
                 if (attempt > 1) Thread.sleep(2000L * attempt);
                 step.run(runId);
-                return;
+                return true;
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 log.warn("Agent turn hook interrupted. runId={}, hook={}", runId, what);
-                return;
+                return false;
             } catch (RuntimeException ex) {
                 if (attempt == 3) {
                     log.warn("Agent turn hook failed. runId={}, hook={}, errorType={}, reason={}",
@@ -98,5 +99,6 @@ public class AgentTurnHooks {
                 }
             }
         }
+        return false;
     }
 }

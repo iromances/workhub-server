@@ -20,16 +20,18 @@ import java.util.*;
 public class AgentReportService {
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolReportIntake grading;
     private final AgentReportMapper mapper;
     private final ObjectMapper json;
 
     public AgentReportService(AgentReportMapper mapper, ObjectMapper json) { this.mapper = mapper; this.json = json; }
 
-    /** 必须在调用方的事务内执行。result 为完整的 report-v2 文档（含 schemaVersion 与 report）。 */
+    /** 必须在调用方的事务内执行。result 为完整的 report-v2 或 report-v3 文档（含 schemaVersion 与 report）。 */
     @Transactional(propagation = Propagation.MANDATORY)
     public boolean save(AgentRunEntity run, JsonNode result, String originalEventId) {
         AgentReportContract.validate(result);
-        if (!AgentReportContract.isV2(result)) throw new IllegalArgumentException("报告必须是 report-v2 结构");
+        if (!AgentReportContract.isStructured(result)) throw new IllegalArgumentException("报告必须是 report-v2 或 report-v3 结构");
         var report = result.path("report");
         String hash = digest(canonical(result));
         var existing = mapper.find(run.id());
@@ -37,10 +39,14 @@ public class AgentReportService {
             if (!hash.equals(existing.payloadHash())) throw new IllegalStateException("本轮已提交过内容不同的报告；每轮只能有一份正式报告");
             return false;
         }
+        if (result.path("schemaVersion").asInt() == 3 && (grading == null || !grading.usesV3(run))) {
+            throw new IllegalArgumentException("本轮执行范围未启用 report-v3，请使用原报告契约");
+        }
         String id = UUID.randomUUID().toString();
-        mapper.insertReport(new Report(id, run.id(), run.agentId(), 2,
+        LocalDateTime submittedAt = LocalDateTime.now(ZoneOffset.UTC);
+        mapper.insertReport(new Report(id, run.id(), run.agentId(), result.path("schemaVersion").asInt(),
                 report.path("reportType").asText(), report.path("title").asText(), report.path("conclusion").asText(), report.path("assessment").asText(),
-                json.writeValueAsString(report.path("scope")), json.writeValueAsString(report.path("limitations")), originalEventId, hash, LocalDateTime.now(ZoneOffset.UTC)));
+                json.writeValueAsString(report.path("scope")), json.writeValueAsString(report.path("limitations")), originalEventId, hash, submittedAt));
         int ordinal = 0;
         for (var row : report.path("checks")) mapper.insertCheck(row(row, id, ordinal++, Check.class));
         ordinal = 0;
@@ -49,6 +55,7 @@ public class AgentReportService {
         for (var row : report.path("evidence")) mapper.insertEvidence(row(row, id, ordinal++, Evidence.class));
         ordinal = 0;
         if (patrolEvidence != null) patrolEvidence.capture(run, report);
+        if (grading != null) grading.submitted(run, report.path("reportType").asText(), submittedAt);
         for (var row : report.path("actions")) mapper.insertAction(row(row, id, ordinal++, Action.class));
         return true;
     }
@@ -65,6 +72,8 @@ public class AgentReportService {
         String introducerJson = introducer.isObject() ? json.writeValueAsString(introducer) : null;
         ObjectNode node = (ObjectNode) input.deepCopy();
         node.remove("introducer");
+        node.remove("risk");
+        if (input.path("risk").isObject()) node.put("riskJson", json.writeValueAsString(input.path("risk")));
         node.put("id", UUID.randomUUID().toString()).put("reportId", id).put("ordinal", ordinal).put("introducerJson", introducerJson);
         return json.treeToValue(node, Finding.class);
     }
@@ -90,14 +99,22 @@ public class AgentReportService {
         return runId == null ? 0 : mapper.countByRun(runId);
     }
 
+    public int schemaVersion(String runId) {
+        var stored = mapper.find(runId);
+        return stored == null ? 2 : stored.schemaVersion();
+    }
+
     /** 本轮报告里的发现（通报与工单摄取用）：返回 null 表示本轮没有正式报告。 */
     @Transactional(readOnly = true)
     public JsonNode findings(String runId) {
         var stored = mapper.find(runId);
         if (stored == null) return null;
         var result = json.createObjectNode();
+        result.put("schemaVersion", stored.schemaVersion()).put("reportId", stored.id())
+                .put("storedAt", stored.createdAt().toInstant(ZoneOffset.UTC).toString());
         result.put("reportType", stored.reportType()).put("assessment", stored.assessment())
                 .put("title", stored.title()).put("conclusion", stored.conclusion());
+        result.set("scope", json.readTree(stored.scopeJson()));
         result.set("limitations", json.readTree(stored.limitationsJson()));
         result.set("checks", items(mapper.listCheck(stored.id())));
         result.set("findings", items(mapper.listFinding(stored.id())));
@@ -114,6 +131,11 @@ public class AgentReportService {
                 String introducer = node.path("introducerJson").asText(null);
                 node.remove("introducerJson");
                 if (introducer != null && !introducer.isBlank()) node.set("introducer", json.readTree(introducer));
+            }
+            if (node.has("riskJson")) {
+                String risk = node.path("riskJson").asText(null);
+                node.remove("riskJson");
+                if (risk != null) node.set("risk", json.readTree(risk));
             }
             items.add(node);
         }

@@ -16,6 +16,8 @@ import org.springframework.stereotype.Component;
 public class TicketSlaWatchdogJob implements WorkhubJob {
     private static final Logger log = LoggerFactory.getLogger(TicketSlaWatchdogJob.class);
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolWatchdog patrol;
     private final TicketSlaService slaService;
     private final ClosedLoopSwitches switches;
 
@@ -51,6 +53,7 @@ public class TicketSlaWatchdogJob implements WorkhubJob {
 
     @Override
     public void run(String params) {
+        if (patrol != null) patrol.scan();
         if (!switches.ticketSla()) {
             return;
         }

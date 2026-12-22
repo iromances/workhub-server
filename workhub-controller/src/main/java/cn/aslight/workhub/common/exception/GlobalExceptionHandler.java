@@ -23,6 +23,16 @@ public class GlobalExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
+    @ExceptionHandler(cn.aslight.workhub.service.ops.grading.PatrolException.class)
+    public ResponseEntity<ApiResponse<Void>> handlePatrol(cn.aslight.workhub.service.ops.grading.PatrolException ex) {
+        return ResponseEntity.status(ex.status()).body(ApiResponse.failure(ex.getMessage()));
+    }
+
+    @ExceptionHandler(org.springframework.http.converter.HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiResponse<Void>> handleUnreadable() {
+        return ResponseEntity.badRequest().body(ApiResponse.failure("请求体格式不合法"));
+    }
+
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<ApiResponse<Void>> handleIllegalArgument(IllegalArgumentException ex,
                                                                    HttpServletRequest request) {

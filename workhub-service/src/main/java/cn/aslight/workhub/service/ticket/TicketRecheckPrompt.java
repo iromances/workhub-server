@@ -64,7 +64,7 @@ final class TicketRecheckPrompt {
                 .append("恰好一条发现，key 用 r1，signature 原样照抄上面的复查签名（不要改写、不要截断）。\n");
         text.append("3. 结论口径：确认原问题已不再出现或已修复 → disposition=RESOLVED 且 verificationStatus=VERIFIED；")
                 .append("问题仍在 → disposition=OPEN 或 PARTIAL；无法确认 → verificationStatus=UNVERIFIED 并说明缺什么。\n");
-        text.append("4. 平台会把结论写回工单：已解决记为复查通过；未解决会通知责任人。");
+        text.append("4. 附 targetType=FINDING、targetKey=r1 的本次复查证据，注明环境、来源、结果和带时区的 observedAt。缺少有效证据不能通过。");
         return cut(text.toString(), MAX_CONTENT);
     }
 

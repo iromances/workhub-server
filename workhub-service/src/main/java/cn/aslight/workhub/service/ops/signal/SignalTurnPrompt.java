@@ -38,6 +38,11 @@ final class SignalTurnPrompt {
     /** @param businessLine 业务线写给人看的文字（名称（编码）），由调用方按编码取好 */
     static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled, String checklist,
                         String businessLine) {
+        return build(batch, incidents, subagentsEnabled, checklist, businessLine, false);
+    }
+
+    static String build(SignalBatchEntity batch, List<SignalIncidentEntity> incidents, boolean subagentsEnabled, String checklist,
+                        String businessLine, boolean graded) {
         String line = businessLine;
         String environment = batch.getEnvironmentCode();
         StringBuilder text = new StringBuilder();
@@ -54,11 +59,13 @@ final class SignalTurnPrompt {
             text.append("1. 本轮不使用子代理，由你自己逐个事件串行核实。\n");
         }
         text.append("2. 核实只读：只查日志、监测结果与代码，不修改工位里的任何文件（除报告文件外），避免并行时写同一个目录。\n");
-        text.append("3. 全部核实后，由你（主会话）按 .workhub/report-schema.json 提交一份正式报告：reportType=INSPECTION，")
+        String schema = graded ? ".workhub/report-v3.schema.json（schemaVersion=3，各项 risk 须注明范围和本项证据键）"
+                : ".workhub/report-schema.json";
+        text.append("3. 全部核实后，由你（主会话）按 ").append(schema).append(" 提交一份正式报告：reportType=INSPECTION，")
                 .append("domain=SYSTEM_ALERT，每个事件恰好一条发现，key 用“e事件序号”，signature 原样照抄该事件的指纹（不要改写、不要截断）。\n");
         text.append("4. 结论口径：问题真实且仍未解决 → disposition=OPEN 或 PARTIAL；确认已不再发生或已修复 → RESOLVED；")
                 .append("无法确认 → verificationStatus=UNVERIFIED 并说明缺什么。级别按影响定，核实不了的不要拔高。\n");
-        text.append("5. 平台会按报告里的发现逐条通报值班人并自动建单，签名相同的发现会合并到同一张工单；所以签名必须照抄。\n\n");
+        text.append("5. 每条发现附 FINDING 证据，targetKey 对应发现 key，注明来源、结果、环境和带时区的 observedAt。平台核对后按权限和策略处理。\n\n");
         text.append("事件清单（时间均为 UTC）：\n");
 
         int reserved = checklist == null ? 0 : Math.min(checklist.length(), MAX_CONTENT / 3);

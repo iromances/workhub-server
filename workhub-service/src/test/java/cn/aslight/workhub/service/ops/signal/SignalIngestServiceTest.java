@@ -90,7 +90,7 @@ class SignalIngestServiceTest extends PatrolSignalTestBase {
 
         SignalIngestService.Result first = ingest.recordTransition(failure);
         assertEquals(SignalIngestService.Outcome.ACCEPTED, first.outcome());
-        MonitorStatusTransitionEntity row = transitionMapper.findLatest("XXL_JOB", "job-1");
+        MonitorStatusTransitionEntity row = transitionMapper.findLatest(LINE, ENV, "XXL_JOB", "job-1");
         assertEquals(first.id(), row.getId());
         assertEquals("ERROR", row.getToStatus(), "状态统一成大写");
         assertNull(row.getFromStatus(), "第一次没有原状态");
@@ -104,7 +104,7 @@ class SignalIngestServiceTest extends PatrolSignalTestBase {
         SignalIngestService.Result recovered = ingest.recordTransition(new SignalIngestService.TransitionInput(
                 "XXL_JOB", "XXL_JOB", 7L, "job-1", LINE, ENV, "OK", "恢复", null));
         assertEquals(SignalIngestService.Outcome.ACCEPTED, recovered.outcome());
-        MonitorStatusTransitionEntity latest = transitionMapper.findLatest("XXL_JOB", "job-1");
+        MonitorStatusTransitionEntity latest = transitionMapper.findLatest(LINE, ENV, "XXL_JOB", "job-1");
         assertEquals(recovered.id(), latest.getId());
         assertEquals("ERROR", latest.getFromStatus(), "原状态取这个对象上一次翻转");
         assertEquals("OK", latest.getToStatus());
@@ -112,6 +112,18 @@ class SignalIngestServiceTest extends PatrolSignalTestBase {
         assertEquals(2, count("ops_monitor_status_transition"));
         assertEquals(2L, stats("XXL_JOB").accepted());
         assertEquals(1L, stats("XXL_JOB").duplicates());
+    }
+
+    @Test
+    void olderHealthyTransitionCannotEraseANewerFailure() {
+        var failure = ingest.recordTransition(new SignalIngestService.TransitionInput(
+                "XXL_JOB", "XXL_JOB", 7L, "job-1", LINE, ENV, "ERROR", "执行失败", OCCURRED));
+        var stale = ingest.recordTransition(new SignalIngestService.TransitionInput(
+                "XXL_JOB", "XXL_JOB", 7L, "job-1", LINE, ENV, "OK", "迟到的旧状态", OCCURRED.minusSeconds(1)));
+        assertEquals(SignalIngestService.Outcome.DUPLICATE, stale.outcome());
+        assertEquals(failure.id(), stale.id());
+        assertEquals("ERROR", transitionMapper.findLatest(LINE, ENV, "XXL_JOB", "job-1").getToStatus());
+        assertEquals(1, count("ops_monitor_status_transition"));
     }
 
     @Test
@@ -129,7 +141,7 @@ class SignalIngestServiceTest extends PatrolSignalTestBase {
 
         assertTrue(monitorStatus.recordResult(monitor, "XXL_JOB", "job-1", LINE, ENV, "ERROR", "执行失败"));
 
-        MonitorStatusTransitionEntity row = transitionMapper.findLatest("XXL_JOB", "job-1");
+        MonitorStatusTransitionEntity row = transitionMapper.findLatest(LINE, ENV, "XXL_JOB", "job-1");
         assertNotNull(row);
         assertEquals("OK", row.getFromStatus());
         assertEquals("ERROR", row.getToStatus());
@@ -165,12 +177,12 @@ class SignalIngestServiceTest extends PatrolSignalTestBase {
         long monitor = monitor("XXL_JOB", "job-1", "OK");
 
         assertTrue(monitorStatus.recordResult(monitor, "XXL_JOB", "job-1", LINE, ENV, "ERROR", "查不到 xxl-job 库", true));
-        MonitorStatusTransitionEntity checkFailed = transitionMapper.findLatest("XXL_JOB", "job-1");
+        MonitorStatusTransitionEntity checkFailed = transitionMapper.findLatest(LINE, ENV, "XXL_JOB", "job-1");
         assertEquals("OK", checkFailed.getFromStatus());
         assertEquals(MonitorStatusService.CHECK_FAILED, checkFailed.getToStatus(), "监测本身失败：流水里记 CHECK_FAILED，归并不当成任务失败");
 
         assertTrue(monitorStatus.recordResult(monitor, "XXL_JOB", "job-1", LINE, ENV, "ERROR", "任务真的失败了"));
-        MonitorStatusTransitionEntity real = transitionMapper.findLatest("XXL_JOB", "job-1");
+        MonitorStatusTransitionEntity real = transitionMapper.findLatest(LINE, ENV, "XXL_JOB", "job-1");
         assertEquals(MonitorStatusService.CHECK_FAILED, real.getFromStatus());
         assertEquals("ERROR", real.getToStatus(), "下一次真实结果到来时正常翻转");
 

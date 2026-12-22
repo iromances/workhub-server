@@ -101,11 +101,11 @@ public class SignalQueryService {
     public SignalModels.SignalIncidentResponse dismiss(long id, String reason, String operator) {
         SignalIncidentEntity entity = requireIncident(id);
         LocalDateTime now = now();
-        List<SignalFingerprintEntity> entries = dictionary.listByFingerprint(entity.getFingerprint());
+        List<SignalFingerprintEntity> entries = dictionary.listByFingerprint(entity.getBusinessLineCode(), entity.getEnvironmentCode(), entity.getFingerprint());
         for (SignalFingerprintEntity entry : entries) {
             dictionary.updateCategory(entry.getId(), SignalSupport.CATEGORY_NOISE, reason, entry.getRelatedTicketId(), now);
         }
-        for (SignalIncidentEntity open : incidents.listOpenByFingerprint(entity.getFingerprint())) {
+        for (SignalIncidentEntity open : incidents.listOpenByFingerprint(entity.getBusinessLineCode(), entity.getEnvironmentCode(), entity.getFingerprint())) {
             incidents.dismiss(open.getId(), operator, reason, now);
         }
         record(operator, "DISMISS", "SIGNAL_INCIDENT", id, entity, Map.of("fingerprint", entity.getFingerprint(), "reason", String.valueOf(reason),
@@ -119,6 +119,10 @@ public class SignalQueryService {
         SignalIncidentEntity entity = requireIncident(id);
         if (feedback.action() == null || feedback.targetIncidentId() == null) throw new IllegalArgumentException("请选择反馈类型与对照的事件");
         SignalIncidentEntity target = requireIncident(feedback.targetIncidentId());
+        if (!Objects.equals(entity.getBusinessLineCode(), target.getBusinessLineCode())
+                || !Objects.equals(entity.getEnvironmentCode(), target.getEnvironmentCode())) {
+            throw new IllegalArgumentException("只能对同一业务线、同一环境的事件提交归并反馈");
+        }
         LocalDateTime now = now();
         SignalMergeRuleEntity rule = new SignalMergeRuleEntity();
         rule.setMatchType("EXCEPTION");
@@ -244,7 +248,7 @@ public class SignalQueryService {
         if (!CATEGORIES.contains(category)) throw new IllegalArgumentException("归类只能是 UNKNOWN、NOISE 或 KNOWN_ISSUE");
         LocalDateTime now = now();
         dictionary.updateCategory(id, category, request.handlingNote(), entity.getRelatedTicketId(), now);
-        for (SignalIncidentEntity open : incidents.listOpenByFingerprint(entity.getFingerprint())) {
+        for (SignalIncidentEntity open : incidents.listOpenByFingerprint(entity.getBusinessLineCode(), entity.getEnvironmentCode(), entity.getFingerprint())) {
             if (SignalSupport.CATEGORY_NOISE.equals(category)) {
                 incidents.dismiss(open.getId(), operator, "字典标为噪声", now);
             } else if (SignalSupport.CATEGORY_KNOWN_ISSUE.equals(category) && Boolean.TRUE.equals(open.getPendingDispatch())

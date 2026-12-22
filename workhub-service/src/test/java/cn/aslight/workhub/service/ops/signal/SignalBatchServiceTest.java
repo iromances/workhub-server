@@ -83,7 +83,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         SignalBatchEntity batch = unfinishedBatch();
         List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());
         assertEquals(2, members.size());
-        reportCovering(members, "UNRESOLVED");
+        reportCovering(members, "OPEN");
         when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
 
         clock.advance(40 * 60); // 核实期间没有新信号，早就超过了停止时间
@@ -145,7 +145,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         requiredCheck(LINE, ENV, "DISK_USAGE", true);
         SignalBatchEntity batch = dispatchedBatch(1);
         List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());
-        ObjectNode findings = (ObjectNode) reportCovering(members, "UNRESOLVED");
+        ObjectNode findings = (ObjectNode) reportCovering(members, "OPEN");
         var checks = json.createArrayNode();
         checks.addObject().put("key", "DISK_USAGE").put("outcome", "PASS");
         findings.set("checks", checks);
@@ -192,6 +192,71 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         assertEquals(SignalSupport.ACTIVE, incident.getStatus());
         verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("核实多次仍无结论"),
                 anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void redispatchDoesNotReactivateAPhysicallyStoppedSignal() {
+        var batch = dispatchedBatch(1);
+        var members = incidentMapper.listByBatch(batch.getId());
+        var id = members.getFirst().getId();
+        var report = reportCovering(members, "RESOLVED");
+        ((ObjectNode) report.path("findings").get(0)).put("verificationStatus", "UNVERIFIED");
+        incidentMapper.stop(id, nowUtc());
+        batchService.settle(batch.getId(), true, null);
+        var row = incidentMapper.findById(id);
+        assertEquals("STOPPED", row.getStatus());
+        assertTrue(row.getPendingDispatch());
+        assertNull(row.getVerifiedAt());
+        assertEquals(1, queries.incidents(LINE, ENV, "UNVERIFIED", null, null, null, 1, 20).total());
+    }
+
+    @Test
+    void onlyVerifiedRecoveryOfTheBoundIncidentMayStopIt() {
+        SignalBatchEntity batch = dispatchedBatch(8);
+        var members = incidentMapper.listByBatch(batch.getId());
+        var report = reportCovering(members, "RESOLVED");
+        var findings = report.path("findings");
+        var evidence = report.path("evidence");
+        ((ObjectNode) findings.get(0)).put("verificationStatus", "UNVERIFIED");
+        ((ObjectNode) findings.get(1)).put("disposition", "UNKNOWN");
+        ((ObjectNode) findings.get(2)).put("key", "wrong-position");
+        ((ObjectNode) evidence.get(3)).put("environment", "TEST");
+        ((ObjectNode) evidence.get(4)).put("observedAt", clock.instant().minusSeconds(120).toString());
+        ((ObjectNode) evidence.get(5)).put("targetType", "CHECK");
+        ((ObjectNode) findings.get(6)).put("signature", "another-incident");
+        var ticket = ticket(LINE, members.getFirst().getFingerprint(), "PENDING_DEV");
+        clock.advance(40 * 60);
+        batchService.settle(batch.getId(), true, null);
+
+        for (var member : members.subList(0, 7)) {
+            var incident = incidentMapper.findById(member.getId());
+            assertEquals(SignalSupport.RESULT_UNVERIFIED, incident.getVerificationResult());
+            assertTrue(incident.getPendingDispatch(), "核实失败须重派，即使已经有工单");
+            assertNull(incident.getVerifiedAt());
+            assertEquals(0, dictionaryMapper.find(LINE, ENV, SERVICE, incident.getFingerprint()).getVerifiedCount());
+        }
+        assertEquals(ticket.getId(), incidentMapper.findById(members.getFirst().getId()).getRelatedTicketId());
+        assertEquals(SignalSupport.RESULT_RESOLVED, incidentMapper.findById(members.getLast().getId()).getVerificationResult());
+        var pending = queries.incidents(LINE, ENV, "UNVERIFIED", null, null, null, 1, 20);
+        assertEquals(7, pending.total());
+        assertEquals(7, pending.items().size());
+        assertTrue(pending.items().stream().allMatch(row -> SignalSupport.STOPPED.equals(row.status())),
+                "物理信号已安静，仍能按待核实筛选");
+    }
+
+    @Test
+    void aTicketInAnotherEnvironmentCannotTakeOverTheIncident() {
+        SignalBatchEntity batch = dispatchedBatch(1);
+        var member = incidentMapper.listByBatch(batch.getId()).getFirst();
+        var ticket = ticket(LINE, member.getFingerprint(), "PENDING_DEV");
+        jdbc.update("UPDATE pm_iteration_ticket SET environment_code = 'TEST' WHERE id = ?", ticket.getId());
+        reportCovering(List.of(member), "OPEN");
+
+        batchService.settle(batch.getId(), true, null);
+
+        var stored = incidentMapper.findById(member.getId());
+        assertNull(stored.getRelatedTicketId());
+        assertTrue(stored.getPendingDispatch());
     }
 
     @Test

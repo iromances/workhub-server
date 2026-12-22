@@ -44,10 +44,12 @@ public interface MonitorStatusTransitionMapper {
 
     @Select("SELECT " + COLUMNS + """
               FROM ops_monitor_status_transition
-             WHERE monitor_type = #{monitorType} AND object_key = #{objectKey}
+             WHERE business_line_code = #{line} AND environment_code = #{environment}
+               AND monitor_type = #{monitorType} AND object_key = #{objectKey}
              ORDER BY id DESC LIMIT 1
             """)
-    MonitorStatusTransitionEntity findLatest(@Param("monitorType") String monitorType, @Param("objectKey") String objectKey);
+    MonitorStatusTransitionEntity findLatest(@Param("line") String line, @Param("environment") String environment,
+                                               @Param("monitorType") String monitorType, @Param("objectKey") String objectKey);
 
     @Select("<script>SELECT " + COLUMNS + """
               FROM ops_monitor_status_transition

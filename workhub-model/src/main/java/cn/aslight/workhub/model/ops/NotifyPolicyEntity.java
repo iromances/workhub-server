@@ -12,6 +12,10 @@ public class NotifyPolicyEntity {
     private Integer respondMinutes;
     private Integer resolveMinutes;
     private Integer suppressHours;
+    private String targetType;
+    private Integer progressMinutes;
+    private String calendarVersion;
+    private Long policyVersion;
     private String createdBy;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
@@ -32,6 +36,14 @@ public class NotifyPolicyEntity {
     public void setResolveMinutes(Integer resolveMinutes) { this.resolveMinutes = resolveMinutes; }
     public Integer getSuppressHours() { return suppressHours; }
     public void setSuppressHours(Integer suppressHours) { this.suppressHours = suppressHours; }
+    public String getTargetType() { return targetType; }
+    public void setTargetType(String targetType) { this.targetType = targetType; }
+    public Integer getProgressMinutes() { return progressMinutes; }
+    public void setProgressMinutes(Integer progressMinutes) { this.progressMinutes = progressMinutes; }
+    public String getCalendarVersion() { return calendarVersion; }
+    public void setCalendarVersion(String calendarVersion) { this.calendarVersion = calendarVersion; }
+    public Long getPolicyVersion() { return policyVersion; }
+    public void setPolicyVersion(Long policyVersion) { this.policyVersion = policyVersion; }
     public String getCreatedBy() { return createdBy; }
     public void setCreatedBy(String createdBy) { this.createdBy = createdBy; }
     public LocalDateTime getCreatedAt() { return createdAt; }

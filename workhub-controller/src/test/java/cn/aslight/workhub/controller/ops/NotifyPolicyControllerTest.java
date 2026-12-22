@@ -86,7 +86,7 @@ class NotifyPolicyControllerTest {
     void invalidSeverityChannelAndLimitsAreRejectedBeforeReachingTheService() throws Exception {
         for (String body : List.of(
                 """
-                        {"businessLineCode":"BL000012","environmentCode":"PROD","severity":"P3","channels":["INBOX"]}
+                        {"businessLineCode":"BL000012","environmentCode":"PROD","severity":"P4","channels":["INBOX"]}
                         """,
                 """
                         {"businessLineCode":"BL000012","environmentCode":"PROD","severity":"P1","channels":["SMS"]}
@@ -130,6 +130,6 @@ class NotifyPolicyControllerTest {
     private static NotifyPolicyResponse response(Long id, String severity) {
         var now = LocalDateTime.of(2026, 12, 19, 2, 0);
         return new NotifyPolicyResponse(id, "BL000012", "测试业务线", "PROD", severity, List.of("INBOX", "WECOM"),
-                30, 240, 12, "admin", now, now);
+                30, 240, 12, "admin", now, now, null, null, null, 1L);
     }
 }

@@ -1,5 +1,6 @@
 package cn.aslight.workhub.model.ticket;
 
+import cn.aslight.workhub.model.ops.grading.PatrolAttempt;
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -9,7 +10,9 @@ public final class TicketRecheckModels {
     }
 
     /** 手动发起复查：triggerStatus 不传时取工单当前的状态（须是待上线或已上线）。 */
-    public record TriggerRequest(String triggerStatus) {
+    public record TriggerRequest(String triggerStatus, Long expectedVersion, String requestId, String fixVersion,
+                                 String evidence, String acceptanceCriteria, String testEnvironment) {
+        public TriggerRequest(String triggerStatus) { this(triggerStatus, null, null, null, null, null, null); }
     }
 
     /**
@@ -17,6 +20,10 @@ public final class TicketRecheckModels {
      * backflowProposed 表示它的签名已经起草成应检项的提议（停用，等人确认）。
      */
     public record RecheckView(Long ticketId, int count, LocalDateTime passedAt, LocalDateTime recoveredAt,
-                              boolean backflowProposed, List<TicketRecheckEntity> items) {
+                              boolean backflowProposed, List<TicketRecheckEntity> items, List<PatrolAttempt> attempts) {
+        public RecheckView(Long ticketId, int count, LocalDateTime passedAt, LocalDateTime recoveredAt,
+                           boolean backflowProposed, List<TicketRecheckEntity> items) {
+            this(ticketId, count, passedAt, recoveredAt, backflowProposed, items, List.of());
+        }
     }
 }

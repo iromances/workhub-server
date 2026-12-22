@@ -1,6 +1,7 @@
 package cn.aslight.workhub.dao.ticket;
 
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
+import cn.aslight.workhub.model.ticket.IterationTicketFilter;
 import org.apache.ibatis.annotations.*;
 
 import java.util.List;
@@ -13,7 +14,7 @@ public interface IterationTicketMapper {
             id, ticket_no, title, severity, status, business_line_code, environment_code, system_name,
             source_type, source_agent_id, source_agent_name, source_conversation_id, source_run_id, source_report_id,
             signature, problem_summary, evidence_summary, root_cause, fix_suggestion,
-            occurrence_count, last_seen_at, introducer_json,
+            occurrence_count, first_seen_at, first_seen_source, initial_severity, peak_severity, assessment_id, last_seen_at, introducer_json,
             dev_owner, test_owner, acceptance_owner, release_owner,
             auto_dev_enabled, repo_name, branch_name, commit_sha, mr_url, dev_summary,
             dev_agent_id, dev_conversation_id, dev_ai_status, dev_completed_at,
@@ -30,6 +31,15 @@ public interface IterationTicketMapper {
             escalation_level, last_escalated_at, closed_at
             """;
 
+    /** 只为本页受管单批量计算是否允许另行关闭交付，常规工单查询无需关联处置表。 */
+    @Select("""
+            <script>SELECT ticket_id FROM ops_patrol_assessment
+             WHERE active_key != 0 AND handling_status IN ('CLOSED', 'TERMINATED', 'OBSERVED')
+              AND ticket_id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<Long> finishedAssessments(@Param("ids") List<Long> ids);
+
     @Select("SELECT " + COLUMNS + " FROM pm_iteration_ticket WHERE id = #{id}")
     IterationTicketEntity findById(@Param("id") Long id);
 
@@ -42,147 +52,149 @@ public interface IterationTicketMapper {
     @Select("SELECT " + COLUMNS + """
              FROM pm_iteration_ticket
             WHERE business_line_code = #{businessLineCode}
-              AND signature = #{signature}
+              AND environment_code = #{environmentCode} AND signature = #{signature}
               AND status NOT IN ('RELEASED', 'CLOSED')
             ORDER BY id DESC LIMIT 1
             """)
     IterationTicketEntity findActiveBySignature(@Param("businessLineCode") String businessLineCode,
+                                                @Param("environmentCode") String environmentCode,
                                                 @Param("signature") String signature);
 
-    /** 同业务线同签名最近的一张工单（含已上线与已关闭），供巡检自动建单判断是否重复、是否重建。 */
+    /** 同业务线、环境和签名最近的一张工单（含已上线与已关闭），供巡检自动建单判断是否重复、是否重建。 */
     @Select("SELECT " + COLUMNS + """
              FROM pm_iteration_ticket
             WHERE business_line_code = #{businessLineCode}
-              AND signature = #{signature}
+              AND environment_code = #{environmentCode} AND signature = #{signature}
             ORDER BY id DESC LIMIT 1
             """)
     IterationTicketEntity findLatestBySignature(@Param("businessLineCode") String businessLineCode,
+                                                @Param("environmentCode") String environmentCode,
                                                 @Param("signature") String signature);
 
-    /** 巡检再次发现同一问题：未完结工单只累加发现次数并刷新最近发现时间与来源，不写轨迹、不通知。 */
+    @Select("SELECT " + COLUMNS + """
+             FROM pm_iteration_ticket
+            WHERE business_line_code = #{line} AND environment_code = #{environment}
+              AND signature = #{signature} AND source_type = 'AGENT_PATROL'
+              AND status NOT IN ('RELEASED', 'CLOSED')
+            ORDER BY id DESC LIMIT 1
+            """)
+    IterationTicketEntity findActivePatrol(@Param("line") String line, @Param("environment") String environment,
+                                            @Param("signature") String signature);
+
+    /** 同范围优先锁定活动巡检单，其次取最近的历史单。手工或对话单不参加自动升档。 */
+    @Select("SELECT " + COLUMNS + """
+             FROM pm_iteration_ticket
+            WHERE business_line_code = #{line} AND environment_code = #{environment}
+              AND signature = #{signature} AND source_type = 'AGENT_PATROL'
+            ORDER BY CASE WHEN status IN ('RELEASED', 'CLOSED') THEN 1 ELSE 0 END, id DESC
+            LIMIT 1 FOR UPDATE
+            """)
+    IterationTicketEntity lockPatrolBySignature(@Param("line") String line, @Param("environment") String environment,
+                                                @Param("signature") String signature);
+
+    /** 受管单与处置同步提交，只更新巡检字段，绝不改写研发和交付状态。 */
     @Update("""
             UPDATE pm_iteration_ticket
-               SET occurrence_count = occurrence_count + 1,
-                   last_seen_at = #{lastSeenAt},
-                   source_run_id = #{sourceRunId},
-                   source_report_id = #{sourceReportId},
-                   updated_at = #{lastSeenAt}
-             WHERE id = #{id}
+               SET assessment_id = #{assessmentId}, severity = #{severity}, initial_severity = #{initialSeverity},
+                   peak_severity = #{peakSeverity}, first_seen_at = #{firstSeenAt}, first_seen_source = #{firstSeenSource},
+                   occurrence_count = #{occurrenceCount}, last_seen_at = #{lastSeenAt},
+                   source_run_id = #{sourceRunId}, source_report_id = #{sourceReportId},
+                   evidence_summary = #{evidenceSummary}, acknowledged_at = #{acknowledgedAt},
+                   acknowledged_by = #{acknowledgedBy}, respond_due_at = #{respondDueAt}, resolve_due_at = #{resolveDueAt},
+                   updated_at = #{updatedAt}, version = version + 1
+             WHERE id = #{id} AND version = #{version} AND source_type = 'AGENT_PATROL'
+               AND (assessment_id IS NULL OR assessment_id = #{assessmentId})
             """)
-    int bumpOccurrence(@Param("id") Long id,
-                       @Param("lastSeenAt") java.time.LocalDateTime lastSeenAt,
-                       @Param("sourceRunId") String sourceRunId,
-                       @Param("sourceReportId") String sourceReportId);
+    int projectAssessment(IterationTicketEntity ticket);
+
+    /** 已锁行的同次发现只更新巡检投影，保留负责人、接手、升级和交付记录。 */
+    @Update("""
+            UPDATE pm_iteration_ticket
+               SET occurrence_count = occurrence_count + #{increment}, last_seen_at = #{ticket.lastSeenAt},
+                   first_seen_at = #{ticket.firstSeenAt}, first_seen_source = #{ticket.firstSeenSource},
+                   source_run_id = #{ticket.sourceRunId}, source_report_id = #{ticket.sourceReportId},
+                   severity = #{ticket.severity}, peak_severity = #{ticket.peakSeverity},
+                   evidence_summary = #{ticket.evidenceSummary}, respond_due_at = #{ticket.respondDueAt},
+                   resolve_due_at = #{ticket.resolveDueAt}, updated_at = #{ticket.updatedAt},
+                   version = version + 1
+             WHERE id = #{ticket.id} AND version = #{ticket.version} AND source_type = 'AGENT_PATROL' AND assessment_id IS NULL
+               AND status NOT IN ('RELEASED', 'CLOSED')
+            """)
+    int mergePatrolFinding(@Param("ticket") IterationTicketEntity ticket, @Param("increment") int increment);
 
     /** 信号归并时已知问题又有新信号：只累加发现次数并刷新最近发现时间，不改来源轮次（REQ-8537152e）。 */
     @Update("""
             UPDATE pm_iteration_ticket
                SET occurrence_count = occurrence_count + 1,
-                   last_seen_at = #{lastSeenAt},
+                   last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < #{lastSeenAt}
+                                       THEN #{lastSeenAt} ELSE last_seen_at END,
                    updated_at = #{lastSeenAt}
-             WHERE id = #{id}
+             WHERE id = #{id} AND assessment_id IS NULL AND status NOT IN ('RELEASED', 'CLOSED')
             """)
     int bumpSignalOccurrence(@Param("id") Long id, @Param("lastSeenAt") java.time.LocalDateTime lastSeenAt);
 
     @Select("SELECT MAX(ticket_no) FROM pm_iteration_ticket WHERE ticket_no LIKE CONCAT(#{prefix}, '%')")
     String findMaxTicketNoByPrefix(@Param("prefix") String prefix);
 
-    @Select("""
-            <script>
-            SELECT COUNT(*) FROM pm_iteration_ticket
-            <where>
-              <if test="status != null and status != ''"> AND status = #{status}</if>
-              <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
-              <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <if test="systemName != null and systemName != ''"> AND system_name = #{systemName}</if>
-              <if test="severity != null and severity != ''"> AND severity = #{severity}</if>
-              <if test="sourceType != null and sourceType != ''"> AND source_type = #{sourceType}</if>
-              <if test="owner != null and owner != ''">
-                AND (dev_owner = #{owner} OR test_owner = #{owner} OR acceptance_owner = #{owner} OR release_owner = #{owner} OR created_by = #{owner})
-              </if>
-              <if test="keyword != null and keyword != ''">
-                AND (ticket_no LIKE CONCAT('%', #{keyword}, '%') OR title LIKE CONCAT('%', #{keyword}, '%') OR branch_name LIKE CONCAT('%', #{keyword}, '%') OR system_name LIKE CONCAT('%', #{keyword}, '%'))
-              </if>
-              <if test="devOwner != null and devOwner != ''"> AND dev_owner = #{devOwner}</if>
-              <if test="devUnassigned"> AND dev_owner IS NULL</if>
-            </where>
+    /** 概览、清单和页签计数都拼入这段条件，只有分页清单和总数额外应用选中状态。 */
+    String FILTER = """
+            <if test="filter.businessLineCode != null"> AND business_line_code = #{filter.businessLineCode}</if>
+            <if test="filter.environmentCode != null"> AND environment_code = #{filter.environmentCode}</if>
+            <if test="filter.systemName != null"> AND system_name = #{filter.systemName}</if>
+            <if test="filter.severity != null"> AND severity = #{filter.severity}</if>
+            <if test="filter.sourceType != null"> AND source_type = #{filter.sourceType}</if>
+            <if test="filter.owner != null">
+              AND (dev_owner = #{filter.owner} OR test_owner = #{filter.owner} OR acceptance_owner = #{filter.owner}
+                   OR release_owner = #{filter.owner} OR created_by = #{filter.owner})
+            </if>
+            <if test="filter.keyword != null">
+              AND (ticket_no LIKE CONCAT('%', #{filter.keyword}, '%') OR title LIKE CONCAT('%', #{filter.keyword}, '%')
+                   OR branch_name LIKE CONCAT('%', #{filter.keyword}, '%') OR system_name LIKE CONCAT('%', #{filter.keyword}, '%'))
+            </if>
+            <if test="filter.devOwner != null"> AND dev_owner = #{filter.devOwner}</if>
+            <if test="filter.devUnassigned"> AND dev_owner IS NULL</if>
+            <if test="filter.nature != null or filter.handlingStatus != null or filter.overdue">
+              AND EXISTS (SELECT 1 FROM ops_patrol_assessment a WHERE a.id = pm_iteration_ticket.assessment_id
+                <if test="filter.nature != null"> AND a.nature = #{filter.nature}</if>
+                <if test="filter.handlingStatus != null">
+                  <choose>
+                    <when test="filter.handlingStatus == 'NEEDS_VERIFICATION'">AND a.needs_verification = 1</when>
+                    <otherwise>AND a.handling_status = #{filter.handlingStatus}</otherwise>
+                  </choose>
+                </if>
+                <if test="filter.overdue">
+                  AND (a.response_overdue = 1 OR a.remediation_overdue = 1 OR a.action_overdue = 1
+                    OR (a.active_key = 0 AND a.started_at IS NULL AND a.start_due_at &lt;= #{filter.asOf})
+                    OR (a.active_key = 0 AND a.acknowledged_at IS NULL AND a.calendar_missing = 0
+                        AND a.respond_due_at &lt;= #{filter.asOf}))
+                </if>
+              )
+            </if>
+            <if test="filter.asOf != null"> AND created_at &lt;= #{filter.asOf}</if>
+            <if test="filter.openOnly">
+              AND status != 'CLOSED'
+              <if test="!filter.includeReleased"> AND status != 'RELEASED'</if>
+            </if>
+            """;
+    String PAGE_FILTER = "<where>" + FILTER + "<if test='status != null'> AND status = #{status}</if></where>";
+
+    @Select("<script>SELECT COUNT(*) FROM pm_iteration_ticket " + PAGE_FILTER + "</script>")
+    long count(@Param("status") String status, @Param("filter") IterationTicketFilter filter);
+
+    @Select("<script>SELECT " + COLUMNS + " FROM pm_iteration_ticket " + PAGE_FILTER + """
+             ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END, updated_at DESC, id DESC
+             LIMIT #{limit} OFFSET #{offset}
             </script>
             """)
-    long count(@Param("status") String status,
-               @Param("businessLineCode") String businessLineCode,
-               @Param("environmentCode") String environmentCode,
-               @Param("systemName") String systemName,
-               @Param("severity") String severity,
-               @Param("sourceType") String sourceType,
-               @Param("owner") String owner,
-               @Param("keyword") String keyword, @Param("devOwner") String devOwner, @Param("devUnassigned") boolean devUnassigned);
+    List<IterationTicketEntity> list(@Param("status") String status, @Param("filter") IterationTicketFilter filter,
+                                     @Param("offset") long offset, @Param("limit") int limit);
 
-    @Select("<script>SELECT " + COLUMNS + """
-             FROM pm_iteration_ticket
-            <where>
-              <if test="status != null and status != ''"> AND status = #{status}</if>
-              <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
-              <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <if test="systemName != null and systemName != ''"> AND system_name = #{systemName}</if>
-              <if test="severity != null and severity != ''"> AND severity = #{severity}</if>
-              <if test="sourceType != null and sourceType != ''"> AND source_type = #{sourceType}</if>
-              <if test="owner != null and owner != ''">
-                AND (dev_owner = #{owner} OR test_owner = #{owner} OR acceptance_owner = #{owner} OR release_owner = #{owner} OR created_by = #{owner})
-              </if>
-              <if test="keyword != null and keyword != ''">
-                AND (ticket_no LIKE CONCAT('%', #{keyword}, '%') OR title LIKE CONCAT('%', #{keyword}, '%') OR branch_name LIKE CONCAT('%', #{keyword}, '%') OR system_name LIKE CONCAT('%', #{keyword}, '%'))
-              </if>
-              <if test="devOwner != null and devOwner != ''"> AND dev_owner = #{devOwner}</if>
-              <if test="devUnassigned"> AND dev_owner IS NULL</if>
-            </where>
-            ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, updated_at DESC, id DESC
-            LIMIT #{limit} OFFSET #{offset}
-            </script>
-            """)
-    List<IterationTicketEntity> list(@Param("status") String status,
-                                     @Param("businessLineCode") String businessLineCode,
-                                     @Param("environmentCode") String environmentCode,
-                                     @Param("systemName") String systemName,
-                                     @Param("severity") String severity,
-                                     @Param("sourceType") String sourceType,
-                                     @Param("owner") String owner,
-                                     @Param("keyword") String keyword,
-                                     @Param("devOwner") String devOwner,
-                                     @Param("devUnassigned") boolean devUnassigned,
-                                     @Param("offset") int offset,
-                                     @Param("limit") int limit);
-
-    /** 状态聚合统计行（避免 Map 键名在 H2/MySQL 间的大小写差异）。 */
+    /** 状态聚合统计行，避免 Map 键名在 H2/MySQL 间的大小写差异。 */
     record StatusCount(String status, long cnt) { }
 
-    @Select("""
-            <script>
-            SELECT status, COUNT(*) AS cnt FROM pm_iteration_ticket
-            <where>
-              <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
-              <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <if test="systemName != null and systemName != ''"> AND system_name = #{systemName}</if>
-              <if test="severity != null and severity != ''"> AND severity = #{severity}</if>
-              <if test="sourceType != null and sourceType != ''"> AND source_type = #{sourceType}</if>
-              <if test="owner != null and owner != ''">
-                AND (dev_owner = #{owner} OR test_owner = #{owner} OR acceptance_owner = #{owner} OR release_owner = #{owner} OR created_by = #{owner})
-              </if>
-              <if test="keyword != null and keyword != ''">
-                AND (ticket_no LIKE CONCAT('%', #{keyword}, '%') OR title LIKE CONCAT('%', #{keyword}, '%') OR branch_name LIKE CONCAT('%', #{keyword}, '%') OR system_name LIKE CONCAT('%', #{keyword}, '%'))
-              </if>
-              <if test="devOwner != null and devOwner != ''"> AND dev_owner = #{devOwner}</if>
-              <if test="devUnassigned"> AND dev_owner IS NULL</if>
-            </where>
-            GROUP BY status
-            </script>
-            """)
-    List<StatusCount> countByStatus(@Param("businessLineCode") String businessLineCode,
-                                    @Param("environmentCode") String environmentCode,
-                                    @Param("systemName") String systemName,
-                                    @Param("severity") String severity,
-                                    @Param("sourceType") String sourceType,
-                                    @Param("owner") String owner,
-                                    @Param("keyword") String keyword, @Param("devOwner") String devOwner, @Param("devUnassigned") boolean devUnassigned);
+    @Select("<script>SELECT status, COUNT(*) AS cnt FROM pm_iteration_ticket <where>" + FILTER
+            + "</where> GROUP BY status</script>")
+    List<StatusCount> countByStatus(@Param("filter") IterationTicketFilter filter);
 
     @Select("<script>SELECT " + COLUMNS + """
              FROM pm_iteration_ticket
@@ -192,7 +204,7 @@ public interface IterationTicketMapper {
               <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
               <if test="status != null and status != ''"> AND status = #{status}</if>
             </where>
-            ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, updated_at DESC, id DESC
+            ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END, updated_at DESC, id DESC
             LIMIT #{limit}
             </script>
             """)
@@ -207,7 +219,7 @@ public interface IterationTicketMapper {
               ticket_no, title, severity, status, business_line_code, environment_code, system_name,
               source_type, source_agent_id, source_agent_name, source_conversation_id, source_run_id, source_report_id,
               signature, problem_summary, evidence_summary, root_cause, fix_suggestion,
-              occurrence_count, last_seen_at, introducer_json,
+              occurrence_count, first_seen_at, first_seen_source, initial_severity, peak_severity, assessment_id, last_seen_at, introducer_json,
               dev_owner, test_owner, acceptance_owner, release_owner,
               auto_dev_enabled, repo_name, branch_name, commit_sha, mr_url, dev_summary,
               dev_agent_id, dev_conversation_id, dev_ai_status, dev_completed_at,
@@ -226,7 +238,7 @@ public interface IterationTicketMapper {
               #{ticketNo}, #{title}, #{severity}, #{status}, #{businessLineCode}, #{environmentCode}, #{systemName},
               #{sourceType}, #{sourceAgentId}, #{sourceAgentName}, #{sourceConversationId}, #{sourceRunId}, #{sourceReportId},
               #{signature}, #{problemSummary}, #{evidenceSummary}, #{rootCause}, #{fixSuggestion},
-              #{occurrenceCount}, #{lastSeenAt}, #{introducerJson},
+              #{occurrenceCount}, #{firstSeenAt}, #{firstSeenSource}, #{initialSeverity}, #{peakSeverity}, #{assessmentId}, #{lastSeenAt}, #{introducerJson},
               #{devOwner}, #{testOwner}, #{acceptanceOwner}, #{releaseOwner},
               #{autoDevEnabled}, #{repoName}, #{branchName}, #{commitSha}, #{mrUrl}, #{devSummary},
               #{devAgentId}, #{devConversationId}, #{devAiStatus}, #{devCompletedAt},
@@ -252,6 +264,7 @@ public interface IterationTicketMapper {
               system_name = #{systemName},
               problem_summary = #{problemSummary}, evidence_summary = #{evidenceSummary},
               root_cause = #{rootCause}, fix_suggestion = #{fixSuggestion},
+              peak_severity = #{peakSeverity},
               occurrence_count = #{occurrenceCount}, last_seen_at = #{lastSeenAt}, introducer_json = #{introducerJson},
               dev_owner = #{devOwner}, test_owner = #{testOwner},
               acceptance_owner = #{acceptanceOwner}, release_owner = #{releaseOwner},
@@ -295,10 +308,11 @@ public interface IterationTicketMapper {
             <script>
             SELECT id FROM pm_iteration_ticket
              WHERE status NOT IN ('RELEASED', 'CLOSED')
+               AND assessment_id IS NULL
                AND escalation_level &lt; 2
                AND ((acknowledged_at IS NULL AND respond_due_at IS NOT NULL AND respond_due_at &lt;= #{now})
                     OR (resolve_due_at IS NOT NULL AND resolve_due_at &lt;= #{now}))
-             ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, resolve_due_at, id
+             ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END, resolve_due_at, id
              LIMIT #{limit}
             </script>
             """)
@@ -328,41 +342,41 @@ public interface IterationTicketMapper {
             <script>
             SELECT severity, COUNT(*) AS openCount,
                    SUM(CASE WHEN acknowledged_at IS NULL AND respond_due_at IS NOT NULL AND respond_due_at &lt;= #{now}
-                             AND status NOT IN ('RELEASED', 'CLOSED') THEN 1 ELSE 0 END) AS respondOverdue,
+                             AND status NOT IN ('RELEASED', 'CLOSED') AND (assessment_id IS NULL OR EXISTS
+                                (SELECT 1 FROM ops_patrol_assessment a WHERE a.id = pm_iteration_ticket.assessment_id
+                                 AND a.calendar_missing = 0 AND a.active_key = 0)) THEN 1 ELSE 0 END) AS respondOverdue,
                    SUM(CASE WHEN resolve_due_at IS NOT NULL AND resolve_due_at &lt;= #{now}
-                             AND status NOT IN ('RELEASED', 'CLOSED') THEN 1 ELSE 0 END) AS resolveOverdue
+                             AND status NOT IN ('RELEASED', 'CLOSED') AND (assessment_id IS NULL OR EXISTS
+                                (SELECT 1 FROM ops_patrol_assessment a WHERE a.id = pm_iteration_ticket.assessment_id
+                                 AND a.active_key = 0)) THEN 1 ELSE 0 END) AS resolveOverdue
               FROM pm_iteration_ticket
-             WHERE status != 'CLOSED'
-              <if test="!includeReleased"> AND status != 'RELEASED'</if>
-              <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
-              <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <if test="sourceType != null and sourceType != ''"> AND source_type = #{sourceType}</if>
-             GROUP BY severity
-            </script>
-            """)
+            """ + "<where>" + FILTER + "</where> GROUP BY severity</script>")
     List<SeveritySlaCount> countOpenBySeverity(@Param("now") java.time.LocalDateTime now,
-                                               @Param("includeReleased") boolean includeReleased,
-                                               @Param("businessLineCode") String businessLineCode,
-                                               @Param("environmentCode") String environmentCode,
-                                               @Param("sourceType") String sourceType);
+                                               @Param("filter") IterationTicketFilter filter);
 
-    /** REQ-8537152e 趋势：时间窗内创建过或关闭过的工单，只取画趋势需要的列。 */
-    record TrendRow(String severity, java.time.LocalDateTime createdAt, java.time.LocalDateTime closedAt) { }
+    /** 工单变更按写入时间和日志 ID 排序。老单未记录快照时按建单、关闭和上线时间近似还原。 */
+    record TrendRow(Long id, String severity, String status, String initialSeverity,
+                    java.time.LocalDateTime createdAt, java.time.LocalDateTime closedAt, java.time.LocalDateTime releasedAt,
+                    String action, String grade, String delivery, java.time.LocalDateTime changedAt) { }
 
     @Select("""
             <script>
-            SELECT severity, created_at, closed_at FROM pm_iteration_ticket
-             WHERE created_at &lt; #{until}
-               AND (closed_at IS NULL OR closed_at &gt;= #{since})
-              <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
-              <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <if test="sourceType != null and sourceType != ''"> AND source_type = #{sourceType}</if>
-             ORDER BY id
+            SELECT t.id, t.severity, t.status, t.initial_severity, t.created_at, t.closed_at, t.released_at,
+                   l.action_type AS action, l.severity_snapshot AS grade, l.status_snapshot AS delivery, l.created_at AS changed_at
+              FROM (SELECT id, severity, status, initial_severity, created_at, closed_at, released_at
+                      FROM pm_iteration_ticket WHERE created_at &lt;= #{until}
+                        AND (closed_at IS NULL OR closed_at &gt;= #{since})
+            """ + FILTER + """
+                   ) t
+              LEFT JOIN pm_iteration_ticket_log l ON l.ticket_id = t.id AND l.severity_snapshot IS NOT NULL
+                    AND l.created_at &lt;= #{until}
+             ORDER BY t.id, l.created_at, l.id
             </script>
             """)
     List<TrendRow> listForTrend(@Param("since") java.time.LocalDateTime since,
                                 @Param("until") java.time.LocalDateTime until,
-                                @Param("businessLineCode") String businessLineCode,
-                                @Param("environmentCode") String environmentCode,
-                                @Param("sourceType") String sourceType);
+                                @Param("filter") IterationTicketFilter filter);
+
+    @Select("SELECT MIN(created_at) FROM pm_iteration_ticket_log WHERE action_type = 'PATROL_BASELINE'")
+    java.time.LocalDateTime historyCutover();
 }

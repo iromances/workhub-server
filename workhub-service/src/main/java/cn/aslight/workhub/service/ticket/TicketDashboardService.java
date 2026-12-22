@@ -1,6 +1,8 @@
 package cn.aslight.workhub.service.ticket;
 
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
+import cn.aslight.workhub.dao.ticket.IterationTicketMapper.TrendRow;
+import cn.aslight.workhub.model.ticket.IterationTicketFilter;
 import cn.aslight.workhub.model.ticket.TicketDashboardOverview;
 import cn.aslight.workhub.model.ticket.TicketDashboardTrend;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,11 +21,11 @@ import java.util.Map;
 
 /**
  * REQ-8537152e 巡检中心（原问题驾驶舱，v1.16 改名）：按级别统计当前未关闭工单及超时数量，并按本地日期给出新增、关闭、日末未关闭的趋势。
- * 统计口径是迭代工单；工单时间是 UTC，趋势按服务器时区切分自然日。
+ * 统计口径是迭代工单；工单时间是 UTC，趋势按巡检时区切分自然日。
  */
 @Service
 public class TicketDashboardService {
-    static final List<String> SEVERITIES = List.of("P0", "P1", "P2");
+    static final List<String> SEVERITIES = List.of("P0", "P1", "P2", "P3");
     /** 趋势最多回看的天数。 */
     static final int MAX_TREND_DAYS = 90;
 
@@ -33,7 +35,7 @@ public class TicketDashboardService {
 
     @Autowired
     public TicketDashboardService(IterationTicketMapper tickets) {
-        this(tickets, Clock.systemUTC(), ZoneId.systemDefault());
+        this(tickets, Clock.systemUTC(), ZoneId.of(IterationTicketFilter.ZONE));
     }
 
     TicketDashboardService(IterationTicketMapper tickets, Clock clock, ZoneId zone) {
@@ -42,14 +44,17 @@ public class TicketDashboardService {
         this.zone = zone;
     }
 
-    /** includeReleased=false 时“当前问题”不含已上线的工单；默认只在关闭后才算解决。 */
+    /** 默认排除已上线和已关闭，勾选 includeReleased 后保留已上线。 */
     public TicketDashboardOverview overview(String businessLineCode, String environmentCode, String sourceType,
                                             boolean includeReleased) {
-        LocalDateTime now = LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
+        return overview(IterationTicketFilter.dashboard(businessLineCode, environmentCode, sourceType, true, includeReleased));
+    }
+
+    public TicketDashboardOverview overview(IterationTicketFilter request) {
+        var filter = request.at(LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC));
+        LocalDateTime now = filter.asOf();
         Map<String, IterationTicketMapper.SeveritySlaCount> counts = new HashMap<>();
-        for (IterationTicketMapper.SeveritySlaCount count
-                : tickets.countOpenBySeverity(now, includeReleased, trimToNull(businessLineCode),
-                trimToNull(environmentCode), trimToNull(sourceType))) {
+        for (var count : tickets.countOpenBySeverity(now, filter)) {
             if (count.severity() != null) counts.put(count.severity(), count);
         }
         long openTotal = 0;
@@ -66,44 +71,109 @@ public class TicketDashboardService {
             respondTotal += respond;
             resolveTotal += resolve;
         }
-        return new TicketDashboardOverview(List.copyOf(rows), openTotal, respondTotal, resolveTotal, now);
+        return new TicketDashboardOverview(List.copyOf(rows), openTotal, respondTotal, resolveTotal, now,
+                zone.getId(), IterationTicketFilter.SCOPE_VERSION);
     }
 
-    /** 近 N 天（含今天，最多 90 天）每天每个级别的新增、关闭、日末未关闭数量，按日期再按 P0、P1、P2 排列。 */
+    /** 不带新参数的旧调用仍将已上线视作未关闭。新页面从概览传入同一筛选条件和截止时间。 */
     public TicketDashboardTrend trend(int days, String businessLineCode, String environmentCode, String sourceType) {
-        int window = Math.max(1, Math.min(days, MAX_TREND_DAYS));
-        LocalDate today = LocalDate.ofInstant(clock.instant(), zone);
-        LocalDate from = today.minusDays(window - 1L);
-        LocalDateTime since = startOfDay(from);
-        LocalDateTime until = startOfDay(today.plusDays(1));
+        return trend(days, IterationTicketFilter.dashboard(businessLineCode, environmentCode, sourceType, false, true));
+    }
 
-        // 每个日期、每个级别两个计数：0 新增、1 关闭。窗口开始前创建、窗口内才关闭或仍未关闭的工单
-        // 是首日的基数，这样“日末未关闭”才包含此前创建的老工单。
-        Map<LocalDate, Map<String, long[]>> buckets = new HashMap<>();
-        Map<String, Long> openBySeverity = new HashMap<>();
-        for (String severity : SEVERITIES) openBySeverity.put(severity, 0L);
-        for (IterationTicketMapper.TrendRow row : tickets.listForTrend(since, until, trimToNull(businessLineCode),
-                trimToNull(environmentCode), trimToNull(sourceType))) {
-            String severity = SEVERITIES.contains(row.severity()) ? row.severity() : "P2";
-            if (row.createdAt() != null && row.createdAt().isBefore(since)) openBySeverity.merge(severity, 1L, Long::sum);
-            if (row.createdAt() != null) bump(buckets, localDate(row.createdAt()), severity, 0);
-            if (row.closedAt() != null) bump(buckets, localDate(row.closedAt()), severity, 1);
+    public TicketDashboardTrend trend(int days, IterationTicketFilter request) {
+        var filter = request.at(LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC));
+        int window = Math.max(1, Math.min(days, MAX_TREND_DAYS));
+        LocalDate today = localDate(filter.asOf());
+        LocalDate from = today.minusDays(window - 1L);
+        var series = new History(from, filter.includeReleased());
+        var rows = tickets.listForTrend(startOfDay(from), filter.asOf(), filter);
+        for (var row : rows) series.apply(row);
+        var cutover = series.legacy ? tickets.historyCutover() : null;
+        return new TicketDashboardTrend(window, from.toString(), today.toString(), series.points(today),
+                filter.asOf(), zone.getId(), IterationTicketFilter.SCOPE_VERSION, series.legacy,
+                cutover == null ? null : localDate(cutover).toString());
+    }
+
+    /** 顺序消费日志。升档、降级和重开只迁移存量，绝不算作新建。窗口前的变化合入首日基数。 */
+    private final class History {
+        private final LocalDate from;
+        private final boolean includeReleased;
+        private final Map<LocalDate, Map<String, Day>> days = new HashMap<>();
+        private Long ticketId;
+        private String severity;
+        private String status;
+        private boolean legacy;
+
+        History(LocalDate from, boolean includeReleased) {
+            this.from = from;
+            this.includeReleased = includeReleased;
         }
 
-        List<TicketDashboardTrend.Point> points = new ArrayList<>();
-        for (LocalDate date = from; !date.isAfter(today); date = date.plusDays(1)) {
-            for (String severity : SEVERITIES) {
-                long[] counts = buckets.getOrDefault(date, Map.of()).getOrDefault(severity, new long[2]);
-                long open = openBySeverity.merge(severity, counts[0] - counts[1], Long::sum);
-                points.add(new TicketDashboardTrend.Point(date.toString(), severity, counts[0], counts[1], open));
+        void apply(TrendRow row) {
+            if (!row.id().equals(ticketId)) {
+                ticketId = row.id();
+                boolean snapshot = "CREATE".equals(row.action());
+                legacy |= !snapshot;
+                severity = row.initialSeverity() != null ? row.initialSeverity()
+                        : row.grade() != null ? row.grade() : row.severity();
+                status = "OPEN";
+                var created = localDate(row.createdAt());
+                var first = day(created, severity);
+                if (!created.isBefore(from)) first.created++;
+                first.delta++;
+                if (!snapshot) restoreLegacy(row);
+            }
+            if (row.changedAt() != null) change(localDate(row.changedAt()), row.grade(), row.delivery());
+        }
+
+        private void restoreLegacy(TrendRow row) {
+            if (row.releasedAt() != null && (row.changedAt() == null || row.releasedAt().isBefore(row.changedAt()))) {
+                change(localDate(row.releasedAt()), severity, "RELEASED");
+            } else if (row.releasedAt() == null && "RELEASED".equals(row.status())
+                    && (row.changedAt() == null || "PATROL_BASELINE".equals(row.action()))) {
+                change(localDate(row.createdAt()), severity, "RELEASED");
+            }
+            if (row.closedAt() != null && (row.changedAt() == null || row.closedAt().isBefore(row.changedAt()))) {
+                change(localDate(row.closedAt()), severity, "CLOSED");
             }
         }
-        return new TicketDashboardTrend(window, from.toString(), today.toString(), List.copyOf(points));
+
+        private void change(LocalDate date, String next, String state) {
+            if (next.equals(severity) && state.equals(status)) return;
+            if (open(status)) day(date, severity).delta--;
+            if (open(state)) day(date, next).delta++;
+            if ("CLOSED".equals(state) && !"CLOSED".equals(status) && !date.isBefore(from)) day(date, next).closed++;
+            severity = next;
+            status = state;
+        }
+
+        private boolean open(String state) {
+            return !"CLOSED".equals(state) && (includeReleased || !"RELEASED".equals(state));
+        }
+
+        private Day day(LocalDate date, String grade) {
+            return days.computeIfAbsent(date.isBefore(from) ? from : date, key -> new HashMap<>())
+                    .computeIfAbsent(grade, key -> new Day());
+        }
+
+        List<TicketDashboardTrend.Point> points(LocalDate today) {
+            var totals = new HashMap<String, Long>();
+            var result = new ArrayList<TicketDashboardTrend.Point>();
+            for (LocalDate date = from; !date.isAfter(today); date = date.plusDays(1)) {
+                for (String level : SEVERITIES) {
+                    Day count = day(date, level);
+                    long open = totals.merge(level, count.delta, Long::sum);
+                    result.add(new TicketDashboardTrend.Point(date.toString(), level, count.created, count.closed, open));
+                }
+            }
+            return List.copyOf(result);
+        }
     }
 
-    private static void bump(Map<LocalDate, Map<String, long[]>> buckets, LocalDate date, String severity, int index) {
-        buckets.computeIfAbsent(date, key -> new HashMap<>())
-                .computeIfAbsent(severity, key -> new long[2])[index]++;
+    private static class Day {
+        long created;
+        long closed;
+        long delta;
     }
 
     private LocalDateTime startOfDay(LocalDate date) {
@@ -114,9 +184,4 @@ public class TicketDashboardService {
         return utc.toInstant(ZoneOffset.UTC).atZone(zone).toLocalDate();
     }
 
-    private static String trimToNull(String value) {
-        if (value == null) return null;
-        String trimmed = value.trim();
-        return trimmed.isEmpty() ? null : trimmed;
-    }
 }

@@ -4,9 +4,14 @@ import cn.aslight.workhub.model.ticket.*;
 import cn.aslight.workhub.service.ticket.IterationTicketService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -38,7 +43,8 @@ class IterationTicketControllerTest {
     @Test
     void listCreateAndTransitionEndpointsBindArgumentsAndReturnSuccess() throws Exception {
         var sample = sampleResponse(1L, "PENDING_DEV", "待开发");
-        when(service.list(eq("PENDING_DEV"), eq("BL000000"), isNull(), eq("workhub-server"), eq("P1"), isNull(), isNull(), eq("ELK"), eq("dev1"), eq(Boolean.TRUE), eq(1), eq(20)))
+        when(service.list("PENDING_DEV", new IterationTicketFilter("BL000000", null, "workhub-server", "P1",
+                null, null, "ELK", "dev1", true, false, false), 1, 20))
                 .thenReturn(new IterationTicketPageResponse(1, 1, 20, List.of(sample), Map.of("ALL", 1L, "PENDING_DEV", 1L)));
         when(service.createManual(any(), eq("admin"))).thenReturn(sample);
         when(service.transition(eq(1L), any(), eq("admin"))).thenReturn(sampleResponse(1L, "DEVELOPING", "开发中"));
@@ -82,6 +88,43 @@ class IterationTicketControllerTest {
     }
 
     @Test
+    void drillPreservesOpenScopeAndReleasedChoice() throws Exception {
+        mockMvc.perform(get("/api/iteration-tickets").param("openOnly", "true").param("includeReleased", "true")
+                        .param("severity", "p1").param("environmentCode", "prod").param("sourceType", "agent_patrol"))
+                .andExpect(status().isOk());
+        verify(service).list(null, new IterationTicketFilter(null, "PROD", null, "P1", "AGENT_PATROL",
+                null, null, null, false, true, true), 1, 20);
+    }
+
+    @Test
+    void patrolPermissionOnlyAllowsScopeOptionsAndCannotReadTicketDetails() throws Exception {
+        try (var context = new AnnotationConfigApplicationContext(SecurityConfig.class)) {
+            var secured = MockMvcBuilders.standaloneSetup(context.getBean(IterationTicketController.class))
+                    .setControllerAdvice(new cn.aslight.workhub.common.exception.GlobalExceptionHandler()).build();
+            SecurityContextHolder.getContext().setAuthentication(
+                    new TestingAuthenticationToken("patroller", null, "agent:patrol-center:view"));
+            secured.perform(get("/api/iteration-tickets").param("openOnly", "true")).andExpect(status().isForbidden());
+            secured.perform(get("/api/iteration-tickets/1")).andExpect(status().isForbidden());
+            secured.perform(get("/api/iteration-tickets/options")).andExpect(status().isForbidden());
+            secured.perform(get("/api/iteration-tickets/dashboard/options")).andExpect(status().isOk());
+            SecurityContextHolder.getContext().setAuthentication(
+                    new TestingAuthenticationToken("viewer", null, "demand:ticket:view"));
+            secured.perform(get("/api/iteration-tickets/dashboard/options")).andExpect(status().isOk());
+            secured.perform(get("/api/iteration-tickets").param("openOnly", "true")).andExpect(status().isOk());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Configuration
+    @EnableMethodSecurity
+    static class SecurityConfig {
+        @Bean IterationTicketController controller() {
+            return new IterationTicketController(mock(IterationTicketService.class));
+        }
+    }
+
+    @Test
     void acknowledgeBindsVersionAndOperator() throws Exception {
         when(service.acknowledge(eq(1L), eq(3L), eq("alice"))).thenReturn(sampleResponse(1L, "PENDING_DEV", "待开发"));
 
@@ -108,7 +151,8 @@ class IterationTicketControllerTest {
     void controllerEndpointsDeclareDemandTicketPermissions() throws Exception {
         assertPermission("list", "hasAuthority('demand:ticket:view')",
                 String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class,
-                Boolean.class, int.class, int.class);
+                Boolean.class, boolean.class, boolean.class, String.class, String.class, boolean.class, java.time.LocalDateTime.class,
+                int.class, int.class);
         assertPermission("options", "hasAuthority('demand:ticket:view')");
         assertPermission("detail", "hasAuthority('demand:ticket:view')", Long.class);
         assertPermission("create", "hasAuthority('demand:ticket:create')",
@@ -118,7 +162,7 @@ class IterationTicketControllerTest {
         assertPermission("transition", "hasAuthority('demand:ticket:operate')",
                 Long.class, IterationTicketTransitionRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("acknowledge", "hasAuthority('demand:ticket:operate')",
-                Long.class, Map.class, org.springframework.security.core.Authentication.class);
+                Long.class, cn.aslight.workhub.model.ticket.TicketAcknowledgementRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("submitTestReview", "hasAuthority('demand:ticket:operate')",
                 Long.class, Map.class, org.springframework.security.core.Authentication.class);
         assertPermission("triggerAiStage", "hasAuthority('demand:ticket:operate')",

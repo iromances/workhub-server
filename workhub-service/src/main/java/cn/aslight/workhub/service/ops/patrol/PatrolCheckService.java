@@ -29,7 +29,7 @@ public class PatrolCheckService {
     static final String MANUAL = "MANUAL";
     static final String INCIDENT = "INCIDENT";
     private static final Pattern CODE = Pattern.compile("[A-Z][A-Z0-9_]{0,63}");
-    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
+    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2", "P3");
 
     private final PatrolRequiredCheckMapper checks;
     private final OncallRosterService roster;
@@ -212,7 +212,7 @@ public class PatrolCheckService {
         entity.setParamsJson(params(request.params()));
         entity.setEvidenceRequirement(blankToNull(abbreviate(request.evidenceRequirement(), 500)));
         String severity = request.defaultSeverity() == null ? "P1" : request.defaultSeverity().strip().toUpperCase(Locale.ROOT);
-        if (!SEVERITIES.contains(severity)) throw new IllegalArgumentException("默认级别只能是 P0、P1 或 P2");
+        if (!SEVERITIES.contains(severity)) throw new IllegalArgumentException("默认级别只能是 P0 至 P3");
         entity.setDefaultSeverity(severity);
         entity.setEnabled(request.enabled() == null || request.enabled());
         entity.setSortOrder(request.sortOrder() == null ? 0 : Math.max(0, Math.min(request.sortOrder(), 9999)));
