@@ -345,3 +345,24 @@ T-09 对应 [Proposal v2.1](proposal.md) 和 [Design v2.1](design.md)，沿用�
 - 2026-12-22 本地自验通过。`node --test tests/*.test.mjs` 通过 212 项，失败及跳过均为 0。`vue-tsc --noEmit -p tsconfig.app.json`、`tsc --noEmit -p tsconfig.node.json`、Vite 生产构建（内存输出）及 `git diff --check` 均通过。未做浏览器实测，未部署。
 - 迭代日志补记（待入库）　2026-12-22 工作台前端数字员工列表移除模型、业务线（原授权）两列，配置和授权逻辑保持不变。已同步 `workhub-web/docs/frontend-architecture.md`。当前 MCP 未提供工作台文档读写工具，现状与迭代日志未在文档库核对或更新，本轮规格和证据暂存于本地需求目录。
 - 2026-12-22，需求发起人要求“合并到main”。`workhub-web` 提交 `2e272d2` 已合入本地 `main`，合并提交 `704c18a`，合并前本地及远程主线均为 `b119613`。合并后的文件树与 `2e272d2` 一致，复跑 212 项测试、两项类型检查、Vite 内存构建与差异格式检查均通过。本轮未推送、未部署。`workhub-server` 仅同步本需求三份规格的归档副本。
+
+## v2.2 补充：模型下拉框只显示模型名（2026-12-22）
+
+T-10 沿用本需求编号及工作台（BL000000）归属。拟从 `workhub-web` 的 main（704c18a）创建 `codex/agent-model-label-33693caf`，仅修改共用表单、选项逻辑、对应测试和前端说明。
+
+- 2026-12-22，需求发起人要求“同名模型也只显示一行，先确定选哪个接入”。已据此修订 [Proposal v2.2](proposal.md)、[Design v2.2](design.md) 和 Tasks v2.2，待统一确认接入选择规则与本轮规格。
+- [ ] AC-02 核验展开、选中、按模型名搜索和禁选显示。
+- [ ] AC-17 核验去重、同名接入选择、顺序变化、全部停用与缺失占位。
+- [ ] AC-18 核验编辑时保留原绑定、停用重选及历史自定义模型，运行相关测试及类型检查。
+- 实际结果：v2.2 草案已暂停，未实施，后续由 v2.3 取代。
+
+## v2.3 补充：数字员工直接选择模型和推理强度（2026-12-22）
+
+工作台（BL000000）沿用本需求编号。v2.2 于需求发起人要求暂停后未实施。根据本轮截图及“不要AI接入，直接选择模型和推理强度”调整为 v2.3，已从两仓本地 main 创建 `codex/agent-model-reasoning-33693caf` 分支。
+
+- 2026-12-22 需求发起人回复“确认，按这版实施”，统一确认 [Proposal v2.3](proposal.md)、[Design v2.3](design.md) 和 Tasks v2.3。两个下拉框，同名模型去重，按模型和强度自动匹配，优先原接入，否则取可用最小 ID。既有员工未改设置时保持原样。
+- [x] T-11　`AgentConfigurationModelsControllerTest`、`AgentConfigurationModelServiceTest` 和 `AgentOptionsServiceTest` 覆盖查询权限、目录并发与部分失败、同名去重、匹配顺序、失效及刷新（AC-19 至 21）。
+- [x] T-12　`AgentWorkbenchServiceTest`、`AgentConversationServiceTest`、`AgentChatExecutionServiceTest` 和 `DefaultAiGatewayClientTest` 覆盖模型与强度保存、旧员工、版本冲突、会话覆盖、CLI 和 API 快照、API 强度透传（AC-21、22）。
+- [x] T-13　创建和配置页共用 `AgentConfigForm.vue`，更新类型、接口、对话默认值回显、`tests/agent-model-choice.test.mjs` 和前端架构说明。使用内置浏览器和模拟接口核对真实 Vue 与 Element Plus 表单。选中 glm-5.4 后为 max，切换样例模型后为 medium 且只有 low、medium 可选，无档位时显示“默认”且禁选。新建提交空接入 ID，编辑只改描述保留原 ID、完整模型标识及 high（AC-19 至 22）。
+- [x] T-14　2026-12-22 前端 `node --test tests/*.test.mjs` 共 214 项通过，类型检查和 Vite 内存生产构建通过。后端最初因沙箱限制 Mockito 无法附加测试 JVM，改用沙箱外离线测试。更新旧配置字段数量断言并验证历史推理强度为空，最终 Maven 运行 18 个相关测试类，186 项通过，无失败或跳过。两仓 `git diff --check` 均通过。
+- 迭代日志补记（待入库）　数字员工可以直接选择模型和推理强度，后台按组合匹配接入。同名只列一次，既有员工未修改模型设置时沿用原绑定。已完成本地开发和验证，未连接真实 AI 服务或业务库，未部署。当前工作台 MCP 无文档写入工具，规格和证据暂存本地，工作台现状与迭代日志未入库。

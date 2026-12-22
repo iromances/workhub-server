@@ -161,7 +161,8 @@ public class AgentChatExecutionService {
                 "model", context.configuration().model(), "timeoutSeconds", timeout));
         var binding = json.readValue(run.providerBindingJson(), AgentProviderBinding.class);
         var answer = gateway.executeAgentApi(new AiAgentApiRequest(context.configuration().providerConfigId(),
-                context.configuration().model(), prompt, timeout, binding.configurationVersion(), binding.apiProtocol()));
+                context.configuration().model(), prompt, timeout, binding.configurationVersion(), binding.apiProtocol(),
+                context.spec().reasoningLevel()));
         Map<String, Object> receipt = new LinkedHashMap<>();
         receipt.put("succeeded", answer.succeeded());
         receipt.put("model", answer.model());

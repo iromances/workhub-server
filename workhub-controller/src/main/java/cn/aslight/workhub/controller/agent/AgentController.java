@@ -2,6 +2,7 @@ package cn.aslight.workhub.controller.agent;
 
 import cn.aslight.workhub.common.api.ApiResponse;
 import cn.aslight.workhub.model.agent.*;
+import cn.aslight.workhub.service.agent.AgentConfigurationModelService;
 import cn.aslight.workhub.service.agent.AgentOptionsService;
 import cn.aslight.workhub.service.agent.AgentOrganizationService;
 import cn.aslight.workhub.service.agent.AgentWorkbenchService;
@@ -18,11 +19,14 @@ public class AgentController {
     private final AgentWorkbenchService service;
     private final AgentOptionsService options;
     private final AgentOrganizationService organization;
+    private final AgentConfigurationModelService configurationModels;
 
-    public AgentController(AgentWorkbenchService service, AgentOptionsService options, AgentOrganizationService organization) {
+    public AgentController(AgentWorkbenchService service, AgentOptionsService options, AgentOrganizationService organization,
+                           AgentConfigurationModelService configurationModels) {
         this.service = service;
         this.options = options;
         this.organization = organization;
+        this.configurationModels = configurationModels;
     }
 
     /** 员工的上级、下属与近期组织任务；可见性为归属人或 agent:manage（服务内校验）。 */
@@ -52,6 +56,14 @@ public class AgentController {
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<AgentOptionsResponse> options(Authentication auth) {
         return ApiResponse.success(options.options(auth.getName()));
+    }
+
+    @GetMapping("/configuration-models")
+    @PreAuthorize("hasAuthority('agent:view')")
+    public ApiResponse<AgentConfigurationModelsResponse> configurationModels(
+            @RequestParam(required = false) String agentId,
+            @RequestParam(defaultValue = "false") boolean forceRefresh, Authentication auth) {
+        return ApiResponse.success(configurationModels.options(agentId, forceRefresh, auth.getName()));
     }
 
     /** 对话页可选模型与推理强度（REQ-a94537c5，仅 CLI 接入返回可选列表）。 */

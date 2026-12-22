@@ -178,7 +178,8 @@ public class DefaultAiGatewayClient implements AiGatewayClient {
             model = requireText(request.model(), "Agent 运行快照未记录模型");
             String output = executeApi(new AiApiInvocation("agent.task.step", provider,
                     aiProviderConfigService.resolveApiKey(provider.getId()), model,
-                    provider.getDefaultReasoningLevel(), provider.getDefaultSpeedMode(), request.timeoutSeconds(),
+                    firstText(request.reasoningLevel(), provider.getDefaultReasoningLevel()),
+                    provider.getDefaultSpeedMode(), request.timeoutSeconds(),
                     requireText(request.prompt(), "Agent 任务上下文为空"), List.of(), null));
             return AiGatewayResult.succeeded(output, providerCode, model, elapsedMillis(startedAt));
         } catch (Exception ex) {

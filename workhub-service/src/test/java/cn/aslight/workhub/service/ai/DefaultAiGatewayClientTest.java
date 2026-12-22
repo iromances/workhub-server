@@ -402,21 +402,38 @@ class DefaultAiGatewayClientTest {
         for (String protocol : List.of("OPENAI_RESPONSES", "OPENROUTER", "OPENAI_COMPATIBLE", "CUSTOM")) {
             TestContext context = new TestContext();
             var provider = provider(9L, "API", protocol);
+            provider.setDefaultReasoningLevel("low");
             when(context.providerService.getEnabledById(9L)).thenReturn(provider);
             when(context.providerService.resolveApiKey(9L)).thenReturn("provider-key");
             when(context.responsesClient.execute(any())).thenReturn("{\"kind\":\"RESULT\"}");
             when(context.chatClient.execute(any())).thenReturn("{\"kind\":\"RESULT\"}");
-            var result = context.gateway.executeAgentApi(new AiAgentApiRequest(9L, "chosen-model", "task-context", 20, 0, protocol));
+            var result = context.gateway.executeAgentApi(new AiAgentApiRequest(9L, "chosen-model", "task-context", 20, 0, protocol, "high"));
             assertTrue(result.succeeded());
             assertEquals("chosen-model", result.model());
             if (protocol.equals("OPENAI_RESPONSES")) {
-                verify(context.responsesClient).execute(argThat(call -> call.model().equals("chosen-model") && call.outputSchema() == null));
+                verify(context.responsesClient).execute(argThat(call -> call.model().equals("chosen-model")
+                        && "high".equals(call.reasoningLevel()) && call.outputSchema() == null));
             } else {
-                verify(context.chatClient).execute(argThat(call -> call.model().equals("chosen-model") && call.outputSchema() == null));
+                verify(context.chatClient).execute(argThat(call -> call.model().equals("chosen-model")
+                        && "high".equals(call.reasoningLevel()) && call.outputSchema() == null));
             }
             verify(context.codexCliClient, never()).execute(any(), any());
             verify(context.useCaseService, never()).requireEnabledByCode(any());
         }
+    }
+
+    @Test
+    void agentApiFallsBackToProviderReasoningForLegacySnapshots() throws Exception {
+        TestContext context = new TestContext();
+        var provider = provider(9L, "API", "OPENAI_RESPONSES");
+        provider.setDefaultReasoningLevel("medium");
+        when(context.providerService.getEnabledById(9L)).thenReturn(provider);
+        when(context.providerService.resolveApiKey(9L)).thenReturn("provider-key");
+        when(context.responsesClient.execute(any())).thenReturn("ok");
+
+        var legacy = new AiAgentApiRequest(9L, "chosen-model", "task-context", 20, 0, "OPENAI_RESPONSES");
+        assertTrue(context.gateway.executeAgentApi(legacy).succeeded());
+        verify(context.responsesClient).execute(argThat(call -> "medium".equals(call.reasoningLevel())));
     }
 
     @Test

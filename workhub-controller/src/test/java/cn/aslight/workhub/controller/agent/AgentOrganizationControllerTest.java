@@ -6,6 +6,7 @@ import cn.aslight.workhub.model.agent.AgentRelationView;
 import cn.aslight.workhub.model.agent.AgentScope;
 import org.springframework.security.access.AccessDeniedException;
 import cn.aslight.workhub.service.agent.AgentOptionsService;
+import cn.aslight.workhub.service.agent.AgentConfigurationModelService;
 import cn.aslight.workhub.service.agent.AgentOrganizationService;
 import cn.aslight.workhub.service.agent.AgentWorkbenchService;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,7 +46,8 @@ class AgentOrganizationControllerTest {
     void setUp() {
         organization = mock(AgentOrganizationService.class);
         mockMvc = MockMvcBuilders.standaloneSetup(new AgentController(mock(AgentWorkbenchService.class),
-                mock(AgentOptionsService.class), organization)).setControllerAdvice(new GlobalExceptionHandler()).build();
+                mock(AgentOptionsService.class), organization, mock(AgentConfigurationModelService.class)))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
 
     @Test

@@ -33,6 +33,11 @@ public class AgentWorkbenchService {
     private AgentReportService reports;
     @Autowired
     public void setReports(AgentReportService reports) { this.reports = reports; }
+    private AgentConfigurationModelService configurationModels;
+    @Autowired
+    public void setConfigurationModels(AgentConfigurationModelService configurationModels) {
+        this.configurationModels = configurationModels;
+    }
     private DictService dicts;
     /** 岗位字典：保存时校验岗位；按需装配，未装配（测试与裁剪组装）时不带岗位的配置照常保存。 */
     @Autowired
@@ -98,9 +103,10 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         // 人人可创建归属自己的数字员工，创建权限为 agent:view；归属人固定为创建者，agent:manage 仍可管理全部员工。
         actor.require("agent:view");
-        validateConfiguration(request.configuration(), actor);
+        var configuration = resolveConfiguration(request.configuration(), null);
+        validateConfiguration(configuration, actor);
         LocalDateTime now = now();
-        var agent = new AgentDefinitionEntity(id(), request.configuration().name(), encode(request.configuration()),
+        var agent = new AgentDefinitionEntity(id(), configuration.name(), encode(configuration),
                 false, actor.name(), 0, now, now);
         mapper.insertAgent(agent);
         audit("AGENT", agent.id(), "CREATE", actor.name(), Map.of("name", agent.name()));
@@ -113,13 +119,18 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         // 配置修改放宽为归属人即可；requireAgent 保证仅归属人或 agent:manage 可操作。
         actor.require("agent:view");
+        // 目录可能需刷新。先校验归属和版本，在持有员工行锁之前完成匹配。
+        var current = mapper.findAgent(id);
+        access.requireAgent(actor, current);
+        requireVersion(current.version(), request.expectedVersion());
+        var submitted = resolveConfiguration(request.configuration(), configuration(current.configurationJson()));
         var agent = mapper.lockAgent(id);
         access.requireAgent(actor, agent);
         requireVersion(agent.version(), request.expectedVersion());
-        validateConfiguration(request.configuration(), actor);
-        checkChanged(mapper.updateAgent(agent.withConfiguration(encode(request.configuration()), agent.enabled(),
+        validateConfiguration(submitted, actor);
+        checkChanged(mapper.updateAgent(agent.withConfiguration(encode(submitted), agent.enabled(),
                 agent.version(), now())));
-        audit("AGENT", id, "UPDATE", actor.name(), Map.of("name", request.configuration().name()));
+        audit("AGENT", id, "UPDATE", actor.name(), Map.of("name", submitted.name()));
         return response(mapper.findAgent(id));
     }
 
@@ -307,13 +318,13 @@ public class AgentWorkbenchService {
         if (model == null || model.isBlank()) {
             throw new IllegalArgumentException("请选择模型或在 AI 接入中配置默认模型");
         }
-        String reasoningLevel = !cliChannel ? null
-                : (conversation != null && normalizeOptional(conversation.reasoningLevel()) != null
-                    ? normalizeOptional(conversation.reasoningLevel()) : normalizeOptional(provider.getDefaultReasoningLevel()));
+        String reasoningLevel = cliChannel && conversation != null ? normalizeOptional(conversation.reasoningLevel()) : null;
+        if (reasoningLevel == null) reasoningLevel = configuration.reasoningLevel();
+        if (cliChannel && reasoningLevel == null) reasoningLevel = normalizeOptional(provider.getDefaultReasoningLevel());
         if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("数字员工待执行的对话轮次达到上限");
         var snapshot = new AgentConfiguration(configuration.name(), configuration.description(),
                 configuration.providerConfigId(), model,
-                scope==null?configuration.scopes():scopes, configuration.position());
+                scope==null?configuration.scopes():scopes, configuration.position(), reasoningLevel);
         var run = new AgentRunEntity(id(), agentId, triggerKey, actor.name(),
                 encode(snapshot), encode(new AgentRunSpec(objective, scopes, reasoningLevel)), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,
                 null, null, null, null, null, 0, now(), now(), conversationId, assistantMessageId, null);
@@ -417,7 +428,8 @@ public class AgentWorkbenchService {
         if ("ZCODE".equals(cliType)) {
             String effectiveModel = model != null ? model
                     : (configuration.model() == null || configuration.model().isBlank() ? provider.getDefaultModel() : configuration.model());
-            String effectiveReasoning = reasoning != null ? reasoning : provider.getDefaultReasoningLevel();
+            String effectiveReasoning = reasoning != null ? reasoning : configuration.reasoningLevel();
+            if (effectiveReasoning == null) effectiveReasoning = provider.getDefaultReasoningLevel();
             cn.aslight.workhub.service.ai.AiCliType.requireSelection(effectiveModel, effectiveReasoning);
         }
         return new ConversationModelSelection(model, reasoning);
@@ -444,7 +456,26 @@ public class AgentWorkbenchService {
         requireProviderEnabled(configuration);
     }
 
+    /** 只有选择了模型和档位才需要匹配。旧客户端保存其他字段时也应保留员工已选档位。 */
+    private AgentConfiguration resolveConfiguration(AgentConfiguration submitted, AgentConfiguration existing) {
+        if (submitted.providerConfigId() == null) {
+            if (submitted.model() == null || submitted.model().isBlank()) throw new IllegalArgumentException("请选择模型");
+            var choice = configurationModels.resolve(submitted.model(), submitted.reasoningLevel(), existing);
+            return submitted.withModel(choice.providerConfigId(), choice.model(), choice.reasoningLevel());
+        }
+        if (existing != null && submitted.providerConfigId().equals(existing.providerConfigId())
+                && Objects.equals(submitted.model(), existing.model())
+                && (submitted.reasoningLevel() == null || Objects.equals(submitted.reasoningLevel(), existing.reasoningLevel()))) {
+            return submitted.withModel(existing.providerConfigId(), existing.model(), existing.reasoningLevel());
+        }
+        if (submitted.reasoningLevel() != null) throw new IllegalArgumentException("请重新选择模型和推理强度");
+        return submitted;
+    }
+
     private void validateConfiguration(AgentConfiguration configuration, AgentAccessService.Actor actor) {
+        if (configuration.model() != null && configuration.model().length() > 128) {
+            throw new IllegalArgumentException("模型标识过长");
+        }
         providers.requireExisting(configuration.providerConfigId());
         access.validateScopes(configuration.scopes());
         requirePositionIfPresent(configuration.position());
