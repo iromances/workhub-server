@@ -70,6 +70,12 @@ public class AgentChatExecutionService {
     private final String serverPort;
     private final String cliMcpEndpoint;
     private PatrolExecution patrol;
+    private AgentChatProgress progress;
+
+    @Autowired
+    void setProgress(AgentChatProgress progress) {
+        this.progress = progress;
+    }
 
     @Autowired
     void setPatrolExecution(PatrolExecution patrol) {
@@ -123,6 +129,7 @@ public class AgentChatExecutionService {
         if (conversation == null) throw new IllegalArgumentException("会话不存在");
         var provider = store.requireProvider(run);
         var context = store.context(run);
+        if (!conversation.isSystem() && progress != null) progress.begin(run, "API".equals(provider.getChannelType()));
         // 普通定时没有来源引用。受管定时和专项均绑定执行轮次，失去关联时不能回落到共享工位。
         boolean controlled = AgentConversationEntity.COLLAB.equals(conversation.source())
                 || (AgentConversationEntity.SCHEDULE.equals(conversation.source()) && StringUtils.hasText(conversation.sourceRef()));
@@ -254,7 +261,7 @@ public class AgentChatExecutionService {
             directory = PrivateFiles.tempDirectory("workhub-agent-chat-");
             var run = store.get(runId);
             var workspace = workspaces.workspaceRoot(run.agentId());
-            events = new CliEvents(runId, owner, attempt, run.messageId());
+            events = new CliEvents(run, owner, attempt);
             CliTaskLaunch launch = protocol.prepareChat(provider, context.configuration().model(),
                     context.spec().reasoningLevel(), workspace,
                     directory, resumeSessionId, message, mcpUrl(run.toolToken()), mcpToken(), events);
@@ -423,34 +430,74 @@ public class AgentChatExecutionService {
         } catch (IOException ignored) { }
     }
 
-    /** CLI 协议事件 → SSE 广播 + CHAT_ACTIVITY/CHAT_THINKING 落库（活动每轮上限 200 条；思维链收尾写入一条，上限 60000 字符）。 */
+    /** 只发布完整的公开摘要和安全操作投影。旧协议不转发原始推理增量。 */
     private final class CliEvents implements ChatConversation.Listener {
-        private static final int MAX_THINKING_CHARS = 60_000;
         private final String runId;
         private final String owner;
         private final String attempt;
         private final String messageId;
         private final AtomicInteger activities = new AtomicInteger();
         private volatile String latestThinking = "";
-        private volatile long latestThinkingDurationMs;
         private volatile boolean thinkingPersisted;
+        private boolean capped;
 
-        private CliEvents(String runId, String owner, String attempt, String messageId) {
-            this.runId = runId;
+        private final AgentRunEntity run;
+        private final boolean timeline;
+        private final Map<String, AgentChatProgress.Call> calls = new LinkedHashMap<>();
+        private final Set<String> summaries = new java.util.HashSet<>();
+
+        private CliEvents(AgentRunEntity run, String owner, String attempt) {
+            this.run = run;
+            this.timeline = progress != null && progress.active(run);
+            this.runId = run.id();
             this.owner = owner;
             this.attempt = attempt;
-            this.messageId = messageId;
+            this.messageId = run.messageId();
+        }
+
+        @Override public void publicSummary(String id, String text) {
+            if (progress == null || id.length() > 256 || summaries.contains(id)) return;
+            String label = progress.description(text);
+            if (label == null) {
+                AgentProcessMetric.FILTERED.increment();
+                return;
+            }
+            if (timeline && atLimit()) return;
+            if (timeline) {
+                if (!id.isBlank()) summaries.add(id);
+                progress.summary(run, attempt, label);
+            } else {
+                latestThinking = label;
+                broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.thinking(messageId, label, 0L));
+            }
+        }
+
+        private boolean atLimit() {
+            if (calls.size() + summaries.size() < AgentProcessEvent.LIMIT) return false;
+            if (!capped) progress.incomplete(run, attempt);
+            capped = true;
+            return true;
+        }
+
+        @Override public void operation(String id, String parent, String operation, String state) {
+            if (!timeline) return;
+            if (id.isBlank() || id.length() > 256) {
+                hint("收到工具进展");
+                return;
+            }
+            boolean started = "RUNNING".equals(state);
+            var call = calls.get(id);
+            if (call == null) {
+                if (atLimit()) return;
+                var parentCall = calls.get(parent);
+                call = progress.nativeCall(run, attempt, operation, parentCall == null ? null : parentCall.id(), started);
+                calls.put(id, call);
+            }
+            if (!started) call.finishNative(state);
         }
 
         @Override public void delta(String text) {
             broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.delta(messageId, text));
-        }
-
-        @Override public void thinking(String text, long durationMillis) {
-            String value = text == null ? "" : text;
-            latestThinking = value;
-            latestThinkingDurationMs = Math.max(0L, durationMillis);
-            broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.thinking(messageId, value, latestThinkingDurationMs));
         }
 
         void persistThinking() {
@@ -458,17 +505,27 @@ public class AgentChatExecutionService {
             String value = latestThinking;
             if (value == null || value.isBlank()) return;
             thinkingPersisted = true;
-            String capped = value.length() > MAX_THINKING_CHARS ? value.substring(0, MAX_THINKING_CHARS) + "\n…（已截断）" : value;
             try {
                 store.record(runId, owner, attempt + ":thinking", "CHAT_THINKING",
-                        Map.of("text", capped, "durationMs", latestThinkingDurationMs));
+                        Map.of("text", value, "durationMs", 0, "publicSummary", true));
             } catch (RuntimeException ex) {
                 log.debug("Agent chat thinking persist failed. runId={}", runId);
             }
         }
 
+        private void hint(String text) {
+            broadcaster.publish(runId, new AgentRunEventBroadcaster.ChatEvent("phase",
+                    Map.of("messageId", messageId, "label", text)));
+        }
+
         @Override public void activity(String kind, String label, String detail) {
+            if (timeline) {
+                if ("scheduled".equals(detail)) hint("工具已调度，等待执行");
+                return;
+            }
             if (activities.incrementAndGet() > MAX_ACTIVITIES) return;
+            if (!label.matches("[a-zA-Z][a-zA-Z0-9_]{0,95}")) label = "调用工具";
+            detail = "scheduled".equals(detail) ? "已调度" : "";
             broadcaster.publish(runId, AgentRunEventBroadcaster.ChatEvent.activity(messageId, kind, label, detail));
             try {
                 store.record(runId, owner, attempt + ":activity:" + activities.get(), "CHAT_ACTIVITY",

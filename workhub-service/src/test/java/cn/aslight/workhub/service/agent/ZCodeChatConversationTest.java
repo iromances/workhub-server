@@ -30,6 +30,12 @@ class ZCodeChatConversationTest {
     private static final class Recorded implements ChatConversation.Listener {
         final List<String> deltas = new ArrayList<>();
         final List<String[]> activities = new ArrayList<>();
+        final List<String> progress = new ArrayList<>();
+
+        @Override public void publicSummary(String id, String text) { progress.add(id + ":" + text); }
+        @Override public void operation(String id, String parent, String name, String status) {
+            progress.add(id + ":" + name + ":" + status);
+        }
 
         @Override public void delta(String text) { deltas.add(text); }
         @Override public void activity(String kind, String label, String detail) { activities.add(new String[]{kind, label, detail}); }
@@ -85,8 +91,16 @@ class ZCodeChatConversationTest {
         assertEquals(1, events.activities.size());
         assertEquals("TOOL", events.activities.getFirst()[0]);
         assertEquals("mcp__workhub_task__search_business_logs", events.activities.getFirst()[1]);
+        assertTrue(events.progress.isEmpty());
+        conversation.accept(event(6, "model.streaming", Map.of("kind", "reasoning_text_delta", "delta", "private")));
+        conversation.accept(event(7, "model.streaming", Map.of("kind", "reasoning_summary", "delta", "private-part", "done", false)));
+        conversation.accept(event(8, "model.streaming", Map.of("kind", "reasoning_summary", "summaryId", "s", "text", "公开说明", "visibility", "public", "done", true)));
+        conversation.accept(event(9, "tool.updated", Map.of("toolName", "Read", "toolCallId", "t", "kind", "failed")));
+        conversation.accept(event(10, "tool.updated", Map.of("toolCallId", "orphan", "kind", "completed")));
+        assertEquals(2, events.deltas.size());
+        assertEquals(List.of("s:公开说明", "t:Read:FAILED"), events.progress);
         // turn.completed：response 优先于累积文本
-        assertNull(conversation.accept(event(6, "turn.completed",
+        assertNull(conversation.accept(event(11, "turn.completed",
                 Map.of("resultType", "success", "response", "已核对 12 条规则，结论如下", "inputId", inputId))));
         assertEquals("已核对 12 条规则，结论如下", conversation.resultText());
         assertEquals("sess-1", conversation.sessionId());

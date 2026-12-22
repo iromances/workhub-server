@@ -57,9 +57,6 @@ public final class ZCodeChatConversation implements ChatConversation {
     private String phase = "NEW";
     private long lastSequence;
     private final StringBuilder streamedText = new StringBuilder();
-    private final StringBuilder streamedThinking = new StringBuilder();
-    private long thinkingSegmentStartedNanos;
-    private long thinkingAccumulatedMillis;
     private String finalText;
     private boolean resumeFailed;
     private final long backgroundWaitMillis;
@@ -201,9 +198,6 @@ public final class ZCodeChatConversation implements ChatConversation {
                 continuation = true;
                 cancelBackgroundWatchdog();
                 streamedText.setLength(0);
-                streamedThinking.setLength(0);
-                thinkingAccumulatedMillis = 0;
-                thinkingSegmentStartedNanos = 0L;
                 phase = "RUNNING";
                 log.info("ZCode 续接轮次开始：后台子代理的结果已返回，仍在运行的还有 {} 个", backgroundRunning());
                 return "ZCode 在后台子代理返回结果后继续处理";
@@ -230,45 +224,40 @@ public final class ZCodeChatConversation implements ChatConversation {
             complete(payload);
             return null;
         }
-        // 流式文本与思维链：model.streaming 负载 {assistantMessageId, delta, done, kind}；
-        // text_delta 累积正文，reasoning_start/reasoning_delta/reasoning_end 累积思考内容与思考耗时（不含工具执行间隙）。
+        // 正文只接受协议明确的文本事件。没有完整公开说明时仅展示执行阶段。
         if ("model.streaming".equals(type)) {
             if (!"RUNNING".equals(phase) && !"SEND".equals(phase) && !WAITING_BACKGROUND.equals(phase)) throw invalid("未提交消息却收到流式事件");
             JsonNode delta = payload.path("delta");
             String kind = payload.path("kind").asText("");
-            if ("reasoning_start".equals(kind)) {
-                if (thinkingSegmentStartedNanos == 0L) thinkingSegmentStartedNanos = System.nanoTime();
-                if (!streamedThinking.isEmpty() && streamedThinking.charAt(streamedThinking.length() - 1) != '\n') {
-                    streamedThinking.append("\n\n");
-                }
+            if ("reasoning_summary".equals(kind) && "public".equals(payload.path("visibility").asText(""))
+                    && payload.path("done").asBoolean(false) && payload.path("text").isString()) {
+                // 只接受明确的整段文本，绝不单独展示最后一个 delta。
+                listener.publicSummary(payload.path("summaryId").asText(""), payload.path("text").asText());
                 return null;
             }
-            if ("reasoning_delta".equals(kind)) {
-                if (delta.isString() && !delta.asText().isEmpty()) {
-                    if (thinkingSegmentStartedNanos == 0L) thinkingSegmentStartedNanos = System.nanoTime();
-                    streamedThinking.append(delta.asText());
-                    listener.thinking(streamedThinking.toString(), currentThinkingMillis());
-                }
-                return null;
-            }
-            if ("reasoning_end".equals(kind)) {
-                if (thinkingSegmentStartedNanos > 0L) {
-                    thinkingAccumulatedMillis += Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L);
-                    thinkingSegmentStartedNanos = 0L;
-                }
-                if (!streamedThinking.isEmpty()) {
-                    listener.thinking(streamedThinking.toString(), Math.max(1L, thinkingAccumulatedMillis));
-                }
-                return null;
-            }
-            if (delta.isString() && (kind.isBlank() || kind.contains("text"))) {
+            if (delta.isString() && (kind.isBlank() || "text_delta".equals(kind) || "text".equals(kind))) {
                 streamedText.append(delta.asText());
                 listener.delta(streamedText.toString());
             }
             return null;
         }
-        if ("tool.updated".equals(type) && "scheduled".equals(payload.path("kind").asText())) {
-            String name = payload.path("toolName").asText();
+        if ("tool.updated".equals(type)) {
+            String action = payload.path("kind").asText("");
+            String name = payload.path("toolName").asText("");
+            // 不可识别的 MCP 回执（包括缺少名称的结束事件）不能再建一条本地调用。
+            if (java.util.Set.of("Bash", "Shell", "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "Agent").contains(name)
+                    && payload.path("server").asText("").isBlank()) {
+                String status = switch (action) {
+                    case "running", "started" -> "RUNNING";
+                    case "completed", "succeeded" -> payload.path("isError").asBoolean(false) ? "FAILED" : "SUCCEEDED";
+                    case "failed" -> "FAILED";
+                    case "cancelled" -> "CANCELLED";
+                    default -> null;
+                };
+                if (status != null) listener.operation(payload.path("toolCallId").asText(""),
+                        payload.path("parentToolCallId").asText(""), name, status);
+            }
+            if (!"scheduled".equals(action)) return null;
             if (name.isBlank()) throw invalid("工具活动缺少工具名");
             listener.activity("TOOL", name, payload.path("kind").asText());
             return "ZCode 正在调用 " + name;
@@ -277,14 +266,8 @@ public final class ZCodeChatConversation implements ChatConversation {
         return null;
     }
 
-    private long currentThinkingMillis() {
-        long live = thinkingSegmentStartedNanos > 0L ? Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L) : 0L;
-        return Math.max(1L, thinkingAccumulatedMillis + live);
-    }
-
     /** turn.completed 的 response 与已收到的流式文本合并为回复：优先终值 response，缺省回落累积快照。 */
     private void complete(JsonNode payload) throws IOException {
-        flushThinking();
         String response = payload.has("response") && payload.path("response").isString() ? payload.path("response").asText() : null;
         String text = response != null && !response.isBlank() ? response : streamedText.toString();
         // 续接轮次可能没有正文（报告已经通过工具提交）：沿用进入等待时的阶段性回复
@@ -296,28 +279,15 @@ public final class ZCodeChatConversation implements ChatConversation {
         input.close();
     }
 
-    /** 结算思维链耗时并回调整段思考内容。 */
-    private void flushThinking() {
-        if (thinkingSegmentStartedNanos > 0L) {
-            thinkingAccumulatedMillis += Math.max(0L, (System.nanoTime() - thinkingSegmentStartedNanos) / 1_000_000L);
-            thinkingSegmentStartedNanos = 0L;
-        }
-        if (!streamedThinking.isEmpty()) listener.thinking(streamedThinking.toString(), Math.max(1L, thinkingAccumulatedMillis));
-    }
-
     /**
      * 主会话本轮已结束但后台子代理还在跑：不收口，保持进程，等 CLI 在它们返回结果后发起的续接轮次。
      * 本轮的回复作为阶段性回复留给使用者看，续接轮次没有正文时也用它收口。
      */
     private String waitForBackground(JsonNode payload) {
-        flushThinking();
         String response = payload.has("response") && payload.path("response").isString() ? payload.path("response").asText() : "";
         if (!response.isBlank()) stageText = response;
         else if (stageText == null || stageText.isBlank()) stageText = streamedText.toString();
         streamedText.setLength(0);
-        streamedThinking.setLength(0);
-        thinkingAccumulatedMillis = 0;
-        thinkingSegmentStartedNanos = 0L;
         phase = WAITING_BACKGROUND;
         armBackgroundWatchdog();
         log.info("ZCode 主会话已结束本轮，还有 {} 个后台子代理在运行；保持进程，等 CLI 在它们返回结果后发起续接轮次", backgroundRunning());

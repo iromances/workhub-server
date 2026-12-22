@@ -362,6 +362,8 @@ class AgentChatExecutionServiceTest {
         jdbc.update("UPDATE pm_agent_message SET content='第一轮回复' WHERE id=?", first.assistantMessage().id());
         jdbc.update("UPDATE pm_agent_conversation SET native_session_id='sess-fixture-chat-0001',cli_type='ZCODE' WHERE id=?", conversation.id());
         // 第二轮：cliType 匹配且 resume 成功 → 只发用户消息（工具级上下文由原生会话保留）
+        chatService.setProgress(new AgentChatProgress(store, mapper, broadcaster,
+                new cn.aslight.workhub.service.mcp.McpCapabilityCatalog(), new AgentToolData(json), json, true));
         var second = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("第二轮问题", "k2"), "owner");
         var claim = store.claim();
         chatService.execute(claim.id(), claim.ownerToken());
@@ -546,11 +548,17 @@ class AgentChatExecutionServiceTest {
         });
         chatService = new AgentChatExecutionService(mapper, store, workspaces, memory, gateway, List.of(),
                 broadcaster, json, new cn.aslight.workhub.config.McpProperties(), "", "8080", "");
+        chatService.setProgress(new AgentChatProgress(store, mapper, broadcaster,
+                new cn.aslight.workhub.service.mcp.McpCapabilityCatalog(), new AgentToolData(json), json, true));
         var second = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("第二轮问题", "k2"), "owner");
         var claim = store.claim();
         chatService.execute(claim.id(), claim.ownerToken());
         assertEquals("COMPLETED", store.get(second.run().id()).status());
         assertEquals("API 回复", mapper.findMessage(conversation.id(), second.assistantMessage().id()).content());
+        var process = mapper.listProcessSteps(second.run().id(), 0, mapper.processThrough(second.run().id()), 10);
+        assertEquals(1, process.size());
+        assertEquals("等待模型响应", json.readTree(process.getFirst().payloadJson()).path("label").asText());
+        assertFalse(prompts.getFirst().contains("等待模型响应"));
         assertEquals(1, prompts.size());
         String prompt = prompts.getFirst();
         verify(configs).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
@@ -659,7 +667,7 @@ class AgentChatExecutionServiceTest {
         assertTrue(prompts.get(1).contains("本次使用者消息\n第二条排队消息"));
     }
 
-    /** REQ-a94537c5：CLI 对话轮次把会话覆盖的模型与推理档位传给协议适配器，并实时广播与持久化思维链。 */
+    /** 会话覆盖的模型与推理档位保持不变，未标明可以公开的增量不进入会话。 */
     @Test
     void cliChatPassesConversationModelAndReasoningToProtocol() throws Exception {
         useCliChannel();
@@ -678,13 +686,37 @@ class AgentChatExecutionServiceTest {
         assertEquals("COMPLETED", store.get(turn.run().id()).status());
         assertEquals("fixture/glm-5.4", lastModel);
         assertEquals("high", lastReasoningLevel);
-        assertFalse(thinkingEvents.isEmpty(), "应实时广播 thinking 事件");
-        assertEquals("先核对规则范围，再汇总差异结论", thinkingEvents.getLast().payload().get("text"));
+        assertTrue(thinkingEvents.isEmpty());
         var detail = conversations.detail(agent.id(), conversation.id(), null, 20, "owner");
         var assistant = detail.messages().items().getFirst();
-        assertEquals("先核对规则范围，再汇总差异结论", assistant.thinking());
-        assertNotNull(assistant.thinkingDurationMs());
-        assertTrue(assistant.thinkingDurationMs() > 0);
+        assertNull(assistant.thinking());
+        assertNull(assistant.thinkingDurationMs());
+    }
+
+    @Test
+    void publicSummaryAndNativeCallsAreDurableAndMcpSchedulingIsNotAnExtraCall() {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI");
+        chatService = chatService(() -> "public", phase -> workspaceRoot.resolve(agent.id()).resolve("public-" + phase));
+        chatService.setProgress(new AgentChatProgress(store, mapper, broadcaster,
+                new cn.aslight.workhub.service.mcp.McpCapabilityCatalog(), new AgentToolData(json), json, true));
+        var run = chatRun(agent, "请核对账务规则", "public", "owner");
+        var events = new ArrayList<AgentRunEventBroadcaster.ChatEvent>();
+        try (var ignored = broadcaster.subscribe(run.id(), events::add)) {
+            var claim = store.claim();
+            chatService.execute(claim.id(), claim.ownerToken());
+        }
+        assertEquals("COMPLETED", store.get(run.id()).status());
+        var detail = conversations.detail(agent.id(), run.conversationId(), null, 20, "owner");
+        var assistant = detail.messages().items().getFirst();
+        assertEquals(1, assistant.process().toolCount());
+        assertEquals(1, assistant.process().summaryCount());
+        assertNull(assistant.thinking());
+        assertTrue(events.stream().anyMatch(e -> "已核对规则范围".equals(e.payload().get("text"))));
+        var steps = mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50);
+        assertEquals(4, steps.size());
+        assertFalse((steps.toString() + events).contains("再汇总差异结论"));
+        assertTrue(store.events(run.id()).stream().noneMatch(e -> e.kind().startsWith("CHAT_THINK")));
     }
 
     @Test

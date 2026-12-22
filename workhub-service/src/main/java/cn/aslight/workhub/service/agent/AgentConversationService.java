@@ -129,8 +129,17 @@ public class AgentConversationService {
         var runIds = rows.stream().map(AgentMapper.MessageRow::runId).toList();
         var deliverables = deliverablesByRun(runIds);
         var thinkingMap = thinkingByRun(runIds);
+        var processMap = processByRun(runIds);
+        var visible = access.processVisibility(agent);
         var messages = rows.subList(0, Math.min(rows.size(), size)).stream()
-                .map(row -> message(row, deliverables.getOrDefault(row.runId(), List.of()), thinkingMap.get(row.runId()))).toList();
+                .map(row -> {
+                    var thinking = thinkingMap.get(row.runId());
+                    var process = processMap.get(row.runId());
+                    boolean allowed = (process == null && thinking == null) || (row.agentId().equals(agentId)
+                            && row.conversationId().equals(conversationId) && visible.test(row.processSpecification()));
+                    return message(row, deliverables.getOrDefault(row.runId(), List.of()), allowed ? thinking : null,
+                            allowed ? process : null);
+                }).toList();
         return new AgentConversationDetailResponse(conversation.id(), conversation.agentId(), conversation.title(),
                 conversation.nativeSessionId(), conversation.cliType(), conversation.createdBy(),
                 conversation.source(), conversation.createdAt(), conversation.updatedAt(),
@@ -337,9 +346,16 @@ public class AgentConversationService {
         var runIds = assistant == null || assistant.runId() == null ? List.<String>of() : List.of(assistant.runId());
         var deliverables = deliverablesByRun(runIds);
         var thinkingMap = thinkingByRun(runIds);
-        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of(), null),
+        var process = processByRun(runIds);
+        if (run != null && (!thinkingMap.isEmpty() || !process.isEmpty())) {
+            if (!run.messageId().equals(assistant.id()) || !run.conversationId().equals(assistant.conversationId())
+                    || !run.agentId().equals(assistant.agentId())) throw new AccessDeniedException("消息与轮次不匹配");
+            access.requireProcessScope(mapper.findAgent(run.agentId()), run);
+        }
+        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of(), null, null),
                 assistant == null ? null : message(row(assistant, run, run == null ? 0 : reportCount(run.id())),
-                        deliverables.getOrDefault(assistant.runId(), List.of()), thinkingMap.get(assistant.runId())),
+                        deliverables.getOrDefault(assistant.runId(), List.of()), thinkingMap.get(assistant.runId()),
+                        process.get(assistant.runId())),
                 run == null ? null : workbench.runResponse(run));
     }
 
@@ -355,7 +371,8 @@ public class AgentConversationService {
     private record ThinkingView(String text, Long durationMs) { }
 
     /** 员工消息状态按轮次合成：QUEUED/RUNNING/CANCELLING→回复中，COMPLETED→完成，FAILED→失败（可重发），CANCELLED→已停止（可重发），其余→已中断。 */
-    private AgentMessageResponse message(AgentMapper.MessageRow row, List<AgentDeliverableResponse> deliverables, ThinkingView thinking) {
+    private AgentMessageResponse message(AgentMapper.MessageRow row, List<AgentDeliverableResponse> deliverables,
+                                         ThinkingView thinking, AgentChatProcess.Summary process) {
         String status = null;
         boolean retryAllowed = false;
         String thinkingText = null;
@@ -363,17 +380,24 @@ public class AgentConversationService {
         if ("ASSISTANT".equals(row.role())) {
             status = messageStatus(row.runStatus());
             retryAllowed = Set.of("FAILED", "CANCELLED").contains(row.runStatus());
-            if (thinking != null && thinking.text() != null && !thinking.text().isBlank()) {
+            if (process == null && thinking != null && thinking.text() != null && !thinking.text().isBlank()) {
                 thinkingText = thinking.text();
                 thinkingDurationMs = thinking.durationMs();
             }
         }
         return new AgentMessageResponse(row.id(), row.conversationId(), row.agentId(), row.ordinal(), row.role(),
                 row.content(), row.runId(), status, retryAllowed, row.runReportAvailable() > 0,
-                row.runErrorMessage(), deliverables, row.createdAt(), thinkingText, thinkingDurationMs);
+                row.runErrorMessage(), deliverables, row.createdAt(), thinkingText, thinkingDurationMs, process);
     }
 
-    /** 批量取多轮的思维链事件（REQ-a94537c5，免迁移）：同一轮多条取最后一条。 */
+    private Map<String, AgentChatProcess.Summary> processByRun(List<String> runIds) {
+        var ids = runIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        var result = new java.util.HashMap<String, AgentChatProcess.Summary>();
+        if (!ids.isEmpty()) mapper.processSummaries(ids).forEach(item -> result.put(item.runId(), item));
+        return result;
+    }
+
+    /** 批量读取旧协议已明确公开的摘要，同一轮多条取最后一条。 */
     private Map<String, ThinkingView> thinkingByRun(List<String> runIds) {
         var ids = runIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
         if (ids.isEmpty()) return Map.of();
@@ -381,6 +405,7 @@ public class AgentConversationService {
         for (var event : mapper.listThinkingEventsByRuns(ids)) {
             try {
                 var node = json.readTree(event.payloadJson());
+                if (!node.path("publicSummary").asBoolean(false)) continue;
                 String text = node.path("text").asText("");
                 if (text.isBlank()) continue;
                 long duration = node.path("durationMs").asLong(0L);
@@ -417,7 +442,8 @@ public class AgentConversationService {
     private static AgentMapper.MessageRow row(AgentMessageEntity entity, AgentRunEntity run, long reportAvailable) {
         return new AgentMapper.MessageRow(entity.id(), entity.conversationId(), entity.agentId(), entity.ordinal(),
                 entity.role(), entity.content(), entity.runId(), entity.requestKey(), entity.createdBy(), entity.createdAt(),
-                run == null ? null : run.status(), run == null ? null : run.errorMessage(), reportAvailable);
+                run == null ? null : run.status(), run == null ? null : run.errorMessage(), reportAvailable,
+                run == null ? null : run.specificationJson());
     }
 
     private void audit(String type, String objectId, String action, String actor, Object payload) {
