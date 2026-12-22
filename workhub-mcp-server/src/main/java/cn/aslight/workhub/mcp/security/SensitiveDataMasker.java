@@ -74,7 +74,7 @@ public class SensitiveDataMasker {
         return value == null ? null : maskHighConfidenceText(value);
     }
 
-    private SensitiveType classify(String columnLabel, String sourceColumnName) {
+    SensitiveType classify(String columnLabel, String sourceColumnName) {
         String name = normalize(columnLabel) + " " + normalize(sourceColumnName);
         if (hasNonValueSuffix(name)) {
             return SensitiveType.NONE;
@@ -225,7 +225,7 @@ public class SensitiveDataMasker {
                 .toLowerCase(Locale.ROOT);
     }
 
-    private enum SensitiveType {
+    enum SensitiveType {
         NONE,
         SECRET,
         MOBILE,

@@ -259,6 +259,10 @@ public class DatabaseDiagnosticService {
     private static final String SCHEMA_COLUMNS_SQL = "SELECT COLUMN_NAME AS col_name, ORDINAL_POSITION AS col_pos, "
             + "COLUMN_TYPE AS col_type, IS_NULLABLE AS col_nullable, COLUMN_KEY AS col_key, COLUMN_COMMENT AS col_comment "
             + "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION";
+    // 员工通道只读类型名，枚举选项及表列注释中的真实样例不应进入元数据缓存。
+    private static final String AGENT_COLUMNS_SQL = "SELECT COLUMN_NAME AS col_name, ORDINAL_POSITION AS col_pos, "
+            + "DATA_TYPE AS col_type, IS_NULLABLE AS col_nullable, COLUMN_KEY AS col_key "
+            + "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION";
     private static final String SCHEMA_FOREIGN_KEYS_SQL = "SELECT CONSTRAINT_NAME AS fk_name, COLUMN_NAME AS fk_column, "
             + "REFERENCED_TABLE_SCHEMA AS ref_schema, REFERENCED_TABLE_NAME AS ref_table, REFERENCED_COLUMN_NAME AS ref_column "
             + "FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
@@ -306,6 +310,14 @@ public class DatabaseDiagnosticService {
      * 结果分两层缓存在进程内，24 小时过期。cached 为 true 表示这次调用没有执行任何语句。
      */
     public Map<String, Object> describeBusinessSchema(SchemaRequest request) {
+        return describeBusinessSchema(request, false);
+    }
+
+    public Map<String, Object> describeAgentSchema(SchemaRequest request) {
+        return describeBusinessSchema(request, true);
+    }
+
+    private Map<String, Object> describeBusinessSchema(SchemaRequest request, boolean employee) {
         DatabaseTarget target = request.target();
         Instant startedAt = Instant.now();
         String profileKey = request.profileKey() == null ? "" : request.profileKey();
@@ -328,7 +340,8 @@ public class DatabaseDiagnosticService {
             }
 
             // 缓存键带上连接位置：目标被改指到别的库后，旧缓存自然失效。
-            String scope = String.join("\n", target.key(), profile.key(), target.host() + ":" + target.port() + "/" + target.schema());
+            String scope = String.join("\n", employee ? "agent-v1" : "default", target.key(), profile.key(),
+                    target.username(), target.host() + ":" + target.port() + "/" + target.schema());
             String listKey = scope + "\n" + (schema == null ? "" : schema);
             Instant now = clock.instant();
             MetadataSession session = null;
@@ -340,14 +353,14 @@ public class DatabaseDiagnosticService {
                 }
                 if (entry == null) {
                     session = metadataSessionFactory.open(target, profile);
-                    @SuppressWarnings("unchecked") List<TableMeta> all = fetchTables(session, schema, null);
+                    List<TableMeta> all = fetchTables(session, schema, null, employee);
                     if (all.size() > SCHEMA_MAX_TABLES && keyword == null) {
                         throw new IllegalArgumentException("表清单超过 " + SCHEMA_MAX_TABLES
                                 + " 张，请用 schema 限定库名，或传 keyword 关键词收窄后重试");
                     }
                     // 清单超限时，带关键词的调用改为在库里过滤，这份清单按关键词单独缓存。
                     boolean narrowed = all.size() > SCHEMA_MAX_TABLES;
-                    List<TableMeta> tables = narrowed ? fetchTables(session, schema, keyword) : all;
+                    List<TableMeta> tables = narrowed ? fetchTables(session, schema, keyword, employee) : all;
                     entry = new SchemaCache.Cached(now, tables);
                     SCHEMA_CACHE.putTableList(narrowed ? listKey + "\n" + keyword : listKey, entry);
                 } else {
@@ -378,7 +391,7 @@ public class DatabaseDiagnosticService {
                             if (session == null) {
                                 session = metadataSessionFactory.open(target, profile);
                             }
-                            details = fetchDetail(session, table);
+                            details = fetchDetail(session, table, employee);
                             SCHEMA_CACHE.putTableDetail(detailKey, new SchemaCache.Cached(now, details));
                         } else {
                             details = (TableDetail) detail.value();
@@ -414,9 +427,15 @@ public class DatabaseDiagnosticService {
             auditSchema(target, profileKey, "SUCCEEDED", returned, cached, startedAt, null);
             return response;
         } catch (IllegalArgumentException ex) {
-            auditSchema(target, profileKey, "FAILED", returned, cached, startedAt, ex);
-            throw ex;
+            RuntimeException failure = employee ? new AgentQueryException(AgentQueryException.Reason.QUERY_NOT_ALLOWED) : ex;
+            auditSchema(target, profileKey, "FAILED", returned, cached, startedAt, failure);
+            throw failure;
         } catch (Exception ex) {
+            if (employee) {
+                var failure = new AgentQueryException(AgentQueryException.Reason.QUERY_FAILED);
+                auditSchema(target, profileKey, "FAILED", returned, cached, startedAt, failure);
+                throw failure;
+            }
             auditSchema(target, profileKey, "FAILED", returned, cached, startedAt, ex);
             throw new IllegalArgumentException("读取数据库结构失败：" + safeErrorMessage(ex), ex);
         }
@@ -501,7 +520,7 @@ public class DatabaseDiagnosticService {
         return "%" + keyword.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
     }
 
-    private List<TableMeta> fetchTables(MetadataSession session, String schema, String keyword) throws Exception {
+    private List<TableMeta> fetchTables(MetadataSession session, String schema, String keyword, boolean employee) throws Exception {
         boolean filtered = schema != null;
         boolean narrowed = keyword != null;
         List<Object> parameters = new ArrayList<>();
@@ -510,35 +529,39 @@ public class DatabaseDiagnosticService {
             parameters.add(schema);
         }
         String sql = "SELECT t.TABLE_SCHEMA AS tbl_schema, t.TABLE_NAME AS tbl_name, t.TABLE_TYPE AS tbl_type, "
-                + "t.TABLE_COMMENT AS tbl_comment, t.TABLE_ROWS AS tbl_rows, c.COLUMN_COUNT AS col_count "
+                + (employee ? "" : "t.TABLE_COMMENT AS tbl_comment, ")
+                + "t.TABLE_ROWS AS tbl_rows, c.COLUMN_COUNT AS col_count "
                 + "FROM information_schema.TABLES t LEFT JOIN (SELECT TABLE_SCHEMA, TABLE_NAME, COUNT(*) AS COLUMN_COUNT "
                 + "FROM information_schema.COLUMNS " + (filtered ? "WHERE TABLE_SCHEMA = ? " : "")
                 + "GROUP BY TABLE_SCHEMA, TABLE_NAME) c ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME "
                 + "WHERE t.TABLE_TYPE IN ('BASE TABLE', 'VIEW') " + (filtered ? "AND t.TABLE_SCHEMA = ? " : NON_SYSTEM_SCHEMAS);
         if (narrowed) {
-            sql += "AND (t.TABLE_NAME LIKE ? ESCAPE '!' OR t.TABLE_COMMENT LIKE ? ESCAPE '!') ";
+            sql += employee ? "AND t.TABLE_NAME LIKE ? ESCAPE '!' "
+                    : "AND (t.TABLE_NAME LIKE ? ESCAPE '!' OR t.TABLE_COMMENT LIKE ? ESCAPE '!') ";
             parameters.add(likePattern(keyword));
-            parameters.add(likePattern(keyword));
+            if (!employee) parameters.add(likePattern(keyword));
         }
         sql += "ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT " + (SCHEMA_MAX_TABLES + 1);
         List<TableMeta> tables = new ArrayList<>();
         for (Map<String, Object> row : session.query(sql, parameters, SCHEMA_MAX_TABLES + 1)) {
-            tables.add(new TableMeta(text(row, "tbl_schema"), text(row, "tbl_name"), text(row, "tbl_type"), text(row, "tbl_comment"),
+            tables.add(new TableMeta(text(row, "tbl_schema"), text(row, "tbl_name"), text(row, "tbl_type"),
+                    employee ? "" : text(row, "tbl_comment"),
                     row.get("tbl_rows") == null ? null : ((Number) row.get("tbl_rows")).longValue(),
                     row.get("col_count") == null ? 0 : ((Number) row.get("col_count")).longValue()));
         }
         return tables;
     }
 
-    private TableDetail fetchDetail(MetadataSession session, TableMeta table) throws Exception {
+    private TableDetail fetchDetail(MetadataSession session, TableMeta table, boolean employee) throws Exception {
         List<Map<String, Object>> columns = new ArrayList<>();
-        for (Map<String, Object> row : session.query(SCHEMA_COLUMNS_SQL, List.of(table.schema(), table.name()), 4096)) {
+        String sql = employee ? AGENT_COLUMNS_SQL : SCHEMA_COLUMNS_SQL;
+        for (Map<String, Object> row : session.query(sql, List.of(table.schema(), table.name()), 4096)) {
             Map<String, Object> column = new LinkedHashMap<>();
             column.put("name", row.get("col_name"));
             column.put("type", row.get("col_type"));
             column.put("nullable", "YES".equals(row.get("col_nullable")));
             column.put("key", row.get("col_key") == null ? "" : row.get("col_key"));
-            column.put("comment", row.get("col_comment") == null ? "" : row.get("col_comment"));
+            column.put("comment", employee || row.get("col_comment") == null ? "" : row.get("col_comment"));
             columns.add(column);
         }
         List<Map<String, Object>> foreignKeys = new ArrayList<>();

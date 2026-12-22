@@ -8,6 +8,7 @@ import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
 import cn.aslight.workhub.service.system.SystemAuditService;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -238,6 +239,24 @@ public class McpGovernanceConfigService {
 
     public List<String> extraMaskPatterns() {
         return readStringList(getEntity().getExtraMaskPatternsJson());
+    }
+
+    /** 员工查询的强制规则不可因配置损坏而静默清空。 */
+    List<String> employeeMaskPatterns() {
+        String json = getEntity().getExtraMaskPatternsJson();
+        if (!StringUtils.hasText(json)) return List.of();
+        try {
+            var array = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(json);
+            if (!array.isArray()) throw new IllegalArgumentException();
+            List<String> patterns = new ArrayList<>();
+            for (var item : array) {
+                if (!item.isTextual() || item.textValue().isBlank()) throw new IllegalArgumentException();
+                patterns.add(item.textValue());
+            }
+            return List.copyOf(patterns);
+        } catch (Exception ex) {
+            throw new IllegalStateException("员工脱敏规则不可用");
+        }
     }
 
     public List<String> approverRoleCodes() {

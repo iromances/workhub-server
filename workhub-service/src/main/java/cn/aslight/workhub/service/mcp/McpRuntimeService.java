@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import cn.aslight.workhub.dao.project.BusinessLineAccessConfigMapper;
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
+import cn.aslight.workhub.mcp.db.AgentQueryException;
 import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
 import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
@@ -117,6 +118,12 @@ public class McpRuntimeService {
     private RepositoryFileService repositoryFileService;
     private McpRepositoryReader repositoryReader;
     private ObjectProvider<CollaborationTools> collaboration;
+    private AgentDatabaseGateway agentDatabases;
+
+    @Autowired
+    void setAgentDatabases(@org.springframework.context.annotation.Lazy AgentDatabaseGateway agentDatabases) {
+        this.agentDatabases = agentDatabases;
+    }
 
     @Autowired
     void setCollaborationTools(ObjectProvider<CollaborationTools> collaboration) {
@@ -731,7 +738,19 @@ public class McpRuntimeService {
                 }
             }
             executing = true;
-            Object outcome = registry().call(name, arguments);
+            Object outcome;
+            if (employeeDatabaseCall(caller, name)) {
+                // 旧共享令牌携带 turn 时不得降级为普通数据库访问。也不接受请求参数自选调用身份或保护级别。
+                if (!caller.isEmployee() || agentDatabases == null || turnToken() == null) {
+                    throw new AgentQueryException(AgentQueryException.Reason.AGENT_ACCESS_DENIED);
+                }
+                outcome = "run_readonly_query".equals(name)
+                        ? agentDatabases.execute(caller, turnToken(), this::currentCatalog,
+                                requireText(arguments, "targetKey"), requireText(arguments, "profileKey"), requireText(arguments, "sql"))
+                        : registry().call(name, arguments);
+            } else {
+                outcome = registry().call(name, arguments);
+            }
             long executedAt = System.currentTimeMillis();
             String rendered = renderToolResult(caller, name, outcome);
             long finishedAt = System.currentTimeMillis();
@@ -748,6 +767,10 @@ public class McpRuntimeService {
             long finishedAt = System.currentTimeMillis();
             long duration = finishedAt - startedAt;
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
+            if (employeeDatabaseCall(caller, name) && !(ex instanceof AgentQueryException)) {
+                msg = new AgentQueryException(ex instanceof AccessDeniedException
+                        ? AgentQueryException.Reason.AGENT_ACCESS_DENIED : AgentQueryException.Reason.MASKING_FAILED).getMessage();
+            }
             CallTiming timing = callTiming(startedAt, authorizedAt, riskDoneAt, executing ? finishedAt : 0, finishedAt, false);
             logToolCall("failed", caller, name, arguments, duration, 0, timing);
             if (caller.isExternal()) {
@@ -1044,21 +1067,22 @@ public class McpRuntimeService {
 
     /** 注册表按资源目录实例缓存：目录没变就直接复用，变了才重建。包内可见供测试断言复用。 */
     McpToolRegistry registry() {
-        McpCatalogResponse source = mcpResourceService.catalog();
-        CachedRegistry cached = cachedRegistry;
-        if (cached != null && cached.source() == source) {
-            return cached.registry();
-        }
-        McpResourceCatalog catalog = objectMapper.convertValue(source, McpResourceCatalog.class);
-        McpToolRegistry registry = buildRegistry(catalog);
-        cachedRegistry = new CachedRegistry(source, catalog, registry);
-        return registry;
+        return registrySnapshot().registry();
     }
 
     private McpResourceCatalog currentCatalog() {
-        registry();
+        return registrySnapshot().catalog();
+    }
+
+    // 目录与注册表必须来自同一个请求快照。并发更新不能在两次读取间换掉刚校验的目标。
+    private CachedRegistry registrySnapshot() {
+        McpCatalogResponse source = mcpResourceService.catalog();
         CachedRegistry cached = cachedRegistry;
-        return cached == null ? null : cached.catalog();
+        if (cached != null && cached.source() == source) return cached;
+        McpResourceCatalog catalog = objectMapper.convertValue(source, McpResourceCatalog.class);
+        CachedRegistry snapshot = new CachedRegistry(source, catalog, buildRegistry(catalog));
+        cachedRegistry = snapshot;
+        return snapshot;
     }
 
     private McpToolRegistry buildRegistry(McpResourceCatalog catalog) {
@@ -1755,11 +1779,20 @@ public class McpRuntimeService {
         return context;
     }
 
+    private boolean employeeDatabaseCall(McpCallerContext caller, String tool) {
+        return ("run_readonly_query".equals(tool) || McpCapabilityCatalog.BUSINESS_SCHEMA_TOOL.equals(tool))
+                && (caller.isEmployee() || !caller.isExternal() && turnToken() != null);
+    }
+
+    private McpResourceCatalog visibleCatalog(McpCallerContext caller, McpResourceCatalog catalog) {
+        if (caller.isEmployee()) return agentDatabases.visible(caller, turnToken(), catalog);
+        return caller.isExternal() && mcpAuthorizationService != null
+                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog) : catalog;
+    }
+
     private Map<String, Object> listTargetsForCurrentCaller(McpResourceCatalog catalog) {
         McpCallerContext caller = currentCaller();
-        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
-                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
-                : catalog;
+        McpResourceCatalog effective = visibleCatalog(caller, catalog);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("businessLines", effective.businessLines().stream().map(this::businessLineSummary).toList());
         result.put("environments", effective.environments());
@@ -1772,9 +1805,7 @@ public class McpRuntimeService {
 
     private Map<String, Object> businessLineContext(JsonNode args, McpResourceCatalog catalog) {
         McpCallerContext caller = currentCaller();
-        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
-                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
-                : catalog;
+        McpResourceCatalog effective = visibleCatalog(caller, catalog);
         McpResourceCatalog.BusinessLine matched = findBusinessLine(effective, requireText(args, "businessLine"));
         if (matched == null) {
             throw new IllegalArgumentException("业务线不存在或无权访问：" + requireText(args, "businessLine"));
@@ -1816,9 +1847,7 @@ public class McpRuntimeService {
     private Map<String, Object> describeBusinessSchema(JsonNode args, McpResourceCatalog catalog,
                                                        DatabaseDiagnosticService schemaService) {
         McpCallerContext caller = currentCaller();
-        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
-                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
-                : catalog;
+        McpResourceCatalog effective = visibleCatalog(caller, catalog);
         String businessLine = requireText(args, "businessLine");
         McpResourceCatalog.BusinessLine matched = findBusinessLine(effective, businessLine);
         if (matched == null) {
@@ -1852,7 +1881,7 @@ public class McpRuntimeService {
         } else {
             target = candidates.getFirst();
         }
-        return schemaService.describeBusinessSchema(new DatabaseDiagnosticService.SchemaRequest(
+        var request = new DatabaseDiagnosticService.SchemaRequest(
                 target,
                 profileKey,
                 matched.code(),
@@ -1861,7 +1890,9 @@ public class McpRuntimeService {
                 keyword,
                 tables.isEmpty() ? null : tables,
                 offset,
-                limit));
+                limit);
+        return caller.isEmployee() ? agentDatabases.describe(caller, turnToken(), this::currentCatalog, request, schemaService)
+                : schemaService.describeBusinessSchema(request);
     }
 
     /** 仓库发现的前置条件；返回不可用的原因，可用时返回 null。 */
@@ -1895,9 +1926,7 @@ public class McpRuntimeService {
     /** REQ-a365eca5：排查上下文。目录过滤、业务线匹配和共用信息与 get_business_line_context 走同一段代码。 */
     private Map<String, Object> troubleshootingContext(JsonNode args, McpResourceCatalog catalog) {
         McpCallerContext caller = currentCaller();
-        McpResourceCatalog effective = (caller.isExternal() && mcpAuthorizationService != null)
-                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
-                : catalog;
+        McpResourceCatalog effective = visibleCatalog(caller, catalog);
         String businessLine = requireText(args, "businessLine");
         McpResourceCatalog.BusinessLine matched = findBusinessLine(effective, businessLine);
         if (matched == null) {
@@ -2015,9 +2044,7 @@ public class McpRuntimeService {
                                                              String environmentCode,
                                                              List<String> requestedSystems) {
         McpCallerContext caller = currentCaller();
-        McpResourceCatalog effectiveCatalog = (caller.isExternal() && mcpAuthorizationService != null)
-                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog)
-                : catalog;
+        McpResourceCatalog effectiveCatalog = visibleCatalog(caller, catalog);
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("requestedBusinessLine", businessLine);
         context.put("environmentCode", environmentCode);
@@ -2168,6 +2195,10 @@ public class McpRuntimeService {
         summary.put("systemName", target.systemName());
         summary.put("systemNames", target.systemNames());
         summary.put("schema", target.schema());
+        if (currentCaller().isEmployee()) {
+            summary.put("maskingStage", target.featureTags().stream().anyMatch(AgentDatabaseSettings.TAG::equalsIgnoreCase)
+                    ? "DATABASE_VIEW" : "APPLICATION");
+        }
         summary.put("profiles", target.profiles().stream().map(McpResourceCatalog.DatabaseTarget.DatabaseProfile::key).toList());
         return summary;
     }

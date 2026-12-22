@@ -257,7 +257,7 @@ public class AgentChatExecutionService {
             events = new CliEvents(runId, owner, attempt, run.messageId());
             CliTaskLaunch launch = protocol.prepareChat(provider, context.configuration().model(),
                     context.spec().reasoningLevel(), workspace,
-                    directory, resumeSessionId, message, mcpUrl(run.toolToken()), mcpToken(), events);
+                    directory, resumeSessionId, message, mcpUrl(run.toolToken()), AgentMcpAuthentication.issue(mcpToken(), run), events);
             conversation = (ChatConversation) launch.conversation();
             store.beginNative(runId, owner, attempt, hostName());
             // 轮次与工具调用日志的对应关系（REQ-a365eca5）：本轮的每次 MCP 调用都带同一个 turnKey，事后按它聚合。

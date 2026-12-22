@@ -22,6 +22,25 @@ import static org.mockito.Mockito.when;
 
 class McpAccessTokenAuthenticationFilterTest {
 
+    @Test
+    void employeeProofRequiresOneTurnAndRetainsEmployeeIdentity() throws Exception {
+        var filter = new McpAccessTokenAuthenticationFilter(new McpProperties(), "shared");
+        var employees = mock(cn.aslight.workhub.service.agent.AgentMcpAuthentication.class);
+        filter.setEmployeeAuthentication(employees);
+        var caller = McpCallerContext.employee("run", "employee");
+        when(employees.authenticate("shared", "wh_agent_v1_proof", "turn-1")).thenReturn(caller);
+        var request = new MockHttpServletRequest("POST", "/api/mcp/runtime");
+        request.addHeader("Authorization", "Bearer wh_agent_v1_proof");
+        filter.doFilter(request, new MockHttpServletResponse(), new MockFilterChain());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+        request.setParameter("turn", "turn-1", "turn-2");
+        filter.doFilter(request, new MockHttpServletResponse(), new MockFilterChain());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+        request.setParameter("turn", "turn-1");
+        filter.doFilter(request, new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(caller, SecurityContextHolder.getContext().getAuthentication().getDetails());
+    }
+
     @AfterEach
     void clearContext() {
         SecurityContextHolder.clearContext();

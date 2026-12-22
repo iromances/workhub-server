@@ -78,6 +78,7 @@ class AgentChatExecutionServiceTest {
     private AgentExecutionCoordinator coordinator;
     private AgentTurnHooks hooks;
     private String lastMcpUrl;
+    private String lastMcpBearer;
     private String lastModel;
     private String lastReasoningLevel;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
@@ -181,6 +182,7 @@ class AgentChatExecutionServiceTest {
                     Path turnDirectory, String resumeSessionId, String message, String mcpUrl, String token,
                     ChatConversation.Listener events) {
                 lastMcpUrl = mcpUrl;
+                lastMcpBearer = token;
                 lastModel = model;
                 lastReasoningLevel = reasoningLevel;
                 Path transcript = transcripts.apply(resumeSessionId == null ? "create" : "resume");
@@ -322,11 +324,20 @@ class AgentChatExecutionServiceTest {
         assertNotNull(claim.toolToken());
         assertNotEquals(claim.ownerToken(), claim.toolToken(), "工具令牌不能当租约凭据用");
         assertEquals(run.id(), mapper.findActiveRunByToolToken(claim.toolToken()).id());
+        var authentication = new AgentMcpAuthentication(mapper, json, clock);
+        var bearer = AgentMcpAuthentication.issue("test-mcp-token", claim);
+        var employee = authentication.authenticate("test-mcp-token", bearer, claim.toolToken());
+        assertNotNull(employee);
+        assertTrue(employee.isEmployee());
+        assertEquals(run.id(), authentication.requireActive(employee, claim.toolToken()).id());
         chatService.execute(claim.id(), claim.ownerToken());
         assertEquals("http://127.0.0.1:8080/api/mcp/runtime?turn=" + claim.toolToken(), lastMcpUrl);
+        assertEquals(bearer, lastMcpBearer);
+        assertNotEquals("test-mcp-token", lastMcpBearer, "CLI 不能取得平台共享凭据");
         assertEquals("COMPLETED", store.get(run.id()).status());
         assertNull(store.get(run.id()).toolToken(), "轮次结束后工具令牌失效");
         assertNull(mapper.findActiveRunByToolToken(claim.toolToken()));
+        assertNull(authentication.authenticate("test-mcp-token", lastMcpBearer, claim.toolToken()));
         // 工位里带正式报告的结构文件
         assertTrue(Files.isRegularFile(workspaceRoot.resolve(agent.id()).resolve(".workhub/report-schema.json")));
     }

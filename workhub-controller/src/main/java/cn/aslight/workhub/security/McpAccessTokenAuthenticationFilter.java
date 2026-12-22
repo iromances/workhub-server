@@ -2,6 +2,7 @@ package cn.aslight.workhub.security;
 
 import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
+import cn.aslight.workhub.service.agent.AgentMcpAuthentication;
 import cn.aslight.workhub.service.mcp.McpOAuthService;
 import cn.aslight.workhub.service.mcp.McpPersonalTokenService;
 import jakarta.servlet.FilterChain;
@@ -24,8 +25,8 @@ import java.security.MessageDigest;
 import java.util.List;
 
 /**
- * MCP 运行时双轨认证过滤器：
- * 1. 静态共享 Token（平台内部数字员工 CLI / 内部系统调用）-> INTERNAL_SERVICE；
+ * MCP 运行时认证过滤器。
+ * 1. 内部服务共享 Token -> INTERNAL_SERVICE，数字员工本轮签名凭据 -> DIGITAL_EMPLOYEE；
  * 2. WorkHub OAuth 2.1 Access Token（wh_at_ 前缀）-> EXTERNAL_OAUTH；
  * 3. 可选个人访问令牌 PAT（wh_pat_ 前缀）-> EXTERNAL_PAT。
  */
@@ -37,6 +38,12 @@ public class McpAccessTokenAuthenticationFilter extends OncePerRequestFilter {
     private final String configuredAccessToken;
     private final McpOAuthService mcpOAuthService;
     private final McpPersonalTokenService mcpPersonalTokenService;
+    private AgentMcpAuthentication employeeAuthentication;
+
+    @Autowired(required = false)
+    void setEmployeeAuthentication(AgentMcpAuthentication employeeAuthentication) {
+        this.employeeAuthentication = employeeAuthentication;
+    }
 
     @Autowired
     public McpAccessTokenAuthenticationFilter(
@@ -79,7 +86,14 @@ public class McpAccessTokenAuthenticationFilter extends OncePerRequestFilter {
                 authentication.setDetails(McpCallerContext.internalService());
                 SecurityContextHolder.getContext().setAuthentication(authentication);
             } else {
-                McpCallerContext caller = authenticateExternalToken(rawToken);
+                McpCallerContext caller;
+                if (rawToken.startsWith(AgentMcpAuthentication.PREFIX)) {
+                    String[] turns = request.getParameterValues("turn");
+                    caller = turns != null && turns.length == 1 && employeeAuthentication != null
+                            ? employeeAuthentication.authenticate(configuredAccessToken, rawToken, turns[0]) : null;
+                } else {
+                    caller = authenticateExternalToken(rawToken);
+                }
                 if (caller != null) {
                     UsernamePasswordAuthenticationToken authentication =
                             UsernamePasswordAuthenticationToken.authenticated(
