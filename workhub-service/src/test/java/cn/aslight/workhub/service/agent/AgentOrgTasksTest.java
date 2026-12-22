@@ -224,7 +224,7 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
         // 研发巡检员的关系只覆盖 BL000013
         assertEquals(NOT_SUBORDINATE, reason(() -> assign(second, test, "任务", null, null, null)));
         // 所指的业务线与环境须在下属的授权范围内
-        assertEquals("业务线与环境不在该员工的授权范围内", reason(() -> assign(third, prod, "任务", null, null, null)));
+        assertEquals("该员工未配置这个业务线与环境", reason(() -> assign(third, prod, "任务", null, null, null)));
         // 业务线与环境本身须有效、须指明
         assertEquals("业务线未配置环境: BL000012/UAT",
                 reason(() -> orgTasks.assignForChatTurn(worker.id(), "BL000012", "UAT", "任务", null, null, null)));

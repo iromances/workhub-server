@@ -90,7 +90,7 @@ public class AgentReportService {
         return runId == null ? 0 : mapper.countByRun(runId);
     }
 
-    /** 本轮报告里的发现（预警与工单摄取用）：返回 null 表示本轮没有正式报告。 */
+    /** 本轮报告里的发现（通报与工单摄取用）：返回 null 表示本轮没有正式报告。 */
     @Transactional(readOnly = true)
     public JsonNode findings(String runId) {
         var stored = mapper.find(runId);

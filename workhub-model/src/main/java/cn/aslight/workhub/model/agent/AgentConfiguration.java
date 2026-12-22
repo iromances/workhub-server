@@ -11,27 +11,20 @@ public record AgentConfiguration(
         @NotBlank @Size(max = 12000) String description,
         @NotNull @Positive Long providerConfigId,
         @Size(max = 128) String model,
+        /** 员工负责的业务线与环境；空列表表示不限。 */
         @NotNull @Size(max = 100) List<@Valid AgentScope> scopes,
-        /** 兼容历史配置，调度不再使用此字段限制并发。 */
-        int maxConcurrentRuns,
-        /** 巡检预警级别：报告含 ≥ 该级别才触发预警；存量缺省 P0。 */
-        @Pattern(regexp = "P0|P1|P2") String alertLevel,
-        /** 预警方式：INBOX 站内信 / WECOM 企微机器人；存量缺省仅站内信。 */
-        @Size(max = 4) List<@Pattern(regexp = "INBOX|WECOM") String> alertChannels) {
+        /**
+         * 岗位字典 agentPosition 的编码；可选，空表示未设置。
+         * REQ-33693caf：预警级别、预警方式与并行轮次不再是数字员工的配置（通报由巡检的通报策略决定）；
+         * 存量 JSON 里的旧键读取时被忽略，由迁移清掉。
+         */
+        @Size(max = 64) String position) {
     public AgentConfiguration {
         scopes = scopes == null ? null : List.copyOf(scopes);
-        alertLevel = alertLevel == null || alertLevel.isBlank() ? "P0" : alertLevel;
-        alertChannels = alertChannels == null || alertChannels.isEmpty()
-                ? List.of("INBOX") : alertChannels.stream().distinct().toList();
+        position = position == null || position.isBlank() ? null : position.trim();
     }
 
     public boolean allowsScope(AgentScope scope) {
         return scopes != null && (scopes.isEmpty() || scopes.contains(scope));
-    }
-
-    /** 兼容构造器：存量调用点不携带预警字段，归一化为默认 P0+站内信。 */
-    public AgentConfiguration(String name, String description, Long providerConfigId, String model,
-                              List<AgentScope> scopes, int maxConcurrentRuns) {
-        this(name, description, providerConfigId, model, scopes, maxConcurrentRuns, null, null);
     }
 }

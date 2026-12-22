@@ -93,7 +93,7 @@ public final class AgentReportContract {
         }
         return problems;
     }
-    /** 巡检可建单问题的统一门槛（REQ-2c66af44 v2.2）：监测域、签名非空、已核实、未解决、级别 P0–P2；不看员工预警级别。 */
+    /** 巡检可建单问题的统一门槛（REQ-2c66af44 v2.2）：监测域、签名非空、已核实、未解决、级别 P0–P2。 */
     public static boolean ticketable(JsonNode finding) {
         return Set.of("SYSTEM_ALERT", "BUSINESS_MONITOR", "ACCOUNTING").contains(finding.path("domain").asText())
                 && !finding.path("signature").asText().isBlank() && !"RESOLVED".equals(finding.path("disposition").asText())

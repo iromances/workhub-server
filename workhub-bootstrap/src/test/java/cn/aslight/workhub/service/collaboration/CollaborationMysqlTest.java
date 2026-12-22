@@ -65,9 +65,9 @@ class CollaborationMysqlTest {
                 Set.of("agent:view","agent:task:operate","agent:manage")));
         when(agents.findAgent(anyString())).thenAnswer(x->{
             String name=x.getArgument(0);
-            var config=new AgentConfiguration(name,"demo",1L,"demo",List.of(scope,other),1);
+            var config=new AgentConfiguration(name,"demo",1L,"demo",List.of(scope,other), null);
             return new AgentDefinitionEntity(name,name,cmd.encode(config),true,name+"-owner",1,utc(now),utc(now),
-                    "CRON","0 0 * * * *","Asia/Shanghai","SKIP",true,utc(now.plusSeconds(3600)),"demo",null,1,null);
+                    "CRON","0 0 * * * *","Asia/Shanghai","SKIP",true,utc(now.plusSeconds(3600)),"demo",null,1);
         });
         team = makeTeam("INSPECTION");
     }

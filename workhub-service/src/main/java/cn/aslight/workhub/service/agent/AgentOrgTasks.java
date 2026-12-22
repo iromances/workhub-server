@@ -128,10 +128,11 @@ public class AgentOrgTasks {
                 .filter(candidate -> !candidate.limited() || candidate.lineCode().equals(scope.businessLineCode()))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("该员工不是你的直接下属，或组织关系未覆盖这个业务线"));
         access.validateScopes(List.of(scope));
+        // 下属没有配置业务线时任何业务线与环境都可以，否则须在它配置的业务线里。
         var configuration = json.readValue(subordinate.configurationJson(), AgentConfiguration.class);
         boolean unrestricted = configuration.scopes() == null || configuration.scopes().isEmpty();
         if (!unrestricted && configuration.scopes().stream().noneMatch(scope::equals)) {
-            throw new IllegalArgumentException("业务线与环境不在该员工的授权范围内");
+            throw new IllegalArgumentException("该员工未配置这个业务线与环境");
         }
         int hop = hopOf(run);
         LocalDateTime now = now();

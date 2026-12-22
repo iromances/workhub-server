@@ -347,7 +347,7 @@ class R6ReviewRegressionTest {
         handoff.items = t.items;
         var bridge = new TicketBridge(t.cmd, t.acl, handoff, t.mapper, t.ticketMapper, t.reports, t.declarations);
         String employee = id();
-        var cfg = new AgentConfiguration(employee, "synthetic", 1L, "synthetic", List.of(t.scope), 1);
+        var cfg = new AgentConfiguration(employee, "synthetic", 1L, "synthetic", List.of(t.scope), null);
         t.mapper.insertAgent(new AgentDefinitionEntity(employee, employee, t.cmd.encode(cfg), true, "synthetic-staff",
                 1, t.cmd.now(), t.cmd.now()));
         String child = t.child(handoff, parent, "DEVELOPMENT", employee, List.of("repo1", "repo2"));

@@ -143,11 +143,11 @@ public class AgentOrganizationService {
             if (businessLine == null || !Boolean.TRUE.equals(businessLine.getEnabled())) {
                 throw new IllegalArgumentException("业务线不存在或已停用");
             }
-            // 下属没有限定授权范围时任何启用业务线都可以，否则须在其授权范围内。
+            // 下属没有配置业务线时任何启用业务线都可以，否则须在它配置的业务线里。
             var configuration = json.readValue(subordinate.configurationJson(), AgentConfiguration.class);
             boolean unrestricted = configuration.scopes() == null || configuration.scopes().isEmpty();
             if (!unrestricted && configuration.scopes().stream().noneMatch(scope -> line.equals(scope.businessLineCode()))) {
-                throw new IllegalArgumentException("该业务线不在所选员工的授权范围内");
+                throw new IllegalArgumentException("所选员工未配置该业务线");
             }
         }
         if (relations.findPair(superior.id(), subordinate.id(), line) != null) throw new IllegalArgumentException("该关系已存在");

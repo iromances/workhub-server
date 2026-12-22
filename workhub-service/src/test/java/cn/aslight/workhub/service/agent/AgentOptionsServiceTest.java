@@ -4,19 +4,24 @@ import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentOptionsResponse;
 import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.model.ai.AiProviderConfigResponse;
 import cn.aslight.workhub.model.ai.CodexModelCatalogResponse;
 import cn.aslight.workhub.model.ai.CodexModelCatalogResponse.Model;
 import cn.aslight.workhub.model.ai.CodexModelCatalogResponse.ReasoningEffort;
+import cn.aslight.workhub.model.system.DictQueryRequest;
+import cn.aslight.workhub.model.system.DictResponse;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.ai.CodexModelCatalogService;
 import cn.aslight.workhub.service.ai.ZCodeModelCatalogService;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.system.DictService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.security.access.AccessDeniedException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -41,6 +46,7 @@ class AgentOptionsServiceTest {
     private BusinessLineMapper businessLines;
     private ZCodeModelCatalogService zcodeCatalog;
     private CodexModelCatalogService codexCatalog;
+    private DictService dicts;
     private AgentOptionsService service;
 
     @BeforeEach
@@ -50,6 +56,7 @@ class AgentOptionsServiceTest {
         businessLines = mock(BusinessLineMapper.class);
         zcodeCatalog = mock(ZCodeModelCatalogService.class);
         codexCatalog = mock(CodexModelCatalogService.class);
+        dicts = mock(DictService.class);
         var permissions = mock(PermissionContextService.class);
         when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
             String name = invocation.getArgument(0);
@@ -66,7 +73,26 @@ class AgentOptionsServiceTest {
             @Override public Clock withZone(java.time.ZoneId zone) { return this; }
             @Override public Instant instant() { return currentTime; }
         };
-        service = new AgentOptionsService(access, mapper, providers, businessLines, zcodeCatalog, codexCatalog, json, clock);
+        service = new AgentOptionsService(access, mapper, providers, businessLines, dicts, zcodeCatalog, codexCatalog, json, clock);
+    }
+
+    /** REQ-33693caf：配置表单的岗位选项取字典 agentPosition 的在用项，与接入配置、业务范围一起返回。 */
+    @Test
+    void optionsIncludePositionsFromTheAgentPositionDictionary() {
+        when(providers.list()).thenReturn(List.of());
+        when(businessLines.findAll(null)).thenReturn(List.of());
+        when(dicts.query(any())).thenReturn(List.of(
+                new DictResponse(1L, "agentPosition", "数字员工岗位", "OPS", "运维"),
+                new DictResponse(2L, "agentPosition", "数字员工岗位", "TEST", "测试")));
+
+        var result = service.options("owner");
+
+        assertEquals(List.of(new AgentOptionsResponse.Position("OPS", "运维"),
+                new AgentOptionsResponse.Position("TEST", "测试")), result.positions());
+        var query = ArgumentCaptor.forClass(DictQueryRequest.class);
+        verify(dicts).query(query.capture());
+        assertEquals("agentPosition", query.getValue().getDictType());
+        assertNull(query.getValue().getEnumCodeList());
     }
 
     @Test
@@ -164,10 +190,10 @@ class AgentOptionsServiceTest {
 
     private AgentDefinitionEntity agent(String id, String owner, Long providerId, String model) {
         var cfg = new AgentConfiguration("测试员工", "职责", providerId, model,
-                List.of(new AgentScope("BL000012", "TEST")), 1);
+                List.of(new AgentScope("BL000012", "TEST")), null);
         var now = LocalDateTime.ofInstant(base, ZoneOffset.UTC);
         return new AgentDefinitionEntity(id, "测试员工", json.writeValueAsString(cfg), true, owner, 0, now, now,
-                "MANUAL", null, "Asia/Shanghai", "SKIP", false, null, null, null, 0, null);
+                "MANUAL", null, "Asia/Shanghai", "SKIP", false, null, null, null, 0);
     }
 
     private static AiProviderConfigEntity provider(Long id, String channelType, String cliType, String defaultModel,

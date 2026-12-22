@@ -123,14 +123,16 @@ public class PatrolExecution {
         return i;
     }
 
-    private void enqueue(Attempt candidate) {
+    /** 包内可见供单测直接调用：范围判定之后才会真正起轮次，测试在此之前的分支不需要数据库。 */
+    void enqueue(Attempt candidate) {
         var agent = agents.lockAgent(candidate.agentId());
         var a = db.attempt(candidate.id(),false);
         if (!"QUEUED".equals(a.status())) return;
         var i = verify(a);
         if (!"QUEUED".equals(db.attempt(a.id(),true).status())) return;
         var config = cmd.json.readValue(agent.configurationJson(),AgentConfiguration.class);
-        if (!config.scopes().contains(i.scope())) throw denied();
+        // REQ-33693caf：未限定范围（空列表）的员工不限范围，与 CollaborationAccess.member 及其余链路的 allowsScope 同口径。
+        if (!config.allowsScope(i.scope())) throw denied();
         // REQ-09dc7a9d v1.1：团队额度已删除，治理开启时派发不再预留额度；治理关闭时仍只放行从未受管的独立试点。
         if (!cmd.switches.governance()) new Governance(cmd,acl).requirePilot(i.teamId());
         boolean scheduled = !"REVIEW".equals(a.purpose()) && i.dueId()!=null && a.sequenceNo()==1;

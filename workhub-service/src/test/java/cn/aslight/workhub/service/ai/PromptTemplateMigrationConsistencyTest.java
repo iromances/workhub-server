@@ -70,8 +70,11 @@ class PromptTemplateMigrationConsistencyTest {
         assertFalse(AiUseCaseDefinitions.all().containsKey("agent.api.step"));
         assertFalse(AiUseCaseDefinitions.all().containsKey("agent.cli.step"));
         String template = TestPromptTemplates.template(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
-        // REQ-e9ff9caf：岗位已删除、职责改为描述，模板不得再出现岗位，以员工描述段承载 ${agentInstructions}。
-        assertTrue(!template.contains("岗位") && !template.contains("positionName"), "场景 agent.chat.context 的模板仍含岗位");
+        // REQ-e9ff9caf：职责改为描述，以员工描述段承载 ${agentInstructions}，模板不再引用岗位名变量。
+        // REQ-33693caf：岗位恢复为可选，岗位说明段由后端组装成 ${positionSection} 放在员工描述段之前，模板本身不写岗位文字。
+        assertFalse(template.contains("positionName"), "场景 agent.chat.context 的模板仍引用 positionName");
+        assertTrue(!template.contains("岗位") && template.contains("\n${positionSection}员工描述（说明"),
+                "场景 agent.chat.context 的模板应在员工描述段之前放置 ${positionSection}，且不含岗位文字");
         assertTrue(template.contains("员工描述（说明") && template.contains("${agentInstructions}"),
                 "场景 agent.chat.context 的模板缺少员工描述段");
         // 正式产出一律经对话内工具提交：报告、业务监测批次、代码交付、定时

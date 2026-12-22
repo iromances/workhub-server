@@ -164,16 +164,13 @@ abstract class AgentOrgTestBase {
         provider.setDefaultModel("configured-model");
         when(providers.requireExisting(1L)).thenReturn(provider);
         when(providers.getEnabledById(1L)).thenReturn(provider);
-        var cryptoProperties = new cn.aslight.workhub.config.PaymentProperties();
-        cryptoProperties.setMasterKey("test-master-key");
         manager = new DataSourceTransactionManager(dataSource);
         transaction = new TransactionTemplate(manager);
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(manager);
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
         var monitorRuns = sessions.getMapper(AgentMonitorRunMapper.class);
-        workbench = proxy(new AgentWorkbenchService(mapper, access, providers,
-                new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock), interceptor);
+        workbench = proxy(new AgentWorkbenchService(mapper, access, providers, json, clock), interceptor);
         reports = proxy(new AgentReportService(reportMapper, json), interceptor);
         workbench.setReports(reports);
         workbench.setMonitorRuns(monitorRuns);
@@ -226,17 +223,17 @@ abstract class AgentOrgTestBase {
 
     /** 建立并启用一名员工；scopes 为空表示未限定授权范围。 */
     AgentDefinitionResponse agent(String name, String owner, List<AgentScope> scopes) {
-        var configuration = new AgentConfiguration(name, "负责" + name + "相关业务线巡检的数字员工", 1L, "model", scopes, 1);
-        var created = workbench.create(new AgentSaveRequest(null, configuration, null), owner);
+        var configuration = new AgentConfiguration(name, "负责" + name + "相关业务线巡检的数字员工", 1L, "model", scopes, null);
+        var created = workbench.create(new AgentSaveRequest(null, configuration), owner);
         return workbench.setEnabled(created.id(), created.version(), true, owner);
     }
 
-    /** 把员工的授权范围改成指定值，返回更新后的员工。 */
+    /** 把员工的业务线改成指定值，返回更新后的员工。 */
     AgentDefinitionResponse rescope(AgentDefinitionResponse agent, List<AgentScope> scopes, String user) {
         var current = workbench.detail(agent.id(), user).configuration();
         var configuration = new AgentConfiguration(current.name(), current.description(), current.providerConfigId(), current.model(),
-                scopes, current.maxConcurrentRuns(), current.alertLevel(), current.alertChannels());
-        return workbench.update(agent.id(), new AgentSaveRequest(agent.version(), configuration, null), user);
+                scopes, current.position());
+        return workbench.update(agent.id(), new AgentSaveRequest(agent.version(), configuration), user);
     }
 
     /** 在员工的新会话里由 user 发起一轮，并把这一轮置为执行中（带工具令牌）。 */

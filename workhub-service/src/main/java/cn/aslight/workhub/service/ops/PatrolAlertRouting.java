@@ -91,10 +91,10 @@ public class PatrolAlertRouting {
 
     /**
      * 通报一条巡检发现。静默期内且级别未上升时不发并返回 sent=false；否则按策略渠道发送并记入通报状态。
-     * wecomWebhook 为数字员工的预警企微机器人地址，为空时用系统级机器人。
+     * 企微走系统级机器人：数字员工没有自己的预警机器人地址（REQ-33693caf）。
      */
     public Result alert(String runId, String agentName, String businessLineCode, String environmentCode,
-                        JsonNode finding, String wecomWebhook) {
+                        JsonNode finding) {
         String severity = normalizeSeverity(finding.path("severity").asText());
         NotifyPolicyEntity policy = policies.resolve(businessLineCode, environmentCode, severity);
         if (policy == null) return new Result(false, 0, "SKIPPED", null);

@@ -65,7 +65,7 @@ class PatrolReconcileServiceTest extends PatrolSignalTestBase {
     private static AgentDefinitionEntity scheduled(String scopesJson) {
         AgentDefinitionEntity base = staff("agent-1", "巡检员工甲", scopesJson);
         return new AgentDefinitionEntity(base.id(), base.name(), base.configurationJson(), true, "owner-agent-1", 1, base.createdAt(),
-                base.updatedAt(), "CRON", "0 * * * * ?", "Asia/Shanghai", "RUN_ONCE", true, T0, "巡检各业务线", T0.minusHours(1), 3, null);
+                base.updatedAt(), "CRON", "0 * * * * ?", "Asia/Shanghai", "RUN_ONCE", true, T0, "巡检各业务线", T0.minusHours(1), 3);
     }
 
     /** 记一条定时任务并让它的轮次以失败结束。 */

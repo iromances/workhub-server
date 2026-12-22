@@ -7,6 +7,7 @@ import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.service.ai.AiPromptTemplateRenderer;
 import cn.aslight.workhub.service.ai.AiUseCaseConfigService;
 import cn.aslight.workhub.service.ai.AiUseCaseDefinitions;
+import cn.aslight.workhub.service.system.DictService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -63,6 +64,12 @@ public class AgentWorkspaceService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setBusinessLineNames(BusinessLineNames businessLineNames) { this.businessLineNames = businessLineNames; }
 
+    /** 岗位字典（REQ-33693caf）：把岗位编码翻成名称；未装配（测试与裁剪组装）或字典里查不到时用编码。 */
+    private DictService dicts;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDicts(DictService dicts) { this.dicts = dicts; }
+
     /** 员工工位根目录（{root}/{agentId}）；不存在时重建，含 work/、storage/、logs/ 三个子目录。 */
     public Path ensureWorkspace(String agentId) {
         Path workspace = root.resolve(agentId);
@@ -116,7 +123,7 @@ public class AgentWorkspaceService {
         return target;
     }
 
-    /** 渲染工位指引文本：变量白名单 agentName、agentInstructions（员工描述）、scopeSummary、platformGuide。 */
+    /** 渲染工位指引文本：变量白名单 agentName、agentInstructions（员工描述）、scopeSummary、platformGuide、positionSection（岗位说明段）。 */
     public String renderAgentsMd(AgentDefinitionEntity agent) {
         var configuration = json.readValue(agent.configurationJson(), AgentConfiguration.class);
         return renderAgentsMd(configuration, scopes(configuration), unrestricted(configuration), AgentPlatformGuide.Channel.CLI_WITH_MCP,
@@ -131,6 +138,7 @@ public class AgentWorkspaceService {
         variables.put("agentInstructions", configuration.description() == null ? "" : configuration.description());
         variables.put("scopeSummary", scopeSummary(scopes, allEnabled));
         variables.put("platformGuide", platformGuide.guide(scopes, channel));
+        variables.put("positionSection", positionSection(configuration));
         String rendered = promptRenderer.render(template.getPromptTemplate(), variables,
                 AiUseCaseDefinitions.require(AiUseCaseDefinitions.AGENT_CHAT_CONTEXT));
         // REQ-2f35ccc2：组织关系段在模板渲染之后追加，不放进管理员可改的模板；没有关系时为空，输出与原来逐字一致。
@@ -142,6 +150,19 @@ public class AgentWorkspaceService {
             case CLI -> rendered + "\n\n本轮未接入 WorkHub MCP，仅可在授权范围内使用现有 CLI 能力。跳过平台工具发现及调用，不得声称已执行监测或提交平台产出。";
             case API -> rendered + "\n\n本轮 API 无工具，无法访问文件、Shell、Git 或 MCP。跳过工具发现和提交，仅依据已提供的材料回答，说明无法核实的内容。";
         };
+    }
+
+    /**
+     * 岗位说明段（REQ-33693caf）：设置了岗位时给出岗位名与口径提示；未设置时为空串，模板里只多一个空占位，渲染结果与没有岗位时逐字相同。
+     * 岗位名取字典 agentPosition，查不到时回退编码。
+     */
+    private String positionSection(AgentConfiguration configuration) {
+        if (configuration.position() == null || configuration.position().isBlank()) return "";
+        String name = dicts == null ? null : dicts.query(AgentOptionsService.positionQuery(configuration.position())).stream()
+                .findFirst().map(entry -> entry.name() == null || entry.name().isBlank() ? entry.code() : entry.name())
+                .orElse(null);
+        return "岗位：" + (name == null ? configuration.position() : name)
+                + "。按该岗位的常规职责口径判断该做什么、怎么交付；与员工描述不一致时以员工描述为准。\n\n";
     }
 
     /**

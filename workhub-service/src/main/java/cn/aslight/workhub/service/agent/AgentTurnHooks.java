@@ -11,7 +11,7 @@ import org.springframework.stereotype.Service;
 
 /**
  * 轮次结束钩子（REQ-c051a911，REQ-2c66af44 简化并接迭代工单）：
- * 1. 任意来源——本轮提交过正式报告时触发预警（{@link AgentRunNotifier}），并把巡检报告里已核实、未解决的 P0–P2 监测域问题
+ * 1. 任意来源——本轮提交过正式报告时按巡检通报策略通报（{@link AgentRunNotifier}），并把巡检报告里已核实、未解决的 P0–P2 监测域问题
  *    自动建成迭代工单（v2.2，{@link IterationTicketService#ingestReport}）；
  * 2. TICKET_DEV——迭代工单开启自动 AI 开发后，按本轮交付核验结果自动回写分支/Commit/MR 并推进至「开发完成」；
  * 3. INTAKE_DEV——仍由需求提测的进度回写任务处理。

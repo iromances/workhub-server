@@ -110,13 +110,10 @@ class AgentConversationServiceTest {
         provider.setDefaultModel("configured-model");
         when(providers.requireExisting(1L)).thenReturn(provider);
         when(providers.getEnabledById(1L)).thenReturn(provider);
-        var cryptoProperties = new cn.aslight.workhub.config.PaymentProperties();
-        cryptoProperties.setMasterKey("test-master-key");
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(new DataSourceTransactionManager(dataSource));
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers,
-                new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
+        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
         var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench,
@@ -307,7 +304,7 @@ class AgentConversationServiceTest {
     @Test
     void creationRelaxesToAgentViewAndConversationsStayIsolated() {
         // 普通用户（无 agent:manage/assign）可创建归属自己的员工；REQ-5e0a9e11 T-04 起归属人也可启停自己的员工
-        var own = workbench.create(new AgentSaveRequest(null, config("我的员工"), null), "other");
+        var own = workbench.create(new AgentSaveRequest(null, config("我的员工")), "other");
         assertEquals("other", own.ownerName());
         var enabledOther = workbench.setEnabled(own.id(), own.version(), true, "other");
         var conversation = service.create(enabledOther.id(), null, "other");
@@ -315,7 +312,7 @@ class AgentConversationServiceTest {
         assertEquals("other", mapper.findRun(turn.run().id()).requestedBy());
         jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='回复' WHERE id=?", turn.run().id());
         // 员工列表按归属过滤；无归属且无管理权限的访问被拒绝
-        var owners = workbench.create(new AgentSaveRequest(null, config("管理员的员工"), null), "owner");
+        var owners = workbench.create(new AgentSaveRequest(null, config("管理员的员工")), "owner");
         workbench.setEnabled(owners.id(), owners.version(), true, "owner");
         assertEquals(1, workbench.list("other", 1, 20).total());
         assertEquals(2, workbench.list("owner", 1, 20).total());
@@ -404,7 +401,7 @@ class AgentConversationServiceTest {
         var enabledLine = lines.findByCode("BL000012");
         when(lines.findAll(null)).thenReturn(List.of(enabledLine));
         jdbc.update("UPDATE pm_agent_definition SET configuration_json=? WHERE id=?",
-                json.writeValueAsString(new AgentConfiguration("不限范围", "职责", 1L, null, List.of(), 1)), agent.id());
+                json.writeValueAsString(new AgentConfiguration("不限范围", "职责", 1L, null, List.of(), null)), agent.id());
         jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='done' WHERE id=?", run.id());
         var second = service.send(agent.id(), conversation.id(), send("第二轮", "k2"), "owner");
         var secondSpecification = json.readValue(mapper.findRun(second.run().id()).specificationJson(), AgentRunSpec.class);
@@ -413,7 +410,7 @@ class AgentConversationServiceTest {
 
     @Test
     void disabledAgentRejectsConversationCreationAndSend() {
-        var agent = workbench.create(new AgentSaveRequest(null, config("未启用"), null), "owner");
+        var agent = workbench.create(new AgentSaveRequest(null, config("未启用")), "owner");
         assertThrows(IllegalArgumentException.class, () -> service.create(agent.id(), null, "owner"));
         var enabled = workbench.setEnabled(agent.id(), agent.version(), true, "owner");
         var conversation = service.create(enabled.id(), null, "owner");
@@ -559,12 +556,12 @@ class AgentConversationServiceTest {
     }
 
     private AgentDefinitionResponse enabledAgent(String user) {
-        var agent = workbench.create(new AgentSaveRequest(null, config("Agent"), null), user);
+        var agent = workbench.create(new AgentSaveRequest(null, config("Agent")), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
 
     private AgentConfiguration config(String name) {
-        return new AgentConfiguration(name, "按职责执行", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), 1);
+        return new AgentConfiguration(name, "按职责执行", 1L, "first-model", List.of(new AgentScope("BL000012", "TEST")), null);
     }
 
     private AgentMessageSendRequest send(String content, String requestKey) {

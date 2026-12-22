@@ -4,7 +4,7 @@ import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentMonitorRunMapper;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
-import cn.aslight.workhub.service.payment.PaymentCryptoService;
+import cn.aslight.workhub.service.system.DictService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -28,11 +28,15 @@ public class AgentWorkbenchService {
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     private static final Set<String> TERMINAL = Set.of("COMPLETED", "FAILED", "CANCELLED");
-    /** 预警企微机器人地址的密文标识前缀（REQ-2020a468）。 */
-    static final String WEBHOOK_CIPHER_PREFIX = "enc:";
+    /** 数字员工岗位字典类型；选项由迁移种子维护（REQ-33693caf）。 */
+    static final String POSITION_DICT_TYPE = "agentPosition";
     private AgentReportService reports;
     @Autowired
     public void setReports(AgentReportService reports) { this.reports = reports; }
+    private DictService dicts;
+    /** 岗位字典：保存时校验岗位；按需装配，未装配（测试与裁剪组装）时不带岗位的配置照常保存。 */
+    @Autowired
+    public void setDicts(DictService dicts) { this.dicts = dicts; }
     private AgentMonitorRunMapper monitorRuns;
     @Autowired
     public void setMonitorRuns(AgentMonitorRunMapper monitorRuns) { this.monitorRuns = monitorRuns; }
@@ -52,22 +56,20 @@ public class AgentWorkbenchService {
     private final AgentMapper mapper;
     private final AgentAccessService access;
     private final AiProviderConfigService providers;
-    private final PaymentCryptoService crypto;
     private final ObjectMapper json;
     private final Clock clock;
 
     @Autowired
     public AgentWorkbenchService(AgentMapper mapper, AgentAccessService access, AiProviderConfigService providers,
-                                 PaymentCryptoService crypto, ObjectMapper json) {
-        this(mapper, access, providers, crypto, json, Clock.systemUTC());
+                                 ObjectMapper json) {
+        this(mapper, access, providers, json, Clock.systemUTC());
     }
 
     AgentWorkbenchService(AgentMapper mapper, AgentAccessService access, AiProviderConfigService providers,
-                           PaymentCryptoService crypto, ObjectMapper json, Clock clock) {
+                           ObjectMapper json, Clock clock) {
         this.mapper = mapper;
         this.access = access;
         this.providers = providers;
-        this.crypto = crypto;
         this.json = json;
         this.clock = clock;
     }
@@ -99,13 +101,13 @@ public class AgentWorkbenchService {
         validateConfiguration(request.configuration(), actor);
         LocalDateTime now = now();
         var agent = new AgentDefinitionEntity(id(), request.configuration().name(), encode(request.configuration()),
-                false, actor.name(), 0, now, now).withAlertWebhook(encryptWebhook(request.alertWebhook()));
+                false, actor.name(), 0, now, now);
         mapper.insertAgent(agent);
         audit("AGENT", agent.id(), "CREATE", actor.name(), Map.of("name", agent.name()));
         return response(agent);
     }
 
-    /** 配置保存：预警地址缺省保持原值、空串清除、其余覆盖；定时字段不受影响。 */
+    /** 配置保存：用请求里的配置整体覆盖；定时字段不受影响。 */
     @Transactional
     public AgentDefinitionResponse update(String id, AgentSaveRequest request, String user) {
         var actor = access.actor(user);
@@ -115,10 +117,9 @@ public class AgentWorkbenchService {
         access.requireAgent(actor, agent);
         requireVersion(agent.version(), request.expectedVersion());
         validateConfiguration(request.configuration(), actor);
-        String webhook = request.alertWebhook() == null ? agent.alertWebhook() : encryptWebhook(request.alertWebhook());
         checkChanged(mapper.updateAgent(agent.withConfiguration(encode(request.configuration()), agent.enabled(),
-                agent.version(), now()).withAlertWebhook(webhook)));
-        audit("AGENT", id, "UPDATE", actor.name(), Map.of("alertWebhook", webhook == null ? "cleared" : request.alertWebhook() == null ? "kept" : "updated"));
+                agent.version(), now())));
+        audit("AGENT", id, "UPDATE", actor.name(), Map.of("name", request.configuration().name()));
         return response(mapper.findAgent(id));
     }
 
@@ -312,8 +313,7 @@ public class AgentWorkbenchService {
         if (mapper.countPendingRuns(agentId) >= 100) throw new IllegalStateException("数字员工待执行的对话轮次达到上限");
         var snapshot = new AgentConfiguration(configuration.name(), configuration.description(),
                 configuration.providerConfigId(), model,
-                scope==null?configuration.scopes():scopes, configuration.maxConcurrentRuns(),
-                configuration.alertLevel(), configuration.alertChannels());
+                scope==null?configuration.scopes():scopes, configuration.position());
         var run = new AgentRunEntity(id(), agentId, triggerKey, actor.name(),
                 encode(snapshot), encode(new AgentRunSpec(objective, scopes, reasoningLevel)), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,
                 null, null, null, null, null, 0, now(), now(), conversationId, assistantMessageId, null);
@@ -447,6 +447,16 @@ public class AgentWorkbenchService {
     private void validateConfiguration(AgentConfiguration configuration, AgentAccessService.Actor actor) {
         providers.requireExisting(configuration.providerConfigId());
         access.validateScopes(configuration.scopes());
+        requirePositionIfPresent(configuration.position());
+    }
+
+    /** 岗位可选（REQ-33693caf）；填了则须为字典 agentPosition 的在用项。 */
+    private void requirePositionIfPresent(String position) {
+        if (position == null || position.isBlank()) return;
+        if (dicts == null) throw new IllegalStateException("岗位字典未装配，无法校验岗位");
+        if (dicts.query(AgentOptionsService.positionQuery(position)).isEmpty()) {
+            throw new IllegalArgumentException("岗位不存在或已停用，请重新选择");
+        }
     }
 
     private void requireProviderEnabled(AgentConfiguration configuration) {
@@ -479,7 +489,7 @@ public class AgentWorkbenchService {
 
     private AgentDefinitionResponse response(AgentDefinitionEntity entity) {
         return new AgentDefinitionResponse(entity.id(), configuration(entity.configurationJson()), entity.enabled(),
-                entity.ownerName(), entity.version(), entity.createdAt(), entity.updatedAt(), revealWebhook(entity.alertWebhook()));
+                entity.ownerName(), entity.version(), entity.createdAt(), entity.updatedAt());
     }
 
     private AgentRunResponse response(AgentRunEntity entity) {
@@ -490,26 +500,6 @@ public class AgentWorkbenchService {
     }
 
     private AgentConfiguration configuration(String value) { return json.readValue(value, AgentConfiguration.class); }
-
-    /** 预警地址落库前加密（AES，enc: 前缀）；空串或空白表示清除。只接受企微机器人地址。 */
-    private String encryptWebhook(String value) {
-        if (value == null) return null;
-        String trimmed = value.strip();
-        if (trimmed.isEmpty()) return null;
-        if (!trimmed.matches("https://qyapi\\.weixin\\.qq\\.com/cgi-bin/webhook/send\\?\\S+")) {
-            throw new IllegalArgumentException("预警地址必须是企微机器人 Webhook 地址");
-        }
-        return WEBHOOK_CIPHER_PREFIX + crypto.encrypt(trimmed);
-    }
-
-    /** 回显与发送前的明文还原；非密文值原样返回。 */
-    private String revealWebhook(String stored) {
-        if (stored == null || !stored.startsWith(WEBHOOK_CIPHER_PREFIX)) return stored;
-        return crypto.decrypt(stored.substring(WEBHOOK_CIPHER_PREFIX.length()));
-    }
-
-    /** 供预警发送还原员工级地址明文。 */
-    String plainWebhook(AgentDefinitionEntity agent) { return revealWebhook(agent.alertWebhook()); }
 
     private String encode(Object value) { return json.writeValueAsString(value); }
     private LocalDateTime now() { return LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC); }

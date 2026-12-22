@@ -135,13 +135,10 @@ class AgentChatExecutionServiceTest {
         provider.setDefaultModel("configured-model");
         when(providers.requireExisting(1L)).thenReturn(provider);
         when(providers.getEnabledById(1L)).thenReturn(provider);
-        var cryptoProperties = new cn.aslight.workhub.config.PaymentProperties();
-        cryptoProperties.setMasterKey("test-master-key");
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(new DataSourceTransactionManager(dataSource));
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers,
-                new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
+        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
         var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench,
@@ -206,7 +203,7 @@ class AgentChatExecutionServiceTest {
     private AgentDefinitionResponse enabledAgent(String user, String channelType) {
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员",
                 "按职责回答", 1L, channelType.equals("CLI") ? "fixture/glm-test" : null,
-                List.of(new AgentScope("BL000012", "TEST")), 1), null), user);
+                List.of(new AgentScope("BL000012", "TEST")), null)), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
     }
 
@@ -695,7 +692,7 @@ class AgentChatExecutionServiceTest {
     void chatTurnsAcceptOperatePermissionForOrdinaryOwners() {
         // 普通用户创建自己的员工并发起对话：requireRunAuthorization 的 CHAT 口径（agent:task:operate，不再要求 assign）
         var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "other");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), null)), "other");
         workbench.setEnabled(own.id(), own.version(), true, "other");
         var run = chatRun(own, "我的问题", "k1", "other");
         var claim = store.claim();
@@ -711,18 +708,18 @@ class AgentChatExecutionServiceTest {
     @Test
     void ownerCanNowUpdateEnableAndDeleteOwnAgent() {
         var own = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("我的员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "other");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), null)), "other");
         // 归属人可启停、修改、删除自己的员工（原要求 agent:manage；停用级联取消等安全校验保留）
         var enabled = workbench.setEnabled(own.id(), own.version(), true, "other");
         var updated = workbench.update(enabled.id(), new AgentSaveRequest(enabled.version(),
-                new AgentConfiguration("改名后的员工", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "other");
+                new AgentConfiguration("改名后的员工", "新职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), null)), "other");
         assertEquals("改名后的员工", updated.configuration().name());
         var disabled = workbench.setEnabled(updated.id(), updated.version(), false, "other");
         workbench.deleteAgent(disabled.id(), disabled.version(), "other");
         assertNull(mapper.findAgent(disabled.id()));
         // 无归属且无管理权的第三方仍被拒
         var owners = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("管理员员工",
-                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), 1), null), "owner");
+                "职责", 1L, null, List.of(new AgentScope("BL000012", "TEST")), null)), "owner");
         workbench.setEnabled(owners.id(), owners.version(), true, "owner");
         assertThrows(org.springframework.security.access.AccessDeniedException.class, () ->
                 workbench.setEnabled(owners.id(), owners.version(), false, "other"));

@@ -56,7 +56,8 @@ public class CollaborationAccess {
         if (def == null || !def.enabled()) throw denied();
         checkUser(def.ownerName());
         var config = commands.json.readValue(def.configurationJson(), AgentConfiguration.class);
-        if (config.scopes() == null || !config.scopes().contains(scope)) throw denied();
+        // REQ-33693caf：未限定范围（空列表）的员工不限范围，与其余链路的 allowsScope 同口径；有明确范围的仍须包含该范围。
+        if (!config.allowsScope(scope)) throw denied();
         access.validateScopes(List.of(scope));
         return def;
     }
