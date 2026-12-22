@@ -61,14 +61,13 @@ class AgentDeliverableServiceTest {
         factory.setConfiguration(configuration);
         var sessions = new SqlSessionTemplate(factory.getObject());
         var mapper = sessions.getMapper(AgentMapper.class);
-        var access = new AgentAccessService(Mockito.mock(cn.aslight.workhub.service.auth.PermissionContextService.class),
-                Mockito.mock(cn.aslight.workhub.dao.project.BusinessLineMapper.class), mapper, json);
-        var configs = Mockito.mock(cn.aslight.workhub.service.system.SysConfigService.class);
-        Mockito.when(configs.findPlainValue(any(), any())).thenReturn(null);
-        var workspaces = new AgentWorkspaceService(cn.aslight.workhub.service.ai.TestPromptTemplates.stubEnabledConfigService(),
-                new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
-        service = new AgentDeliverableService(mapper, workspaces, json, clock);
+        var runtime = Mockito.mock(AgentMemoryRuntime.class);
+        Mockito.when(runtime.requireTool("submit_deliverable")).thenAnswer(invocation -> {
+            var run = mapper.findRun(chatRunId);
+            if (run == null || !"RUNNING".equals(run.status())) throw new IllegalArgumentException("轮次已结束");
+            return new AgentMemoryRuntime.Output(run, workspace(agentId).resolve("work"));
+        });
+        service = new AgentDeliverableService(mapper, runtime, json, clock);
         insertAgent();
         chatRunId = insertChatRun();
         Files.createDirectories(workspace(agentId).resolve("work"));

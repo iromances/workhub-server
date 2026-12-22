@@ -316,6 +316,13 @@ public class AgentOrgTasks {
         return true;
     }
 
+    boolean authorizesMemory(AgentToolContext tools, AgentConversationEntity conversation) {
+        var task = tasks.findByRun(tools.runId());
+        return task != null && task.assignment() && task.open() && task.id().equals(conversation.sourceRef())
+                && tools.runId().equals(task.runId()) && tools.requestedBy().equals(task.requestedBy())
+                && conversation.id().equals(task.conversationId()) && delegated(tools);
+    }
+
     /** 当前请求对应的轮次是否来自汇报会话（只读）；没有令牌或轮次已结束时返回假，由调用侧另行校验。 */
     public boolean reportConversation() {
         String token = AgentChatRunLocator.currentTurnToken();

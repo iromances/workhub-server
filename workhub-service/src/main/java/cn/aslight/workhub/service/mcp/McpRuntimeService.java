@@ -1356,29 +1356,41 @@ public class McpRuntimeService {
                         optionalText(args, "description")));
     }
 
-    /**
-     * REQ-5e0a9e11 T-06：平台记忆 MCP 工具——只作用于当前正在执行对话轮次的员工（从运行上下文取 agentId 定位工位），
-     * 与记忆子菜单、ZCode 原生记忆读写同一目录；不做进行中轮次拦截（工具就在该轮内执行，拦截会挡住 CLI 自己写记忆）。
-     */
+    private static void validateMemoryArguments(JsonNode args, Set<String> allowed) {
+        if (args == null || !args.isObject()) throw new IllegalArgumentException("INVALID_ENTRY 需要对象参数");
+        var keys = args.fieldNames();
+        while (keys.hasNext()) {
+            String field = keys.next();
+            if (!allowed.contains(field) || !args.path(field).isTextual()) {
+                throw new IllegalArgumentException("INVALID_ENTRY 记忆操作只允许声明的字符串字段");
+            }
+        }
+    }
+
+    /** 作用域由本轮令牌确定。MCP 只返回暂存回执，成功收尾才发布新版本。 */
     private void registerMemoryTools(McpToolRegistry registry) {
         if (agentMemoryService == null) {
             return;
         }
         registry.register("memory_save",
-                "Create or overwrite one long-term memory entry (by name) of the current digital employee. "
+                "Stage a named memory change for this authorized turn only. STAGED is pending until the turn commits. Never claim a staged write is saved. "
                         + "name must match [A-Za-z0-9_-]+; description is a one-line summary shown in the memory index; "
                         + "type categorizes the entry (e.g. reference, preference, fact); content is the markdown body, UTF-8 bytes must be 1-262144.",
-                objectSchema(List.of("name", "content"), "description", "type"),
+                objectSchema(List.of("name", "content"), "description", "type").put("additionalProperties", false),
                 ToolAnnotations.destructive(true, false),
-                args -> agentMemoryService.saveForChatRun(
-                        requireText(args, "name"),
-                        optionalText(args, "description"),
-                        optionalText(args, "type"),
-                        requireText(args, "content")));
+                args -> {
+                    validateMemoryArguments(args, Set.of("name", "content", "description", "type"));
+                    requireText(args, "content");
+                    return agentMemoryService.saveForChatRun(requireText(args, "name"), optionalText(args, "description"),
+                            optionalText(args, "type"), args.path("content").asText());
+                });
         registry.register("memory_delete",
-                "Delete one long-term memory entry (by name) of the current digital employee. Only names matching [A-Za-z0-9_-]+ are accepted.",
-                objectSchema(List.of("name")), ToolAnnotations.destructive(true, false),
-                args -> agentMemoryService.deleteForChatRun(requireText(args, "name")));
+                "Stage deletion in the current authorized memory scope. STAGED is pending until the turn commits. Only names matching [A-Za-z0-9_-]+ are accepted.",
+                objectSchema(List.of("name")).put("additionalProperties", false), ToolAnnotations.destructive(true, false),
+                args -> {
+                    validateMemoryArguments(args, Set.of("name"));
+                    return agentMemoryService.deleteForChatRun(requireText(args, "name"));
+                });
     }
 
     private Object repositoryCall(JsonNode args, McpRepositoryReader.Read operation) {

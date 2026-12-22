@@ -53,6 +53,13 @@ public final class AgentConversationSchema {
         ScriptUtils.executeSqlScript(connection, new ByteArrayResource(rewritten.toString().getBytes(StandardCharsets.UTF_8)));
     }
 
+    static void applyMemory(Connection connection) throws Exception {
+        String name = "V20261223_010000__agent_memory_versions.sql";
+        Path file = Path.of("workhub-bootstrap/src/main/resources/db/schema/mysql", name);
+        if (!Files.isRegularFile(file)) file = Path.of("..").resolve(file);
+        ScriptUtils.executeSqlScript(connection, new ByteArrayResource(Files.readAllBytes(file)));
+    }
+
     /** 迁移全文（提示词场景部分由专项测试处理）；兼容从仓库根或 workhub-service 目录启动的测试。 */
     static String migrationText() {
         Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", MIGRATION_FILE);
