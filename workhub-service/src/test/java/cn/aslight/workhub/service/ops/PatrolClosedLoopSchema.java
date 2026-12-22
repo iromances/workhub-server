@@ -32,6 +32,13 @@ public final class PatrolClosedLoopSchema {
                 // 阶段一没有状态翻转表。该索引在信号测试的阶段二建表后验证。
                 if (!text.contains("ops_monitor_status_transition")) statement.execute(text);
             }
+            for (String text : migrationStatements("V20261223_030000__patrol_report_and_targets.sql")) {
+                if (text.contains("ops_patrol_notify_policy")) statement.execute(text);
+            }
+            for (String text : migrationStatements("V20261223_040000__patrol_assessments.sql")) {
+                statement.execute(text.replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
+                        .replace("UTC_TIMESTAMP()", "CURRENT_TIMESTAMP"));
+            }
         }
     }
 

@@ -16,5 +16,6 @@ public record NotifyPolicyResponse(
         Integer suppressHours,
         String createdBy,
         LocalDateTime createdAt,
-        LocalDateTime updatedAt) {
+        LocalDateTime updatedAt,
+        String targetType, Integer progressMinutes, String calendarVersion, Long policyVersion) {
 }

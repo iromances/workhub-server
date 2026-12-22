@@ -74,7 +74,7 @@ class TicketRecheckControllerTest {
         mockMvc.perform(get("/api/iteration-tickets/9/rechecks")).andExpect(status().isBadRequest());
 
         assertPermission("rechecks", "hasAuthority('demand:ticket:view')", Long.class);
-        assertPermission("trigger", "hasAuthority('demand:ticket:operate')", Long.class, TriggerRequest.class);
+        assertPermission("trigger", "hasAuthority('demand:ticket:operate')", Long.class, TriggerRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("propose", "hasAuthority('ops:system-alert:create') or hasAuthority('ops:system-alert:manage')",
                 Long.class, org.springframework.security.core.Authentication.class);
     }

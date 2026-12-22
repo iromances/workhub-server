@@ -61,6 +61,14 @@ import java.util.stream.Collectors;
  */
 @Service
 public class SignalMergeService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolDecisionService decisions;
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolGradingSettings grading;
+
+    private boolean managed(SignalIncidentEntity incident) {
+        return grading != null && grading.managed(incident.getBusinessLineCode(), incident.getEnvironmentCode());
+    }
     private static final Logger log = LoggerFactory.getLogger(SignalMergeService.class);
     static final String STATE_ERROR = "ERROR";
     static final String NOTICE_SEVERITY = "P1";
@@ -305,6 +313,11 @@ public class SignalMergeService {
             dict.setLastIncidentId(incident.getId());
         }
         decide(context, incident, dict, lastSeenBefore, windowTotal(incident, context.params(line, environment)), false);
+        if (managed(incident) && !SignalSupport.REASON_NONE.equals(incident.getReason())
+                && !SignalSupport.REASON_STEADY.equals(incident.getReason())) {
+            decisions.signal(incident, "signal:" + incident.getId() + ":" + representative.getId(), false,
+                    context.now.toInstant(java.time.ZoneOffset.UTC));
+        }
         return incident;
     }
 
@@ -448,7 +461,7 @@ public class SignalMergeService {
             dict.setCategory(SignalSupport.CATEGORY_KNOWN_ISSUE);
             dict.setRelatedTicketId(ticket.getId());
         }
-        tickets.bumpSignalOccurrence(ticket.getId(), context.now);
+        if (!managed(incident) && ticket.getAssessmentId() == null) tickets.bumpSignalOccurrence(ticket.getId(), context.now);
     }
 
     // ---- 状态类信号 ----
@@ -490,7 +503,7 @@ public class SignalMergeService {
             if (!Set.of("OK", "UP", "NORMAL", "HEALTHY", "SUCCESS").contains(transition.getToStatus())) return open;
             if (open == null || !SignalSupport.ACTIVE.equals(open.getStatus())) return open;
             incidents.stop(open.getId(), context.now);
-            if (open.getDirectNotifiedAt() != null) recover(context, open, transition);
+            if (!managed(open) && open.getDirectNotifiedAt() != null) recover(context, open, transition);
             return open;
         }
         SignalFingerprintEntity dict = dictionary.find(line, environment, transition.getObjectKey(), fingerprint);
@@ -500,6 +513,8 @@ public class SignalMergeService {
             incidents.accumulate(open.getId(), 1, context.now, open.getPeakPerMinute(), open.getWindowCounts(), null,
                     SignalSupport.abbreviate(transition.getMessage(), 2000), context.now);
             incident = open;
+            incident.setLastSeenAt(context.now);
+            incident.setSignalCount(incident.getSignalCount() + 1);
         } else {
             if (open != null) incidents.release(open.getId());
             incident = newStateIncident(context, transition, fingerprint, open);
@@ -514,7 +529,11 @@ public class SignalMergeService {
         }
         boolean hard = context.params(line, environment).hardSignalTypes().contains(transition.getMonitorType());
         decide(context, incident, dict, lastSeenBefore, 0, hard);
-        if (hard && incident.getDirectNotifiedAt() == null && context.resolved(line, environment) != null) {
+        if (managed(incident)) {
+            var policy = context.resolved(line, environment);
+            decisions.signal(incident, "transition:" + transition.getId(), hard && policy != null && policy.directNotifyEnabled(),
+                    context.now.toInstant(java.time.ZoneOffset.UTC));
+        } else if (hard && incident.getDirectNotifiedAt() == null && context.resolved(line, environment) != null) {
             directNotify(context, incident, transition);
         }
         return incident;

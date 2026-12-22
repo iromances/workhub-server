@@ -77,6 +77,7 @@ public class TicketSlaService {
 
     /** 同次巡检只收紧时限。存量缺首见时间时用原建单时间，不能因编辑、重开或策略缺失清除逾期。 */
     public void applyDueTimes(IterationTicketEntity ticket, LocalDateTime from) {
+        if (ticket.getAssessmentId() != null) return;
         boolean patrol = ticket.trackedPatrol();
         if (patrol) {
             if (ticket.getFirstSeenAt() != null) from = ticket.getFirstSeenAt();
@@ -125,7 +126,7 @@ public class TicketSlaService {
     private boolean escalate(Long id, LocalDateTime now) {
         Boolean escalated = transactions.execute(transaction -> {
             IterationTicketEntity ticket = tickets.lockById(id);
-            if (ticket == null || inactive(ticket) || ticket.getEscalationLevel() >= LEVEL_RESOLVE_OVERDUE) return false;
+            if (ticket == null || ticket.getAssessmentId() != null || inactive(ticket) || ticket.getEscalationLevel() >= LEVEL_RESOLVE_OVERDUE) return false;
             boolean respondOverdue = ticket.getAcknowledgedAt() == null
                     && ticket.getRespondDueAt() != null && !ticket.getRespondDueAt().isAfter(now);
             boolean resolveOverdue = ticket.getResolveDueAt() != null && !ticket.getResolveDueAt().isAfter(now);

@@ -54,6 +54,9 @@ import java.util.Map;
  */
 @Service
 public class SignalDispatchService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolGradingSettings grading;
+
     private static final Logger log = LoggerFactory.getLogger(SignalDispatchService.class);
     static final String SOURCE_REF_PREFIX = "SIGNAL:";
     /** 信号核实任务的交报告时限（分钟），固定值；员工已没有单轮最长执行时间（REQ-09dc7a9d），不再据此上抬。 */
@@ -243,7 +246,8 @@ public class SignalDispatchService {
             owner = agent.ownerName();
             String businessLine = businessLineNames.label(batch.getBusinessLineCode());
             title = SignalTurnPrompt.title(businessLine, batch.getEnvironmentCode(), batch.getId());
-            content = SignalTurnPrompt.build(batch, members, defaults.subagentEnabled(), checklist(batch), businessLine);
+            content = SignalTurnPrompt.build(batch, members, defaults.subagentEnabled(), checklist(batch), businessLine,
+                    grading != null && grading.live(batch.getBusinessLineCode(), batch.getEnvironmentCode()));
         } catch (RuntimeException ex) {
             batchService.fail(batch.getId(), ex.getMessage());
             return;

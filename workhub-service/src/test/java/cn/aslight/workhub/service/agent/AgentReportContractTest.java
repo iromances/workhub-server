@@ -26,12 +26,58 @@ class AgentReportContractTest {
         assertThrows(IllegalArgumentException.class, () -> AgentReportContract.extract("```json\n"+result.toString().substring(0,80)));
     }
     @Test void unknownVersionExtraFieldMissingFieldAndInvalidNestedTypeAreRejected() throws Exception {
-        var result = fixture(); result.put("schemaVersion",3); assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result));
+        var result = fixture(); result.put("schemaVersion",4); assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result));
         result.put("schemaVersion",2).put("injected","x"); assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result));
         result.remove("injected"); ((ObjectNode)result.path("report")).remove("scope"); assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result));
         var nested=fixture(); ((ObjectNode)nested.path("report").path("findings").get(0)).put("severity",7);
         assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(nested));
     }
+    static ObjectNode v3() throws Exception {
+        var result = fixture().put("schemaVersion", 3);
+        var finding = (ObjectNode) result.path("report").path("findings").get(0);
+        var risk = finding.put("severity", "P3").putObject("risk");
+        risk.put("businessLineCode", "BL000005").put("environmentCode", "TEST").put("nature", "RISK")
+                .put("failureAt", "2026-12-22T15:00:00+08:00").put("potentialImpact", "CATASTROPHIC")
+                .put("actionMinutes", 25).put("validationMinutes", 10).put("bufferMinutes", 5);
+        risk.putArray("evidenceKeys").add("evidence-1");
+        ((ObjectNode) result.path("report").path("actions").get(0)).put("priority", "P3");
+        return result;
+    }
+
+    @Test void v3RequiresExplicitVersionAndOwnedRiskFacts() throws Exception {
+        AgentReportContract.validate(v3());
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(v3().put("schemaVersion", 2)));
+        for (String field : new String[]{"failureAt", "actionMinutes", "validationMinutes", "bufferMinutes", "evidenceKeys"}) {
+            var result = v3();
+            ((ObjectNode) result.at("/report/findings/0/risk")).remove(field);
+            assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result), field);
+        }
+        for (String field : new String[]{"trustedFacts", "trusted", "ruleVersion", "currentSeverity"}) {
+            var result = v3();
+            ((ObjectNode) result.at("/report/findings/0/risk")).put(field, true);
+            assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result), field);
+        }
+        for (String field : new String[]{"wrong-scope", "time", "duplicate", "foreign", "negative", "forged"}) {
+            var result = v3();
+            var risk = (ObjectNode) result.at("/report/findings/0/risk");
+            switch (field) {
+                case "wrong-scope" -> risk.put("environmentCode", "PROD");
+                case "time" -> risk.put("failureAt", "2026-12-22T15:00:00");
+                case "duplicate" -> risk.putArray("evidenceKeys").add("evidence-1").add("evidence-1");
+                case "foreign" -> risk.putArray("evidenceKeys").add("wrong");
+                case "negative" -> risk.put("actionMinutes", -1);
+                case "forged" -> ((ObjectNode) result.at("/report/evidence/0")).put("targetType", "CHECK").put("targetKey", "checks-1");
+            }
+            assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result), field);
+        }
+        var old = fixture();
+        ((ObjectNode) old.at("/report/findings/0")).put("severity", "P3");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(old));
+        var alsoOld = fixture();
+        ((ObjectNode) alsoOld.at("/report/findings/0")).set("risk", v3().at("/report/findings/0/risk"));
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(alsoOld));
+    }
+
     @Test void referencesDuplicatesAndFalseNormalAreRejected() throws Exception {
         var result=fixture(); ((ObjectNode)result.path("report").path("evidence").get(0)).put("targetKey","other-report");
         assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(result));

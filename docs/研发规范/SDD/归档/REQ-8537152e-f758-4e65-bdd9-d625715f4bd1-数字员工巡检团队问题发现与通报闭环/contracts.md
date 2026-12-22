@@ -80,3 +80,51 @@
 | Sentry 前端错误 | 日志类 | 实时推送加定时补拉。Sentry 支持在告警触发时调用 Webhook，接入时核对版本与配置方式 | 实时；补拉每 5 分钟 | `ops_system_alert_event`，`source_type` 填 `SENTRY` | 前端堆栈的帧格式与 Java 不同，指纹解析要增加一种帧格式；打包后文件名带的哈希要去掉 |
 
 业务监测（账务场景与完整性核对）不在本契约的范围内，本期不纳入信号触发。
+
+## 8. v1.17 巡检判级与处置增量契约
+
+关联[设计第 22 节](design.md)和 [T04 至 T09](tasks.md)。本节记录本地开发版。上文 v1.1 采集规则仍有效，正式启用另行确认。
+
+### 8.1 报告与证据
+
+- `report-v2` 保持原契约和内容哈希。证据充分且归属唯一的旧版沿用已核实的三级建议，标注依据有限。`report-v3` 扩展 P3 与发现级 `risk`。工具版本取决于本轮全部授权目标，报告只能缩小范围。
+- `risk` 包含问题性质、实际影响、潜在后果、30 天概率、保护状态、强制事实和证据键。字段定义见 `workhub-service/src/main/resources/agent/report-v3.schema.json`。预测用失效时刻或容量样本二选一，提供处置、验证和余量分钟，容量样本需含有效期。时刻使用带时区的 ISO 8601，按 UTC 存储。
+- 证据按 `FINDING`、发现键和证据键回查。信号轮次还需核对批次、事件、签名、环境和时间。间接推断、缺证、未覆盖最近异常不能作为核实恢复。强制事实须值班负责人回查。授权的资金和数据事件追加专项负责人。
+- 协作轮次分别检查 `TICKET` 和 `ALERT` 授权，拒绝留审计。归属不明时按来源隔离。允许提醒时仅向有核对权限的平台负责人发送不带业务正文的站内提示。
+
+### 8.2 查询和试算
+
+沿用 `ApiResponse`。下表路径相对 `/api/ops/patrol-assessments`。工单和信号各自检查查看与操作权限，进一步核对业务线成员、当班角色和平台权限。仅有巡检中心汇总权限无法查看工单明细。
+
+| 请求 | 约定 |
+| --- | --- |
+| GET 集合 | 支持 `businessLineCode`、`environmentCode`、`severity`、`handlingStatus`、`nature`、`mine`、`includeClosed`、`overdue`、`ticketId`、`incidentId`、`incidentIds` 和 `lane`。默认第 1 页，每页 20，最大 100。单次最多 100 个信号 ID。返回 `items`、`total`、`counts`、`asOf`、`timeZone`、`ruleVersion` 和模式 |
+| GET `/{id}` | 按 `beforeVersion` 向前读取至多 50 条历史。返回处置、允许动作、历史、投递回执、复查尝试和来源可查标志。无权查看报告或信号时隐藏相应入口 |
+| GET `/metrics` | 可按业务线和环境筛选，按两者及规则版本汇总活动量、待核实、响应逾期、启动超窗、未送达、未知回执、等级不一致、退回、复发及首次成功通报平均秒数。未送达按投递计数，下钻按处置去重 |
+| POST `/preview` | 传业务线、环境与 `risk`，可带首次发现时间和原建议。也可以指定 `assessmentId` 或 `incidentId`。正式报告回放用 `runId` 与 `findingKey`，需报告查看权。返回 `grade`、`timing`、`route`。不建单、不投递、不写事件 |
+| POST `/{id}/actions` | 成功返回 `id`、`version`、`handlingStatus` 及关联工单、复查尝试或恢复处置的 ID，写后重读详情 |
+
+`lane` 支持 `PENDING`、`OVERDUE`、`UNCLAIMED`、`IMMEDIATE`、`DUE_SOON`、`RECHECK`、`UNSCHEDULED` 和 `UNDELIVERED`。回放按当前试行规则及已保存策略计算，优先使用原受理时的信号绑定。原判定可查处置历史与报告旁注。补证试算保留当前处置的责任人和已有更严时限。
+
+### 8.3 动作和冲突
+
+请求仅允许 `action`、`expectedVersion`、`requestId` 和 `PatrolAction.Code` 指定的字段。请求号 1 至 100 字符，同一主体、处置、动作与请求号，内容相同返回首次结果。内容不符、版本过期或状态冲突返回 409，参数错误 400，越权 403，不可见 404。以下为模拟请求。
+
+```json
+{
+  "action": "ACK",
+  "expectedVersion": 1,
+  "requestId": "demo-ack-001",
+  "nextAction": "核对磁盘写入趋势并安排扩容",
+  "nextUpdateAt": "2026-12-23T09:15:00+08:00"
+}
+```
+
+| 环节 | 动作及约束 |
+| --- | --- |
+| 核实和接手 | `VERIFY`、`ACK`、`ASSIGN`、`START`、`PROGRESS`、`CONTROL`、`SCHEDULE`。接手需下一步和预计更新时间。P3 排期需迭代、责任人和验收日。受控保留剩余风险、措施有效期和永久整改计划 |
+| 整改和变更 | `CONVERT`、`FOLLOW_UP`、`REQUEST_DOWNGRADE`、`APPROVE_DOWNGRADE`、`REQUEST_EXTENSION`、`APPROVE_SYSTEM`、`APPROVE_BUSINESS`、`REJECT_CHANGE`。强制规则仍生效时禁止降级。延期仅变更尚未到期的整改或提交复查目标，须业务和系统负责人分别确认。后继工单保留原交付记录与原时钟 |
+| 复查和结案 | `RECHECK`、`RETRY_RECHECK`、`REVIEW`、`CONFIRM`、`RETURN`、`TERMINATE`、`REOPEN`、`NEW_ROUND`、`RESTORE_ROUND`、`POSTMORTEM`。待上线测试通过不解除原环境风险。按交付触发的复查核对版本，旧回执仅更新自身尝试。实际处置人不能自审，历史最高 P0/P1 还需独立值班负责人确认 |
+| 投递核对 | `CONFIRM_DELIVERY` 由具备权限的值班负责人提交投递编号、核对结论和理由。结果未知等待人工核对。明确失败按 1、5、15 分钟补偿。恢复只投向曾收到该次提醒的目标 |
+
+保留工单原有的接手和复查入口。受管工单需处置版本、请求号与相应动作字段。旧工单沿用原请求。普通编辑不能改写受管判级、范围、证据或跳过验收。模式、迁移和回退边界见[开发验证记录](验证证据/联调/巡检分级-v1.17-开发验证.md)。

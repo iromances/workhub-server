@@ -1,5 +1,6 @@
 package cn.aslight.workhub.controller.ticket;
 
+import cn.aslight.workhub.model.ticket.IterationTicketFilter;
 import cn.aslight.workhub.model.ticket.TicketDashboardOverview;
 import cn.aslight.workhub.model.ticket.TicketDashboardTrend;
 import cn.aslight.workhub.service.ticket.TicketDashboardService;
@@ -36,9 +37,9 @@ class TicketDashboardControllerTest {
     @Test
     void overviewBindsFiltersAndDefaultsToExcludingReleased() throws Exception {
         var now = LocalDateTime.of(2026, 12, 19, 2, 0);
-        when(service.overview("BL000012", "PROD", "AGENT_PATROL", true)).thenReturn(new TicketDashboardOverview(
+        when(service.overview(IterationTicketFilter.dashboard("BL000012", "PROD", "AGENT_PATROL", true, true))).thenReturn(new TicketDashboardOverview(
                 List.of(new TicketDashboardOverview.Severity("P0", 2, 1, 0)), 2, 1, 0, now));
-        when(service.overview(isNull(), isNull(), isNull(), eq(false))).thenReturn(new TicketDashboardOverview(
+        when(service.overview(IterationTicketFilter.dashboard(null, null, null, true, false))).thenReturn(new TicketDashboardOverview(
                 List.of(new TicketDashboardOverview.Severity("P0", 0, 0, 0)), 0, 0, 0, now));
 
         mockMvc.perform(get("/api/iteration-tickets/dashboard/overview")
@@ -60,9 +61,9 @@ class TicketDashboardControllerTest {
     @Test
     void trendBindsDaysAndDefaultsToThirty() throws Exception {
         var now = LocalDateTime.of(2026, 12, 19, 2, 0);
-        when(service.trend(7, "BL000012", null, null)).thenReturn(new TicketDashboardTrend(7, "2026-12-13", "2026-12-19",
+        when(service.trend(7, IterationTicketFilter.dashboard("BL000012", null, null, false, true))).thenReturn(new TicketDashboardTrend(7, "2026-12-13", "2026-12-19",
                 List.of(new TicketDashboardTrend.Point("2026-12-13", "P0", 1, 0, 3))));
-        when(service.trend(eq(30), isNull(), isNull(), isNull())).thenReturn(new TicketDashboardTrend(30, "2026-11-20", "2026-12-19", List.of()));
+        when(service.trend(30, IterationTicketFilter.dashboard(null, null, null, false, true))).thenReturn(new TicketDashboardTrend(30, "2026-11-20", "2026-12-19", List.of()));
 
         mockMvc.perform(get("/api/iteration-tickets/dashboard/trend").param("days", "7").param("businessLineCode", "BL000012"))
                 .andExpect(status().isOk())
@@ -82,9 +83,9 @@ class TicketDashboardControllerTest {
     @Test
     void endpointsAcceptTicketViewOrPatrolCenterView() throws Exception {
         assertPermission("overview", "hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')",
-                String.class, String.class, String.class, boolean.class);
+                String.class, String.class, String.class, boolean.class, String.class, String.class, boolean.class, LocalDateTime.class);
         assertPermission("trend", "hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')",
-                int.class, String.class, String.class, String.class);
+                int.class, String.class, String.class, String.class, boolean.class, String.class, String.class, boolean.class, LocalDateTime.class);
     }
 
     private static void assertPermission(String methodName, String expected, Class<?>... params) throws Exception {

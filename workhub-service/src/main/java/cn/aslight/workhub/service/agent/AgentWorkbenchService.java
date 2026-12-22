@@ -31,6 +31,8 @@ public class AgentWorkbenchService {
     /** 数字员工岗位字典类型；选项由迁移种子维护（REQ-33693caf）。 */
     static final String POSITION_DICT_TYPE = "agentPosition";
     private AgentReportService reports;
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolReportDecisions decisions;
     @Autowired
     public void setReports(AgentReportService reports) { this.reports = reports; }
     private AgentConfigurationModelService configurationModels;
@@ -352,7 +354,9 @@ public class AgentWorkbenchService {
         if (run == null || !agentId.equals(run.agentId())) throw new IllegalArgumentException("轮次不存在");
         access.requireAgent(actor, mapper.findAgent(agentId));
         var report = reports.read(runId);
-        return report == null ? Map.of("available", false) : Map.of("available", true, "report", report);
+        if (report == null) return Map.of("available", false);
+        return Map.of("available", true, "report", report, "schemaVersion", reports.schemaVersion(runId),
+                "decisions", decisions == null ? List.of() : decisions.notes(runId, user));
     }
 
     /** 交付物内容下载：权限为员工归属人或 agent:manage（交付物属员工产出，会话参与者不可下载他人员工的附件）。 */

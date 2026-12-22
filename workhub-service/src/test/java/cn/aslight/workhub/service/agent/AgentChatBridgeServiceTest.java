@@ -51,6 +51,8 @@ import static org.mockito.Mockito.*;
  * create_issue 签名去重（同一员工内）、list_issues 归属；令牌缺失时回落到“全平台唯一进行中的轮次”。
  */
 class AgentChatBridgeServiceTest {
+    private final cn.aslight.workhub.service.ops.grading.PatrolReportIntake grading =
+            mock(cn.aslight.workhub.service.ops.grading.PatrolReportIntake.class);
     private final ObjectMapper json = new ObjectMapper();
     private final Clock clock = Clock.fixed(Instant.parse("2026-11-28T09:00:00Z"), ZoneOffset.UTC);
     private Connection keepAlive;
@@ -143,7 +145,7 @@ class AgentChatBridgeServiceTest {
                   escalation_level INT NOT NULL DEFAULT 0,
                   last_escalated_at TIMESTAMP,
                   first_seen_at TIMESTAMP, first_seen_source VARCHAR(16),
-                  initial_severity VARCHAR(16), peak_severity VARCHAR(16),
+                  initial_severity VARCHAR(16), peak_severity VARCHAR(16), assessment_id BIGINT,
                   closed_at TIMESTAMP,
                   created_by VARCHAR(64) NOT NULL,
                   version BIGINT NOT NULL DEFAULT 0,
@@ -156,6 +158,8 @@ class AgentChatBridgeServiceTest {
                   id BIGINT AUTO_INCREMENT PRIMARY KEY,
                   ticket_id BIGINT NOT NULL,
                   action_type VARCHAR(32) NOT NULL,
+                  severity_snapshot VARCHAR(16),
+                  status_snapshot VARCHAR(32),
                   from_status VARCHAR(32),
                   to_status VARCHAR(32),
                   operator_user_name VARCHAR(64) NOT NULL,
@@ -220,6 +224,7 @@ class AgentChatBridgeServiceTest {
                 mock(IterationTicketAutomationService.class),
                 mock(NotificationService.class),
                 json);
+        org.springframework.test.util.ReflectionTestUtils.setField(ticketService, "grading", grading);
         service = new AgentChatBridgeService(mapper, workbench, store, ticketService);
         insertAgent("agent-1", "owner");
         insertAgent("agent-2", "other");
@@ -375,12 +380,16 @@ class AgentChatBridgeServiceTest {
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_iteration_ticket", Integer.class));
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_iteration_ticket_log WHERE action_type='CREATE'", Integer.class));
         // 非法严重级别与空标题拒绝
-        assertThrows(IllegalArgumentException.class, () -> service.createIssueForChatTurn("标题", "P3", null, null));
+        assertThrows(IllegalArgumentException.class, () -> service.createIssueForChatTurn("标题", "P4", null, null));
         assertThrows(IllegalArgumentException.class, () -> service.createIssueForChatTurn(" ", "P0", null, null));
-        // 签名缺省按标题派生：同标题自然去重
-        var derived = service.createIssueForChatTurn("接口超时", "P2", null, null);
+        // 关停期间 MCP 也不能新增 P3。开启当前运行范围后同标题仍按派生签名去重。
+        assertThrows(IllegalArgumentException.class, () -> service.createIssueForChatTurn("接口超时", "P3", null, null));
+        when(grading.live(scope, "PROD")).thenReturn(true);
+        assertThrows(IllegalArgumentException.class, () -> service.createIssueForChatTurn("接口超时", "P3", null, null));
+        when(grading.live(scope, "TEST")).thenReturn(true);
+        var derived = service.createIssueForChatTurn("接口超时", "P3", null, null);
         assertEquals(Boolean.TRUE, derived.get("created"));
-        var derivedAgain = service.createIssueForChatTurn("接口超时", "P2", "描述不同", null);
+        var derivedAgain = service.createIssueForChatTurn("接口超时", "P3", "描述不同", null);
         assertEquals(Boolean.FALSE, derivedAgain.get("created"));
         assertEquals(((Map<?, ?>) derived.get("ticket")).get("id"), ((Map<?, ?>) derivedAgain.get("ticket")).get("id"));
     }

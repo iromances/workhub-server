@@ -10,7 +10,11 @@ public record IterationTicketOptionsResponse(
         List<JenkinsBindingOption> jenkinsBindings,
         List<SystemOption> systems) {
 
-    public record BusinessLineOption(String code, String name, List<String> environments) { }
+    public record BusinessLineOption(String code, String name, List<String> environments, List<String> p3Environments) {
+        public BusinessLineOption(String code, String name, List<String> environments) {
+            this(code, name, environments, List.of());
+        }
+    }
     public record UserOption(String userName, String displayName) { }
     public record AgentOption(String id, String name, List<String> businessLineCodes) { }
     public record JenkinsBindingOption(String id, String name, String businessLineCode,

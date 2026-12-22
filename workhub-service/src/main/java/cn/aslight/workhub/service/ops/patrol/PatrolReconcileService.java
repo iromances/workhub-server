@@ -26,6 +26,7 @@ import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
 import cn.aslight.workhub.service.agent.AgentOrgTasks;
 import cn.aslight.workhub.service.agent.AgentReportService;
 import cn.aslight.workhub.service.agent.FindingDecision;
+import cn.aslight.workhub.service.ops.grading.PatrolReportDecisions;
 import cn.aslight.workhub.service.agent.PatrolReportAction;
 import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ops.signal.SignalConfigService;
@@ -64,6 +65,9 @@ import java.util.Set;
  */
 @Service
 public class PatrolReconcileService {
+    @Autowired
+    private PatrolReportDecisions committed;
+
     private static final Logger log = LoggerFactory.getLogger(PatrolReconcileService.class);
     /** 非紧急回报的标题前缀，用来限制每个对账窗口只唤起一次。 */
     static final String DIGEST_TITLE = "[巡检对账]";
@@ -407,8 +411,12 @@ public class PatrolReconcileService {
         var urgent = PatrolReportAction.read(event, json).stream()
                 .filter(action -> scope.equals(action.scope()) && action.outcome() == FindingDecision.Outcome.OPEN
                         && "P0".equals(action.severity())).toList();
+        boolean managed = committed != null && committed.managed(scope.businessLineCode(), scope.environmentCode());
+        var decisions = managed ? committed.read(run.id()) : java.util.Map.<String, PatrolReportDecisions.Committed>of();
         for (JsonNode finding : report.path("findings")) {
-            if (urgent.stream().anyMatch(action -> action.matches(finding))) {
+            var accepted = decisions.get(finding.path("key").asText(""));
+            if (managed ? accepted != null && accepted.urgent(scope, finding)
+                    : urgent.stream().anyMatch(action -> action.matches(finding))) {
                 return new Reason(" P0 发现：" + cut(finding.path("title").asText(), 80),
                         "下属 " + agentName(task.getAgentId()) + " 的" + trigger(task.getTriggerType()) + "任务 " + task.getTaskNo()
                                 + "，业务线 " + scope(task) + "，报告里有 P0 发现，请核对值班通知回执和关联工单。\n发现："

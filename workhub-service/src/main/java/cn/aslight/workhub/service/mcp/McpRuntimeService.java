@@ -1210,9 +1210,9 @@ public class McpRuntimeService {
                             optionalText(args, "instruction")));
             registry.register("create_issue",
                     "Create one ticket under Demands -> Ticket Center (需求管理 -> 工单中心) ONLY when the user explicitly asks to create a ticket for a finding or problem. "
-                            + "Pass title, severity (P0/P1/P2), and structured context (problemSummary or description, evidenceSummary, rootCause, fixSuggestion, optional businessLineCode/environmentCode/systemName/repoName/branchName/signature). "
+                            + "Pass title, severity (P0/P1/P2/P3), and structured context (problemSummary or description, evidenceSummary, rootCause, fixSuggestion, optional businessLineCode/environmentCode/systemName/repoName/branchName/signature). "
                             + "The platform automatically attaches the current employee, conversation, turn and report, deduplicates active tickets by (businessLineCode, signature), and returns ticketNo plus pagePath.",
-                    typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2")
+                    typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2", "P3")
                             .optionalText("problemSummary").optionalText("description")
                             .optionalText("evidenceSummary").optionalText("rootCause").optionalText("fixSuggestion")
                             .optionalText("businessLineCode").optionalText("environmentCode").optionalText("systemName")
@@ -1247,13 +1247,12 @@ public class McpRuntimeService {
             registry.register("submit_report",
                     "Submit the formal report of this conversation turn. Write the report JSON first (structure and field writing guidelines: "
                             + ".workhub/report-schema.json in the employee workspace; follow each field's description for concise, human-readable reporting; "
-                            + "either the full document with schemaVersion or just the report object), "
+                            + "bare reports use v2. For explicitly enabled patrols, use .workhub/report-v3.schema.json "
+                            + "with schemaVersion 3 and risk facts linked to evidence from that finding), "
                             + "then pass its path. path must stay inside the employee workspace (normalized, no symbolic links or directories). "
                             + "One report per turn: resubmitting identical content is accepted, different content is rejected. "
-                            + "Unresolved verified findings at or above the employee's alert level trigger alerts; "
-                            + "verified unresolved P0-P2 monitoring findings (SYSTEM_ALERT / BUSINESS_MONITOR / ACCOUNTING) with a stable signature "
-                            + "are turned into tickets under Demands -> Ticket Center when the turn ends: fill their introducer "
-                            + "(author, commit time, related requirement, basis; null when unknown) so the ticket can be assigned to the developer who introduced the problem.",
+                            + "Suggested priorities never grant permissions. WorkHub checks evidence, scope and policy per finding. "
+                            + "P3 improvements are scheduled separately. Supply introducer only when known.",
                     objectSchema(List.of("path")), ToolAnnotations.additive(true, false),
                     args -> agentReportToolService.submitForChatTurn(requireText(args, "path")));
         }

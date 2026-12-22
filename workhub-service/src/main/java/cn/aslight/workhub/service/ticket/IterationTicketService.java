@@ -60,9 +60,16 @@ public class IterationTicketService {
     private TicketSlaService slaService;
     @Autowired
     private SignalBinding signalBinding;
+    @Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolReportIntake grading;
+    @Autowired
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ops.grading.PatrolHandlingService handling;
+    @Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolSecurityAudit patrolAudit;
     private static final Logger log = LoggerFactory.getLogger(IterationTicketService.class);
     private static final DateTimeFormatter NO_DATE = DateTimeFormatter.BASIC_ISO_DATE;
-    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
+    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2", "P3");
     /** 轮次事件键：同一轮次的巡检报告只自动建单一次。 */
     static final String INGEST_EVENT_KEY = PatrolReportAction.EVENT_KEY;
     static final String SOURCE_PATROL = "AGENT_PATROL";
@@ -156,11 +163,13 @@ public class IterationTicketService {
         int safePage = Math.max(page, 1);
         int safeSize = Math.min(Math.max(pageSize, 1), 100);
         String st = trimToNull(status);
+        filter = filter.at(now());
         long total = tickets.count(st, filter);
         List<IterationTicketEntity> rows = total == 0 ? List.of()
                 : tickets.list(st, filter, (long) (safePage - 1) * safeSize, safeSize);
         Map<String, String> lineNames = businessLineNameMap();
-        List<IterationTicketResponse> items = rows.stream().map(row -> toResponse(row, lineNames, List.of())).toList();
+        var finished = finishedAssessments(rows);
+        List<IterationTicketResponse> items = rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished)).toList();
 
         Map<String, Long> statusCounts = new LinkedHashMap<>();
         for (String code : IterationTicketStateRules.ALL_STATUSES) {
@@ -173,17 +182,23 @@ public class IterationTicketService {
             allCount += entry.cnt();
         }
         statusCounts.put("ALL", allCount);
-        return new IterationTicketPageResponse(total, safePage, safeSize, items, statusCounts);
+        return new IterationTicketPageResponse(total, safePage, safeSize, items, statusCounts,
+                filter.asOf(), IterationTicketFilter.ZONE, IterationTicketFilter.SCOPE_VERSION);
     }
 
     /** 巡检中心的筛选项只需业务线和环境，不读取用户、员工和构建配置。 */
     public TicketDashboardOptions dashboardOptions() {
         var lines = businessLines.findAll(null).stream()
                 .filter(bl -> Boolean.TRUE.equals(bl.getEnabled()))
-                .map(bl -> new IterationTicketOptionsResponse.BusinessLineOption(
-                        bl.getBusinessLineCode(), bl.getBusinessLineName(), parseEnvironments(bl.getSupportedEnvironments())))
-                .toList();
-        return new TicketDashboardOptions(lines);
+                .map(bl -> {
+                    var environments = parseEnvironments(bl.getSupportedEnvironments());
+                    var enabled = environments.stream().filter(env -> grading != null && grading.live(bl.getBusinessLineCode(), env)).toList();
+                    return new IterationTicketOptionsResponse.BusinessLineOption(
+                            bl.getBusinessLineCode(), bl.getBusinessLineName(), environments, enabled);
+                }).toList();
+        boolean managed = grading != null && lines.stream().anyMatch(line -> line.environments().stream()
+                .anyMatch(env -> grading.managed(line.code(), env)));
+        return new TicketDashboardOptions(lines, managed);
     }
 
     /** 工单页面另需涉及系统、用户、数字员工和 Jenkins 构建绑定。 */
@@ -235,7 +250,13 @@ public class IterationTicketService {
     public IterationTicketResponse detail(Long id) {
         IterationTicketEntity entity = requireTicket(id);
         List<IterationTicketLogEntity> ticketLogs = logs.listByTicketId(id);
-        return toResponse(entity, businessLineNameMap(), ticketLogs);
+        return toResponse(entity, businessLineNameMap(), ticketLogs, finishedAssessments(List.of(entity)));
+    }
+
+    private void requireWritableLevel(String severity, String line, String env) {
+        if ("P3".equals(severity) && (grading == null || !grading.live(line, env))) {
+            throw new IllegalArgumentException("当前业务线和环境尚未启用 P3，不能新增或迁入该级别工单");
+        }
     }
 
     /** 页面手工新建迭代工单。 */
@@ -244,6 +265,7 @@ public class IterationTicketService {
         BusinessLineEntity line = requireEnabledBusinessLine(request.businessLineCode());
         String severity = normalizeSeverity(request.severity(), "P1");
         String env = normalizeEnvironment(request.environmentCode(), line);
+        requireWritableLevel(severity, line.getBusinessLineCode(), env);
         LocalDateTime now = now();
 
         IterationTicketEntity entity = new IterationTicketEntity();
@@ -295,6 +317,7 @@ public class IterationTicketService {
         String resolvedBl = resolveChatBusinessLine(businessLineCode, spec);
         BusinessLineEntity line = requireEnabledBusinessLine(resolvedBl);
         String resolvedEnv = resolveChatEnvironment(environmentCode, resolvedBl, spec, line);
+        requireWritableLevel(safeSeverity, resolvedBl, resolvedEnv);
         String resolvedSystem = resolveChatSystemName(systemName, repoName, resolvedBl);
 
         String effectiveSig = trimToNull(signature);
@@ -372,6 +395,14 @@ public class IterationTicketService {
         String reportId = stored == null ? null : stored.id();
         LocalDateTime now = now();
         LocalDateTime submittedAt = stored == null || stored.createdAt() == null ? now : stored.createdAt();
+        if (grading != null && grading.route(run, conversation, report, parseRunSpec(run).scopes(), submittedAt, now)) {
+            agents.insertEvent(new AgentEventEntity(UUID.randomUUID().toString(), runId, INGEST_EVENT_KEY,
+                    agents.nextEventOrdinalForUpdate(runId), "REPORT_TICKETS_INGESTED",
+                    json.writeValueAsString(Map.of("managed", true, "actions", List.of())), "agent-runtime", now));
+            return none;
+        }
+        // v3 必须经过事实判级，绝不使用建议值回退到 v2 的自动动作。
+        if (report.path("schemaVersion").asInt(2) != 2) return none;
         var candidates = candidates(run, conversation, report, submittedAt, now);
         if (candidates.isEmpty()) return none;
 
@@ -404,6 +435,10 @@ public class IterationTicketService {
             }
             IterationTicketEntity latest = tickets.lockPatrolBySignature(scope.businessLineCode(), scope.environmentCode(),
                     candidate.signature());
+            if (latest != null && latest.getAssessmentId() != null) {
+                ignored++;
+                continue;
+            }
             if (latest != null && IterationTicketStateRules.CLOSED.equals(latest.getStatus())) {
                 receipt(runId, candidate, "CLOSED", latest.getId());
                 skipped++;
@@ -660,7 +695,8 @@ public class IterationTicketService {
             default -> tickets.listForAgent(run.agentId(), null, null, st, 50);
         };
         Map<String, String> lineNames = businessLineNameMap();
-        return rows.stream().map(row -> toResponse(row, lineNames, List.of())).toList();
+        var finished = finishedAssessments(rows);
+        return rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished)).toList();
     }
 
     /** 编辑工单基础信息、问题分析与各阶段协作字段（乐观锁校验）。 */
@@ -669,6 +705,12 @@ public class IterationTicketService {
         IterationTicketEntity ticket = requireLockedTicket(id, req.expectedVersion());
         if (IterationTicketStateRules.isTerminal(ticket.getStatus())) {
             throw new IllegalArgumentException("已上线工单为终态，不允许修改");
+        }
+        if (ticket.getAssessmentId() != null && (req.severity() != null && !req.severity().equals(ticket.getSeverity())
+                || req.environmentCode() != null && !req.environmentCode().equalsIgnoreCase(ticket.getEnvironmentCode())
+                || req.evidenceSummary() != null && !Objects.equals(trimToNull(req.evidenceSummary()), ticket.getEvidenceSummary()))) {
+            if (patrolAudit != null) patrolAudit.denied(operator, "EDIT", ticket.getAssessmentId(), "demand:ticket:operate");
+            throw new org.springframework.security.access.AccessDeniedException("受管工单的等级、范围及证据须通过处置动作修改");
         }
         String previousSeverity = ticket.getSeverity();
         String previousEnvironment = ticket.getEnvironmentCode();
@@ -716,6 +758,7 @@ public class IterationTicketService {
         }
         if (patrol && changeLevel) updatePeak(ticket);
         if (changeLevel || changeEnvironment) {
+            requireWritableLevel(ticket.getSeverity(), ticket.getBusinessLineCode(), ticket.getEnvironmentCode());
             applyDueTimes(ticket, now);
         }
         ticket.setUpdatedAt(now);
@@ -745,12 +788,28 @@ public class IterationTicketService {
         return detail(ticket.getId());
     }
 
+    /** 交付独立流转。只有处置已经结束，才允许另行关闭无需发布的交付单。误关重开仍须在处置侧复核。 */
+    private Set<Long> finishedAssessments(List<IterationTicketEntity> rows) {
+        var ids = rows.stream().filter(row -> row.getAssessmentId() != null).map(IterationTicketEntity::getId).toList();
+        return ids.isEmpty() ? Set.of() : Set.copyOf(tickets.finishedAssessments(ids));
+    }
+
+    private static boolean allowedForAssessment(IterationTicketEntity ticket, String action, Set<Long> finished) {
+        return ticket.getAssessmentId() == null || !"REOPEN".equals(action)
+                && (!"CLOSE".equals(action) || finished.contains(ticket.getId()));
+    }
+
     /** 统一阶段流转（开发/测试/验收/上线 + 回退/打回/关闭/重开；所有自动开关默认关闭）。 */
     @Transactional
     public IterationTicketResponse transition(Long id, IterationTicketTransitionRequest req, String operator) {
         IterationTicketEntity ticket = requireLockedTicket(id, req.expectedVersion());
         String fromStatus = ticket.getStatus();
         String action = req.action().trim().toUpperCase(Locale.ROOT);
+        if (ticket.getAssessmentId() != null && ("REOPEN".equals(action)
+                || "CLOSE".equals(action) && !allowedForAssessment(ticket, action, finishedAssessments(List.of(ticket))))) {
+            if (patrolAudit != null) patrolAudit.denied(operator, action, ticket.getAssessmentId(), "demand:ticket:operate");
+            throw new org.springframework.security.access.AccessDeniedException("受管工单请通过巡检处置结案或重开");
+        }
         String nextStatus = IterationTicketStateRules.resolveNextStatus(
                 fromStatus, action, req.targetStatus(), ticket.getDevCompletedAt() != null);
         LocalDateTime now = now();
@@ -975,8 +1034,20 @@ public class IterationTicketService {
      * 重复确认或工单已关闭时直接返回当前详情。
      */
     @Transactional
+    public IterationTicketResponse acknowledgeManaged(Long id, TicketAcknowledgementRequest body, String operator) {
+        var ticket = requireTicket(id);
+        if (ticket.getAssessmentId() == null) return acknowledge(id, body.expectedVersion(), operator);
+        var command = json.createObjectNode().put("action", "ACK").put("requestId", body.requestId())
+                .put("ticketVersion", body.expectedVersion()).put("expectedVersion", body.assessmentVersion())
+                .put("nextAction", body.nextAction()).put("nextUpdateAt", body.nextUpdateAt() == null ? null : body.nextUpdateAt().toString());
+        handling.executeForTicket(ticket.getAssessmentId(), id, cn.aslight.workhub.service.ops.grading.PatrolAction.parse(command), operator);
+        return detail(id);
+    }
+
+    @Transactional
     public IterationTicketResponse acknowledge(Long id, long expectedVersion, String operator) {
         IterationTicketEntity ticket = requireLockedTicket(id, expectedVersion);
+        if (ticket.getAssessmentId() != null) throw new IllegalArgumentException("受管工单须同时填写下一步和更新时间");
         if (ticket.getAcknowledgedAt() != null || IterationTicketStateRules.CLOSED.equals(ticket.getStatus())) {
             return detail(ticket.getId());
         }
@@ -1057,7 +1128,11 @@ public class IterationTicketService {
     private void insertWithGeneratedTicketNo(IterationTicketEntity entity) {
         // 三个建单入口共用这里：建单时按通报策略写到期时间
         if (entity.getCreatedAt() != null) applyDueTimes(entity, entity.getCreatedAt());
-        String prefix = "TK-" + LocalDate.now(clock).format(NO_DATE) + "-";
+        insertWithNumber(tickets, entity, LocalDate.now(clock));
+    }
+
+    static void insertWithNumber(IterationTicketMapper tickets, IterationTicketEntity entity, LocalDate date) {
+        String prefix = "TK-" + date.format(NO_DATE) + "-";
         for (int attempt = 0; attempt < 5; attempt++) {
             String maxNo = tickets.findMaxTicketNoByPrefix(prefix);
             int nextSeq = 1;
@@ -1066,7 +1141,8 @@ public class IterationTicketService {
                     nextSeq = Integer.parseInt(maxNo.substring(prefix.length())) + 1;
                 } catch (NumberFormatException ignored) { }
             }
-            entity.setTicketNo(prefix + String.format("%03d", nextSeq));
+            // 同一事务快照中冲突后仍可能看到相同的 MAX，逐次尝试后续编号。
+            entity.setTicketNo(prefix + String.format("%03d", nextSeq + attempt));
             try {
                 tickets.insert(entity);
                 return;
@@ -1218,7 +1294,8 @@ public class IterationTicketService {
         return map;
     }
 
-    private IterationTicketResponse toResponse(IterationTicketEntity e, Map<String, String> lineNames, List<IterationTicketLogEntity> logEntities) {
+    private IterationTicketResponse toResponse(IterationTicketEntity e, Map<String, String> lineNames,
+                                               List<IterationTicketLogEntity> logEntities, Set<Long> finished) {
         List<IterationTicketResponse.LogItem> logItems = logEntities.stream()
                 .map(l -> new IterationTicketResponse.LogItem(l.id(), l.actionType(), l.fromStatus(), l.toStatus(),
                         l.operatorUserName(), l.note(), l.createdAt()))
@@ -1243,12 +1320,13 @@ public class IterationTicketService {
                 e.getReleaseCheckAgentId(), e.getReleaseCheckConversationId(),
                 e.getClosedReason(), e.getCreatedBy(), e.getVersion(), e.getCreatedAt(), e.getUpdatedAt(),
                 e.getOccurrenceCount(), e.getLastSeenAt(), toIntroducer(e.getIntroducerJson()),
-                IterationTicketStateRules.allowedActions(e.getStatus()), logItems,
+                IterationTicketStateRules.allowedActions(e.getStatus()).stream()
+                        .filter(action -> allowedForAssessment(e, action, finished)).toList(), logItems,
                 new TicketSlaInfo(e.getAcknowledgedAt(), e.getAcknowledgedBy(), e.getRespondDueAt(), e.getResolveDueAt(),
                         e.getEscalationLevel(), e.getLastEscalatedAt(), e.getClosedAt(),
                         e.trackedPatrol() && e.getFirstSeenAt() == null ? e.getCreatedAt() : e.getFirstSeenAt(),
                         e.trackedPatrol() && e.getFirstSeenAt() == null ? "CREATED_AT" : e.getFirstSeenSource(),
-                        e.getInitialSeverity(), e.trackedPatrol() && e.getPeakSeverity() == null ? e.getSeverity() : e.getPeakSeverity()));
+                        e.getInitialSeverity(), e.trackedPatrol() && e.getPeakSeverity() == null ? e.getSeverity() : e.getPeakSeverity(), e.getAssessmentId()));
     }
 
     private IterationTicketIntroducerResponse toIntroducer(String stored) {
@@ -1275,7 +1353,7 @@ public class IterationTicketService {
         String normalized = upperOrNull(severity);
         if (normalized == null) normalized = fallback;
         if (normalized == null || !SEVERITIES.contains(normalized)) {
-            throw new IllegalArgumentException("严重级别必须为 P0、P1 或 P2");
+            throw new IllegalArgumentException("严重级别必须为 P0 至 P3");
         }
         return normalized;
     }

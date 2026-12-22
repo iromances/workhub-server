@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
+import cn.aslight.workhub.service.ops.grading.PatrolReportIntake;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.*;
@@ -21,6 +22,7 @@ import java.sql.Connection;
 import java.time.LocalDateTime;
 import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 /** 正式报告存档（REQ-c051a911）：对话内 submit_report 提交后的落库、幂等、回滚与随会话/员工级联删除。 */
 class AgentReportServiceTest {
@@ -29,6 +31,7 @@ class AgentReportServiceTest {
     private TransactionTemplate tx;
     private AgentReportService service;
     private AgentReportMapper mapper;
+    private final PatrolReportIntake grading = mock(PatrolReportIntake.class);
     @BeforeEach void setup() throws Exception {
         var ds=new JdbcDataSource(); ds.setURL("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=MySQL");
         connection=ds.getConnection(); jdbc=new JdbcTemplate(ds);
@@ -38,13 +41,18 @@ class AgentReportServiceTest {
         jdbc.execute("ALTER TABLE pm_agent_report DROP COLUMN task_id");
         // 巡检自动建单迁移（V20261214_110000）给问题行加的「问题引入人」列
         jdbc.execute("ALTER TABLE pm_agent_report_finding ADD COLUMN introducer_json LONGTEXT NULL");
+        jdbc.execute("ALTER TABLE pm_agent_report_finding ADD COLUMN risk_json LONGTEXT NULL");
         jdbc.execute("CREATE TABLE pm_agent_run(id VARCHAR(64) PRIMARY KEY,agent_id VARCHAR(64),conversation_id VARCHAR(64))");
         var config=new Configuration(); config.setMapUnderscoreToCamelCase(true); config.addMapper(AgentReportMapper.class);
         var factory=new SqlSessionFactoryBean(); factory.setDataSource(ds);factory.setConfiguration(config);
         mapper=new SqlSessionTemplate(factory.getObject()).getMapper(AgentReportMapper.class);
         var manager=new DataSourceTransactionManager(ds);tx=new TransactionTemplate(manager);
         var advice=new TransactionInterceptor();advice.setTransactionManager(manager);advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var proxy=new ProxyFactory(new AgentReportService(mapper,new ObjectMapper()));proxy.addAdvice(advice);service=(AgentReportService)proxy.getProxy();
+        var target = new AgentReportService(mapper, new ObjectMapper());
+        org.springframework.test.util.ReflectionTestUtils.setField(target, "grading", grading);
+        var proxy = new ProxyFactory(target);
+        proxy.addAdvice(advice);
+        service = (AgentReportService) proxy.getProxy();
     }
     @AfterEach void close() throws Exception { connection.close(); }
     private AgentRunEntity run(String id) {
@@ -92,6 +100,28 @@ class AgentReportServiceTest {
         assertFalse(service.findings("none").path("findings").get(0).has("introducer"));
         assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_report_finding WHERE introducer_json IS NOT NULL",Integer.class));
     }
+    @Test void v3KeepsRiskAndV2RetainsItsHash() throws Exception {
+        var v2 = AgentReportContractTest.fixture();
+        var v3 = AgentReportContractTest.v3();
+        assertThrows(IllegalArgumentException.class, () -> tx.executeWithoutResult(s -> service.save(run("off"), v3, "raw")));
+        assertNull(mapper.find("off"));
+        when(grading.usesV3(any())).thenReturn(true);
+        tx.executeWithoutResult(s -> service.save(run("v2"), v2, "raw"));
+        String original = mapper.find("v2").payloadHash();
+        assertEquals(true, tx.execute(s -> service.save(run("v3"), v3, "raw")));
+        when(grading.usesV3(any())).thenReturn(false);
+        // 暂停后仍可确认已成功的相同请求，不能新写 v3。
+        assertEquals(false, tx.execute(s -> service.save(run("v3"), v3, "raw")));
+        assertThrows(IllegalArgumentException.class, () -> tx.executeWithoutResult(s -> service.save(run("paused"), v3, "raw")));
+        assertEquals(3, mapper.find("v3").schemaVersion());
+        assertEquals(3, service.findings("v3").path("schemaVersion").asInt());
+        assertEquals(v3.at("/report/findings/0/risk"), service.read("v3").at("/findings/0/risk"));
+        assertEquals("P3", service.read("v3").at("/actions/0/priority").asText());
+        assertEquals(false, tx.execute(s -> service.save(run("v2"), v2, "raw")));
+        assertEquals(original, mapper.find("v2").payloadHash());
+        assertNull(mapper.listFinding(mapper.find("v2").id()).getFirst().riskJson());
+        assertFalse(service.read("v2").at("/findings/0").has("risk"));
+    }
     @Test void conflictingPayloadAndMissingTransactionAreRejected() throws Exception {
         var result=AgentReportContractTest.fixture();
         assertThrows(IllegalTransactionStateException.class,()->service.save(run("r"),result,"raw"));
@@ -99,7 +129,7 @@ class AgentReportServiceTest {
         ((ObjectNode)result.path("report")).put("conclusion","different");
         assertThrows(IllegalStateException.class,()->tx.executeWithoutResult(s -> service.save(run("r"),result,"raw")));
         assertNotEquals("different",service.read("r").path("conclusion").asText());
-        // 只接受 report-v2 结构
+        // 拒绝非结构化报告
         assertThrows(IllegalArgumentException.class,()->tx.executeWithoutResult(s -> service.save(run("legacy"),new ObjectMapper().createObjectNode().put("type","RESULT").put("summary","旧版"),"raw")));
     }
     @Test void databaseFailureRollsBackAllFiveTables() throws Exception {

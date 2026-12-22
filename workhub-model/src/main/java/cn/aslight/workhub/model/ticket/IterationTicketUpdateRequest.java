@@ -9,7 +9,7 @@ import jakarta.validation.constraints.Size;
 public record IterationTicketUpdateRequest(
         @NotNull(message = "版本号不能为空") @PositiveOrZero Long expectedVersion,
         @Size(max = 300) String title,
-        @Pattern(regexp = "P0|P1|P2", message = "严重级别须为 P0/P1/P2") String severity,
+        @Pattern(regexp = "P0|P1|P2|P3", message = "严重级别须为 P0/P1/P2/P3") String severity,
         @Size(max = 64) String environmentCode,
         @Size(max = 4000) String problemSummary,
         @Size(max = 12000) String evidenceSummary,

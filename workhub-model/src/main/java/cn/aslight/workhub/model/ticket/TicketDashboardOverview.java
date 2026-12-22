@@ -9,7 +9,12 @@ public record TicketDashboardOverview(
         long openTotal,
         long respondOverdueTotal,
         long resolveOverdueTotal,
-        LocalDateTime asOf) {
+        LocalDateTime asOf, String timeZone, String scopeVersion) {
+    public TicketDashboardOverview(List<Severity> severities, long openTotal, long respondOverdueTotal,
+                                   long resolveOverdueTotal, LocalDateTime asOf) {
+        this(severities, openTotal, respondOverdueTotal, resolveOverdueTotal, asOf,
+                IterationTicketFilter.ZONE, IterationTicketFilter.SCOPE_VERSION);
+    }
 
     public record Severity(String severity, long openCount, long respondOverdue, long resolveOverdue) {
     }

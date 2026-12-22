@@ -18,6 +18,9 @@ import org.slf4j.LoggerFactory;
 @Service
 public class PatrolExecution {
     @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.service.ops.grading.PatrolGradingSettings grading;
+
+    @org.springframework.beans.factory.annotation.Autowired
     private CollaborationInbox inbox;
     @org.springframework.beans.factory.annotation.Autowired
     CollaborationTools tools;
@@ -175,6 +178,10 @@ public class PatrolExecution {
         if ("REVIEW".equals(db.forRun(run.id()).purpose()))
             return "仅根据以下授权摘要复查必检项、窗口和矛盾。缺证不得通过，无法判断转人工。"
                     +"只返回 JSON，decision 为 ACCEPT、RETURN 或 ESCALATE，reason 为理由，missingEvidence 为缺项字符串数组。\n"+objective;
+        if (grading != null && grading.useV3(cmd.json.readValue(run.specificationJson(), AgentRunSpec.class).scopes())) {
+            return "仅核对所给单一范围与窗口。缺证不得编造。只返回完整的 report-v3 JSON，每项 risk 须引用本项证据。\n"
+                    + cn.aslight.workhub.service.agent.AgentReportContract.SCHEMA_V3 + "\n" + objective;
+        }
         return "仅核对所给单一范围与窗口，缺少事实时标为 NOT_VERIFIED，不得编造。只返回 report-v2 JSON。\n"
                 +cn.aslight.workhub.service.agent.AgentReportContract.SCHEMA+"\n"+objective;
     }

@@ -33,6 +33,10 @@ public class IterationTicketEntity {
     private String firstSeenSource;
     private String initialSeverity;
     private String peakSeverity;
+    private Long assessmentId;
+
+    public Long getAssessmentId() { return assessmentId; }
+    public void setAssessmentId(Long assessmentId) { this.assessmentId = assessmentId; }
     private LocalDateTime lastSeenAt;
     private String introducerJson;
 

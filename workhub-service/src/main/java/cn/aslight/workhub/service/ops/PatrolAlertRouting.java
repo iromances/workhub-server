@@ -31,7 +31,7 @@ import java.util.stream.Collectors;
 @Service
 public class PatrolAlertRouting {
     private static final Logger log = LoggerFactory.getLogger(PatrolAlertRouting.class);
-    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2");
+    private static final Set<String> SEVERITIES = Set.of("P0", "P1", "P2", "P3");
     /** 通报状态里问题签名的长度上限，与工单签名一致。 */
     static final int MAX_SIGNATURE_LENGTH = 200;
     private static final int MAX_DEDUPE_KEY_LENGTH = 255;
@@ -135,7 +135,7 @@ public class PatrolAlertRouting {
         String level = normalizeSeverity(severity);
         if (level == null) return new Result(false, 0, "SKIPPED", null);
         NotifyPolicyEntity policy = policies.resolve(businessLineCode, env, level);
-        List<String> channels = policy == null ? List.of("INBOX") : NotifyPolicyService.channels(policy);
+        List<String> channels = policy == null || "P3".equals(level) ? List.of("INBOX") : NotifyPolicyService.channels(policy);
         Recipients recipients = resolveRecipients(businessLineCode, env, level);
         PatrolNoticeSender.Outcome outcome = sender.send(title, content, recipients.names(), channels, businessLineCode, env,
                 abbreviate(dedupeKey, MAX_DEDUPE_KEY_LENGTH));

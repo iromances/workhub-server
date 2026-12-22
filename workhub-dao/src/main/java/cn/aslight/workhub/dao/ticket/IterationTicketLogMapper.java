@@ -13,15 +13,17 @@ import java.util.List;
 public interface IterationTicketLogMapper {
 
     @Insert("""
-            INSERT INTO pm_iteration_ticket_log(ticket_id, action_type, from_status, to_status, operator_user_name, note, created_at)
-            VALUES (#{ticketId}, #{actionType}, #{fromStatus}, #{toStatus}, #{operatorUserName}, #{note}, #{createdAt})
+            INSERT INTO pm_iteration_ticket_log(ticket_id, action_type, from_status, to_status, operator_user_name,
+                                                note, created_at, severity_snapshot, status_snapshot)
+            SELECT id, #{actionType}, #{fromStatus}, #{toStatus}, #{operatorUserName}, #{note}, #{createdAt}, severity, status
+              FROM pm_iteration_ticket WHERE id = #{ticketId}
             """)
     int insert(IterationTicketLogEntity entity);
 
     @Select("""
             SELECT id, ticket_id, action_type, from_status, to_status, operator_user_name, note, created_at
             FROM pm_iteration_ticket_log
-            WHERE ticket_id = #{ticketId}
+            WHERE ticket_id = #{ticketId} AND action_type != 'PATROL_BASELINE'
             ORDER BY created_at DESC, id DESC
             LIMIT 200
             """)

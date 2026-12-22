@@ -151,7 +151,8 @@ class IterationTicketControllerTest {
     void controllerEndpointsDeclareDemandTicketPermissions() throws Exception {
         assertPermission("list", "hasAuthority('demand:ticket:view')",
                 String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class,
-                Boolean.class, boolean.class, boolean.class, int.class, int.class);
+                Boolean.class, boolean.class, boolean.class, String.class, String.class, boolean.class, java.time.LocalDateTime.class,
+                int.class, int.class);
         assertPermission("options", "hasAuthority('demand:ticket:view')");
         assertPermission("detail", "hasAuthority('demand:ticket:view')", Long.class);
         assertPermission("create", "hasAuthority('demand:ticket:create')",
@@ -161,7 +162,7 @@ class IterationTicketControllerTest {
         assertPermission("transition", "hasAuthority('demand:ticket:operate')",
                 Long.class, IterationTicketTransitionRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("acknowledge", "hasAuthority('demand:ticket:operate')",
-                Long.class, Map.class, org.springframework.security.core.Authentication.class);
+                Long.class, cn.aslight.workhub.model.ticket.TicketAcknowledgementRequest.class, org.springframework.security.core.Authentication.class);
         assertPermission("submitTestReview", "hasAuthority('demand:ticket:operate')",
                 Long.class, Map.class, org.springframework.security.core.Authentication.class);
         assertPermission("triggerAiStage", "hasAuthority('demand:ticket:operate')",

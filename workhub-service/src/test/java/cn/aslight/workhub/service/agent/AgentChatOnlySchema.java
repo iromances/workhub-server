@@ -69,6 +69,7 @@ public final class AgentChatOnlySchema {
         apply(connection);
         applyFile(connection, CONVERSATION_MODEL_MIGRATION_FILE);
         applyFile(connection, INSPECTION_AUTO_TICKET_MIGRATION_FILE);
+        jdbc.execute("ALTER TABLE pm_agent_report_finding ADD COLUMN risk_json LONGTEXT NULL");
     }
 
     private static void applyMigrationIfMissing(Connection connection, org.springframework.jdbc.core.JdbcTemplate jdbc,

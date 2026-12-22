@@ -38,6 +38,7 @@ class TicketDashboardDrillTest extends PatrolClosedLoopTestBase {
                   (7, 'TK-7', '其他级别', 'P0', 'TESTING', 'BL000012', 'PROD', 'AGENT_PATROL', 'tester'),
                   (8, 'TK-8', '其他业务', 'P1', 'TESTING', 'BL000013', 'PROD', 'AGENT_PATROL', 'tester')
                 """);
+        jdbc.update("UPDATE pm_iteration_ticket SET created_at = '2026-12-18 01:00:00'");
     }
 
     @Test

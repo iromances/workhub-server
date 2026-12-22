@@ -1,5 +1,8 @@
 package cn.aslight.workhub.service.ticket;
 
+import cn.aslight.workhub.model.ops.grading.PatrolAssessment;
+import cn.aslight.workhub.model.ops.grading.PatrolAttempt;
+import cn.aslight.workhub.service.ops.grading.PatrolRechecks;
 import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentOrgRelationMapper;
@@ -103,6 +106,14 @@ public class TicketRecheckService {
     @Autowired(required = false)
     @Lazy
     private TicketSlaService sla;
+    @Autowired
+    @Lazy
+    private PatrolRechecks managed;
+    @Autowired
+    @Lazy
+    private cn.aslight.workhub.service.ops.grading.PatrolHandlingService handling;
+    @Autowired
+    private cn.aslight.workhub.dao.ops.grading.PatrolAttemptMapper managedAttempts;
 
     @Autowired
     public TicketRecheckService(IterationTicketMapper tickets, IterationTicketLogMapper logs, TicketRecheckMapper rechecks,
@@ -173,6 +184,10 @@ public class TicketRecheckService {
         if (!switches.recheck()) return null;
         IterationTicketEntity ticket = tickets.findById(ticketId);
         if (ticket == null || !isTrigger(triggerStatus) || isBlank(ticket.getSignature())) return null;
+        if (ticket.getAssessmentId() != null) {
+            managed.transitioned(ticket, triggerStatus);
+            return null;
+        }
         TicketRecheckEntity existing = rechecks.find(ticketId, triggerStatus);
         if (existing != null) {
             if (!retryFailed || existing.getRunId() != null || !FAILED.equals(existing.getStatus())) return existing;
@@ -196,10 +211,23 @@ public class TicketRecheckService {
         return rechecks.findById(entity.getId());
     }
 
+    public PatrolAttempt triggerManaged(Long ticketId, TriggerRequest request, String actor) {
+        var ticket = tickets.findById(ticketId);
+        if (ticket == null || ticket.getAssessmentId() == null) throw new IllegalArgumentException("工单未绑定处置");
+        var body = json.createObjectNode().put("action", "RECHECK").put("requestId", request.requestId())
+                .put("expectedVersion", request.expectedVersion()).put("triggerPoint", request.triggerStatus())
+                .put("fixVersion", request.fixVersion()).put("evidence", request.evidence())
+                .put("acceptanceCriteria", request.acceptanceCriteria());
+        if (request.testEnvironment() != null) body.put("testEnvironment", request.testEnvironment());
+        var result = handling.executeForTicket(ticket.getAssessmentId(), ticketId, cn.aslight.workhub.service.ops.grading.PatrolAction.parse(body), actor);
+        return managedAttempts.find(result.attemptId);
+    }
+
     /** 人手动发起：触发点不传时取工单当前的状态。 */
     public TicketRecheckEntity triggerManually(Long ticketId, TriggerRequest request) {
         IterationTicketEntity ticket = tickets.findById(ticketId);
         if (ticket == null) throw new IllegalArgumentException("工单不存在: " + ticketId);
+        if (ticket.getAssessmentId() != null) throw new IllegalArgumentException("受管工单须关联整改版本和验收证据");
         String triggerStatus = request == null || isBlank(request.triggerStatus()) ? ticket.getStatus()
                 : request.triggerStatus().strip().toUpperCase(Locale.ROOT);
         if (!isTrigger(triggerStatus)) {
@@ -297,6 +325,31 @@ public class TicketRecheckService {
         return !isBlank(agentId) && configs.unavailableReason(agentId, line, environment) == null;
     }
 
+    /** 仅由已记录的处置尝试调用。会话来源绑定尝试，避免重用旧环境的会话上下文。 */
+    public String startAssessmentAttempt(PatrolAssessment a, PatrolAttempt row) {
+        if (!switches.recheck() || conversations == null) throw new IllegalStateException("复查暂不可用");
+        var ticket = a.ticketId == null ? new IterationTicketEntity() : tickets.findById(a.ticketId);
+        if (a.ticketId == null) {
+            ticket.setBusinessLineCode(a.businessLineCode);
+            ticket.setEnvironmentCode(a.environmentCode);
+            var source = a.runId == null ? null : agents.findRun(a.runId);
+            if (source != null) ticket.setSourceAgentId(source.agentId());
+        }
+        String employee = resolveAgent(ticket, row.targetEnv());
+        if (employee == null) throw new IllegalStateException(NO_AGENT);
+        String prompt = "在授权范围内只读重跑原检查，核对业务指标和变更，禁止修改数据。\n"
+                + "业务线 " + businessLineLabel(ticket) + "，执行环境 " + row.targetEnv() + "，原问题环境 " + a.environmentCode
+                + "，整改版本 " + row.fixVersion() + "。\n签名 " + a.signature + "，问题 " + a.title
+                + "。\n整改凭据 " + a.fixEvidence + "，验收条件 " + a.acceptanceCriteria
+                + "。\n提交 INSPECTION 正式报告。只填一条 r1 发现，domain=" + a.domain
+                + "，原样填写签名并附 FINDING 证据、来源、结果、环境和带时区的观测时间。"
+                + "仅在已核实解决时使用 VERIFIED + RESOLVED。缺证、无样本或未覆盖原问题须标未核实。";
+        var turn = conversations.startPatrolTurn(employee, AgentConversationEntity.TICKET_RECHECK, "patrol-attempt:" + row.id(),
+                "巡检处置复查 #" + a.id + " · " + abbreviate(a.title, 70), prompt, agents.findAgent(employee).ownerName(),
+                new AgentScope(a.businessLineCode, row.targetEnv()));
+        return turn.run().id();
+    }
+
     // ---- 回写与通知 ----
 
     /** 轮次结束钩子调用（AgentTurnHooks）：按报告回写这一轮复查。重复调用与对账并发都是幂等的。 */
@@ -304,6 +357,7 @@ public class TicketRecheckService {
         if (runId == null) return;
         TicketRecheckEntity recheck = rechecks.findByRunId(runId);
         if (recheck != null) settle(recheck.getId());
+        else if (managed != null) managed.afterTurn(runId);
     }
 
     /** 每个派发周期调用：轮次已结束而复查没有结论的补做回写；排队中的复查轮次已在执行则转为进行中。 */
@@ -366,7 +420,7 @@ public class TicketRecheckService {
                 reason = run.errorMessage() == null ? "轮次状态 " + run.status() : run.errorMessage();
             }
             rechecks.finish(recheck.getId(), outcome, summary, abbreviate(reason, 500), now);
-            if (ticket == null) return;
+            if (ticket == null || ticket.getAssessmentId() != null) return;
             int ordinal = ordinal(recheck);
             String trigger = IterationTicketStateRules.label(recheck.getTriggerStatus());
             if (RESOLVED.equals(outcome)) {
@@ -481,7 +535,10 @@ public class TicketRecheckService {
         if (operator == null && !switches.recheck()) return null;
         IterationTicketEntity ticket = tickets.findById(ticketId);
         if (ticket == null) throw new IllegalArgumentException("工单不存在: " + ticketId);
-        if (!IterationTicketStateRules.CLOSED.equals(ticket.getStatus()) && !IterationTicketStateRules.RELEASED.equals(ticket.getStatus())) {
+        if (ticket.getAssessmentId() != null && !managed.closed(ticket.getAssessmentId())) {
+            throw new IllegalArgumentException("仅人工结案通过的处置可以生成应检项提议");
+        }
+        if (ticket.getAssessmentId() == null && !IterationTicketStateRules.CLOSED.equals(ticket.getStatus()) && !IterationTicketStateRules.RELEASED.equals(ticket.getStatus())) {
             throw new IllegalArgumentException("只有已上线、已关闭的工单才能沉淀为应检项");
         }
         if (isBlank(ticket.getSignature())) throw new IllegalArgumentException("这张工单不是巡检自动建的，没有签名，不能沉淀为应检项");
@@ -506,7 +563,7 @@ public class TicketRecheckService {
         params.put("signature", ticket.getSignature());
         params.put("ticketId", ticket.getId());
         params.put("ticketNo", ticket.getTicketNo());
-        String severity = Set.of("P0", "P1", "P2").contains(ticket.getSeverity()) ? ticket.getSeverity() : "P1";
+        String severity = Set.of("P0", "P1", "P2", "P3").contains(ticket.getSeverity()) ? ticket.getSeverity() : "P1";
         try {
             return checks.propose(line, environment, code, BACKFLOW_CATEGORY,
                     "确认已修复的问题不再出现：" + abbreviate(ticket.getTitle(), 170),
@@ -559,7 +616,14 @@ public class TicketRecheckService {
         }
         boolean proposed = !isBlank(ticket.getSignature())
                 && checks.find(ticket.getBusinessLineCode(), ticket.getEnvironmentCode(), checkCodeOf(ticket.getSignature())) != null;
-        return new RecheckView(ticketId, items.size(), passedAt, recoveredAt, proposed, items);
+        List<PatrolAttempt> attempts = ticket.getAssessmentId() == null ? List.of() : managedAttempts.list(ticket.getAssessmentId());
+        for (var row : attempts) {
+            if (!RESOLVED.equals(row.status()) || row.completedAt() == null) continue;
+            if (passedAt == null || row.completedAt().isAfter(passedAt)) passedAt = row.completedAt();
+            if (ticket.getEnvironmentCode().equals(row.targetEnv()) && !"PENDING_RELEASE".equals(row.triggerPoint())
+                    && (recoveredAt == null || row.completedAt().isBefore(recoveredAt))) recoveredAt = row.completedAt();
+        }
+        return new RecheckView(ticketId, items.size() + attempts.size(), passedAt, recoveredAt, proposed, items, attempts);
     }
 
     private void record(Long ticketId, String note) {

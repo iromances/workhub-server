@@ -161,7 +161,7 @@ class IterationTicketServiceTest {
                   escalation_level INT NOT NULL DEFAULT 0,
                   last_escalated_at TIMESTAMP,
                   first_seen_at TIMESTAMP, first_seen_source VARCHAR(16),
-                  initial_severity VARCHAR(16), peak_severity VARCHAR(16),
+                  initial_severity VARCHAR(16), peak_severity VARCHAR(16), assessment_id BIGINT,
                   closed_at TIMESTAMP,
                   created_by VARCHAR(64) NOT NULL,
                   version BIGINT NOT NULL DEFAULT 0,
@@ -174,6 +174,8 @@ class IterationTicketServiceTest {
                   id BIGINT AUTO_INCREMENT PRIMARY KEY,
                   ticket_id BIGINT NOT NULL,
                   action_type VARCHAR(32) NOT NULL,
+                  severity_snapshot VARCHAR(16),
+                  status_snapshot VARCHAR(32),
                   from_status VARCHAR(32),
                   to_status VARCHAR(32),
                   operator_user_name VARCHAR(64) NOT NULL,
@@ -235,6 +237,25 @@ class IterationTicketServiceTest {
     @AfterEach
     void tearDown() throws Exception {
         keepAlive.close();
+    }
+
+    @Test
+    void newP3WritesNeedALiveScopeButExistingP3RemainsReadableOnRollback() {
+        var request = new IterationTicketCreateRequest("改进归档监控", "P3", "BL000000", "PROD", "补充指标",
+                null, null, null, "dev1", null, null, null, null, null, null);
+        assertFalse(service.dashboardOptions().queueDefault());
+        assertThrows(IllegalArgumentException.class, () -> service.createManual(request, "admin"));
+        var grading = mock(cn.aslight.workhub.service.ops.grading.PatrolReportIntake.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "grading", grading);
+        when(grading.live("BL000000", "PROD")).thenReturn(true);
+        when(grading.managed("BL000000", "PROD")).thenReturn(true);
+        assertTrue(service.dashboardOptions().queueDefault());
+        assertEquals(List.of("PROD"), service.dashboardOptions().businessLines().getFirst().p3Environments());
+        var created = service.createManual(request, "admin");
+        assertEquals("P3", created.severity());
+        when(grading.live("BL000000", "PROD")).thenReturn(false);
+        assertThrows(IllegalArgumentException.class, () -> service.createManual(request, "admin"));
+        assertEquals("P3", service.detail(created.id()).severity());
     }
 
     @Test

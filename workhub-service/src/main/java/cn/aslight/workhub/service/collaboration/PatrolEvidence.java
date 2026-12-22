@@ -253,11 +253,9 @@ public class PatrolEvidence {
                 occurrence_hash,signature_hash,evidence_hash,verified,created_at) values(?,?,?,?,?,?,?,?,?,?,?)
                 """,id(),item.id(),run.id(),key,origin==null?null:origin.id(),relation,occurrence,signatureHash,
                     hash(cmd.encode(report.path("evidence"))),verified,cmd.now());
-            if (!AgentReportContract.ticketable(f)) continue;
-            var severity = List.of("P0","P1","P2");
-            // REQ-33693caf：数字员工没有预警级别，P0–P2 的已核实未解决发现都登记为 ALERT 候选，是否通报由巡检通报策略决定。
-            for (var channel : PatrolPolicy.effects(true,true,true,!signature.isBlank(),false,
-                    severity.indexOf(f.path("severity").asText()),2)) {
+            if (!AgentReportContract.patrolCandidate(f)) continue;
+            // 这里只登记逐项授权候选，实际动作仍由范围、核实结果与后端判级分别决定。
+            for (var channel : List.of("ALERT", "TICKET")) {
                 db.db.update("""
                     insert into pm_collab_effect(occurrence_hash,channel,threshold_code,run_id,finding_key,state,created_at,updated_at)
                     values(?,?,?,?,?,'CANDIDATE',?,?) on duplicate key update

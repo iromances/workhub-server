@@ -67,7 +67,7 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
         assertThrows(IllegalArgumentException.class,
                 () -> service.create(new NotifyPolicyRequest(" ", "", "P1", List.of("INBOX"), 30, 240, null), "admin"));
         assertThrows(IllegalArgumentException.class,
-                () -> service.create(new NotifyPolicyRequest("BL000012", "", "P3", List.of("INBOX"), 30, 240, null), "admin"));
+                () -> service.create(new NotifyPolicyRequest("BL000012", "", "P4", List.of("INBOX"), 30, 240, null), "admin"));
         assertThrows(IllegalArgumentException.class,
                 () -> service.create(new NotifyPolicyRequest("BL000012", "", "P1", List.of(), 30, 240, null), "admin"));
         assertThrows(IllegalArgumentException.class,
@@ -121,7 +121,7 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
                 new NotifyPolicyRequest("BL000012", "TEST", "p1", List.of("INBOX"), 15, 480, 6), "operator")).getMessage(),
                 "改成与另一条策略的业务线、环境、级别都相同");
         assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
-                new NotifyPolicyRequest("BL000012", "PROD", "P3", List.of("INBOX"), 15, 480, 6), "operator"), "级别每次都校验");
+                new NotifyPolicyRequest("BL000012", "PROD", "P4", List.of("INBOX"), 15, 480, 6), "operator"), "级别每次都校验");
         assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
                 new NotifyPolicyRequest("BL000012", "PROD", "P1", List.of(), 15, 480, 6), "operator"), "渠道每次都校验");
         assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
@@ -149,6 +149,16 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
 
         var shared = service.update(created.id(), new NotifyPolicyRequest("*", "", "P2", List.of("WECOM"), 15, 480, 6), "operator");
         assertEquals("*", shared.businessLineCode(), "挪到全部业务线也可以");
+    }
+
+    @Test
+    void improvementPolicyAlwaysHasAnIndividualInboxRoute() {
+        assertThrows(IllegalArgumentException.class, () -> service.create(
+                new NotifyPolicyRequest("BL000012", "PROD", "P3", List.of("WECOM"), null, null, 24), "operator"));
+        var p3 = service.create(new NotifyPolicyRequest("BL000012", "PROD", "P3", List.of("INBOX"), null, null, 24), "operator");
+        assertEquals(List.of("INBOX"), p3.channels());
+        assertThrows(IllegalArgumentException.class, () -> service.update(p3.id(),
+                new NotifyPolicyRequest("BL000012", "PROD", "P3", List.of("WECOM"), null, null, 24), "operator"));
     }
 
     @Test

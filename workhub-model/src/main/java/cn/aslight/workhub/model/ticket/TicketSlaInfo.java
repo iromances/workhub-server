@@ -18,5 +18,5 @@ public record TicketSlaInfo(
         LocalDateTime firstSeenAt,
         String firstSeenSource,
         String initialSeverity,
-        String peakSeverity) {
+        String peakSeverity, Long assessmentId) {
 }

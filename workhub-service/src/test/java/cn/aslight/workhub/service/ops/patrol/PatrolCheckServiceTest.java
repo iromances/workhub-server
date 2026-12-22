@@ -67,7 +67,7 @@ class PatrolCheckServiceTest extends PatrolSignalTestBase {
     void createRejectsBadCodesLevelsAndUnknownLines() {
         assertThrows(IllegalArgumentException.class, () -> service.create(request(LINE, ENV, "has-dash", "P1", null), "admin"));
         assertThrows(IllegalArgumentException.class, () -> service.create(request(LINE, ENV, "1STARTS_WITH_DIGIT", "P1", null), "admin"));
-        assertThrows(IllegalArgumentException.class, () -> service.create(request(LINE, ENV, "TOO_LOW", "P3", null), "admin"));
+        assertThrows(IllegalArgumentException.class, () -> service.create(request(LINE, ENV, "TOO_LOW", "P4", null), "admin"));
         assertThrows(IllegalArgumentException.class, () -> service.create(request(LINE, "UAT", "XXL_JOB", "P1", null), "admin"),
                 "环境不在这条业务线支持的范围里");
         assertThrows(IllegalArgumentException.class, () -> service.create(request("BL000099", ENV, "XXL_JOB", "P1", null), "admin"),

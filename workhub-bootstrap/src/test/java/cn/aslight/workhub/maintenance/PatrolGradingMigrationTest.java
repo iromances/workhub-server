@@ -25,6 +25,36 @@ class PatrolGradingMigrationTest {
         assertTrue(sql.get(2).contains("(business_line_code, environment_code, monitor_type, object_key, id)"));
     }
 
+    @Test
+    void reportMigrationKeepsExistingRowsAndPolicySemantics() throws Exception {
+        var sql = statements("V20261223_030000__patrol_report_and_targets.sql");
+        assertEquals(2, sql.size());
+        assertTrue(sql.getFirst().contains("risk_json LONGTEXT NULL"));
+        assertTrue(sql.getLast().contains("target_type VARCHAR(16) NULL"));
+        assertTrue(sql.getLast().contains("calendar_version VARCHAR(32) NULL"));
+        assertTrue(sql.getLast().contains("policy_version BIGINT NOT NULL DEFAULT 1"));
+        assertTrue(sql.stream().allMatch(s -> s.contains("ALTER TABLE") && !s.contains("DROP ")));
+    }
+
+    @Test
+    void assessmentHistoryStartsAtCutoverAndAllSideEffectsHaveUniqueKeys() throws Exception {
+        var sql = statements("V20261223_040000__patrol_assessments.sql");
+        assertEquals(9, sql.size());
+        assertTrue(sql.getFirst().contains("assessment_id BIGINT NULL"));
+        assertTrue(sql.get(2).contains("status_snapshot VARCHAR(32) NULL"));
+        assertTrue(sql.get(3).contains("'PATROL_BASELINE'"));
+        assertTrue(sql.get(3).contains("UTC_TIMESTAMP()"));
+        assertTrue(sql.get(3).contains("WHERE status <> 'CLOSED'"));
+        assertTrue(sql.get(4).contains("COLLATE utf8mb4_bin"));
+        assertTrue(sql.get(4).contains("uk_patrol_active (business_line_code, environment_code, signature, active_key)"));
+        assertTrue(sql.get(4).contains("idx_patrol_due (active_key, next_due_at, id)"));
+        assertTrue(sql.get(5).contains("uk_patrol_event_source (source_key)"));
+        assertTrue(sql.get(5).contains("uk_patrol_event_version (assessment_id, version)"));
+        assertTrue(sql.get(6).contains("uk_patrol_delivery (event_id, channel, target)"));
+        assertTrue(sql.get(7).contains("uk_recheck_attempt (assessment_id, trigger_point, fix_version, attempt_no)"));
+        assertTrue(sql.get(8).contains("idx_patrol_intake_scan (status, next_attempt_at, run_id)"));
+    }
+
     private List<String> statements(String migration) throws Exception {
         String sql;
         try (var input = getClass().getResourceAsStream("/db/schema/mysql/" + migration)) {

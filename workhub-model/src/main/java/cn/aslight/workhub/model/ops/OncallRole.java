@@ -5,7 +5,10 @@ public enum OncallRole {
     PRIMARY("主值班"),
     BACKUP("备值班"),
     DEV_OWNER("开发负责人"),
-    BIZ_OWNER("业务负责人");
+    BIZ_OWNER("业务负责人"),
+    DUTY_LEAD("值班负责人"),
+    FUND_OWNER("资金专项负责人"),
+    DATA_OWNER("数据专项负责人");
 
     private final String label;
 
