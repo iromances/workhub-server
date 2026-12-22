@@ -109,7 +109,8 @@ public class AgentOptionsService {
         var provider = providers.requireExisting(configuration.providerConfigId());
         String defaultModel = configuration.model() == null || configuration.model().isBlank()
                 ? provider.getDefaultModel() : configuration.model();
-        String defaultReasoning = provider.getDefaultReasoningLevel();
+        String defaultReasoning = configuration.reasoningLevel() == null || configuration.reasoningLevel().isBlank()
+                ? provider.getDefaultReasoningLevel() : configuration.reasoningLevel();
         if (!Boolean.TRUE.equals(provider.getEnabled()) || !"CLI".equalsIgnoreCase(provider.getChannelType())) {
             return new AgentModelOptionsResponse(false, provider.getChannelType(), null, defaultModel, defaultReasoning, List.of());
         }
@@ -118,7 +119,8 @@ public class AgentOptionsService {
         return new AgentModelOptionsResponse(true, provider.getChannelType(), cliType, defaultModel, defaultReasoning, models);
     }
 
-    private List<AgentModelOptionsResponse.ModelOption> loadCliModels(AiProviderConfigEntity provider, String cliType, boolean forceRefresh) {
+    /** 对话和员工配置共用同一个按接入版本隔离的缓存及进行中的查询。 */
+    List<AgentModelOptionsResponse.ModelOption> loadCliModels(AiProviderConfigEntity provider, String cliType, boolean forceRefresh) {
         var key = new CatalogKey(provider.getId(), provider.getVersion(), cliType);
         CompletableFuture<List<AgentModelOptionsResponse.ModelOption>> pending;
         boolean owner;

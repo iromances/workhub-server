@@ -566,6 +566,24 @@ class AgentChatExecutionServiceTest {
         assertNull(mapper.findConversation(conversation.id()).nativeSessionId());
     }
 
+    @Test
+    void apiTurnPassesTheSnapshottedReasoningLevelToTheGateway() {
+        providers.getEnabledById(1L).setDefaultReasoningLevel("low");
+        var agent = enabledAgent("owner", "API");
+        var run = chatRun(agent, "本轮任务", "k1", "owner");
+        var spec = json.readValue(run.specificationJson(), AgentRunSpec.class);
+        jdbc.update("UPDATE pm_agent_run SET specification_json=? WHERE id=?",
+                json.writeValueAsString(new AgentRunSpec(spec.objective(), spec.scopes(), "high")), run.id());
+        var gateway = mock(AiGatewayClient.class);
+        when(gateway.executeAgentApi(any())).thenReturn(AiGatewayResult.succeeded("答复", "configured", "configured-model", 10));
+
+        var claim = store.claim();
+        dispatcher(null, gateway, workspaces, memory).execute(claim.id(), claim.ownerToken());
+
+        verify(gateway).executeAgentApi(argThat(in -> "high".equals(in.reasoningLevel())));
+        assertEquals("COMPLETED", store.get(run.id()).status());
+    }
+
     /** REQ-09dc7a9d：API 轮次单次模型调用的超时固定 300 秒，不再随已耗时缩短。 */
     @Test
     void apiTurnAlwaysRequestsTheFixedCallTimeout() throws Exception {

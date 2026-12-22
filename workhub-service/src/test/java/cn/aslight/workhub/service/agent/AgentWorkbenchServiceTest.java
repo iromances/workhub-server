@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentMonitorRunMapper;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
+import cn.aslight.workhub.dao.ai.AiProviderConfigMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.system.DictMapper;
 import cn.aslight.workhub.model.agent.*;
@@ -217,7 +218,7 @@ class AgentWorkbenchServiceTest {
 
     /**
      * REQ-09dc7a9d、REQ-33693caf：行动上限、预警配置与并行轮次已从数字员工的配置里删除；
-     * 存量 JSON 与旧页面请求里的旧键被忽略，保存后的配置只有 名称、描述、接入配置、模型、业务线、岗位 六项。
+     * 存量 JSON 与旧页面请求里的旧键被忽略，未指定推理强度时保留继承语义。
      */
     @Test
     void configurationCarryingTheRemovedKeysStillLoadsAndSaves() {
@@ -236,7 +237,8 @@ class AgentWorkbenchServiceTest {
         for (String key : List.of("maxSteps", "maxRunSeconds", "maxConcurrentRuns", "alertLevel", "alertChannels", "alertWebhook")) {
             assertFalse(stored.contains("\"" + key + "\""), stored);
         }
-        assertEquals(List.of("name", "description", "providerConfigId", "model", "scopes", "position"), keysOf(stored));
+        assertEquals(List.of("name", "description", "providerConfigId", "model", "scopes", "position", "reasoningLevel"), keysOf(stored));
+        assertNull(saved.configuration().reasoningLevel());
         // 迁移执行前入队的轮次快照仍带旧键：新代码照常读取
         var snapshot = json.readValue("""
                 {"name":"老员工","description":"按职责回答","providerConfigId":1,"model":"first-model","scopes":[],
@@ -244,6 +246,7 @@ class AgentWorkbenchServiceTest {
                 """, AgentConfiguration.class);
         assertEquals("老员工", snapshot.name());
         assertEquals("first-model", snapshot.model());
+        assertNull(snapshot.reasoningLevel());
         assertNull(snapshot.position());
         assertTrue(snapshot.allowsScope(testScope), "空业务线表示不限");
     }
@@ -443,6 +446,66 @@ class AgentWorkbenchServiceTest {
     }
 
     // ---- 轮次入队 ----
+
+    @Test
+    void selectingModelAndLevelPersistsTheResolvedBindingAndAppliesToApiRuns() {
+        var provider = providers.requireExisting(1L);
+        provider.setDefaultReasoningLevel("high");
+        var catalog = mock(AiProviderConfigMapper.class);
+        when(catalog.findAll()).thenReturn(List.of(provider));
+        service.setConfigurationModels(new AgentConfigurationModelService(
+                mock(AgentAccessService.class), mapper, catalog, mock(AgentOptionsService.class), json));
+        var request = json.readValue("""
+                {"configuration":{"name":"小吴","description":"整理汇总","providerConfigId":null,
+                 "model":"configured-model","reasoningLevel":"high","scopes":[]}}
+                """, AgentSaveRequest.class);
+        var created = service.create(request, "owner");
+        assertEquals(1L, created.configuration().providerConfigId());
+        assertEquals("configured-model", created.configuration().model());
+        assertEquals("high", created.configuration().reasoningLevel());
+        var invalid = request.configuration().withModel(null, "configured-model", "max");
+        assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new AgentSaveRequest(created.version(), invalid), "owner"));
+        // 旧客户端只修改描述时，未回传的新字段仍须保留。接入默认值后来发生变化也不能改变员工选择。
+        provider.setDefaultReasoningLevel("low");
+        var changed = service.update(created.id(), new AgentSaveRequest(created.version(),
+                new AgentConfiguration("小吴", "更新描述", 1L, "configured-model", List.of(), null)), "owner");
+        assertEquals("high", changed.configuration().reasoningLevel());
+        verify(catalog, times(2)).findAll();
+        var enabled = service.setEnabled(created.id(), changed.version(), true, "owner");
+        var turn = send(enabled, "模型验证", "汇总", "api-default");
+        var detail = service.runDetail(enabled.id(), turn.run().id(), "owner");
+        assertEquals("high", detail.spec().reasoningLevel());
+        assertEquals("high", detail.configuration().reasoningLevel());
+    }
+
+    @Test
+    void changedSelectionRequiresAccessAndCurrentVersionAndConversationStillOverridesIt() {
+        var employee = enabledAgent();
+        var provider = providers.requireExisting(1L);
+        provider.setChannelType("CLI");
+        provider.setCliType("ZCODE");
+        provider.setDefaultReasoningLevel("low");
+        var models = mock(AgentConfigurationModelService.class);
+        service.setConfigurationModels(models);
+        when(models.resolve("glm-5.4", "max", employee.configuration()))
+                .thenReturn(new AgentConfigurationModelService.Selection(1L, "vendor/glm-5.4", "max"));
+        var selection = employee.configuration().withModel(null, "glm-5.4", "max");
+        var request = new AgentSaveRequest(employee.version(), selection);
+        assertThrows(AccessDeniedException.class, () -> service.update(employee.id(), request, "other"));
+        assertThrows(IllegalStateException.class, () -> service.update(employee.id(),
+                new AgentSaveRequest(employee.version() - 1, selection), "owner"));
+        verifyNoInteractions(models);
+        var saved = service.update(employee.id(), request, "owner");
+        assertEquals("vendor/glm-5.4", saved.configuration().model());
+        assertEquals("max", saved.configuration().reasoningLevel());
+        var first = send(saved, "普通会话", "整理", "one");
+        var conversation = conversations.create(saved.id(), new AgentConversationCreateRequest("临时设置", null, "high"), "owner");
+        var second = conversations.send(saved.id(), conversation.id(), new AgentMessageSendRequest("整理", "two"), "owner");
+        assertEquals("max", service.runDetail(saved.id(), first.run().id(), "owner").spec().reasoningLevel());
+        assertEquals("high", service.runDetail(saved.id(), second.run().id(), "owner").spec().reasoningLevel());
+        assertEquals("max", service.detail(saved.id(), "owner").configuration().reasoningLevel());
+    }
 
     @Test
     void enqueuedTurnKeepsConfigurationProviderAndScopeSnapshotWhenAgentChanges() {

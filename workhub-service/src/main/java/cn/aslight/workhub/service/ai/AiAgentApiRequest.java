@@ -1,6 +1,10 @@
 package cn.aslight.workhub.service.ai;
 
-/** 来自受信任任务运行器的请求；Provider 和模型来自已保存的 Agent 快照。 */
+/** 接入、模型和推理强度来自轮次快照。旧快照缺少强度时沿用接入默认值。 */
 public record AiAgentApiRequest(Long providerConfigId, String model, String prompt, int timeoutSeconds,
-                                int expectedProviderVersion, String expectedApiProtocol) {
+                                int expectedProviderVersion, String expectedApiProtocol, String reasoningLevel) {
+    public AiAgentApiRequest(Long providerConfigId, String model, String prompt, int timeoutSeconds,
+                             int expectedProviderVersion, String expectedApiProtocol) {
+        this(providerConfigId, model, prompt, timeoutSeconds, expectedProviderVersion, expectedApiProtocol, null);
+    }
 }
