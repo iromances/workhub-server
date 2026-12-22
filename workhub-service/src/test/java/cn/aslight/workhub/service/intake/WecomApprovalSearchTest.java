@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.dao.intake.IntakeMapper;
+import cn.aslight.workhub.integration.wecom.WecomContactClient;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
@@ -19,11 +20,13 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
 
     private final SysConfigService config = mock(SysConfigService.class);
     private final WecomApprovalClient client = mock(WecomApprovalClient.class);
+    private final WecomContactClient contactClient = mock(WecomContactClient.class);
     private WecomApprovalService service;
 
     @BeforeEach
     void setUp() {
-        service = new WecomApprovalService(client, new WecomApprovalAccess(config), mock(IntakeMapper.class), mapper, null);
+        service = new WecomApprovalService(client, new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)),
+                mock(IntakeMapper.class), mapper, null);
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");
@@ -173,6 +176,24 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
 
         mapper.updateHistory(state(NOW - 365 * DAY, NOW - 365 * DAY));
         assertTrue(service.search(request, "tester").sync().historyComplete());
+    }
+
+    /** REQ-c90e9b73：审批人下拉里不在 WorkHub 建过号、也没配映射的人，用企微通讯录里的姓名；通讯录里也没有的用 userid 本身。 */
+    @Test
+    void approverOptionsFallBackToTheWecomDirectoryNames() {
+        long a = seedApproval("A", "DEVELOPMENT", NOW - 100, 1, NOW);
+        seedApprover(a, "u7");
+        seedApprover(a, "u8");
+        doReturn(List.of(new WecomContactClient.Member("u7", "王五", null, 1, null, List.of())))
+                .when(contactClient).members(CORP, "mock-only");
+        var request = new WecomApproval.Search(null, NOW - 350, NOW, null);
+
+        var page = service.search(request, "tester");
+
+        assertEquals(List.of(new WecomApproval.Approver("u7", "王五"), new WecomApproval.Approver("u8", "u8")), page.approvers());
+        assertEquals(List.of("A"), codes(page));
+        verify(contactClient, times(1)).members(CORP, "mock-only");
+        verifyNoInteractions(client);
     }
 
     private static WecomApprovalSyncStateEntity state(long since, long covered) {

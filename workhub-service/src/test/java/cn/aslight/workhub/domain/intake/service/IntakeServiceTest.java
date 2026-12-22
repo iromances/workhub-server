@@ -27,6 +27,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -2177,5 +2178,162 @@ class IntakeServiceTest {
         verify(intakeHistoryMapper).insert(historyCaptor.capture());
         assertEquals("生成 SQL 草稿", historyCaptor.getValue().getActionSummary());
         assertEquals("SELECT * FROM pay_order WHERE status = :status;", detail.structuredData().sqlDraft().sql());
+    }
+
+    // ---------- REQ-c90e9b73：审批单同步对账后回填提出人、所在部门 ----------
+
+    /** 收录时写下的样子：两列、JSON（含 fields 两项）、原文两行都是待核实。 */
+    private static final String IDENTITY_JSON = """
+            {"approvalCode":"202612170001","proposerName":"待核实","department":"待核实",
+             "requirementName":"中恒项目融资租赁合同编号修正",
+             "fields":[{"label":"审批编号","value":"202612170001"},
+                       {"label":"提出人","value":"待核实"},
+                       {"label":"所在部门","value":"待核实"}]}""";
+    private static final String IDENTITY_RAW = "审批编号：202612170001\n提出人：待核实\n所在部门：待核实\n需求描述：改编号\n";
+
+    @Test
+    void backfillApprovalIdentity_replacesThePlaceholdersEverywhereAndRecordsHistory() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeHistoryMapper historyMapper = mock(IntakeHistoryMapper.class);
+        IntakeService service = identityService(intakeMapper, historyMapper);
+        when(intakeMapper.findById(323L)).thenReturn(importedIntake("企微审批导入", "待核实", "待核实", IDENTITY_JSON, IDENTITY_RAW));
+
+        assertTrue(service.backfillApprovalIdentity(323L, " 张三 ", "研发部"));
+
+        verify(intakeMapper).updateApprovalIdentity(323L, "张三", "研发部");
+        ArgumentCaptor<String> json = ArgumentCaptor.forClass(String.class);
+        verify(intakeMapper).updateStructuredData(eq(323L), json.capture());
+        var payload = new ObjectMapper().readTree(json.getValue());
+        assertEquals("张三", payload.path("proposerName").asString(), json.getValue());
+        assertEquals("研发部", payload.path("department").asString(), json.getValue());
+        assertEquals("张三", payload.path("fields").get(1).path("value").asString());
+        assertEquals("研发部", payload.path("fields").get(2).path("value").asString());
+        assertEquals("202612170001", payload.path("fields").get(0).path("value").asString(), "别的项不动");
+        assertEquals("中恒项目融资租赁合同编号修正", payload.path("requirementName").asString(), "别的字段不动");
+        verify(intakeMapper).updateFieldValueByLabel(323L, "提出人", "张三");
+        verify(intakeMapper).updateFieldValueByLabel(323L, "所在部门", "研发部");
+        ArgumentCaptor<String> raw = ArgumentCaptor.forClass(String.class);
+        verify(intakeMapper).updateRawContent(eq(323L), raw.capture());
+        assertEquals("审批编号：202612170001\n提出人：张三\n所在部门：研发部\n需求描述：改编号\n", raw.getValue());
+        ArgumentCaptor<IntakeHistoryEntity> history = ArgumentCaptor.forClass(IntakeHistoryEntity.class);
+        verify(historyMapper).insert(history.capture());
+        assertEquals("UPDATE", history.getValue().getActionType());
+        assertEquals("回填提出人与部门", history.getValue().getActionSummary());
+        assertEquals("提出人：待核实 -> 张三\n所在部门：待核实 -> 研发部", history.getValue().getDetailText());
+        assertEquals("wecom-sync", history.getValue().getOperatorUserName());
+        verify(intakeMapper, never()).updateFormalFields(any());
+    }
+
+    @Test
+    void backfillApprovalIdentity_keepsAProposerThatIsNotAPlaceholder() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeHistoryMapper historyMapper = mock(IntakeHistoryMapper.class);
+        IntakeService service = identityService(intakeMapper, historyMapper);
+        when(intakeMapper.findById(323L)).thenReturn(importedIntake("企微审批导入", "李四", "待核实",
+                IDENTITY_JSON.replace("\"proposerName\":\"待核实\"", "\"proposerName\":\"李四\"")
+                        .replace("{\"label\":\"提出人\",\"value\":\"待核实\"}", "{\"label\":\"提出人\",\"value\":\"李四\"}"),
+                IDENTITY_RAW.replace("提出人：待核实", "提出人：李四")));
+
+        assertTrue(service.backfillApprovalIdentity(323L, "张三", "研发部"), "部门还能回填");
+
+        verify(intakeMapper).updateApprovalIdentity(323L, "李四", "研发部");
+        ArgumentCaptor<String> json = ArgumentCaptor.forClass(String.class);
+        verify(intakeMapper).updateStructuredData(eq(323L), json.capture());
+        var payload = new ObjectMapper().readTree(json.getValue());
+        assertEquals("李四", payload.path("proposerName").asString(), "提出人已是具体值，和审批单不同也不改");
+        assertEquals("李四", payload.path("fields").get(1).path("value").asString());
+        assertEquals("研发部", payload.path("department").asString());
+        assertEquals("研发部", payload.path("fields").get(2).path("value").asString());
+        verify(intakeMapper, never()).updateFieldValueByLabel(eq(323L), eq("提出人"), any());
+        verify(intakeMapper).updateFieldValueByLabel(323L, "所在部门", "研发部");
+        ArgumentCaptor<String> raw = ArgumentCaptor.forClass(String.class);
+        verify(intakeMapper).updateRawContent(eq(323L), raw.capture());
+        assertEquals("审批编号：202612170001\n提出人：李四\n所在部门：研发部\n需求描述：改编号\n", raw.getValue());
+        ArgumentCaptor<IntakeHistoryEntity> history = ArgumentCaptor.forClass(IntakeHistoryEntity.class);
+        verify(historyMapper).insert(history.capture());
+        assertEquals("所在部门：待核实 -> 研发部", history.getValue().getDetailText());
+    }
+
+    @Test
+    void backfillApprovalIdentity_doesNothingWhenNoPlaceholderCanBeReplaced() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeHistoryMapper historyMapper = mock(IntakeHistoryMapper.class);
+        IntakeService service = identityService(intakeMapper, historyMapper);
+        String resolved = IDENTITY_JSON.replace("\"proposerName\":\"待核实\"", "\"proposerName\":\"张三\"")
+                .replace("\"department\":\"待核实\"", "\"department\":\"研发部\"")
+                .replace("{\"label\":\"提出人\",\"value\":\"待核实\"}", "{\"label\":\"提出人\",\"value\":\"张三\"}")
+                .replace("{\"label\":\"所在部门\",\"value\":\"待核实\"}", "{\"label\":\"所在部门\",\"value\":\"研发部\"}");
+
+        IntakeRecordEntity noSourceKey = importedIntake("企微审批导入", "待核实", "待核实", IDENTITY_JSON, IDENTITY_RAW);
+        noSourceKey.setExternalMessageId(null);
+        when(intakeMapper.findById(323L)).thenReturn(
+                importedIntake("企微审批导入", "张三", "研发部", resolved, IDENTITY_RAW),
+                importedIntake("企微审批导入", "待核实", "待核实", IDENTITY_JSON, IDENTITY_RAW),
+                importedIntake("需求截图附件录入", "待核实", "待核实", IDENTITY_JSON, IDENTITY_RAW),
+                noSourceKey);
+        when(intakeMapper.findById(999L)).thenReturn(null);
+
+        assertFalse(service.backfillApprovalIdentity(323L, "李四", "财务部"), "两格都已是具体值：审批单后来变了也不跟着改");
+        assertFalse(service.backfillApprovalIdentity(323L, "待核实", " "), "新值还是待核实的不换");
+        assertFalse(service.backfillApprovalIdentity(323L, null, null));
+        assertFalse(service.backfillApprovalIdentity(323L, "张三", "研发部"), "不是企微审批收录的不处理");
+        assertFalse(service.backfillApprovalIdentity(323L, "张三", "研发部"), "没有来源键的不算企微审批收录");
+        assertFalse(service.backfillApprovalIdentity(999L, "张三", "研发部"), "需求不存在");
+
+        verify(intakeMapper, never()).updateApprovalIdentity(any(), any(), any());
+        verify(intakeMapper, never()).updateRawContent(any(), any());
+        verify(intakeMapper, never()).updateStructuredData(any(), any());
+        verify(intakeMapper, never()).updateFieldValueByLabel(any(), any(), any());
+        verifyNoInteractions(historyMapper);
+    }
+
+    @Test
+    void backfillApprovalIdentity_toleratesMissingOrUnreadableStructuredJson() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeService service = identityService(intakeMapper, mock(IntakeHistoryMapper.class));
+        when(intakeMapper.findById(323L)).thenReturn(importedIntake("企微审批导入", "待核实", "待核实", null, IDENTITY_RAW));
+        IntakeRecordEntity broken = importedIntake("企微审批导入", "待核实", "待核实", "{不是 JSON", IDENTITY_RAW);
+        broken.setId(324L);
+        when(intakeMapper.findById(324L)).thenReturn(broken);
+
+        assertTrue(service.backfillApprovalIdentity(323L, "张三", "研发部"));
+        assertTrue(service.backfillApprovalIdentity(324L, "张三", "研发部"));
+
+        verify(intakeMapper, never()).updateStructuredData(any(), any());
+        verify(intakeMapper).updateApprovalIdentity(323L, "张三", "研发部");
+        verify(intakeMapper).updateApprovalIdentity(324L, "张三", "研发部");
+        verify(intakeMapper).updateFieldValueByLabel(323L, "提出人", "张三");
+        verify(intakeMapper).updateFieldValueByLabel(324L, "提出人", "张三");
+    }
+
+    @Test
+    void backfillApprovalIdentity_leavesRawContentAloneWhenTheLineIsNotThePlaceholder() {
+        IntakeMapper intakeMapper = mock(IntakeMapper.class);
+        IntakeService service = identityService(intakeMapper, mock(IntakeHistoryMapper.class));
+        when(intakeMapper.findById(323L)).thenReturn(importedIntake("企微审批导入", "待核实", "待核实", null,
+                "审批编号：202612170001\n提出人：李四\n所在部门：研发部\n"));
+
+        assertTrue(service.backfillApprovalIdentity(323L, "张三", "研发部"));
+
+        verify(intakeMapper).updateApprovalIdentity(323L, "张三", "研发部");
+        verify(intakeMapper, never()).updateRawContent(any(), any());
+    }
+
+    private static IntakeService identityService(IntakeMapper intakeMapper, IntakeHistoryMapper historyMapper) {
+        return new IntakeService(intakeMapper, historyMapper, mock(AttachmentService.class), new IntakeStructuredDataExtractor(),
+                mock(IntakeEnrichmentService.class), mock(CodexCliSqlDraftGenerator.class), new ObjectMapper());
+    }
+
+    private static IntakeRecordEntity importedIntake(String sourceType, String proposer, String department, String json,
+                                                     String rawContent) {
+        IntakeRecordEntity row = new IntakeRecordEntity();
+        row.setId(323L);
+        row.setSourceType(sourceType);
+        row.setExternalMessageId("WECOM:demo:202612170001");
+        row.setProposerName(proposer);
+        row.setDepartment(department);
+        row.setStructuredDataJson(json);
+        row.setRawContent(rawContent);
+        return row;
     }
 }

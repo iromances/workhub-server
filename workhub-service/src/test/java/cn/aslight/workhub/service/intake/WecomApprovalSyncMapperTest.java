@@ -197,9 +197,50 @@ class WecomApprovalSyncMapperTest extends WecomApprovalSyncTestBase {
                         + "失败未满 1 小时、重试用完的都不补");
     }
 
+    /**
+     * REQ-c90e9b73：提出人还是待核实的行每天重读一次，不看状态和提单时间；刚读过不到一天的不读；
+     * 提出人已经解析出来的不读；审批中的照旧每轮读。
+     */
+    @Test
+    void refreshCandidatesRereadUnresolvedApplicantsOnceADay() {
+        String dev = "DEVELOPMENT";
+        long stale = seedSyncedApproval("U1", dev, NOW - 100 * DAY, 2, NOW - 2 * DAY);
+        seedSyncedApproval("U2", dev, NOW - 100 * DAY, 2, NOW - HOUR);
+        seedSyncedApproval("U3", dev, NOW - 100 * DAY, 2, NOW - 2 * DAY);
+        long inflight = seedSyncedApproval("U4", dev, NOW - 10 * DAY, 1, NOW - 60);
+        jdbc.update("UPDATE pm_intake_wecom_approval SET applicant_name = ? WHERE approval_code IN ('U1', 'U2', 'U4')",
+                WecomApprovalParser.UNVERIFIED);
+
+        assertEquals(List.of(stale, inflight), candidates(dev, 200),
+                "待核实的行上次读取超过一天才读，上次读得早的排前面；刚读过的、提出人已解析的不读；审批中的照旧每轮读");
+    }
+
+    /** REQ-c90e9b73：只重写提出人、正文和读取时间；详情摘要、概要、审批人都不动。 */
+    @Test
+    void updateIdentityRewritesApplicantAndContentOnly() {
+        long id = seedApproval("I1", "DEVELOPMENT", NOW - 5 * DAY, 2, NOW);
+        seedApprover(id, "u1");
+        String content = "{\"department\":\"研发部\",\"fields\":[],\"opinions\":[],\"comments\":[],\"attachments\":[]}";
+
+        assertEquals(1, mapper.updateIdentity(id, "张三", content, WecomApproval.ContentStatus.SYNCED.code, NOW + 10));
+
+        var row = mapper.findById(id);
+        assertEquals("张三", row.getApplicantName());
+        assertEquals("研发部", WecomApprovalContent.fromJson(row.getContentJson()).department());
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row.getContentStatus());
+        assertEquals(NOW + 10, row.getDetailSyncedAt());
+        assertEquals("hash-I1", row.getDetailHash(), "详情摘要没变");
+        assertEquals(2, row.getStatus());
+        assertEquals(1L, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM pm_intake_wecom_approval_approver WHERE approval_id = ?", Long.class, id),
+                "审批人不重写");
+        assertEquals(0, mapper.updateIdentity(-1L, "张三", content, 1, NOW));
+    }
+
     private List<Long> candidates(String type, int limit) {
         return mapper.findRefreshCandidates(CORP, List.of(type), NOW - 30 * DAY, NOW - 31 * DAY, NOW - 24 * HOUR,
-                NOW - WecomApprovalSyncService.CONTENT_RETRY_SECONDS, limit).stream().map(row -> row.getId()).toList();
+                NOW - WecomApprovalSyncService.CONTENT_RETRY_SECONDS, WecomApprovalParser.UNVERIFIED, limit).stream()
+                .map(row -> row.getId()).toList();
     }
 
     @Test

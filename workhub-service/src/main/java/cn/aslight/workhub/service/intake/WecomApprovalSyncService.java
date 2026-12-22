@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalApproverEntity;
@@ -30,6 +31,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -40,6 +42,8 @@ import java.util.regex.Pattern;
  * 附件文件从企微下载后存进附件表（v1.3），逐个入库、逐个记进度，一轮没做完下一轮接着做。
  * 多个实例共用一个库时靠状态表的租约保证同一时刻只有一个在同步。
  * 任一步预算用完或企微限流即收尾，已入库的数据保留，没做完的留给下一轮。
+ * 提出人与提单部门按管理员映射、企微通讯录解析，仍是待核实的行每天重读一次；每轮跟进后对一次账，
+ * 把仍是待核实的已收录需求回填（REQ-c90e9b73）。
  */
 @Service
 public class WecomApprovalSyncService {
@@ -53,6 +57,8 @@ public class WecomApprovalSyncService {
     static final int MANUAL_CALL_BUDGET = 100;
     static final long MANUAL_TIME_BUDGET = 20;
     static final int REFRESH_LIMIT = 2000;
+    /** 一轮对账最多处理多少条仍是待核实的已收录需求；真超过这个数，下一轮接着做。 */
+    static final int RECONCILE_LIMIT = 500;
     static final int LIST_PAGE_SIZE = 100;
     static final long LEASE_SECONDS = 90;
     static final int RENEW_EVERY_CALLS = 20;
@@ -89,6 +95,8 @@ public class WecomApprovalSyncService {
     private final WecomApprovalSyncMapper mapper;
     private final WecomApprovalAttachments attachments;
     private final SysConfigService settings;
+    private final IntakeMapper intakeMapper;
+    private final IntakeService intake;
     private final TransactionTemplate transaction;
     private final ObjectMapper json;
     private final Clock clock;
@@ -98,19 +106,23 @@ public class WecomApprovalSyncService {
     @Autowired
     public WecomApprovalSyncService(WecomApprovalClient client, WecomApprovalAccess access,
                                     WecomApprovalSyncMapper mapper, WecomApprovalAttachments attachments,
-                                    SysConfigService settings, PlatformTransactionManager transactions, ObjectMapper json) {
-        this(client, access, mapper, attachments, settings, transactions, json, Clock.systemUTC(), 150);
+                                    SysConfigService settings, IntakeMapper intakeMapper, IntakeService intake,
+                                    PlatformTransactionManager transactions, ObjectMapper json) {
+        this(client, access, mapper, attachments, settings, intakeMapper, intake, transactions, json,
+                Clock.systemUTC(), 150);
     }
 
     WecomApprovalSyncService(WecomApprovalClient client, WecomApprovalAccess access, WecomApprovalSyncMapper mapper,
-                             WecomApprovalAttachments attachments, SysConfigService settings,
-                             PlatformTransactionManager transactions, ObjectMapper json,
+                             WecomApprovalAttachments attachments, SysConfigService settings, IntakeMapper intakeMapper,
+                             IntakeService intake, PlatformTransactionManager transactions, ObjectMapper json,
                              Clock clock, long minCallIntervalMillis) {
         this.client = client;
         this.access = access;
         this.mapper = mapper;
         this.attachments = attachments;
         this.settings = settings;
+        this.intakeMapper = intakeMapper;
+        this.intake = intake;
         this.transaction = new TransactionTemplate(transactions);
         this.json = json;
         this.clock = clock;
@@ -162,6 +174,7 @@ public class WecomApprovalSyncService {
             mapper.markStarted(scope.corpId(), now);
             discover(run, scope, now);
             refresh(run, scope, now);
+            reconcile(run, scope);
             if (!manual) {
                 backfill(run, scope);
             }
@@ -188,10 +201,11 @@ public class WecomApprovalSyncService {
         }
     }
 
+    /** 状态跟进：审批中且近 30 天的每轮都读，其余按各自的节奏；提出人还没解析出来的每天读一次（REQ-c90e9b73）。 */
     private void refresh(Run run, Scope scope, long now) {
         var candidates = mapper.findRefreshCandidates(scope.corpId(), new ArrayList<>(scope.templates().keySet()),
                 now - INFLIGHT_EVERY_RUN_DAYS * DAY, now - ENDED_REFRESH_DAYS * DAY, now - DAY, now - CONTENT_RETRY_SECONDS,
-                REFRESH_LIMIT);
+                WecomApprovalParser.UNVERIFIED, REFRESH_LIMIT);
         for (var row : candidates) {
             fetch(run, scope, row.getTemplateType(), row.getTemplateId(), row.getApprovalCode());
         }
@@ -268,13 +282,14 @@ public class WecomApprovalSyncService {
             return;
         }
         List<Approver> approvers = approvers(info);
-        WecomApprovalContent.Stored content = content(code, info);
+        WecomApprovalContent.Stored content = content(scope, code, info);
         if (content == null) {
             run.failed++;
         }
         String hash = hash(info);
         String detailTemplate = info.path("template_id").asString("").strip();
         String templateName = info.path("sp_name").asString("").strip();
+        String resolvedApplicant = applicant(scope, info, code);
         long syncedAt = now();
         Saved saved = transaction.execute(status -> {
             var existing = mapper.findApproval(scope.corpId(), code);
@@ -287,6 +302,16 @@ public class WecomApprovalSyncService {
             boolean retryDue = retryAt == null || syncedAt >= retryAt;
             WecomApprovalContent.Stored stored = content == null || previous == null ? content
                     : content.keepSynced(previous, detailChanged, retryDue);
+            // 已是具体值的提出人、部门不退回待核实（REQ-c90e9b73）：通讯录临时读不到时会算出待核实。
+            String applicant = existing == null ? resolvedApplicant
+                    : keepResolved(existing.getApplicantName(), resolvedApplicant);
+            if (stored != null && previous != null) {
+                stored = stored.withDepartment(keepResolved(previous.department(), stored.department()));
+            }
+            // 详情没变，只是提出人或部门变了（从待核实解析出来，或管理员改了映射）。
+            boolean identityChanged = existing != null && stored != null && previous != null
+                    && (!Objects.equals(applicant, existing.getApplicantName())
+                        || !Objects.equals(stored.department(), previous.department()));
             var row = new WecomApprovalRecordEntity();
             row.setCorpId(scope.corpId());
             row.setApprovalCode(code);
@@ -295,7 +320,7 @@ public class WecomApprovalSyncService {
             row.setTemplateName(templateName.isEmpty() ? "企微审批" : templateName);
             row.setApplyTime(applyTime);
             row.setStatus(info.path("sp_status").asInt(0));
-            row.setApplicantName(applicant(scope, info));
+            row.setApplicantName(applicant);
             row.setDetailHash(hash);
             row.setDetailSyncedAt(syncedAt);
             row.setContentJson(stored == null ? null : WecomApprovalContent.toJson(stored));
@@ -312,9 +337,16 @@ public class WecomApprovalSyncService {
                 id = existing.getId();
                 replaceApprovers(id, approvers);
                 run.updated++;
-            } else if (content != null && needsContent(existing.getContentStatus())) {
+            } else if (content != null && (needsContent(existing.getContentStatus()) || identityChanged)) {
                 // 加正文、附件列之前同步的存量行，或上次没做完的行：摘要没变也要把正文与附件补上。
-                mapper.fillContent(existing.getId(), syncedAt, row.getContentJson(), row.getContentStatus());
+                // 提出人或部门也变了时连它们一起写。
+                if (identityChanged) {
+                    mapper.updateIdentity(existing.getId(), applicant, row.getContentJson(), row.getContentStatus(),
+                            syncedAt);
+                    run.identityFixed++;
+                } else {
+                    mapper.fillContent(existing.getId(), syncedAt, row.getContentJson(), row.getContentStatus());
+                }
                 id = existing.getId();
                 run.updated++;
             } else {
@@ -355,11 +387,76 @@ public class WecomApprovalSyncService {
     /**
      * 正文解析失败不影响概要入库：状态、申请人照常更新，正文留空并记一次失败，不在这里猜内容。
      */
-    private WecomApprovalContent.Stored content(String code, JsonNode info) {
+    private WecomApprovalContent.Stored content(Scope scope, String code, JsonNode info) {
         try {
-            return WecomApprovalContent.stored(info, WecomApprovalParser.parse(info), access);
+            return WecomApprovalContent.stored(info, WecomApprovalParser.parse(info), access, scope);
         } catch (IllegalArgumentException ex) {
             log.warn("Wecom approval content not parsable. code={}, reason={}", code, ex.getMessage());
+            return null;
+        }
+    }
+
+    /** 提出人的显示名：企微详情里直接给的 name，或按 userid 取到的（管理员映射、企微通讯录），都没有时是待核实。 */
+    private String applicant(Scope scope, JsonNode info, String code) {
+        String userid = info.path("applyer").path("userid").asString("").strip();
+        String name = info.path("applyer").path("name").asString("").strip();
+        if (userid.isEmpty() && name.isEmpty()) {
+            // 没有 userid 就无从查通讯录。记下来，排查「一直是待核实」时能分清是企微没给还是通讯录里没有。
+            log.warn("Wecom approval detail has no applicant userid. code={}", code);
+        }
+        return access.displayName(scope, "user", userid, name.isEmpty() ? WecomApprovalParser.UNVERIFIED : name);
+    }
+
+    /** 已是具体值的提出人、部门不退回待核实（REQ-c90e9b73）：通讯录临时读不到时会算出待核实。 */
+    private static String keepResolved(String current, String next) {
+        return WecomApprovalParser.unresolved(next) && !WecomApprovalParser.unresolved(current) ? current : next;
+    }
+
+    /**
+     * 对账（REQ-c90e9b73）：提出人或部门仍是待核实的已收录需求，按它来源的审批单当前的值回填。不调企微。
+     * 单条出错只记告警，本轮继续；条件还是待核实，下一轮会再试。
+     */
+    private void reconcile(Run run, Scope scope) {
+        var pending = intakeMapper.findImportedAwaitingIdentity(WecomApprovalMaterial.SOURCE,
+                WecomApprovalParser.UNVERIFIED, RECONCILE_LIMIT);
+        for (var record : pending) {
+            var approval = sourceApproval(scope, record.getExternalMessageId());
+            if (approval == null) {
+                continue;
+            }
+            try {
+                if (intake.backfillApprovalIdentity(record.getId(), approval.getApplicantName(),
+                        departmentOf(approval))) {
+                    run.intakesFixed++;
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Wecom approval intake identity backfill failed. intakeId={}, approvalCode={}, reason={}",
+                        record.getId(), approval.getApprovalCode(), ex.getMessage());
+            }
+        }
+    }
+
+    /** 来源键 WECOM:<企业>:<编号> 对应的同步单；不是本企业的键、或同步表里没有这张单时为 null。 */
+    private WecomApprovalRecordEntity sourceApproval(Scope scope, String externalMessageId) {
+        if (externalMessageId == null) {
+            return null;
+        }
+        String prefix = "WECOM:" + scope.corpId() + ":";
+        if (!externalMessageId.startsWith(prefix)
+                || !CODE.matcher(externalMessageId.substring(prefix.length())).matches()) {
+            return null;
+        }
+        return mapper.findApproval(scope.corpId(), externalMessageId.substring(prefix.length()));
+    }
+
+    /** 同步单正文里的提单部门；正文还没有或读不出来时为 null。 */
+    private static String departmentOf(WecomApprovalRecordEntity approval) {
+        if (approval.getContentJson() == null) {
+            return null;
+        }
+        try {
+            return WecomApprovalContent.fromJson(approval.getContentJson()).department();
+        } catch (IllegalStateException ex) {
             return null;
         }
     }
@@ -506,11 +603,6 @@ public class WecomApprovalSyncService {
         }
     }
 
-    private String applicant(Scope scope, JsonNode info) {
-        String name = info.path("applyer").path("name").asString("").strip();
-        return access.displayName("user", info.path("applyer").path("userid").asString(""), name.isEmpty() ? "待核实" : name);
-    }
-
     /** 每次调企微前检查预算、限速并续租。续租既按次数也按时间：下载附件时单次调用可能很慢，只按次数租约会过期。 */
     private void beforeCall(Run run, String corpId) {
         if (run.calls >= run.callBudget) {
@@ -590,6 +682,12 @@ public class WecomApprovalSyncService {
         long finishedAt = now();
         boolean complete = run.covered <= run.since;
         String message = "新增 " + run.created + "，更新 " + run.updated + "，失败 " + run.failed;
+        if (run.identityFixed > 0) {
+            message += "；提出人或部门回填 " + run.identityFixed + " 张";
+        }
+        if (run.intakesFixed > 0) {
+            message += "；需求回填 " + run.intakesFixed + " 条";
+        }
         if (run.note != null) {
             message += "；" + run.note;
         }
@@ -650,6 +748,9 @@ public class WecomApprovalSyncService {
         private int created;
         private int updated;
         private int failed;
+        /** 详情没变、只是提出人或部门被解析出来的张数；对账回填的已收录需求条数（REQ-c90e9b73）。 */
+        private int identityFixed;
+        private int intakesFixed;
         private int consecutiveFailures;
         private final Set<String> attempted = new HashSet<>();
         private long lastCallAt;

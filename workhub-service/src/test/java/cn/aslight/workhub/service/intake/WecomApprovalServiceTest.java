@@ -8,6 +8,7 @@ import cn.aslight.workhub.dao.intake.IntakeWorkItemRelationMapper;
 import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
+import cn.aslight.workhub.integration.wecom.WecomContactClient;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
@@ -49,6 +50,8 @@ class WecomApprovalServiceTest {
     private final IntakeEnrichmentService enrichment = mock(IntakeEnrichmentService.class);
     private final WecomApprovalClient client = mock(WecomApprovalClient.class);
     private final WecomApprovalSyncMapper syncMapper = mock(WecomApprovalSyncMapper.class);
+    /** 内存版企微通讯录；没配置时是空的。 */
+    private final WecomContactClient contactClient = mock(WecomContactClient.class);
     private final ObjectMapper json = new ObjectMapper();
     private final AtomicReference<IntakeRecordEntity> saved = new AtomicReference<>();
     private final IntakeService intake = new IntakeService(records, mock(IntakeHistoryMapper.class),
@@ -56,7 +59,7 @@ class WecomApprovalServiceTest {
             new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(), enrichment,
             null, null, json, null, users, null);
     private final WecomApprovalService service = new WecomApprovalService(client,
-            new WecomApprovalAccess(config), records, syncMapper, intake);
+            new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)), records, syncMapper, intake);
     private final ObjectNode info = (ObjectNode) json.readTree("""
             {"sp_no":"0001234567890123","sp_status":2,"sp_name":"示例审批","template_id":"dev",
              "apply_time":1710000023,"applyer":{"userid":"u1","partyid":8},
@@ -92,6 +95,52 @@ class WecomApprovalServiceTest {
             return 1;
         });
         when(records.findById(42L)).thenAnswer(call -> saved.get());
+    }
+
+    /** REQ-c90e9b73：没配映射时，预览和收录按企微通讯录取提出人、部门；写进需求单的几处是同一个值。 */
+    @Test
+    void resolvesApplicantAndDepartmentFromTheWecomDirectoryWhenNoMappingExists() {
+        doReturn(null).when(config).findPlainValue(GROUP, "user.u1");
+        directory("u1", "张三", 8L, "研发部");
+
+        var preview = service.preview(CODE);
+        assertEquals("张三", preview.summary().applicant());
+        assertEquals("研发部", preview.department());
+
+        assertEquals(42L, service.importApproval(selection(), OPERATOR).id());
+        var row = saved.get();
+        assertEquals("张三", row.getProposerName());
+        assertEquals("研发部", row.getDepartment());
+        assertTrue(row.getRawContent().contains("提出人：张三"));
+        assertTrue(row.getRawContent().contains("所在部门：研发部"));
+        verify(fields).upsertBatch(argThat(list -> list.stream().anyMatch(field ->
+                "提出人".equals(field.getFieldLabel()) && "张三".equals(field.getFieldValue()))
+                && list.stream().anyMatch(field ->
+                "所在部门".equals(field.getFieldLabel()) && "研发部".equals(field.getFieldValue()))));
+        verify(contactClient, times(1)).members("demo", "mock-only");
+        verify(contactClient, times(1)).departments("demo", "mock-only");
+    }
+
+    /** REQ-c90e9b73：通讯录读不到时预览、收录照常，提出人、部门是待核实，与接上之前一样。 */
+    @Test
+    void aDirectoryFailureKeepsPreviewAndImportWorking() {
+        doReturn(null).when(config).findPlainValue(GROUP, "user.u1");
+        doThrow(new IllegalArgumentException("企微应用缺少通讯录查看权限，请联系管理员在企微后台开通"))
+                .when(contactClient).members("demo", "mock-only");
+
+        var preview = service.preview(CODE);
+        assertEquals("待核实", preview.summary().applicant());
+        assertEquals("待核实", preview.department());
+        assertEquals(42L, service.importApproval(selection(), OPERATOR).id());
+        assertEquals("待核实", saved.get().getProposerName());
+        assertEquals("待核实", saved.get().getDepartment());
+    }
+
+    private void directory(String userid, String name, long partyId, String department) {
+        doReturn(List.of(new WecomContactClient.Member(userid, name, null, 1, null, List.of())))
+                .when(contactClient).members("demo", "mock-only");
+        doReturn(List.of(new WecomContactClient.Department(partyId, department, 1L, 1)))
+                .when(contactClient).departments("demo", "mock-only");
     }
 
     private WecomApproval.Import selection() {

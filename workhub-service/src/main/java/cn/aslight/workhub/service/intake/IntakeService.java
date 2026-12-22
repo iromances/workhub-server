@@ -57,6 +57,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -74,6 +75,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.web.multipart.MultipartFile;
 
 /**
@@ -970,6 +973,112 @@ public class IntakeService {
         }
         recordHistory(id, "UPDATE", "修正审批编号", String.join("\n", changes), operatorUserName);
         return detail(id, null, false);
+    }
+
+    /** 审批单同步对账回填需求时记在历史里的操作人：是系统按审批单改的，不是某个人。 */
+    static final String APPROVAL_SYNC_OPERATOR = "wecom-sync";
+
+    /**
+     * 企微审批单的提出人或部门从待核实解析成具体值之后，回填由它收录的需求（REQ-c90e9b73）。
+     * 只由审批单同步的对账调用，没有接口入口。只把仍是待核实的提出人、所在部门换成新值；收录时这两格写在几处，
+     * 一起改：两列、结构化 JSON（含 fields 里的两项）、动态字段表里的两行、原文里的两行，再记一条历史。
+     * 当前值不是待核实的不动，新值还是待核实的不换，不是企微审批收录的不处理。整体一个事务。
+     *
+     * @param id 需求 ID
+     * @param applicant 审批单当前的提出人
+     * @param department 审批单当前的提单部门
+     * @return 是否有改动
+     */
+    @Transactional
+    public boolean backfillApprovalIdentity(Long id, String applicant, String department) {
+        IntakeRecordEntity entity = intakeMapper.findById(id);
+        if (entity == null || !WecomApprovalMaterial.imported(entity)) {
+            return false;
+        }
+        // 页面显示的是两列优先、其次 JSON 里的值，所以按这个口径判断「现在是不是待核实」。
+        ObjectNode payload = readStructuredTree(entity.getStructuredDataJson());
+        String currentProposer = firstNonBlank(entity.getProposerName(), text(payload, "proposerName"));
+        String currentDepartment = firstNonBlank(entity.getDepartment(), text(payload, "department"));
+        String nextProposer = resolvedReplacement(currentProposer, applicant);
+        String nextDepartment = resolvedReplacement(currentDepartment, department);
+        if (nextProposer == null && nextDepartment == null) {
+            return false;
+        }
+        intakeMapper.updateApprovalIdentity(id,
+                nextProposer == null ? entity.getProposerName() : nextProposer,
+                nextDepartment == null ? entity.getDepartment() : nextDepartment);
+        if (payload != null) {
+            if (nextProposer != null) {
+                payload.put("proposerName", nextProposer);
+                replaceFieldValue(payload.get("fields"), "提出人", nextProposer);
+            }
+            if (nextDepartment != null) {
+                payload.put("department", nextDepartment);
+                replaceFieldValue(payload.get("fields"), "所在部门", nextDepartment);
+            }
+            intakeMapper.updateStructuredData(id, payload.toString());
+        }
+        if (nextProposer != null) {
+            intakeMapper.updateFieldValueByLabel(id, "提出人", nextProposer);
+        }
+        if (nextDepartment != null) {
+            intakeMapper.updateFieldValueByLabel(id, "所在部门", nextDepartment);
+        }
+        String rawContent = replaceLabeledLine(entity.getRawContent(), "提出人", nextProposer);
+        rawContent = replaceLabeledLine(rawContent, "所在部门", nextDepartment);
+        if (!Objects.equals(rawContent, entity.getRawContent())) {
+            intakeMapper.updateRawContent(id, rawContent);
+        }
+        List<String> changes = new ArrayList<>();
+        appendChange(changes, "提出人", currentProposer, nextProposer == null ? currentProposer : nextProposer);
+        appendChange(changes, "所在部门", currentDepartment, nextDepartment == null ? currentDepartment : nextDepartment);
+        recordHistory(id, "UPDATE", "回填提出人与部门", String.join("\n", changes), APPROVAL_SYNC_OPERATOR);
+        return true;
+    }
+
+    /** 当前值还是待核实、新值是具体值时返回新值；否则返回 null，表示这一格不动。 */
+    private static String resolvedReplacement(String current, String next) {
+        return WecomApprovalParser.unresolved(current) && !WecomApprovalParser.unresolved(next) ? next.strip() : null;
+    }
+
+    /** 结构化 JSON 的对象视图；没有、或读不出来（被改过、不是对象）时为 null，回填就跳过这一处。 */
+    private ObjectNode readStructuredTree(String structuredDataJson) {
+        if (trimToNull(structuredDataJson) == null) {
+            return null;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(structuredDataJson);
+            return node instanceof ObjectNode object ? object : null;
+        } catch (JacksonException ex) {
+            return null;
+        }
+    }
+
+    private String text(ObjectNode payload, String name) {
+        return payload == null ? null : trimToNull(payload.path(name).asString(""));
+    }
+
+    /** fields 里指定标签的项换成新值；没有这一项时不动，不凭空加。 */
+    private static void replaceFieldValue(JsonNode fields, String label, String value) {
+        if (!fields.isArray()) {
+            return;
+        }
+        for (JsonNode item : fields) {
+            if (item instanceof ObjectNode field && label.equals(field.path("label").asString(""))) {
+                field.put("value", value);
+            }
+        }
+    }
+
+    /** 原文里「标签：待核实」这一行换成新值。只认收录时写下的这个样子；写成别的样子时原文不动，不猜着改。 */
+    private static String replaceLabeledLine(String rawContent, String label, String value) {
+        if (rawContent == null || value == null) {
+            return rawContent;
+        }
+        return Pattern.compile("(?m)^(" + Pattern.quote(label + "：") + ")"
+                        + Pattern.quote(WecomApprovalParser.UNVERIFIED) + "[ \\t]*$")
+                .matcher(rawContent)
+                .replaceAll(Matcher.quoteReplacement(label + "：" + value));
     }
 
     private String normalizeApprovalCodeInput(String approvalCode) {
