@@ -365,11 +365,16 @@ public final class ZCodeChatConversation implements ChatConversation {
                 + ", child=…" + (child.length() > 8 ? child.substring(child.length() - 8) : child) + ", keys=" + shape(payload);
     }
 
+    private boolean memoryEnabled = true;
+
+    /** 在启动之前按平台核定的本轮模式设置。 */
+    public void memoryEnabled(boolean enabled) { this.memoryEnabled = enabled; }
+
     private void reverseRequest(JsonNode request) throws IOException {
         if ("session/requestRuntimePreferences".equals(request.path("method").asText())) {
-            // REQ-5e0a9e11：对话会话保留原生记忆（memoryEnabled=true，ZCode 原生读写平台记忆目录），其余桌面宿主能力关闭。
+            // 仅能读取本轮已授权的原生投影。
             send(Map.of("id", request.get("id"), "result", Map.of("nativeSearchEnhancementsEnabled", false,
-                    "memoryEnabled", true, "askUserQuestionAutoResolutionEnabled", false, "toolSearchMode", "off")));
+                    "memoryEnabled", memoryEnabled, "askUserQuestionAutoResolutionEnabled", false, "toolSearchMode", "off")));
             return;
         }
         // 不代替人批准权限、调用桌面、执行 Shell、开启插件或提供额外认证。

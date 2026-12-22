@@ -164,6 +164,21 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
     // ---- 触发 ----
 
     @Test
+    void memoryFollowsTheRecheckRecordAndCurrentEnvironment() {
+        var row = startedRecheck(IterationTicketStateRules.PENDING_RELEASE);
+        var chat = new AgentConversationEntity(row.getConversationId(), row.getAgentId(), "复查", null, null,
+                0, "owner-agent-1", 0, T0, T0, AgentConversationEntity.TICKET_RECHECK,
+                row.getTicketId().toString(), null, null);
+        assertTrue(service.authorizesMemory(row.getRunId(), chat, new AgentScope(LINE, "TEST")));
+        assertFalse(service.authorizesMemory(row.getRunId(), chat, new AgentScope(LINE, ENV)));
+        assertFalse(service.authorizesMemory("other-run", chat, new AgentScope(LINE, "TEST")));
+        assertFalse(service.authorizesMemory(row.getRunId(), chat, new AgentScope("BL000013", "TEST")));
+        setTicket(row.getTicketId(), "test_env_code", "UAT");
+        assertFalse(service.authorizesMemory(row.getRunId(), chat, new AgentScope(LINE, "TEST")));
+        assertTrue(service.authorizesMemory(row.getRunId(), chat, new AgentScope(LINE, "UAT")));
+    }
+
+    @Test
     void pendingReleaseStartsARecheckInTheTestEnvironment() {
         IterationTicketEntity ticket = patrolTicket(IterationTicketStateRules.PENDING_RELEASE);
 

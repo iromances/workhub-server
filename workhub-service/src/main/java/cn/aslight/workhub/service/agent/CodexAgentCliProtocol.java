@@ -48,10 +48,10 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
                                      String mcpUrl, String token, ChatConversation.Listener events) {
         Path work = workspace.resolve("work");
         var args = new ArrayList<>(List.of(executable(provider.getCliCommand()), "exec"));
-        args.addAll(List.of("--skip-git-repo-check", "--sandbox", "danger-full-access", "--json", "--color", "never",
+        args.addAll(List.of("--skip-git-repo-check", "--sandbox", "workspace-write", "--json", "--color", "never",
                 "-C", work.toString(), "--model", model));
         config(args, "approval_policy", "never");
-        config(args, "web_search", "live");
+        config(args, "web_search", "disabled");
         if (mcpUrl != null) {
             // 平台标准 MCP 入口（地址带本轮工具令牌，REQ-c051a911）；AI 依据员工描述自行选择 WorkHub 能力，授权由 MCP 侧策略与审计约束。
             config(args, "mcp_servers.workhub_task.url", mcpUrl);

@@ -47,10 +47,14 @@ public class AgentWorkbenchService {
     private AgentMonitorRunMapper monitorRuns;
     @Autowired
     public void setMonitorRuns(AgentMonitorRunMapper monitorRuns) { this.monitorRuns = monitorRuns; }
-    private AgentWorkspaceService workspaces;
-    /** 删除员工时清理工位目录；可选注入，未配置时跳过（测试与裁剪组装不受影响）。 */
-    @Autowired(required = false)
-    public void setWorkspaces(AgentWorkspaceService workspaces) { this.workspaces = workspaces; }
+    private AgentMemoryCleanup cleanup;
+    @Autowired
+    public void setMemoryCleanup(AgentMemoryCleanup cleanup) { this.cleanup = cleanup; }
+
+    void cleanupMemory(String agentId, String conversationId, String user) {
+        if (cleanup != null) cleanup.schedule(agentId, conversationId, user);
+    }
+
     /** REQ-2f35ccc2：组织任务与组织关系按需装配（延迟，避免与会话服务成环）；未配置时入队走原有准入、删除不做级联。 */
     private AgentOrgTasks orgTasks;
     @Autowired(required = false)
@@ -111,6 +115,7 @@ public class AgentWorkbenchService {
         var agent = new AgentDefinitionEntity(id(), configuration.name(), encode(configuration),
                 false, actor.name(), 0, now, now);
         mapper.insertAgent(agent);
+        mapper.initializeMemory(agent.id(), now);
         audit("AGENT", agent.id(), "CREATE", actor.name(), Map.of("name", agent.name()));
         return response(agent);
     }
@@ -132,6 +137,7 @@ public class AgentWorkbenchService {
         validateConfiguration(submitted, actor);
         checkChanged(mapper.updateAgent(agent.withConfiguration(encode(submitted), agent.enabled(),
                 agent.version(), now())));
+        revokeIneligible(id, submitted, actor.name());
         audit("AGENT", id, "UPDATE", actor.name(), Map.of("name", submitted.name()));
         return response(mapper.findAgent(id));
     }
@@ -150,6 +156,7 @@ public class AgentWorkbenchService {
         }
         checkChanged(mapper.setEnabled(id, version, enabled, now()));
         if (!enabled) {
+            revokeIneligible(id, null, actor.name());
             for (String runId : mapper.findActiveRunIds(id)) {
                 AgentRunEntity run = mapper.lockRun(runId);
                 if (!TERMINAL.contains(run.status()) && !run.cancelRequested()) {
@@ -186,16 +193,30 @@ public class AgentWorkbenchService {
                 "deletedOrgRelations", deletedOrgRelations, "deletedOrgTasks", deletedOrgTasks));
         if (reports != null) reports.deleteAgent(id);
         if (monitorRuns != null) monitorRuns.deleteByAgent(id);
+        revokeIneligible(id, null, actor.name());
+        mapper.deleteAgentMemoryContexts(id);
+        mapper.deleteAgentMemoryBindings(id);
+        mapper.deleteMemoryGrants(id);
+        mapper.deleteMemoryOperations(id);
+        mapper.deleteMemoryVersions(id);
+        mapper.deleteMemoryHead(id);
         mapper.deleteDeliverablesByAgent(id);
         mapper.deleteEventsByAgent(id);
         mapper.deleteRunsByAgent(id);
         mapper.deleteMessagesByAgent(id);
         mapper.deleteConversationsByAgent(id);
-        // 工位目录（含 AGENTS.md、CLI 存储与日志）尽力删除；失败不阻断删除事务，只记审计说明。
-        if (workspaces != null) {
-            audit("AGENT", id, "DELETE_WORKSPACE", actor.name(), Map.of("result", workspaces.deleteWorkspace(id)));
-        }
+        cleanupMemory(id, null, actor.name());
         checkChanged(mapper.deleteAgentById(id, agent.version()));
+    }
+
+    /** 禁用或收窄范围时永久撤销相应引用。恢复配置不等于再次同意共享。 */
+    private void revokeIneligible(String id, AgentConfiguration next, String actor) {
+        for (var grant : mapper.lockRelevantMemoryGrants(id)) {
+            if (next != null && (grant.scope() == null || next.allowsScope(grant.scope()))) continue;
+            checkChanged(mapper.changeMemoryGrant(grant, "REVOKED", grant.reviewerId(), "员工停用或范围收窄"));
+            AgentMemoryStore.invalidate(mapper, grant);
+            audit("MEMORY", id, "REVOKE", actor, Map.of("grantId", grant.grantId(), "reasonCode", "AGENT_CHANGED"));
+        }
     }
 
     // ---- 员工定时 ----
@@ -306,6 +327,32 @@ public class AgentWorkbenchService {
             }
         }
         else patrolEvidence.validateDispatch(conversation,agent,scope,requestedBy);
+        // 人工追问不继承系统来源或委派。系统首轮须提供完整的单一范围。
+        boolean business = conversation != null && (AgentConversationEntity.ORG_TASK.equals(conversation.source())
+                || platformSource(conversation));
+        boolean followUp = business && scope == null && triggerKey.startsWith("chat:");
+        if (business && scope == null && triggerKey.startsWith("system:")) {
+            throw new org.springframework.security.access.AccessDeniedException("系统任务缺少业务范围");
+        }
+        if (business && triggerKey.startsWith("retry:")) {
+            var prior = mapper.findMessage(conversationId, assistantMessageId);
+            var context = prior == null || prior.runId() == null ? null : mapper.memoryContext(prior.runId());
+            if (context == null) throw new org.springframework.security.access.AccessDeniedException("无法核实原轮次范围");
+            followUp = context.memoryMode() == AgentMemoryData.Mode.NONE;
+        }
+        if (!followUp) scope = AgentMemoryPolicy.boundScope(mapper, conversation, scope);
+        else if (mapper.memoryBinding(conversationId) == null) {
+            // 存量系统对话的人工追问仍需一个空绑定，不能带入原任务的业务记忆或历史。
+            AgentMemoryPolicy.bind(mapper, conversation, null);
+        }
+        if (conversation != null && !AgentMemoryPolicy.controlled(conversation)) {
+            var head = mapper.memoryHead(agentId);
+            if (head != null && "MIGRATING".equals(head.state())) throw AgentMemoryException.conflict("MIGRATION_CONFLICT");
+        }
+        if (scope != null && conversation != null && AgentConversationEntity.USER.equals(conversation.source())) {
+            if (!agent.ownerName().equals(actor.name())) throw new org.springframework.security.access.AccessDeniedException("不允许代用绑定范围");
+            access.requireMemoryScope(agent, scope);
+        }
         if (triggerKey.length() > 128) throw new IllegalArgumentException("请求标识过长");
         var existing = mapper.findRunByKey(agentId, triggerKey);
         if (existing != null) return existing;
@@ -331,6 +378,7 @@ public class AgentWorkbenchService {
                 encode(snapshot), encode(new AgentRunSpec(objective, scopes, reasoningLevel)), encode(AgentProviderBinding.from(provider)), "QUEUED", 0, 0, false,
                 null, null, null, null, null, 0, now(), now(), conversationId, assistantMessageId, null);
         mapper.insertRun(run);
+        AgentMemoryPolicy.enqueue(mapper, access, conversation, agent, run, scope);
         event(run.id(), "created", "QUEUED", Map.of("trigger", triggerKey, "agentVersion", agent.version(),
                 "conversationId", conversationId, "messageId", assistantMessageId, "requestedBy", actor.name()), actor.name());
         return run;

@@ -15,8 +15,6 @@ import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
@@ -26,7 +24,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * 数字员工工位目录（REQ-5e0a9e11）：每位员工一个固定子目录，承载 CLI 工作区、存储与日志；
+ * 数字员工指引渲染、旧工位兼容和删除后的存储清理。
  * {@code AGENTS.md} 由 agent.chat.context 场景渲染（渲染结果即工位指引，也是回放提示词的上下文段）。
  * 根目录由 {@code workhub.agent.workspace-root} 配置，默认 WorkHub 运行用户的 ~/.workhub/agent-workspaces。
  */
@@ -73,22 +71,20 @@ public class AgentWorkspaceService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setDicts(DictService dicts) { this.dicts = dicts; }
 
-    /** 员工工位根目录（{root}/{agentId}）；不存在时重建，含 work/、storage/、logs/ 三个子目录。 */
+    /** 兼容旧工位管理。会话执行始终使用新建的受限目录。 */
     public Path ensureWorkspace(String agentId) {
-        Path workspace = root.resolve(agentId);
+        Path workspace = workspaceRoot(agentId);
         for (String directory : List.of("", "work", "storage", "logs")) {
-            try {
-                Files.createDirectories(workspace.resolve(directory));
-            } catch (IOException ex) {
-                throw new IllegalStateException("无法创建数字员工工位目录: " + workspace.resolve(directory), ex);
-            }
+            AgentMemoryFiles.directory(configuredRoot(), workspace.resolve(directory));
         }
         return workspace;
     }
 
     /** 工位根目录（测试与后续任务推导存储/日志子目录用），不触发创建。 */
+    Path configuredRoot() { return root.toAbsolutePath().normalize(); }
+
     public Path workspaceRoot(String agentId) {
-        return root.resolve(agentId);
+        return AgentMemoryFiles.checked(configuredRoot(), configuredRoot().resolve(AgentMemoryFiles.key(agentId)));
     }
 
     /**
@@ -108,20 +104,29 @@ public class AgentWorkspaceService {
                 .filter(allowed::contains)
                 .distinct().toList();
         boolean allEnabled = unrestricted(current) && unrestricted(context.configuration()) && effective.size() == allowed.size();
-        String rendered = renderAgentsMd(current, effective, allEnabled, channel, agent.id(), context.runId());
-        writeAgentsMd(agent.id(), rendered);
-        return rendered;
+        // API 只使用文本，CLI 在本轮独立目录写入。旧工位不能保留其他范围的任务材料。
+        return renderAgentsMd(current, effective, allEnabled, channel, agent.id(), context.runId());
     }
 
     private Path writeAgentsMd(String agentId, String rendered) {
-        Path target = ensureWorkspace(agentId).resolve("AGENTS.md");
+        return writeMetadata(ensureWorkspace(agentId).resolve("AGENTS.md"), rendered);
+    }
+
+    private Path writeMetadata(Path target, String rendered) {
+        Path base = configuredRoot();
+        AgentMemoryFiles.checked(base, target);
+        if (Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                && rendered.equals(AgentMemoryFiles.utf8(AgentMemoryFiles.read(base, target, 8 * 1024 * 1024)))) {
+            return target;
+        }
+        Path temp = target.resolveSibling(".pending-" + AgentMemoryFiles.id());
+        AgentMemoryFiles.write(base, temp, AgentMemoryFiles.bytes(rendered));
         try {
-            if (Files.isRegularFile(target) && rendered.equals(Files.readString(target, StandardCharsets.UTF_8))) {
-                return target;
-            }
-            Files.writeString(target, rendered, StandardCharsets.UTF_8);
+            Files.move(temp, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException ex) {
-            throw new IllegalStateException("无法写入工位 AGENTS.md: " + target, ex);
+            try { Files.deleteIfExists(temp); } catch (IOException ignored) { }
+            throw AgentMemoryException.unavailable();
         }
         return target;
     }
@@ -174,52 +179,41 @@ public class AgentWorkspaceService {
                 + "。按该岗位的常规职责口径判断该做什么、怎么交付；与员工描述不一致时以员工描述为准。\n\n";
     }
 
-    /**
-     * 把正式报告的结构契约写到工位 {@code .workhub/report-schema.json}（REQ-c051a911）：模型照它写报告 JSON，
-     * 再经 submit_report 提交。内容与现有文件一致时不重写。
-     */
     public Path writeReportSchema(String agentId) {
-        Path directory = ensureWorkspace(agentId).resolve(".workhub");
-        Path target = directory.resolve("report-schema.json");
-        try {
-            Files.createDirectories(directory);
-            if (grading != null && grading.mode() == cn.aslight.workhub.service.ops.grading.PatrolGradingSettings.Mode.LIVE) {
-                Path v3 = directory.resolve("report-v3.schema.json");
-                if (!Files.isRegularFile(v3) || !AgentReportContract.SCHEMA_V3.equals(Files.readString(v3))) {
-                    Files.writeString(v3, AgentReportContract.SCHEMA_V3, StandardCharsets.UTF_8);
-                }
-            }
-            if (Files.isRegularFile(target) && AgentReportContract.SCHEMA.equals(Files.readString(target, StandardCharsets.UTF_8))) {
-                return target;
-            }
-            Files.writeString(target, AgentReportContract.SCHEMA, StandardCharsets.UTF_8);
-        } catch (IOException ex) {
-            throw new IllegalStateException("无法写入工位报告结构文件: " + target, ex);
+        Path dir = AgentMemoryFiles.directory(configuredRoot(), ensureWorkspace(agentId).resolve(".workhub"));
+        if (grading != null && grading.mode() == cn.aslight.workhub.service.ops.grading.PatrolGradingSettings.Mode.LIVE) {
+            writeMetadata(dir.resolve("report-v3.schema.json"), AgentReportContract.SCHEMA_V3);
         }
-        return target;
+        return writeMetadata(dir.resolve("report-schema.json"), AgentReportContract.SCHEMA);
     }
 
-    /** 随员工删除清理工位目录（尽力删除）：失败不抛出，返回结果说明供审计记录。 */
+    /** 仅删除已提交删除事务对应员工的旧工位、会话、版本、迁移清单及隔离副本。 */
     public String deleteWorkspace(String agentId) {
-        Path workspace = root.resolve(agentId);
-        if (!Files.exists(workspace)) return "目录不存在，无需清理";
-        try {
-            deleteRecursively(workspace);
-            return "已删除";
-        } catch (IOException ex) {
-            log.warn("数字员工工位目录清理失败（不阻断删除）: {}", workspace, ex);
-            return "删除失败: " + ex.getMessage();
-        }
+        String agent = AgentMemoryFiles.key(agentId);
+        return cleanup(List.of(configuredRoot().resolve(agent), configuredRoot().resolve(".agent-turns").resolve(agent),
+                configuredRoot().resolve(".memory-store").resolve(agent)));
     }
 
-    private void deleteRecursively(Path directory) throws IOException {
-        try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory)) {
-            for (Path entry : entries) {
-                if (Files.isDirectory(entry)) deleteRecursively(entry);
-                else Files.deleteIfExists(entry);
+    String deleteConversationFiles(String agentId, String conversationId) {
+        return cleanup(List.of(configuredRoot().resolve(".memory-store").resolve(AgentMemoryFiles.key(agentId))
+                .resolve("sessions").resolve(AgentMemoryFiles.key(conversationId))));
+    }
+
+    private String cleanup(List<Path> targets) {
+        boolean found = false, failed = false;
+        for (Path path : targets) {
+            try {
+                AgentMemoryFiles.checked(configuredRoot(), path);
+                if (Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+                found = true;
+                AgentMemoryFiles.removeTree(path);
+            } catch (IOException | RuntimeException ex) {
+                failed = true;
+                log.warn("工位清理未完成，原因类型={}", ex.getClass().getSimpleName());
             }
         }
-        Files.deleteIfExists(directory);
+        if (failed) return "待补偿";
+        return found ? "已删除" : "目录不存在，无需清理";
     }
 
     /** 平台数据指南的上下文：范围取员工授权范围，未限定时为全部启用业务线及其环境。 */

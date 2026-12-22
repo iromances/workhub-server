@@ -25,6 +25,11 @@ public class AgentAccessService {
     @org.springframework.beans.factory.annotation.Autowired
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.dao.ops.signal.SignalBatchMapper signalBatches;
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.ticket.TicketRecheckService rechecks;
     private final PermissionContextService permissions;
     private final BusinessLineMapper businessLines;
     private final AgentMapper mapper;
@@ -36,6 +41,23 @@ public class AgentAccessService {
         this.businessLines = businessLines;
         this.mapper = mapper;
         this.json = json;
+    }
+
+    long accountId(String userName) {
+        return permissions.requireActiveUser(userName).getId();
+    }
+
+    void requireMemoryScope(AgentDefinitionEntity agent, AgentScope scope) {
+        if (scope == null) return;
+        if (scope.businessLineCode() == null || scope.environmentCode() == null
+                || scope.businessLineCode().contains("*") || scope.environmentCode().contains("*")
+                || scope.businessLineCode().isBlank() || scope.environmentCode().isBlank()) {
+            throw AgentMemoryException.bad("需要明确业务线与环境");
+        }
+        validateScopes(List.of(scope));
+        if (!json.readValue(agent.configurationJson(), AgentConfiguration.class).allowsScope(scope)) {
+            throw new AccessDeniedException("业务线和环境不在当前员工的记忆范围内");
+        }
     }
 
     public Actor actor(String userName) {
@@ -145,6 +167,24 @@ public class AgentAccessService {
         if (!configuration.providerConfigId().equals(context.configuration().providerConfigId())) {
             throw new AccessDeniedException("数字员工的 AI 接入已修改，请以新配置重新运行；未切换本次轮次的 AI");
         }
+    }
+
+    void requireMemorySource(AgentToolContext tools, AgentConversationEntity chat, AgentScope scope) {
+        boolean valid = switch (chat.source()) {
+            case AgentConversationEntity.ORG_TASK -> orgTasks != null && orgTasks.authorizesMemory(tools, chat);
+            case AgentConversationEntity.SIGNAL -> {
+                var batch = signalBatches == null ? null : signalBatches.findByRunId(tools.runId());
+                yield batch != null && Set.of("QUEUED", "RUNNING").contains(batch.getStatus())
+                        && tools.runId().equals(batch.getRunId()) && tools.agentId().equals(batch.getAgentId())
+                        && chat.id().equals(batch.getConversationId()) && chat.sourceRef().equals(batch.getSourceRef())
+                        && scope.equals(new AgentScope(batch.getBusinessLineCode(), batch.getEnvironmentCode()));
+            }
+            case AgentConversationEntity.TICKET_RECHECK -> rechecks != null
+                    && rechecks.authorizesMemory(tools.runId(), chat, scope);
+            case AgentConversationEntity.USER -> true;
+            default -> false;
+        };
+        if (!valid) throw new AccessDeniedException("本轮业务来源或范围不再有效");
     }
 
     public void requireScope(AgentToolContext context, AgentScope scope) {

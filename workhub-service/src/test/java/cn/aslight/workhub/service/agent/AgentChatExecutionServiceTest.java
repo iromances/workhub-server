@@ -1,55 +1,19 @@
 package cn.aslight.workhub.service.agent;
 
-import cn.aslight.workhub.dao.agent.AgentMapper;
-import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.agent.*;
-import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
-import cn.aslight.workhub.model.project.BusinessLineEntity;
-import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.ai.AiAgentApiRequest;
-import cn.aslight.workhub.service.ai.AiCliType;
 import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiGatewayResult;
-import cn.aslight.workhub.service.ai.AiProviderConfigService;
-import cn.aslight.workhub.service.ai.ChatConversation;
-import cn.aslight.workhub.service.ai.TestPromptTemplates;
-import cn.aslight.workhub.service.auth.PermissionContextService;
 import cn.aslight.workhub.service.collaboration.PatrolExecution;
-import cn.aslight.workhub.service.system.SysConfigService;
-import org.apache.ibatis.session.Configuration;
-import org.h2.jdbcx.JdbcDataSource;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-import org.mybatis.spring.SqlSessionFactoryBean;
-import org.mybatis.spring.SqlSessionTemplate;
-import org.springframework.aop.framework.ProxyFactory;
-import org.springframework.core.io.FileSystemResource;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DataSourceTransactionManager;
-import org.springframework.jdbc.datasource.init.ScriptUtils;
-import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
-import org.springframework.transaction.interceptor.TransactionInterceptor;
-import tools.jackson.databind.ObjectMapper;
 
-import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.Path;
-import java.sql.Connection;
-import java.time.Clock;
-import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
-import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -58,169 +22,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 /** REQ-5e0a9e11 T-04：对话执行接入——夹具进程走真实 ZCode 会话协议（create/resume/回放/取消）、协调器分流、finishChat 落库与 API 通道回放。 */
-class AgentChatExecutionServiceTest {
-    private final ObjectMapper json = new ObjectMapper();
-    private final Clock clock = Clock.fixed(Instant.parse("2026-11-28T10:00:00Z"), ZoneOffset.UTC);
-    @TempDir
-    Path workspaceRoot;
-    private Connection keepAlive;
-    private JdbcTemplate jdbc;
-    private AgentMapper mapper;
-    private AgentWorkbenchService workbench;
-    private AgentConversationService conversations;
-    private AgentRunStore store;
-    private AiProviderConfigService providers;
-    private SysConfigService configs;
-    private AgentWorkspaceService workspaces;
-    private AgentMemoryService memory;
-    private AgentRunEventBroadcaster broadcaster;
-    private AgentChatExecutionService chatService;
-    private AgentExecutionCoordinator coordinator;
-    private AgentTurnHooks hooks;
-    private String lastMcpUrl;
-    private String lastMcpBearer;
-    private String lastModel;
-    private String lastReasoningLevel;
-    private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
-
-    @BeforeEach
-    void setUp() throws Exception {
-        var dataSource = new JdbcDataSource();
-        dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000");
-        keepAlive = dataSource.getConnection();
-        jdbc = new JdbcTemplate(dataSource);
-        jdbc.execute("CREATE TABLE sys_permission(permission_code VARCHAR(100) PRIMARY KEY,permission_name VARCHAR(100),permission_type VARCHAR(30),parent_code VARCHAR(100),route_path VARCHAR(200),sort_order INT,enabled INT,remark VARCHAR(500))");
-        jdbc.execute("CREATE TABLE sys_role(id BIGINT PRIMARY KEY,role_code VARCHAR(100))");
-        jdbc.execute("CREATE TABLE sys_role_permission(role_id BIGINT,permission_code VARCHAR(100),UNIQUE(role_id,permission_code))");
-        jdbc.update("INSERT INTO sys_role VALUES (1,'SUPER_ADMIN')");
-        jdbc.execute("CREATE TABLE dict(id BIGINT AUTO_INCREMENT PRIMARY KEY, dict_type VARCHAR(64), dict_desc VARCHAR(128), enum_code VARCHAR(128), enum_desc VARCHAR(256), parent_code VARCHAR(128), root_code VARCHAR(128), sort_order INT DEFAULT 0, create_time DATETIME DEFAULT CURRENT_TIMESTAMP, create_by VARCHAR(64), modify_time DATETIME, delete_time DATETIME, delete_by VARCHAR(64), is_delete TINYINT DEFAULT 0, version INT DEFAULT 0, remark VARCHAR(512))");
-        ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
-        AgentConversationSchema.apply(keepAlive);
-        AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
-        var configuration = new Configuration();
-        configuration.setMapUnderscoreToCamelCase(true);
-        configuration.addMapper(AgentMapper.class);
-        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
-        configuration.addMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class);
-        configuration.addMapper(cn.aslight.workhub.dao.system.DictMapper.class);
-        var factory = new SqlSessionFactoryBean();
-        factory.setDataSource(dataSource);
-        factory.setConfiguration(configuration);
-        var sessions = new SqlSessionTemplate(factory.getObject());
-        mapper = sessions.getMapper(AgentMapper.class);
-
-        var permissions = mock(PermissionContextService.class);
-        when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
-            String name = invocation.getArgument(0);
-            var user = new SysUserEntity();
-            user.setId(name.equals("owner") ? 1L : 2L);
-            user.setUserName(name);
-            return user;
-        });
-        // owner=管理员口径；other=普通用户（人人可创建口径：无 manage/assign）
-        grants.put(1L, List.of("agent:view", "agent:manage", "agent:task:assign", "agent:task:view", "agent:task:operate"));
-        grants.put(2L, List.of("agent:view", "agent:task:view", "agent:task:operate"));
-        when(permissions.permissionCodes(anyLong())).thenAnswer(invocation -> grants.get(invocation.getArgument(0)));
-        var lines = mock(BusinessLineMapper.class);
-        var line = new BusinessLineEntity();
-        line.setBusinessLineCode("BL000012");
-        line.setEnabled(true);
-        line.setSupportedEnvironments("TEST,PROD");
-        when(lines.findByCode("BL000012")).thenReturn(line);
-        var access = new AgentAccessService(permissions, lines, mapper, json);
-        providers = mock(AiProviderConfigService.class);
-        var provider = new AiProviderConfigEntity();
-        provider.setId(1L);
-        provider.setEnabled(true);
-        provider.setChannelType("API");
-        provider.setDefaultModel("configured-model");
-        when(providers.requireExisting(1L)).thenReturn(provider);
-        when(providers.getEnabledById(1L)).thenReturn(provider);
-        var interceptor = new TransactionInterceptor();
-        interceptor.setTransactionManager(new DataSourceTransactionManager(dataSource));
-        interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, json, clock));
-        workbenchProxy.addAdvice(interceptor);
-        workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
-        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench,
-                new AgentReportService(sessions.getMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class), json),
-                sessions.getMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class), json, clock));
-        conversationProxy.addAdvice(interceptor);
-        conversations = (AgentConversationService) conversationProxy.getProxy();
-        var storeProxy = new ProxyFactory(new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, new AgentCliProcessProbe(), clock));
-        storeProxy.addAdvice(interceptor);
-        store = (AgentRunStore) storeProxy.getProxy();
-        configs = mock(SysConfigService.class);
-        when(configs.findPlainValue(any(), any())).thenReturn(null);
-        workspaces = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
-                new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
-                new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
-        memory = new AgentMemoryService(mapper, access, workspaces, json, clock);
-        broadcaster = new AgentRunEventBroadcaster();
-        hooks = mock(AgentTurnHooks.class);
-    }
-
-    @AfterEach
-    void close() throws Exception {
-        if (coordinator != null) coordinator.close();
-        keepAlive.close();
-    }
-
-    private AgentChatExecutionService chatService(Supplier<String> mode, Function<String, Path> transcripts) {
-        return chatService(mode, transcripts, null);
-    }
-
-    /** preflightError 非空时协议的环境检查抛这个原因的异常，模拟 CLI 起不来（例如 PATH 上的 Node 不满足要求）。 */
-    private AgentChatExecutionService chatService(Supplier<String> mode, Function<String, Path> transcripts, String preflightError) {
-        var protocol = new AgentCliProtocol() {
-            // 两种通道共用本地夹具传输，只验证执行器的提示词选择，不依赖真实 CLI。
-            @Override public boolean supports(AiProviderConfigEntity provider) { return "CLI".equals(provider.getChannelType()); }
-            @Override public void preflight(AiProviderConfigEntity provider) throws IOException {
-                if (preflightError != null) throw new IOException(preflightError);
-            }
-            @Override public cn.aslight.workhub.service.ai.CliTaskLaunch prepareChat(AiProviderConfigEntity provider, String model, String reasoningLevel, Path workspace,
-                    Path turnDirectory, String resumeSessionId, String message, String mcpUrl, String token,
-                    ChatConversation.Listener events) {
-                lastMcpUrl = mcpUrl;
-                lastMcpBearer = token;
-                lastModel = model;
-                lastReasoningLevel = reasoningLevel;
-                Path transcript = transcripts.apply(resumeSessionId == null ? "create" : "resume");
-                var builder = new ProcessBuilder(List.of(
-                        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                        "-cp", System.getProperty("java.class.path"),
-                        FakeZCodeChatCliProcess.class.getName(), mode.get(), transcript.toString()));
-                return new cn.aslight.workhub.service.ai.CliTaskLaunch(builder,
-                        new cn.aslight.workhub.service.ai.ZCodeChatConversation(json, workspace.resolve("work"), resumeSessionId,
-                                AiCliType.selection(model, reasoningLevel != null && !reasoningLevel.isBlank() ? reasoningLevel : "disabled"),
-                                message, mcpUrl, token, events));
-            }
-        };
-        var properties = new cn.aslight.workhub.config.McpProperties();
-        properties.setAccessToken("test-mcp-token");
-        return new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, properties, "", "8080", "");
-    }
-
-    private AgentDefinitionResponse enabledAgent(String user, String channelType) {
-        var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("叉车运维员",
-                "按职责回答", 1L, channelType.equals("CLI") ? "fixture/glm-test" : null,
-                List.of(new AgentScope("BL000012", "TEST")), null)), user);
-        return workbench.setEnabled(agent.id(), agent.version(), true, "owner");
-    }
-
-    private AgentRunEntity chatRun(AgentDefinitionResponse agent, String content, String requestKey, String user) {
-        var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("今日巡检"), user);
-        var turn = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest(content, requestKey), user);
-        return mapper.findRun(turn.run().id());
-    }
-
-    private void useCliChannel() {
-        providers.getEnabledById(1L).setChannelType("CLI");
-        providers.getEnabledById(1L).setCliType("ZCODE");
-        providers.getEnabledById(1L).setDefaultReasoningLevel("medium");
-    }
-
+class AgentChatExecutionServiceTest extends AgentChatExecutionFixture {
     @Test
     void coordinatorRoutesClaimedTurnsToChatServiceThenRunsTurnHooks() throws Exception {
         var agent = enabledAgent("owner", "API");
@@ -269,7 +71,8 @@ class AgentChatExecutionServiceTest {
         String transcript = Files.readString(workspaceRoot.resolve(agent.id()).resolve("transcript-create.txt"));
         assertTrue(transcript.contains("叉车运维员"), "组合提示词以工位 AGENTS.md 开头");
         assertTrue(transcript.contains("本次使用者消息\n看下今早的账务差异"));
-        assertTrue(transcript.startsWith(Files.readString(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md"))));
+        assertTrue(transcript.startsWith(lastGuide));
+        assertFalse(Files.exists(lastWorkspace));
         verify(configs).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
     }
 
@@ -289,7 +92,7 @@ class AgentChatExecutionServiceTest {
 
         var after = store.get(run.id());
         assertEquals("FAILED", after.status());
-        assertEquals(reason, after.errorMessage());
+        assertTrue(after.errorMessage().contains("预检失败"));
 
         var retried = conversations.retry(agent.id(), run.conversationId(), run.messageId(), new AgentMessageRetryRequest("r1"), "owner");
         assertEquals("QUEUED", retried.run().status(), "失败的消息可以重发：换一个新轮次");
@@ -339,7 +142,8 @@ class AgentChatExecutionServiceTest {
         assertNull(mapper.findActiveRunByToolToken(claim.toolToken()));
         assertNull(authentication.authenticate("test-mcp-token", lastMcpBearer, claim.toolToken()));
         // 工位里带正式报告的结构文件
-        assertTrue(Files.isRegularFile(workspaceRoot.resolve(agent.id()).resolve(".workhub/report-schema.json")));
+        assertEquals(AgentReportContract.SCHEMA, lastSchema);
+        assertFalse(Files.exists(lastWorkspace));
     }
 
     @Test
@@ -369,9 +173,10 @@ class AgentChatExecutionServiceTest {
         chatService = chatService(() -> "create", phase -> workspaceRoot.resolve(agent.id()).resolve("transcript-" + phase + ".txt"));
         var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("续接会话"), "owner");
         var first = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("第一轮问题", "k1"), "owner");
-        jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='第一轮回复' WHERE id=?", first.run().id());
-        jdbc.update("UPDATE pm_agent_message SET content='第一轮回复' WHERE id=?", first.assistantMessage().id());
-        jdbc.update("UPDATE pm_agent_conversation SET native_session_id='sess-fixture-chat-0001',cli_type='ZCODE' WHERE id=?", conversation.id());
+        var initial = store.claim();
+        chatService.execute(initial.id(), initial.ownerToken());
+        assertEquals("COMPLETED", store.get(first.run().id()).status());
+        Files.delete(workspaceRoot.resolve(agent.id()).resolve("transcript-create.txt"));
         // 第二轮：cliType 匹配且 resume 成功 → 只发用户消息（工具级上下文由原生会话保留）
         chatService.setProgress(new AgentChatProgress(store, mapper, broadcaster,
                 new cn.aslight.workhub.service.mcp.McpCapabilityCatalog(), new AgentToolData(json), json, true));
@@ -389,8 +194,7 @@ class AgentChatExecutionServiceTest {
         providers.getEnabledById(1L).setCliType("CODEX");
         var agent = enabledAgent("owner", "CLI");
         var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("记忆读取"), "owner");
-        memory = mock(AgentMemoryService.class);
-        when(memory.injectionSection(agent.id())).thenReturn("首轮记忆", "最新记忆");
+        memory.create(agent.id(), new AgentMemoryEntryResponse.CreateRequest("guide", "", null, "首轮记忆"), "owner");
         var mode = new java.util.concurrent.atomic.AtomicReference<>("create");
         var workspace = workspaceRoot.resolve(agent.id());
         chatService = chatService(mode::get, phase -> workspace.resolve(phase + ".txt"));
@@ -405,14 +209,13 @@ class AgentChatExecutionServiceTest {
                 assertTrue(Files.readString(workspace.resolve("create.txt")).contains("首轮记忆"));
             } else if ("resume-ok".equals(phase)) {
                 assertEquals("提问 resume-ok", Files.readString(workspace.resolve("resume.txt")));
-                verify(memory, times(1)).injectionSection(agent.id());
+                assertTrue(store.events(claim.id()).stream().noneMatch(e -> e.kind().equals("MEMORY_SELECTION")));
             } else {
                 String replay = Files.readString(workspace.resolve("create.txt"));
-                assertTrue(replay.contains("最新记忆") && replay.contains("此前对话回放"));
+                assertTrue(replay.contains("首轮记忆") && replay.contains("此前对话回放"));
                 assertTrue(replay.contains("本次使用者消息\n提问 resume-fail"));
             }
         }
-        verify(memory, times(2)).injectionSection(agent.id());
         verify(configs, times(3)).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
     }
 
@@ -424,9 +227,10 @@ class AgentChatExecutionServiceTest {
         var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest("回放会话"), "owner");
         // 第一轮：完成并绑定原生会话
         var first = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("第一轮问题", "k1"), "owner");
-        jdbc.update("UPDATE pm_agent_run SET status='COMPLETED',result_text='第一轮回复' WHERE id=?", first.run().id());
-        jdbc.update("UPDATE pm_agent_message SET content='第一轮回复' WHERE id=?", first.assistantMessage().id());
-        jdbc.update("UPDATE pm_agent_conversation SET native_session_id='sess-fixture-chat-0001',cli_type='ZCODE' WHERE id=?", conversation.id());
+        var initial = store.claim();
+        chatService.execute(initial.id(), initial.ownerToken());
+        assertEquals("COMPLETED", store.get(first.run().id()).status());
+        Files.delete(workspaceRoot.resolve(agent.id()).resolve("transcript-create.txt"));
         // 第二轮：resume 失败 → 新建会话 + 回放组合提示词（旧消息不丢）
         var second = conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("第二轮问题", "k2"), "owner");
         var claim = store.claim();
@@ -435,7 +239,7 @@ class AgentChatExecutionServiceTest {
         String replayPrompt = Files.readString(workspaceRoot.resolve(agent.id()).resolve("transcript-create.txt"));
         assertTrue(replayPrompt.contains("此前对话回放"), replayPrompt);
         assertTrue(replayPrompt.contains("使用者：第一轮问题"), replayPrompt);
-        assertTrue(replayPrompt.contains("数字员工：第一轮回复"), replayPrompt);
+        assertTrue(replayPrompt.contains("数字员工：已核对 12 条规则，结论如下"), replayPrompt);
         assertTrue(replayPrompt.contains("本次使用者消息\n第二轮问题"), replayPrompt);
         assertTrue(replayPrompt.contains("叉车运维员"), "组合提示词以工位 AGENTS.md 开头");
         // 同值绑定幂等：回填与既有值一致，不报唯一键冲突
@@ -469,14 +273,6 @@ class AgentChatExecutionServiceTest {
             store.finish(run.id(), claim.ownerToken(), "FAILED", null, "cancelled");
             assertEquals("CANCELLED", store.get(run.id()).status());
         }
-    }
-
-    private AgentChatExecutionService dispatcher(PatrolExecution patrol, AiGatewayClient gateway,
-                                                  AgentWorkspaceService workspace, AgentMemoryService memories) {
-        var service = new AgentChatExecutionService(mapper, store, workspace, memories, gateway, List.of(),
-                broadcaster, json, new cn.aslight.workhub.config.McpProperties(), "", "8080", "");
-        service.setPatrolExecution(patrol);
-        return service;
     }
 
     @Test
@@ -573,13 +369,13 @@ class AgentChatExecutionServiceTest {
         assertEquals(1, prompts.size());
         String prompt = prompts.getFirst();
         verify(configs).findPlainValue(AgentPlatformGuide.CONFIG_GROUP, AgentPlatformGuide.CONFIG_KEY);
-        assertTrue(prompt.startsWith(Files.readString(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md"))));
+        assertFalse(Files.exists(workspaceRoot.resolve(agent.id()).resolve("AGENTS.md")));
         assertTrue(prompt.contains("本轮 API 无工具"));
         assertFalse(prompt.contains("ops_account_monitor_family"));
         assertTrue(prompt.contains("叉车运维员"), "以 AGENTS.md 上下文开头");
         assertTrue(prompt.contains("长期记忆"), prompt);
         assertTrue(prompt.contains("夜班需重点核对账务差异"), "记忆正文注入");
-        assertTrue(prompt.contains("使用者：第一轮问题") && prompt.contains("数字员工：第一轮回复"), "回放历史");
+        assertFalse(prompt.contains("第一轮问题") || prompt.contains("第一轮回复"), "存量会话没有可信边界，不回放");
         assertTrue(prompt.contains("本次使用者消息\n第二轮问题"));
         // API 通道清空原生会话绑定（通道更换后下一轮自然回放重建）
         assertNull(mapper.findConversation(conversation.id()).nativeSessionId());
@@ -702,6 +498,29 @@ class AgentChatExecutionServiceTest {
         var assistant = detail.messages().items().getFirst();
         assertNull(assistant.thinking());
         assertNull(assistant.thinkingDurationMs());
+    }
+
+    @Test
+    void revocationAfterPublicSummaryStopsTheNextToolEventAndReply() {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI");
+        chatService = chatService(() -> "public", phase -> workspaceRoot.resolve(agent.id()).resolve("revoked-" + phase));
+        chatService.setProgress(new AgentChatProgress(store, mapper, broadcaster,
+                new cn.aslight.workhub.service.mcp.McpCapabilityCatalog(), new AgentToolData(json), json, true));
+        var run = chatRun(agent, "请核对账务规则", "public-revoked", "owner");
+        var events = new java.util.concurrent.CopyOnWriteArrayList<AgentRunEventBroadcaster.ChatEvent>();
+        try (var ignored = broadcaster.subscribe(run.id(), event -> {
+            events.add(event);
+            if ("已核对规则范围".equals(event.payload().get("text"))) grants.put(1L, List.of());
+        })) {
+            var claim = store.claim();
+            assertThrows(RuntimeException.class, () -> chatService.execute(claim.id(), claim.ownerToken()));
+        }
+        assertTrue(grants.get(1L).isEmpty());
+        assertTrue(events.stream().noneMatch(e -> "delta".equals(e.name()) || "activity".equals(e.name())));
+        assertEquals(2, mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50).size());
+        assertEquals("DISCARDED", mapper.memoryContext(run.id()).status());
+        assertNotEquals("COMPLETED", store.get(run.id()).status());
     }
 
     @Test

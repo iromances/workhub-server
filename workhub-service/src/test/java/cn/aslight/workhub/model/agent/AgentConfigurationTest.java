@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 数字员工配置的 JSON 形态（REQ-33693caf）：配置只有 名称、描述、接入配置、模型、业务线、岗位 六项；
+ * 数字员工配置的 JSON 形态（REQ-33693caf）：包含已有的推理强度设置，会话的记忆范围不进入全局配置。
  * 预警级别、预警方式、并行轮次已删除，存量 JSON 里的旧键读取时被忽略。
  */
 class AgentConfigurationTest {
@@ -34,10 +34,13 @@ class AgentConfigurationTest {
     }
 
     @Test
-    void writtenConfigurationHasExactlyTheSixComponents() {
+    void memoryScopeIsOnlySerializedOnTheConversationAndDoesNotBroadenAgentConfiguration() {
         var configuration = new AgentConfiguration("巡检助手", "日常巡检", 3L, null, List.of(), " OPS ");
-        assertEquals("{\"name\":\"巡检助手\",\"description\":\"日常巡检\",\"providerConfigId\":3,\"model\":null,\"scopes\":[],\"position\":\"OPS\"}",
+        assertEquals("{\"name\":\"巡检助手\",\"description\":\"日常巡检\",\"providerConfigId\":3,\"model\":null,\"scopes\":[],\"position\":\"OPS\",\"reasoningLevel\":null}",
                 json.writeValueAsString(configuration));
+        var request = new AgentConversationCreateRequest("巡检", null, null, new AgentScope("BL000002", "PROD"));
+        assertEquals(request, json.readValue(json.writeValueAsString(request), AgentConversationCreateRequest.class));
+        assertNull(json.readValue("{\"title\":\"巡检\"}", AgentConversationCreateRequest.class).memoryScope());
         // 空业务线表示不限；空白岗位归一化为未设置
         assertTrue(configuration.allowsScope(new AgentScope("BL000002", "PROD")));
         assertNull(new AgentConfiguration("巡检助手", "日常巡检", 3L, null, List.of(), "  ").position());

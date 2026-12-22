@@ -179,6 +179,36 @@ public class PatrolRechecks {
         if (row != null) process(row.id());
     }
 
+    /** 只有当前仍在执行的复查才能使用当时核准的目标环境。旧尝试和已变更的交付记录不再授权。 */
+    public boolean authorizesMemory(String runId, AgentConversationEntity chat, AgentScope scope) {
+        if (!switches.recheck() || !AgentConversationEntity.TICKET_RECHECK.equals(chat.source())) return false;
+        var row = attempts.byRun(runId);
+        if (row == null || !"RUNNING".equals(row.status()) || !runId.equals(row.runId())
+                || !("patrol-attempt:" + row.id()).equals(chat.sourceRef())) return false;
+        var run = agents.findRun(runId);
+        if (run == null || !chat.id().equals(run.conversationId()) || !chat.agentId().equals(run.agentId())) return false;
+        var snapshot = store.find(row.assessmentId());
+        if (snapshot == null) return false;
+        var a = journal.read(snapshot);
+        if (!a.active() || a.handlingStatus != RECHECKING || !row.id().equals(a.attemptId)
+                || !row.assessmentId().equals(a.id) || !Objects.equals(row.ticketId(), a.ticketId)
+                || !Objects.equals(row.fixVersion(), a.fixVersion) || !settings.live(a.businessLineCode, a.environmentCode)
+                || !new AgentScope(a.businessLineCode, row.targetEnv()).equals(scope)) return false;
+        var ticket = a.ticketId == null ? null : tickets.findById(a.ticketId);
+        if (a.ticketId != null && (ticket == null || !a.id.equals(ticket.getAssessmentId())
+                || !a.businessLineCode.equals(ticket.getBusinessLineCode())
+                || !a.environmentCode.equals(ticket.getEnvironmentCode()))) return false;
+        return switch (row.triggerPoint()) {
+            case "DIRECT" -> a.environmentCode.equals(row.targetEnv())
+                    && (ticket == null || !"PENDING_RELEASE".equals(ticket.getStatus()));
+            case "RELEASED" -> a.environmentCode.equals(row.targetEnv())
+                    && matchesDelivery(ticket, row.triggerPoint(), row.fixVersion());
+            case "PENDING_RELEASE" -> matchesDelivery(ticket, row.triggerPoint(), row.fixVersion())
+                    && !"PROD".equalsIgnoreCase(row.targetEnv()) && row.targetEnv().equals(ticket.getTestEnvCode());
+            default -> false;
+        };
+    }
+
     public void scan() {
         if (!switches.recheck() || settings.mode() != PatrolGradingSettings.Mode.LIVE) return;
         long cursor = 0L;
