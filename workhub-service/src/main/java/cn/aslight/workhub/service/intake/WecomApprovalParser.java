@@ -19,7 +19,8 @@ final class WecomApprovalParser {
     record Field(String label, String value) {}
     record Media(String id, String filename) {}
 
-    private static final String UNVERIFIED = "待核实";
+    /** 没取到具体值时的提示。同步任务按它判断哪些单的提出人、部门还没解析出来（REQ-c90e9b73）。 */
+    static final String UNVERIFIED = "待核实";
     private static final ZoneId CHINA = ZoneId.of("Asia/Shanghai");
     private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm");
 
@@ -218,5 +219,10 @@ final class WecomApprovalParser {
 
     private static String verifiedName(String name) {
         return name.isBlank() ? UNVERIFIED : name;
+    }
+
+    /** 是否还没有具体值：空，或就是待核实提示。 */
+    static boolean unresolved(String value) {
+        return value == null || value.isBlank() || UNVERIFIED.equals(value.strip());
     }
 }

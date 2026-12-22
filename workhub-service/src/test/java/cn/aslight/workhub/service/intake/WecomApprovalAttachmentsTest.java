@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
+import cn.aslight.workhub.integration.wecom.WecomContactClient;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.service.attachment.AttachmentService;
@@ -19,7 +20,8 @@ class WecomApprovalAttachmentsTest {
     private final WecomApprovalSyncMapper approvals = mock(WecomApprovalSyncMapper.class);
     private final SysConfigService config = mock(SysConfigService.class);
     private final WecomApprovalAttachments service =
-            new WecomApprovalAttachments(attachments, approvals, new WecomApprovalAccess(config));
+            new WecomApprovalAttachments(attachments, approvals,
+                    new WecomApprovalAccess(config, new WecomApprovalDirectory(mock(WecomContactClient.class))));
     private final AttachmentEntity attachment = new AttachmentEntity();
     private final WecomApprovalRecordEntity row = new WecomApprovalRecordEntity();
 

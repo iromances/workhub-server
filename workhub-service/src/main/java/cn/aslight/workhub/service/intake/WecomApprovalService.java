@@ -29,8 +29,9 @@ import java.util.regex.Pattern;
 
 /**
  * 查询和下载均在写事务之外进行，保存时只信任本次从企微重新取得的数据。
- * 列表查同步表（REQ-1a5980f6），不调企微；预览与收录仍实时读企微。
+ * 列表的数据查同步表（REQ-1a5980f6），不调企微；预览与收录仍实时读企微。
  * MCP 在需求清单未命中审批编号时回退查同步表的概要与正文（REQ-47e72fa4），同样不调企微。
+ * 列表里审批人的姓名在 WorkHub 没有对应账号时会读一次企微通讯录（REQ-c90e9b73，带缓存，读不到就用 userid）。
  */
 @Service
 public class WecomApprovalService {
@@ -58,7 +59,7 @@ public class WecomApprovalService {
         this.intake = intake;
     }
 
-    /** 全程只查本地同步表。mineOnly 按当前登录人绑定的企微账号筛选；没绑定时按不限审批人返回，me 为 null。 */
+    /** 列表数据只查本地同步表（审批人姓名的取法见类注释）。mineOnly 按当前登录人绑定的企微账号筛选；没绑定时按不限审批人返回，me 为 null。 */
     public WecomApproval.Page search(WecomApproval.Search request, String operator) {
         Scope scope = access.require();
         String type = request.templateType() == null ? "" : request.templateType().trim();
@@ -89,11 +90,14 @@ public class WecomApprovalService {
         }
         return new WecomApproval.Page(List.copyOf(items), next,
                 approvers(scope, types, cursor.start(), cursor.end()),
-                me == null ? null : new WecomApproval.Approver(me, approverName(me)),
+                me == null ? null : new WecomApproval.Approver(me, approverName(scope, me)),
                 syncState(syncMapper.findState(scope.corpId()), now));
     }
 
-    /** 当前范围内出现过的审批人及显示名。显示名取 WorkHub 用户，再取管理员维护的映射，都没有用 userid 本身。 */
+    /**
+     * 当前范围内出现过的审批人及显示名。显示名取 WorkHub 用户，再取管理员维护的映射，再取企微通讯录里的姓名
+     * （REQ-c90e9b73），都没有用 userid 本身。
+     */
     private List<WecomApproval.Approver> approvers(Scope scope, List<String> types, long start, long end) {
         var counts = syncMapper.countApprovers(scope.corpId(), types, start, end, APPROVER_OPTIONS);
         if (counts.isEmpty()) {
@@ -108,19 +112,20 @@ public class WecomApprovalService {
         }
         List<WecomApproval.Approver> result = new ArrayList<>(counts.size());
         for (var count : counts) {
+            String name = names.get(count.userid());
             result.add(new WecomApproval.Approver(count.userid(),
-                    names.getOrDefault(count.userid(), access.displayName("user", count.userid(), count.userid()))));
+                    name != null ? name : access.displayName(scope, "user", count.userid(), count.userid())));
         }
         return List.copyOf(result);
     }
 
-    private String approverName(String userid) {
+    private String approverName(Scope scope, String userid) {
         var users = syncMapper.findWecomUsers(List.of(userid));
         if (!users.isEmpty() && displayName(users.get(0)) != null) {
             return displayName(users.get(0));
         }
-        String configured = access.displayName("user", userid, "");
-        return configured.isBlank() ? userid : configured;
+        String resolved = access.displayName(scope, "user", userid, "");
+        return resolved.isBlank() ? userid : resolved;
     }
 
     private static String displayName(WecomApproval.WecomUser user) {
@@ -243,7 +248,7 @@ public class WecomApprovalService {
             throw new IllegalArgumentException("审批单无可导入的表单内容或附件，请核对原单");
         }
         var summary = summary(scope, info, type, parsed);
-        var content = WecomApprovalContent.parse(info, parsed, access);
+        var content = WecomApprovalContent.parse(info, parsed, access, scope);
         String externalId = externalId(scope, code);
         String fingerprint = fingerprint(externalId + "\n" + type + "\n" + summary.applicant()
                 + "\n" + content.department() + "\n" + info);
@@ -263,9 +268,10 @@ public class WecomApprovalService {
                 && info.path("apply_time").asLong(0) > 0 && info.path("apply_data").path("contents").isArray();
     }
 
+    /** 提出人的显示名：管理员维护的映射优先，其次企微通讯录里的姓名（REQ-c90e9b73），都没有保留解析器的待核实提示。 */
     private WecomApproval.Summary summary(Scope scope, JsonNode info, String type, WecomApprovalParser.Parsed parsed) {
         String code = info.path("sp_no").asString();
-        String applicant = access.displayName("user", info.path("applyer").path("userid").asString(""),
+        String applicant = access.displayName(scope, "user", info.path("applyer").path("userid").asString(""),
                 parsed.applicant());
         return new WecomApproval.Summary(code, type, info.path("sp_name").asString("企微审批"),
                 info.path("apply_time").asLong(), info.path("sp_status").asInt(), applicant,

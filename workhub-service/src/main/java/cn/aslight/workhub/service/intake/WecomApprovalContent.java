@@ -31,13 +31,14 @@ final class WecomApprovalContent {
     }
 
     /** 页面预览与收录用：附件只有文件名，文件在收录时才从企微下载。数据格式异常时抛 IllegalArgumentException。 */
-    static WecomApproval.Content parse(JsonNode info, WecomApprovalParser.Parsed parsed, WecomApprovalAccess access) {
+    static WecomApproval.Content parse(JsonNode info, WecomApprovalParser.Parsed parsed, WecomApprovalAccess access,
+                                      WecomApprovalAccess.Scope scope) {
         List<WecomApproval.Attachment> names = new ArrayList<>(parsed.media().size());
         for (WecomApprovalParser.Media media : parsed.media()) {
             names.add(new WecomApproval.Attachment(
                     safeName(media.filename(), "附件" + (names.size() + 1)), null, null, null, PENDING, null));
         }
-        return new WecomApproval.Content(department(info, parsed, access), fields(parsed), parsed.opinions(),
+        return new WecomApproval.Content(department(info, parsed, access, scope), fields(parsed), parsed.opinions(),
                 parsed.comments(), List.copyOf(names));
     }
 
@@ -45,7 +46,8 @@ final class WecomApprovalContent {
      * 同步任务用：每个附件记下素材标识，待下载。文件名过长只让这一个附件失败，不影响其余正文。
      * 企微返回的数据格式异常时抛 IllegalArgumentException。
      */
-    static Stored stored(JsonNode info, WecomApprovalParser.Parsed parsed, WecomApprovalAccess access) {
+    static Stored stored(JsonNode info, WecomApprovalParser.Parsed parsed, WecomApprovalAccess access,
+                         WecomApprovalAccess.Scope scope) {
         List<StoredAttachment> attachments = new ArrayList<>(parsed.media().size());
         for (WecomApprovalParser.Media media : parsed.media()) {
             String fallback = "附件" + (attachments.size() + 1);
@@ -56,13 +58,15 @@ final class WecomApprovalContent {
                 attachments.add(StoredAttachment.toDownload(media.id(), fallback).gaveUp(ex.getMessage()));
             }
         }
-        return new Stored(department(info, parsed, access), fields(parsed), parsed.opinions(), parsed.comments(),
+        return new Stored(department(info, parsed, access, scope), fields(parsed), parsed.opinions(), parsed.comments(),
                 List.copyOf(attachments));
     }
 
-    private static String department(JsonNode info, WecomApprovalParser.Parsed parsed, WecomApprovalAccess access) {
-        // 提单部门的显示名：管理员维护的映射优先，其次企微给的部门名。
-        return access.displayName("department", info.path("applyer").path("partyid").asString(""), parsed.department());
+    private static String department(JsonNode info, WecomApprovalParser.Parsed parsed, WecomApprovalAccess access,
+                                     WecomApprovalAccess.Scope scope) {
+        // 提单部门的显示名：管理员维护的映射优先，其次企微通讯录里的部门名称，最后才是企微详情里直接给的部门名。
+        return access.displayName(scope, "department", info.path("applyer").path("partyid").asString(""),
+                parsed.department());
     }
 
     private static List<IntakeStructuredField> fields(WecomApprovalParser.Parsed parsed) {
@@ -198,6 +202,11 @@ final class WecomApprovalContent {
 
         Stored with(List<WecomApprovalContent.StoredAttachment> attachments) {
             return new Stored(department, fields, opinions, comments, List.copyOf(attachments));
+        }
+
+        /** 只换提单部门，其余照旧（REQ-c90e9b73：部门解析出来后替换正文里的待核实）。 */
+        Stored withDepartment(String department) {
+            return new Stored(department, fields, opinions, comments, attachments);
         }
     }
     /** 同步表里的一个附件。attempts 是已尝试下载的次数，failedAt 是最近一次下载失败的时间（秒）。 */

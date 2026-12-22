@@ -347,6 +347,55 @@ public interface IntakeMapper {
             """)
     IntakeRecordEntity findByExternalMessageId(String externalMessageId);
 
+    /**
+     * 来源为企微审批导入、未删除，提出人或所在部门还是待核实的需求（REQ-c90e9b73 对账用）。
+     * 只取对账要用的两列；按 id 升序，数量受 limit 约束。
+     */
+    @Select("""
+            SELECT id, external_message_id
+            FROM pm_intake_record
+            WHERE deleted = 0
+              AND source_type = #{sourceType}
+              AND (proposer_name = #{unresolved} OR department = #{unresolved})
+            ORDER BY id ASC
+            LIMIT #{limit}
+            """)
+    List<IntakeRecordEntity> findImportedAwaitingIdentity(@Param("sourceType") String sourceType,
+                                                           @Param("unresolved") String unresolved,
+                                                           @Param("limit") int limit);
+
+    /** 只改提出人和所在部门两列（REQ-c90e9b73：按审批单解析出的值回填）。 */
+    @Update("""
+            UPDATE pm_intake_record
+               SET proposer_name = #{proposerName},
+                   department = #{department}
+             WHERE id = #{id}
+               AND deleted = 0
+            """)
+    int updateApprovalIdentity(@Param("id") Long id, @Param("proposerName") String proposerName,
+                               @Param("department") String department);
+
+    /** 只改原文（REQ-c90e9b73：原文里提出人、所在部门两行跟着回填）。 */
+    @Update("""
+            UPDATE pm_intake_record
+               SET raw_content = #{rawContent}
+             WHERE id = #{id}
+               AND deleted = 0
+            """)
+    int updateRawContent(@Param("id") Long id, @Param("rawContent") String rawContent);
+
+    /**
+     * 只改需求动态字段里一个标签的值，行数和顺序都不动（REQ-c90e9b73：回填提出人、所在部门）。
+     * 放在这里而不是动态字段 Mapper 里：那个接口有两处手写的空实现，回填用不到它们。
+     */
+    @Update("""
+            UPDATE pm_intake_structured_field
+               SET field_value = #{value}
+             WHERE intake_id = #{id}
+               AND field_label = #{label}
+            """)
+    int updateFieldValueByLabel(@Param("id") Long id, @Param("label") String label, @Param("value") String value);
+
     /** 已删除的来源键仍受唯一约束保护。历史手工录入只比对有效单据。 */
     @Select("""
             SELECT EXISTS (SELECT 1 FROM pm_intake_record

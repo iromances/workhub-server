@@ -93,6 +93,20 @@ public interface WecomApprovalSyncMapper {
     int fillContent(@Param("id") Long id, @Param("syncedAt") long syncedAt, @Param("contentJson") String contentJson,
                     @Param("contentStatus") int contentStatus);
 
+    /**
+     * 详情摘要没变，只是提出人或部门从待核实变成了具体值（REQ-c90e9b73）：重写提出人和正文并推进读取时间，
+     * 审批人不重写。正文按本次解析结果重写，附件的进度在解析时已经沿用。
+     */
+    @Update("""
+            UPDATE pm_intake_wecom_approval
+               SET applicant_name = #{applicantName}, content_json = #{contentJson}, content_status = #{contentStatus},
+                   detail_synced_at = #{syncedAt}
+             WHERE id = #{id}
+            """)
+    int updateIdentity(@Param("id") Long id, @Param("applicantName") String applicantName,
+                       @Param("contentJson") String contentJson, @Param("contentStatus") int contentStatus,
+                       @Param("syncedAt") long syncedAt);
+
     /** 附件逐个入库后记进度（REQ-47e72fa4 v1.3）：只改正文与同步状态，读取时间不动。 */
     @Update("""
             UPDATE pm_intake_wecom_approval
@@ -105,7 +119,8 @@ public interface WecomApprovalSyncMapper {
     /**
      * 状态跟进要重读的单：审批中且提单未满 30 天的每轮都读，其余近 31 天的每天读一次；
      * 正文或附件还没按当前口径同步的（REQ-47e72fa4 v1.3：加列前同步的存量行、上一轮没做完的）不限时间与状态立即读，
-     * 正文解析失败的每天读一次，有附件同步失败的满 1 小时再试。上次读得最早的排在前面，数量受 limit 约束。
+     * 正文解析失败的每天读一次，有附件同步失败的满 1 小时再试，
+     * 提出人还是待核实的每天读一次（REQ-c90e9b73，解析出来后自动退出这一条）。上次读得最早的排在前面，数量受 limit 约束。
      */
     @Select("""
             <script>
@@ -121,6 +136,7 @@ public interface WecomApprovalSyncMapper {
                  OR content_status = 0
                  OR (content_status = 2 AND detail_synced_at &lt;= #{staleBefore})
                  OR (content_status = 3 AND detail_synced_at &lt;= #{retryBefore})
+                 OR (applicant_name = #{unresolved} AND detail_synced_at &lt;= #{staleBefore})
                )
              ORDER BY detail_synced_at ASC, id ASC
              LIMIT #{limit}
@@ -132,6 +148,7 @@ public interface WecomApprovalSyncMapper {
                                                           @Param("endedCutoff") long endedCutoff,
                                                           @Param("staleBefore") long staleBefore,
                                                           @Param("retryBefore") long retryBefore,
+                                                          @Param("unresolved") String unresolved,
                                                           @Param("limit") int limit);
 
     /** 页面列表。approverUserid 为空表示不限审批人；alreadyImported 为空表示不限收录状态；游标为上一页最后一行的提单时间与 id。 */

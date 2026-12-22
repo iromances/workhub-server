@@ -1,6 +1,9 @@
 package cn.aslight.workhub.service.intake;
 
+import cn.aslight.workhub.dao.intake.IntakeMapper;
+import cn.aslight.workhub.integration.wecom.WecomContactClient;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
+import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
@@ -43,6 +46,10 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
 
     private final SysConfigService config = mock(SysConfigService.class);
     private final WecomApprovalClient client = mock(WecomApprovalClient.class);
+    /** 内存版企微通讯录：没配置时是空的（客户端替身默认返回空列表）。 */
+    private final WecomContactClient contactClient = mock(WecomContactClient.class);
+    private final IntakeMapper intakeMapper = mock(IntakeMapper.class);
+    private final IntakeService intake = mock(IntakeService.class);
     private final ObjectMapper json = new ObjectMapper();
     private final SettableClock clock = new SettableClock();
     /** 内存版企微：模板 → 单号 → 详情。 */
@@ -70,10 +77,10 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         when(config.requirePlainValue(GROUP, "corpId")).thenReturn(CORP);
         when(config.requireSecretValue(GROUP, "secret")).thenReturn("mock-only");
         stubWecom();
-        var access = new WecomApprovalAccess(config);
+        var access = new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient, clock));
         service = new WecomApprovalSyncService(client, access, mapper,
                 new WecomApprovalAttachments(new AttachmentService(attachmentMapper), mapper, access),
-                config, transactions, json, clock, 0);
+                config, intakeMapper, intake, transactions, json, clock, 0);
     }
 
     @Test
@@ -784,6 +791,197 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         assertEquals(1, approvers.get(1).nodeIndex());
         assertEquals(1, approvers.get(2).nodeIndex());
         assertTrue(WecomApprovalSyncService.approvers(json.readTree("{\"sp_no\":\"2\"}")).isEmpty());
+    }
+
+    // ---------- REQ-c90e9b73：提出人、部门按企微通讯录解析 ----------
+
+    /** 正文已同步完、提出人还是待核实的行（没有附件）。 */
+    private static final String UNRESOLVED_CONTENT =
+            "{\"department\":\"待核实\",\"fields\":[],\"opinions\":[],\"comments\":[],\"attachments\":[]}";
+
+    /**
+     * 详情摘要没变的已同步行，提出人或部门从待核实解析出来：只重写这两项并推进读取时间，审批人不重写，
+     * 计入更新和回填；下一轮不再读这张单。
+     */
+    @Test
+    void resolvesApplicantAndDepartmentFromTheDirectoryWhenTheDetailIsUnchanged() {
+        ObjectNode info = approval("dev", "601", NOW - 5 * DAY, 2, "approver");
+        ((ObjectNode) info.path("applyer")).put("partyid", 8);
+        remote("dev", info);
+        long id = seedApproval("601", "DEVELOPMENT", NOW - 5 * DAY, 2, NOW - 2 * DAY,
+                UNRESOLVED_CONTENT, WecomApproval.ContentStatus.SYNCED.code);
+        jdbc.update("UPDATE pm_intake_wecom_approval SET applicant_name = ?, detail_hash = ? WHERE id = ?",
+                "待核实", hashOf(info), id);
+        seedApprover(id, "approver");
+        directory(Map.of("applicant-601", "张三"), Map.of("8", "研发部"));
+
+        var result = service.runScheduled();
+
+        assertEquals(0, result.created());
+        assertEquals(1, result.updated());
+        assertEquals(0, result.failed());
+        WecomApprovalRecordEntity row = row("601");
+        assertEquals("张三", row.getApplicantName());
+        assertEquals("研发部", WecomApprovalContent.fromJson(row.getContentJson()).department());
+        assertEquals(hashOf(info), row.getDetailHash(), "详情摘要没变");
+        assertEquals(NOW, row.getDetailSyncedAt());
+        assertEquals(WecomApproval.ContentStatus.SYNCED.code, row.getContentStatus());
+        assertEquals(List.of("approver"), approversOf("601"), "审批人不重写");
+        assertTrue(result.message().contains("提出人或部门回填 1 张"), result.message());
+        assertFalse(result.message().contains("需求回填"), result.message());
+        verify(contactClient, times(1)).members(CORP, "mock-only");
+        verify(contactClient, times(1)).departments(CORP, "mock-only");
+
+        clock.advance(HOUR);
+        var second = service.runScheduled();
+        assertEquals(1, Collections.frequency(detailCalls, "601"), "近 31 天已结束的单，解析后等下次到了一天的间隔再读");
+        assertEquals(0, second.updated());
+        assertFalse(second.message().contains("回填"), second.message());
+    }
+
+    /** 通讯录临时读不到时重读已是具体值的行，不把提出人、部门改回待核实；详情变了走整行更新时也一样。 */
+    @Test
+    void neverReplacesAResolvedIdentityWithThePlaceholder() {
+        ObjectNode info = approval("dev", "602", NOW - DAY, 1, "approver");
+        ((ObjectNode) info.path("applyer")).put("partyid", 8);
+        remote("dev", info);
+        long id = seedApproval("602", "DEVELOPMENT", NOW - DAY, 1, NOW, SYNCED_CONTENT,
+                WecomApproval.ContentStatus.SYNCED.code);
+        jdbc.update("UPDATE pm_intake_wecom_approval SET applicant_name = ?, detail_hash = ? WHERE id = ?",
+                "张三", hashOf(info), id);
+        directoryDown();
+
+        // 审批中：下一轮就会重读；详情没变。
+        clock.advance(1);
+        var unchanged = service.runScheduled();
+        assertEquals("张三", row("602").getApplicantName());
+        assertEquals("研发部", WecomApprovalContent.fromJson(row("602").getContentJson()).department());
+        assertEquals(0, unchanged.updated());
+        assertFalse(unchanged.message().contains("回填"), unchanged.message());
+
+        // 审批通过，详情变了：整行更新，提出人、部门照样保留。
+        info.put("sp_status", 2);
+        clock.advance(1);
+        var changed = service.runScheduled();
+        assertEquals(2, row("602").getStatus());
+        assertEquals("张三", row("602").getApplicantName());
+        assertEquals("研发部", WecomApprovalContent.fromJson(row("602").getContentJson()).department());
+        assertEquals(1, changed.updated());
+        assertFalse(changed.message().contains("回填"), changed.message());
+        verify(contactClient, times(1)).members(any(), any());
+    }
+
+    /** 通讯录读不到：同步照常完成，状态不是 ERROR，提出人、部门保持待核实。 */
+    @Test
+    void aDirectoryFailureNeitherFailsTheRunNorStopsTheSync() {
+        directoryDown();
+        ObjectNode info = approval("dev", "603", NOW - DAY, 1, "u1");
+        ((ObjectNode) info.path("applyer")).put("partyid", 8);
+        remote("dev", info);
+
+        var result = service.runScheduled();
+
+        assertFalse(result.skipped());
+        assertEquals(1, result.created());
+        assertEquals(0, result.failed());
+        assertEquals("SUCCESS", mapper.findState(CORP).getLastStatus());
+        assertEquals("待核实", row("603").getApplicantName());
+        assertEquals("待核实", WecomApprovalContent.fromJson(row("603").getContentJson()).department());
+        assertFalse(result.message().contains("回填"), result.message());
+    }
+
+    /** 提出人还是待核实的行每天重读一次，哪怕已结束超过 31 天；解析出来之后就不再因为这一条被重读。 */
+    @Test
+    void rereadsUnresolvedApplicantsOnceADayUntilTheyResolve() {
+        ObjectNode info = approval("dev", "604", NOW - 100 * DAY, 2, "u1");
+        remote("dev", info);
+        long id = seedSyncedApproval("604", "DEVELOPMENT", NOW - 100 * DAY, 2, NOW - 2 * DAY);
+        jdbc.update("UPDATE pm_intake_wecom_approval SET applicant_name = ?, detail_hash = ? WHERE id = ?",
+                "待核实", hashOf(info), id);
+
+        service.runScheduled();
+        assertEquals(List.of("604"), detailCalls, "已结束超过 31 天的单，提出人没解析出来也要读");
+        assertEquals(NOW, row("604").getDetailSyncedAt());
+        assertEquals("待核实", row("604").getApplicantName(), "通讯录是空的，读完还是待核实");
+
+        clock.advance(HOUR);
+        service.runScheduled();
+        assertEquals(1, detailCalls.size(), "刚读过不到一天，不重复读");
+
+        directory(Map.of("applicant-604", "李四"), Map.of());
+        clock.advance(DAY);
+        var third = service.runScheduled();
+        assertEquals(2, detailCalls.size(), "满一天再读，这次从通讯录里找到了");
+        assertEquals("李四", row("604").getApplicantName());
+        assertTrue(third.message().contains("提出人或部门回填 1 张"), third.message());
+
+        clock.advance(DAY);
+        service.runScheduled();
+        assertEquals(2, detailCalls.size(), "解析出来之后不再因为这一条被重读");
+    }
+
+    /**
+     * 对账：仍是待核实的已收录需求按审批单当前的值回填；来源键不是本企业、或同步表里没有这张单的跳过；
+     * 单条出错只记告警并继续，下一轮再试；对账不调企微。
+     */
+    @Test
+    void reconcileBackfillsImportedIntakesFromTheApprovalRows() {
+        ObjectNode info = approval("dev", "605", NOW - DAY, 1, "u1");
+        ((ObjectNode) info.path("applyer")).put("partyid", 8);
+        remote("dev", info);
+        long other = seedSyncedApproval("606", "DEVELOPMENT", NOW - 100 * DAY, 2, NOW);
+        jdbc.update("UPDATE pm_intake_wecom_approval SET applicant_name = ? WHERE id = ?", "王五", other);
+        directory(Map.of("applicant-605", "张三"), Map.of("8", "研发部"));
+        when(intakeMapper.findImportedAwaitingIdentity(WecomApprovalMaterial.SOURCE, "待核实",
+                WecomApprovalSyncService.RECONCILE_LIMIT)).thenReturn(List.of(
+                awaiting(7L, "WECOM:" + CORP + ":605"),
+                awaiting(8L, "WECOM:" + CORP + ":never-synced"),
+                awaiting(9L, "WECOM:other-corp:1"),
+                awaiting(10L, "WECOM:" + CORP + ":606")));
+        when(intake.backfillApprovalIdentity(7L, "张三", "研发部")).thenReturn(true, false);
+        when(intake.backfillApprovalIdentity(10L, "王五", "研发部"))
+                .thenThrow(new IllegalStateException("写入失败"));
+
+        var result = service.runScheduled();
+
+        verify(intake).backfillApprovalIdentity(7L, "张三", "研发部");
+        verify(intake).backfillApprovalIdentity(10L, "王五", "研发部");
+        verify(intake, never()).backfillApprovalIdentity(eq(8L), any(), any());
+        verify(intake, never()).backfillApprovalIdentity(eq(9L), any(), any());
+        assertEquals("SUCCESS", mapper.findState(CORP).getLastStatus(), "单条回填出错不影响本轮");
+        assertEquals(0, result.failed());
+        assertEquals(List.of("605"), detailCalls, "对账不调企微，只读了刚发现的那一张");
+        assertTrue(result.message().contains("需求回填 1 条"), result.message());
+
+        // 下一轮（手动同步也做对账）出错的那条会再试。
+        clock.advance(31);
+        var manual = service.runManual("ops");
+        assertFalse(manual.skipped(), manual.message());
+        verify(intake, times(2)).backfillApprovalIdentity(10L, "王五", "研发部");
+        assertFalse(manual.message().contains("需求回填"), manual.message());
+    }
+
+    /** 内存版通讯录：userid → 姓名，部门 id → 名称。 */
+    private void directory(Map<String, String> users, Map<String, String> departments) {
+        doReturn(users.entrySet().stream().map(entry ->
+                        new WecomContactClient.Member(entry.getKey(), entry.getValue(), null, 1, null, List.of())).toList())
+                .when(contactClient).members(CORP, "mock-only");
+        doReturn(departments.entrySet().stream().map(entry ->
+                        new WecomContactClient.Department(Long.parseLong(entry.getKey()), entry.getValue(), 1L, 1)).toList())
+                .when(contactClient).departments(CORP, "mock-only");
+    }
+
+    /** 通讯录读不到（比如应用没有通讯录查看权限）。 */
+    private void directoryDown() {
+        doThrow(new IllegalArgumentException("企微应用缺少通讯录查看权限，请联系管理员在企微后台开通"))
+                .when(contactClient).members(any(), any());
+    }
+
+    private static IntakeRecordEntity awaiting(long id, String externalMessageId) {
+        var record = new IntakeRecordEntity();
+        record.setId(id);
+        record.setExternalMessageId(externalMessageId);
+        return record;
     }
 
     private long historySince() {
