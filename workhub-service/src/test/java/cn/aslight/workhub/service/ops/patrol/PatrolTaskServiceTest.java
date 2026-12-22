@@ -33,7 +33,7 @@ class PatrolTaskServiceTest extends PatrolSignalTestBase {
     private static AgentDefinitionEntity scheduled(String id, String scopesJson, LocalDateTime last, LocalDateTime next) {
         AgentDefinitionEntity base = staff(id, "巡检员工" + id, scopesJson);
         return new AgentDefinitionEntity(base.id(), base.name(), base.configurationJson(), true, "owner-" + id, 1, base.createdAt(),
-                base.updatedAt(), "CRON", "0 0 * * * ?", "Asia/Shanghai", "RUN_ONCE", true, next, "巡检各业务线", last, 3, null);
+                base.updatedAt(), "CRON", "0 0 * * * ?", "Asia/Shanghai", "RUN_ONCE", true, next, "巡检各业务线", last, 3);
     }
 
     /** 一份报告的 checks：每对参数是一项的 key 与结论。 */
@@ -133,7 +133,7 @@ class PatrolTaskServiceTest extends PatrolSignalTestBase {
         AgentDefinitionEntity longRuns = new AgentDefinitionEntity(base.id(), base.name(),
                 base.configurationJson().replace("\"maxRunSeconds\":1800", "\"maxRunSeconds\":7200"), true, "owner-agent-3", 1,
                 base.createdAt(), base.updatedAt(), "CRON", "0 0 * * * ?", "Asia/Shanghai", "RUN_ONCE", true, null,
-                "巡检各业务线", T0.minusHours(1), 3, null);
+                "巡检各业务线", T0.minusHours(1), 3);
 
         assertEquals(1, patrolTasks.recordScheduled(longRuns, "run-long"));
 

@@ -340,7 +340,7 @@ public class IterationTicketService {
 
     /**
      * 巡检报告自动建单（v2.2）：轮次完成后，把报告里符合 {@link AgentReportContract#ticketable} 的问题建成迭代工单
-     * （来源「巡检自动」，不看员工预警级别）。同业务线同签名按最近一张工单去重：未完结的只累加发现次数；人工关闭的不再重建；
+     * （来源「巡检自动」）。同业务线同签名按最近一张工单去重：未完结的只累加发现次数；人工关闭的不再重建；
      * 已上线后再次出现才新建。问题引入人经 GitLab 复核并对上账号时指派研发负责人、发站内信。同一轮次只摄取一次。
      */
     @Transactional
@@ -968,7 +968,7 @@ public class IterationTicketService {
                 ? spec.scopes().stream().map(s -> s.businessLineCode()).distinct().toList() : List.<String>of();
         if (req != null) {
             if (!allowed.isEmpty() && !allowed.contains(req)) {
-                throw new IllegalArgumentException("所选业务线超出当前数字员工授权范围: " + req);
+                throw new IllegalArgumentException("所选业务线不在本轮的业务线范围内: " + req);
             }
             return req;
         }

@@ -311,7 +311,7 @@ public class IntakeAiDevelopmentService {
     private String requireBusinessLineCode(IntakeRecordEntity intake) {
         String code = trimToNull(intake.getBusinessLineCode());
         if (code == null) {
-            throw new IllegalArgumentException("需求未关联业务线，无法确定 Agent 授权范围");
+            throw new IllegalArgumentException("需求未关联业务线，无法确定 Agent 的业务线范围");
         }
         return code;
     }

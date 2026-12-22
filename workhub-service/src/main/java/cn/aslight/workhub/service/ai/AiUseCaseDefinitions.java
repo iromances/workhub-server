@@ -39,7 +39,7 @@ public final class AiUseCaseDefinitions {
     private static final Set<String> SUBMIT_TEST_REVIEW_VARIABLES = Set.of(
             "developmentBranch", "diffSummary", "verificationEvidence", "intakeInfo", "workItems");
     private static final Set<String> AGENT_CHAT_CONTEXT_VARIABLES = Set.of(
-            "agentName", "agentInstructions", "scopeSummary", "platformGuide");
+            "agentName", "agentInstructions", "scopeSummary", "platformGuide", "positionSection");
     private static final Set<String> MCP_RISK_REVIEW_VARIABLES = Set.of(
             "callerName", "clientName", "clientTier", "toolName", "capabilityGroup",
             "businessLine", "environment", "argumentsJson", "customPolicy");

@@ -118,14 +118,11 @@ class AgentScheduleDispatcherTest {
         provider.setDefaultModel("configured-model");
         when(providers.requireExisting(1L)).thenReturn(provider);
         when(providers.getEnabledById(1L)).thenReturn(provider);
-        var cryptoProperties = new cn.aslight.workhub.config.PaymentProperties();
-        cryptoProperties.setMasterKey("test-master-key");
         var manager = new DataSourceTransactionManager(dataSource);
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(manager);
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers,
-                new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
+        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
         var reportProxy = new ProxyFactory(new AgentReportService(sessions.getMapper(AgentReportMapper.class), json));
@@ -363,7 +360,7 @@ class AgentScheduleDispatcherTest {
 
     private AgentDefinitionResponse enabledAgent(String user) {
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("巡检助手", "按职责巡检并输出报告", 1L, "first-model",
-                List.of(new AgentScope("BL000012", "TEST")), 1), null), user);
+                List.of(new AgentScope("BL000012", "TEST")), null)), user);
         return workbench.setEnabled(agent.id(), agent.version(), true, user);
     }
 

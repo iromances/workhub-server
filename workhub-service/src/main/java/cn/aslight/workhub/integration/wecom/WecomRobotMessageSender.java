@@ -57,7 +57,7 @@ public class WecomRobotMessageSender {
         return sendTo(sysConfigService.requireSecretValue(CONFIG_GROUP, CONFIG_KEY), content);
     }
 
-    /** 向指定机器人地址发送（任务级预警 webhook，REQ-2020a468）；地址由调用方解密后传入，不经系统配置。 */
+    /** 向指定机器人地址发送（巡检通报按策略使用系统级机器人之外的地址时，由调用方传入）；地址不经本类读取系统配置。 */
     public WecomRobotSendResult sendTo(String webhookUrl, String content) {
         String message = requireContent(content);
         String webhook = requireWebhook(webhookUrl);

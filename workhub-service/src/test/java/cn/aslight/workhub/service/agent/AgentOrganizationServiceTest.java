@@ -152,7 +152,7 @@ class AgentOrganizationServiceTest extends AgentOrgTestBase {
                 new AgentSubordinateRequest("missing", null, null), "admin")));
         assertEquals("业务线不存在或已停用", reason(() -> add(lead, worker, "BL000099", null, "admin")));
         assertEquals("业务线不存在或已停用", reason(() -> add(lead, worker, "BL000000", null, "admin")));
-        assertEquals("该业务线不在所选员工的授权范围内", reason(() -> add(lead, worker, "BL000013", null, "admin")));
+        assertEquals("所选员工未配置该业务线", reason(() -> add(lead, worker, "BL000013", null, "admin")));
         assertEquals("职责说明超过 200 字符", reason(() -> add(lead, worker, null, "职".repeat(201), "admin")));
         // 被拒绝的请求不留痕
         assertTrue(relations.listAll().isEmpty());

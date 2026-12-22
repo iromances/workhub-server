@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.agent;
 
-import cn.aslight.workhub.config.PaymentProperties;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
@@ -14,7 +13,6 @@ import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.auth.PermissionContextService;
 import cn.aslight.workhub.service.notification.NotificationService;
-import cn.aslight.workhub.service.payment.PaymentCryptoService;
 import cn.aslight.workhub.service.ticket.IterationTicketAutomationService;
 import cn.aslight.workhub.service.ticket.IterationTicketService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -202,10 +200,8 @@ class AgentChatBridgeServiceTest {
         provider.setChannelType("CLI");
         provider.setDefaultModel("configured-model");
         when(providers.getEnabledById(1L)).thenReturn(provider);
-        var cryptoProperties = new PaymentProperties();
-        cryptoProperties.setMasterKey("test-master-key");
         var store = new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, new AgentCliProcessProbe(), clock);
-        var workbench = new AgentWorkbenchService(mapper, access, providers, new PaymentCryptoService(cryptoProperties), json, clock);
+        var workbench = new AgentWorkbenchService(mapper, access, providers, json, clock);
         var involvedSystems = mock(cn.aslight.workhub.dao.project.ProjectInvolvedSystemMapper.class);
         var ticketService = new IterationTicketService(
                 sessions.getMapper(IterationTicketMapper.class),
@@ -407,7 +403,7 @@ class AgentChatBridgeServiceTest {
     }
 
     private AgentConfiguration configuration(String name) {
-        return new AgentConfiguration(name, "按职责执行", 1L, "model", List.of(new AgentScope(scope, "TEST")), 1);
+        return new AgentConfiguration(name, "按职责执行", 1L, "model", List.of(new AgentScope(scope, "TEST")), null);
     }
 
     private void insertAgent(String id, String owner) {

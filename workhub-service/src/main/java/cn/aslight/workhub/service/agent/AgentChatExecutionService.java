@@ -44,7 +44,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * API 通道：普通轮次使用工位指引、记忆与回放。受控协作轮次仅使用本次授权材料。
  * 文本增量与工具活动经 {@link AgentRunEventBroadcaster} 推给 SSE；工具活动同时写 CHAT_ACTIVITY 运行事件（每轮上限 200 条）。
  * CLI 进程拿到带本轮工具令牌的 MCP 地址：报告、交付、监测、定时都由模型在对话里调用工具完成（AgentChatBridgeService 等）。
- * 收尾：成功走 {@link AgentRunStore#finishChat}；失败、取消走 finish 对应状态。轮次结束后的预警与工单摄取在协调器的钩子里。
+ * 收尾：成功走 {@link AgentRunStore#finishChat}；失败、取消走 finish 对应状态。轮次结束后的通报与工单摄取在协调器的钩子里。
  */
 @Service
 public class AgentChatExecutionService {

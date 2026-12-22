@@ -35,7 +35,7 @@ class AgentJenkinsPolicyTest {
             if (!value.spec().scopes().contains(invocation.getArgument(1))) throw new AccessDeniedException("scope");
             return null;
         }).when(access).requireScope(any(), any());
-        var config = new AgentConfiguration("release", "prepare", 1L, "model", List.of(scope), 1);
+        var config = new AgentConfiguration("release", "prepare", 1L, "model", List.of(scope), null);
         context = new AgentToolContext("run", "agent", "owner", "lease", config,
                 new AgentRunSpec("", List.of(scope)));
     }

@@ -52,7 +52,7 @@ class AgentWorkspaceServiceTest {
                 guide, access, json, root.toString());
         agent = new AgentDefinitionEntity("agent-1", "叉车运维员", json.writeValueAsString(
                 new AgentConfiguration("叉车运维员", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model",
-                        List.of(new AgentScope("BL000012", "TEST")), 1)),
+                        List.of(new AgentScope("BL000012", "TEST")), null)),
                 true, "owner", 0, LocalDateTime.of(2026, 11, 28, 9, 0), LocalDateTime.of(2026, 11, 28, 9, 0));
     }
 
@@ -73,7 +73,7 @@ class AgentWorkspaceServiceTest {
     void agentsMdRendersAllWhitelistedVariablesForRestrictedAndUnrestrictedAgents() {
         String rendered = service.renderAgentsMd(agent);
         assertTrue(rendered.contains("叉车运维员"), rendered);
-        // REQ-e9ff9caf：员工描述直接进入工位指引，不再出现岗位段
+        // REQ-e9ff9caf：员工描述直接进入工位指引；REQ-33693caf：未设置岗位时不出现岗位段
         assertTrue(rendered.contains("员工描述"), rendered);
         assertTrue(rendered.contains("叉车业务线的运维数字员工，负责巡检并输出报告"), rendered);
         assertFalse(rendered.contains("岗位"), rendered);
@@ -82,11 +82,70 @@ class AgentWorkspaceServiceTest {
         assertFalse(rendered.contains("${"), "渲染后不允许残留占位");
         // 未限定范围的员工：范围摘要回落为“全部启用业务线”口径（平台数据指南按全部启用范围取数）
         var unrestricted = new AgentDefinitionEntity(agent.id(), agent.name(), json.writeValueAsString(
-                new AgentConfiguration("不限范围", "不限范围的巡检数字员工", 1L, null, List.of(), 1)),
+                new AgentConfiguration("不限范围", "不限范围的巡检数字员工", 1L, null, List.of(), null)),
                 true, "owner", 0, agent.createdAt(), agent.updatedAt());
         String unrestrictedRendered = service.renderAgentsMd(unrestricted);
         assertTrue(unrestrictedRendered.contains("未限定（全部启用业务线及其环境）"), unrestrictedRendered);
         assertFalse(unrestrictedRendered.contains("${"), "渲染后不允许残留占位");
+    }
+
+    private AgentDefinitionEntity positioned(String position) {
+        return new AgentDefinitionEntity("agent-positioned", "运维值班员", json.writeValueAsString(
+                new AgentConfiguration("运维值班员", "负责巡检", 1L, "model",
+                        List.of(new AgentScope("BL000012", "TEST")), position)),
+                true, "owner", 0, agent.createdAt(), agent.updatedAt());
+    }
+
+    /** REQ-33693caf：设置了岗位的员工，工位指引在身份句之后渲染出岗位说明段，岗位名取字典。 */
+    @Test
+    void positionSectionIsRenderedAfterTheIdentitySentenceWhenPositionIsSet() {
+        var dicts = mock(cn.aslight.workhub.service.system.DictService.class);
+        when(dicts.query(any())).thenReturn(List.of(
+                new cn.aslight.workhub.model.system.DictResponse(7L, "agentPosition", "数字员工岗位", "OPS", "运维")));
+        service.setDicts(dicts);
+
+        String rendered = service.renderAgentsMd(positioned("OPS"));
+
+        assertTrue(rendered.startsWith("你是 WorkHub 上的数字员工「运维值班员」，按下述描述确定身份并开展工作。\n"
+                + "岗位：运维。按该岗位的常规职责口径判断该做什么、怎么交付；与员工描述不一致时以员工描述为准。\n\n"
+                + "员工描述（说明你是谁、主要职责是什么，行动以此为准）：\n负责巡检"), rendered);
+        assertFalse(rendered.contains("${"), "渲染后不允许残留占位");
+        verify(dicts).query(org.mockito.ArgumentMatchers.argThat(query ->
+                "agentPosition".equals(query.getDictType()) && List.of("OPS").equals(query.getEnumCodeList())));
+    }
+
+    /** 未设置岗位：岗位段为空串，渲染结果与 v5 模板逐字相同（岗位段之外 v6 与 v5 完全一致）。 */
+    @Test
+    void positionSectionIsEmptyAndRenderingMatchesV5WhenPositionIsUnset() {
+        String unset = service.renderAgentsMd(positioned(null));
+        assertFalse(unset.contains("岗位"), unset);
+        assertTrue(unset.startsWith("你是 WorkHub 上的数字员工「运维值班员」，按下述描述确定身份并开展工作。\n员工描述（"), unset);
+
+        var definition = cn.aslight.workhub.service.ai.AiUseCaseDefinitions.require(
+                cn.aslight.workhub.service.ai.AiUseCaseDefinitions.AGENT_CHAT_CONTEXT);
+        Map<String, Object> variables = Map.of("agentName", "甲", "agentInstructions", "描述", "scopeSummary", "范围",
+                "platformGuide", "指南", "positionSection", "");
+        var renderer = new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json);
+        String v5Sql = TestPromptTemplates.migrationSql("V20261219_120000__patrol_signal_prompt.sql");
+        var block = java.util.regex.Pattern.compile("SET @tpl := '([\\s\\S]*?)';").matcher(v5Sql);
+        assertTrue(block.find(), "v5 迁移里有模板");
+        String v5 = renderer.render(block.group(1), variables, definition);
+        String v6 = renderer.render(TestPromptTemplates.template(cn.aslight.workhub.service.ai.AiUseCaseDefinitions.AGENT_CHAT_CONTEXT),
+                variables, definition);
+        assertEquals(v5, v6, "未设置岗位时 v6 的渲染结果与 v5 逐字相同");
+        assertFalse(v6.contains("${"), "渲染后没有残留占位");
+    }
+
+    /** 字典里查不到岗位名（已停用/删除）或未装配字典时，岗位段回退用编码，渲染不失败。 */
+    @Test
+    void positionSectionFallsBackToTheCodeWhenTheNameIsUnavailable() {
+        var dicts = mock(cn.aslight.workhub.service.system.DictService.class);
+        when(dicts.query(any())).thenReturn(List.of());
+        service.setDicts(dicts);
+        assertTrue(service.renderAgentsMd(positioned("OPS")).contains("\n岗位：OPS。按该岗位的常规职责口径"), "字典查不到时用编码");
+
+        service.setDicts(null);
+        assertTrue(service.renderAgentsMd(positioned("OPS")).contains("\n岗位：OPS。按该岗位的常规职责口径"), "未装配字典时用编码");
     }
 
     @Test
@@ -122,11 +181,11 @@ class AgentWorkspaceServiceTest {
         var prodB = new AgentScope("B", "PROD");
         var testB = new AgentScope("B", "TEST");
         var current = new AgentConfiguration("员工", "按职责回答", 1L, "model",
-                List.of(testA, prodA, prodB, new AgentScope("C", "TEST")), 1);
+                List.of(testA, prodA, prodB, new AgentScope("C", "TEST")), null);
         var updated = new AgentDefinitionEntity(agent.id(), current.name(), json.writeValueAsString(current),
                 true, "owner", 1, agent.createdAt(), agent.updatedAt());
         var queued = new AgentConfiguration("员工", "按职责回答", 1L, "model",
-                List.of(testA, prodA, prodB, testB), 1);
+                List.of(testA, prodA, prodB, testB), null);
         var context = new AgentToolContext("run", updated.id(), "owner", queued, new AgentRunSpec("查询", queued.scopes()));
         when(monitors.listConfigs("A", false)).thenReturn(List.of(scenario(1L, testA), scenario(2L, prodA)));
         when(monitors.listConfigs("B", false)).thenReturn(List.of(scenario(3L, prodB), scenario(4L, testB)));

@@ -13,7 +13,7 @@ import java.util.List;
 public interface AgentMapper {
     String AGENT_COLUMNS = "id, name, configuration_json, enabled, owner_name, version, created_at, updated_at, "
             + "schedule_mode, cron_expression, zone_id, misfire_policy, schedule_enabled, next_run_at, "
-            + "schedule_instruction, last_scheduled_at, schedule_version, alert_webhook";
+            + "schedule_instruction, last_scheduled_at, schedule_version";
     String RUN_COLUMNS = "id, agent_id, trigger_key, requested_by, configuration_json, specification_json, provider_binding_json, "
             + "status, step_count, elapsed_millis, cancel_requested, owner_token, lease_until, external_handle, "
             + "result_text, error_message, version, created_at, updated_at, conversation_id, message_id, tool_token";
@@ -38,16 +38,16 @@ public interface AgentMapper {
     /** 新建员工即“手动、无定时”：定时字段按实体显式写入，不依赖列默认值。 */
     @Insert("""
             INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,version,created_at,updated_at,
-              schedule_mode,cron_expression,zone_id,misfire_policy,schedule_enabled,schedule_version,alert_webhook)
+              schedule_mode,cron_expression,zone_id,misfire_policy,schedule_enabled,schedule_version)
             VALUES (#{id},#{name},#{configurationJson},#{enabled},#{ownerName},#{version},#{createdAt},#{updatedAt},
-              #{scheduleMode},#{cronExpression},#{zoneId},#{misfirePolicy},#{scheduleEnabled},#{scheduleVersion},#{alertWebhook})
+              #{scheduleMode},#{cronExpression},#{zoneId},#{misfirePolicy},#{scheduleEnabled},#{scheduleVersion})
             """)
     int insertAgent(AgentDefinitionEntity entity);
 
-    /** 配置保存：名称、配置、启停、配置版本与预警地址一起写入，定时字段不动。 */
+    /** 配置保存：名称、配置、启停与配置版本一起写入，定时字段不动。 */
     @Update("""
             UPDATE pm_agent_definition SET name=#{name},configuration_json=#{configurationJson},enabled=#{enabled},
-              alert_webhook=#{alertWebhook},version=version+1,updated_at=#{updatedAt}
+              version=version+1,updated_at=#{updatedAt}
             WHERE id=#{id} AND version=#{version}
             """)
     int updateAgent(AgentDefinitionEntity entity);

@@ -11,6 +11,7 @@ import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.system.DictService;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.*;
@@ -51,6 +52,8 @@ class AgentWorkbenchServiceTest {
     private TransactionTemplate transaction;
     private AgentMapper mapper;
     private AgentMonitorRunMapper monitorRuns;
+    /** 真实的字典服务（H2 里的 dict 表），岗位校验的用例按需装到工作台服务上。 */
+    private DictService dicts;
     private AgentWorkbenchService service;
     private AgentReportService reports;
     private AgentConversationService conversations;
@@ -88,6 +91,7 @@ class AgentWorkbenchServiceTest {
         var sessions = new SqlSessionTemplate(factory.getObject());
         mapper = sessions.getMapper(AgentMapper.class);
         monitorRuns = sessions.getMapper(AgentMonitorRunMapper.class);
+        dicts = new DictService(sessions.getMapper(DictMapper.class));
 
         var permissions = mock(PermissionContextService.class);
         when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
@@ -117,15 +121,12 @@ class AgentWorkbenchServiceTest {
         provider.setDefaultModel("configured-model");
         when(providers.requireExisting(1L)).thenReturn(provider);
         when(providers.getEnabledById(1L)).thenReturn(provider);
-        var cryptoProperties = new cn.aslight.workhub.config.PaymentProperties();
-        cryptoProperties.setMasterKey("test-master-key");
         var manager = new DataSourceTransactionManager(dataSource);
         transaction = new TransactionTemplate(manager);
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(manager);
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers,
-                new cn.aslight.workhub.service.payment.PaymentCryptoService(cryptoProperties), json, clock));
+        var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, json, clock));
         workbenchProxy.addAdvice(interceptor);
         service = (AgentWorkbenchService) workbenchProxy.getProxy();
         var reportProxy = new ProxyFactory(new AgentReportService(sessions.getMapper(AgentReportMapper.class), json));
@@ -153,50 +154,118 @@ class AgentWorkbenchServiceTest {
     @Test
     void staleConfigUpdateCannotOverwriteNewerVersion() {
         var agent = enabledAgent();
-        service.update(agent.id(), new AgentSaveRequest(agent.version(), config("已更新", "second-model"), null), "owner");
-        assertThrows(IllegalStateException.class, () -> service.update(agent.id(), new AgentSaveRequest(agent.version(), config("旧页面", "first-model"), null), "owner"));
+        service.update(agent.id(), new AgentSaveRequest(agent.version(), config("已更新", "second-model")), "owner");
+        assertThrows(IllegalStateException.class, () -> service.update(agent.id(), new AgentSaveRequest(agent.version(), config("旧页面", "first-model")), "owner"));
         assertEquals("已更新", service.detail(agent.id(), "owner").configuration().name());
     }
 
     @Test
-    void descriptionRoundTripsWithoutPositionOrLegacyInstructionKeys() {
-        // REQ-e9ff9caf：岗位已删除、职责改为描述；保存后的配置 JSON 只含 description，不再含 position/instructions
+    void descriptionRoundTripsWithoutLegacyInstructionKeys() {
+        // REQ-e9ff9caf：职责改为描述，不再含 instructions；REQ-33693caf：岗位可选，未设置时 position 读回为 null
         var created = service.create(new AgentSaveRequest(null,
-                new AgentConfiguration("描述员工", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model", List.of(), 1), null), "owner");
+                new AgentConfiguration("描述员工", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model", List.of(), null)), "owner");
         assertEquals("叉车业务线的运维数字员工，负责巡检并输出报告", created.configuration().description());
+        assertNull(created.configuration().position());
         String stored = jdbc.queryForObject("SELECT configuration_json FROM pm_agent_definition WHERE id = ?", String.class, created.id());
         assertTrue(stored.contains("\"description\""), stored);
-        assertFalse(stored.contains("\"position\""), stored);
         assertFalse(stored.contains("\"instructions\""), stored);
     }
 
-    /** REQ-09dc7a9d：行动上限与运行时长已从配置里删除；存量 JSON 与旧页面请求里的这两个键被忽略。 */
+    /** REQ-33693caf：岗位可选；填了则原样保存并在修改其他字段后保留，空白归一化为未设置。 */
     @Test
-    void configurationCarryingTheRemovedLimitsStillLoadsAndSaves() {
+    void positionIsOptionalAndRoundTrips() {
+        service.setDicts(dicts);
+        jdbc.update("INSERT INTO dict(dict_type, dict_desc, enum_code, enum_desc, sort_order) VALUES ('agentPosition', '数字员工岗位', 'OPS', '运维', 60)");
+        var created = service.create(new AgentSaveRequest(null,
+                new AgentConfiguration("运维员工", "负责巡检", 1L, "model", List.of(), " OPS ")), "owner");
+        assertEquals("OPS", created.configuration().position());
+        String stored = jdbc.queryForObject("SELECT configuration_json FROM pm_agent_definition WHERE id = ?", String.class, created.id());
+        assertTrue(stored.contains("\"position\":\"OPS\""), stored);
+
+        var current = service.detail(created.id(), "owner");
+        service.update(created.id(), new AgentSaveRequest(current.version(),
+                new AgentConfiguration("运维员工", "负责巡检与升级", 1L, "model", List.of(), "OPS")), "owner");
+        assertEquals("OPS", service.detail(created.id(), "owner").configuration().position());
+
+        var blank = service.create(new AgentSaveRequest(null,
+                new AgentConfiguration("无岗位员工", "负责巡检", 1L, "model", List.of(), "  ")), "owner");
+        assertNull(blank.configuration().position());
+        // 旧页面不带岗位键的请求照常保存
+        var legacy = service.create(new AgentSaveRequest(null,
+                new AgentConfiguration("旧页面员工", "负责巡检", 1L, "model", List.of(), null)), "owner");
+        assertNull(legacy.configuration().position());
+    }
+
+    /** REQ-33693caf：填了字典里没有（或已删除）的岗位编码时拒绝保存，未填岗位不查字典。 */
+    @Test
+    void unknownPositionIsRejectedAndBlankPositionSkipsTheDictionary() {
+        service.setDicts(dicts);
+        jdbc.update("INSERT INTO dict(dict_type, dict_desc, enum_code, enum_desc, sort_order, is_delete) VALUES ('agentPosition', '数字员工岗位', 'OPS', '运维', 60, 1)");
+        var rejected = assertThrows(IllegalArgumentException.class, () -> service.create(new AgentSaveRequest(null,
+                new AgentConfiguration("岗位不存在", "负责巡检", 1L, "model", List.of(), "OPS")), "owner"));
+        assertEquals("岗位不存在或已停用，请重新选择", rejected.getMessage());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_definition WHERE name = '岗位不存在'", Integer.class));
+
+        // 未装配字典（裁剪组装）时，不带岗位的配置照常保存；带了岗位则明确报错而不是跳过校验
+        service.setDicts(null);
+        var noPosition = service.create(new AgentSaveRequest(null,
+                new AgentConfiguration("无岗位员工", "负责巡检", 1L, "model", List.of(), null)), "owner");
+        assertNull(noPosition.configuration().position());
+        assertThrows(IllegalStateException.class, () -> service.create(new AgentSaveRequest(null,
+                new AgentConfiguration("带岗位", "负责巡检", 1L, "model", List.of(), "OPS")), "owner"));
+    }
+
+    /**
+     * REQ-09dc7a9d、REQ-33693caf：行动上限、预警配置与并行轮次已从数字员工的配置里删除；
+     * 存量 JSON 与旧页面请求里的旧键被忽略，保存后的配置只有 名称、描述、接入配置、模型、业务线、岗位 六项。
+     */
+    @Test
+    void configurationCarryingTheRemovedKeysStillLoadsAndSaves() {
         String legacy = """
-                {"expectedVersion":null,"alertWebhook":null,"configuration":{"name":"老员工","description":"按职责回答",
+                {"expectedVersion":null,"alertWebhook":"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=old","configuration":{"name":"老员工","description":"按职责回答",
                  "providerConfigId":1,"model":"first-model","scopes":[],
-                 "maxSteps":40,"maxRunSeconds":900,"maxConcurrentRuns":1,"alertLevel":"P1","alertChannels":["INBOX"]}}
+                 "maxSteps":40,"maxRunSeconds":900,"maxConcurrentRuns":1,"alertLevel":"P1","alertChannels":["INBOX","WECOM"]}}
                 """;
         var request = json.readValue(legacy, AgentSaveRequest.class);
         assertEquals("老员工", request.configuration().name());
-        assertEquals(1, request.configuration().maxConcurrentRuns());
-        assertEquals("P1", request.configuration().alertLevel());
+        assertEquals(List.of(), request.configuration().scopes());
         var saved = service.create(request, "owner");
         assertEquals("老员工", saved.configuration().name());
-        // 落库与回读的配置都不再带这两个键
+        // 落库与回读的配置都不再带这些键
         String stored = jdbc.queryForObject("SELECT configuration_json FROM pm_agent_definition WHERE id = ?", String.class, saved.id());
-        assertFalse(stored.contains("maxSteps"), stored);
-        assertFalse(stored.contains("maxRunSeconds"), stored);
-        // 迁移执行前入队的轮次快照仍带旧键：新代码照常读取，其余字段与缺省归一化不变
+        for (String key : List.of("maxSteps", "maxRunSeconds", "maxConcurrentRuns", "alertLevel", "alertChannels", "alertWebhook")) {
+            assertFalse(stored.contains("\"" + key + "\""), stored);
+        }
+        assertEquals(List.of("name", "description", "providerConfigId", "model", "scopes", "position"), keysOf(stored));
+        // 迁移执行前入队的轮次快照仍带旧键：新代码照常读取
         var snapshot = json.readValue("""
                 {"name":"老员工","description":"按职责回答","providerConfigId":1,"model":"first-model","scopes":[],
-                 "maxSteps":7,"maxRunSeconds":60,"maxConcurrentRuns":1}
+                 "maxSteps":7,"maxRunSeconds":60,"maxConcurrentRuns":1,"alertLevel":"P1","alertChannels":["WECOM"]}
                 """, AgentConfiguration.class);
         assertEquals("老员工", snapshot.name());
         assertEquals("first-model", snapshot.model());
-        assertEquals("P0", snapshot.alertLevel());
-        assertEquals(List.of("INBOX"), snapshot.alertChannels());
+        assertNull(snapshot.position());
+        assertTrue(snapshot.allowsScope(testScope), "空业务线表示不限");
+    }
+
+    /** REQ-33693caf：数字员工没有预警机器人地址；旧页面多带的 alertWebhook 被忽略，保存审计的 UPDATE 条目记员工名称。 */
+    @Test
+    void alertWebhookIsNoLongerPartOfTheEmployee() {
+        String legacy = """
+                {"expectedVersion":null,"alertWebhook":"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=agent-token",
+                 "configuration":{"name":"巡检","description":"按职责回答","providerConfigId":1,"model":"first-model","scopes":[]}}
+                """;
+        var created = service.create(json.readValue(legacy, AgentSaveRequest.class), "owner");
+        assertEquals("巡检", created.configuration().name());
+        assertNull(created.configuration().position());
+        var updated = service.update(created.id(), new AgentSaveRequest(created.version(), config("巡检", "second-model")), "owner");
+        assertEquals("second-model", updated.configuration().model());
+        assertEquals(List.of("name"), keysOf(jdbc.queryForObject(
+                "SELECT payload_json FROM pm_agent_audit WHERE object_type='AGENT' AND object_id=? AND action='UPDATE'", String.class, created.id())));
+    }
+
+    private List<String> keysOf(String payload) {
+        return json.readTree(payload).properties().stream().map(Map.Entry::getKey).toList();
     }
 
     /** REQ-09dc7a9d：步数与耗时只是执行记录，超过原上限（200 步、14400 秒）后照常发起调用与使用工具。 */
@@ -217,30 +286,6 @@ class AgentWorkbenchServiceTest {
         assertEquals("cli:1", json.readTree(store.get(run.id()).externalHandle()).path("key").asText());
         assertEquals(202, store.get(run.id()).stepCount());
         assertEquals(86_400_000L, store.get(run.id()).elapsedMillis());
-    }
-
-    @Test
-    void alertWebhookIsEncryptedAtRestAndRevealedOnDetail() {
-        String webhookUrl = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=agent-token";
-        var created = service.create(new AgentSaveRequest(null, config("巡检", "first-model"), webhookUrl), "owner");
-        assertEquals(webhookUrl, created.alertWebhook());
-        String stored = jdbc.queryForObject("SELECT alert_webhook FROM pm_agent_definition WHERE id=?", String.class, created.id());
-        assertFalse(stored.contains("qyapi.weixin.qq.com"), "明文地址不得落库");
-        assertTrue(stored.startsWith(AgentWorkbenchService.WEBHOOK_CIPHER_PREFIX), "应存密文");
-        // 再次保存时缺省表示保持原值，空串或空白表示清除
-        var kept = service.update(created.id(), new AgentSaveRequest(created.version(), config("巡检", "second-model"), null), "owner");
-        assertEquals(webhookUrl, kept.alertWebhook());
-        var cleared = service.update(kept.id(), new AgentSaveRequest(kept.version(), config("巡检", "second-model"), "  "), "owner");
-        assertNull(cleared.alertWebhook());
-        assertNull(jdbc.queryForObject("SELECT alert_webhook FROM pm_agent_definition WHERE id=?", String.class, created.id()));
-        assertThrows(IllegalArgumentException.class, () -> service.update(cleared.id(),
-                new AgentSaveRequest(cleared.version(), config("巡检", "second-model"), "https://example.com/hook"), "owner"));
-        // 审计只记录地址的变化方式，不落地址
-        for (String payload : jdbc.queryForList("SELECT payload_json FROM pm_agent_audit WHERE object_type='AGENT' AND object_id=?", String.class, created.id()))
-            assertFalse(payload.contains("qyapi.weixin.qq.com"), payload);
-        assertEquals(List.of("cleared", "kept"), jdbc.queryForList(
-                "SELECT payload_json FROM pm_agent_audit WHERE object_type='AGENT' AND object_id=? AND action='UPDATE'", String.class, created.id()).stream()
-                .map(payload -> json.readTree(payload).path("alertWebhook").asText()).sorted().toList());
     }
 
     @Test
@@ -314,7 +359,7 @@ class AgentWorkbenchServiceTest {
     void agentDeletionRequiresOwnershipAndCurrentVersion() {
         var agent = enabledAgent();
         var disabled = service.setEnabled(agent.id(), agent.version(), false, "owner");
-        service.update(agent.id(), new AgentSaveRequest(disabled.version(), config("已改名", "second-model"), null), "owner");
+        service.update(agent.id(), new AgentSaveRequest(disabled.version(), config("已改名", "second-model")), "owner");
         assertThrows(IllegalStateException.class, () -> service.deleteAgent(agent.id(), disabled.version(), "owner"));
         assertThrows(AccessDeniedException.class, () -> service.deleteAgent(agent.id(), service.detail(agent.id(), "owner").version(), "other"));
         assertEquals(1, service.list("owner", 1, 20).total());
@@ -409,7 +454,7 @@ class AgentWorkbenchServiceTest {
         assertEquals(conversation.id(), run.conversationId());
         assertEquals("chat:" + turn.userMessage().id(), run.triggerKey());
         assertNull(run.toolToken(), "工具令牌在领取时才签发");
-        service.update(agent.id(), new AgentSaveRequest(agent.version(), config("新的职责", "second-model"), null), "owner");
+        service.update(agent.id(), new AgentSaveRequest(agent.version(), config("新的职责", "second-model")), "owner");
         var stored = service.runDetail(agent.id(), run.id(), "owner");
         assertEquals("first-model", stored.configuration().model());
         assertEquals("整理我提供的资料", stored.spec().objective());
@@ -706,7 +751,7 @@ class AgentWorkbenchServiceTest {
     private AgentDefinitionResponse enabledAgent() { return enabledAgent("owner"); }
 
     private AgentDefinitionResponse enabledAgent(String user) {
-        var agent = service.create(new AgentSaveRequest(null, config("巡检", "first-model"), null), user);
+        var agent = service.create(new AgentSaveRequest(null, config("巡检", "first-model")), user);
         return service.setEnabled(agent.id(), agent.version(), true, user);
     }
 
@@ -716,7 +761,7 @@ class AgentWorkbenchServiceTest {
     }
 
     private AgentConfiguration config(String name, String model) {
-        return new AgentConfiguration(name, "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, model, List.of(testScope), 1);
+        return new AgentConfiguration(name, "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, model, List.of(testScope), null);
     }
 
     /** 可拨动的时钟：验证“超时 + 宽限”这类按时间收尾的分支，以及待确认状态不随时间改变。 */

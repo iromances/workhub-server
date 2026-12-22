@@ -95,13 +95,13 @@ class PatrolRuntimeMysqlTest {
         provider.setApiProtocol("synthetic");
         when(providers.getEnabledById(1L)).thenReturn(provider);
         if(info!=null) for(var employee:List.of(worker,reviewer)) {
-            var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope,new AgentScope("B","SIM")),1,"P1",List.of("INBOX"));
+            var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope,new AgentScope("B","SIM")),null);
             mapper.insertAgent(new AgentDefinitionEntity(employee,employee,cmd.encode(cfg),true,
                     employee.equals(worker)?"synthetic-worker":"synthetic-review",1,cmd.now(),cmd.now()));
         }
         acl=new CollaborationAccess(access,mapper,cmd);
         evidence=new PatrolEvidence(cmd,acl);
-        workbench=new AgentWorkbenchService(mapper,access,providers,null,json);
+        workbench=new AgentWorkbenchService(mapper,access,providers,json);
         reports=new AgentReportService(session.getMapper(AgentReportMapper.class),json);
         turns=new AgentConversationService(mapper,access,workbench,reports,mock(AgentMonitorRunMapper.class),json);
         for(Object target:List.of(workbench,turns,reports)) ReflectionTestUtils.setField(target,"patrolEvidence",evidence);
@@ -118,7 +118,7 @@ class PatrolRuntimeMysqlTest {
         var users=mock(UserMapper.class);
         when(users.findBusinessLineMembers("A")).thenReturn(List.of(new UserOptionResponse("receiver","合成接收人","A")));
         notifications=mock(NotificationService.class);
-        var notifier=new AgentRunNotifier(mapper,reports,users,notifications,null,null,json);
+        var notifier=new AgentRunNotifier(mapper,reports,json);
         ticketMapper=session.getMapper(IterationTicketMapper.class);
         var settings=mock(cn.aslight.workhub.service.system.SysConfigService.class);
         declarations=new AgentDeliveryVerificationService(mapper,store,access,lines,settings,null,json,cmd.tx);
@@ -531,7 +531,7 @@ class PatrolRuntimeMysqlTest {
             expected.put("repo2",new TicketEvidence.Delivery("repo2","demo","b".repeat(40),"mr-b",true));
             for(boolean dev:List.of(true,false)) {
                 String employee=id();
-                var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope),1);
+                var cfg=new AgentConfiguration(employee,"synthetic",1L,"synthetic",List.of(scope), null);
                 mapper.insertAgent(new AgentDefinitionEntity(employee,employee,cmd.encode(cfg),true,"synthetic-staff",1,cmd.now(),cmd.now()));
                 String key=child(handoff,parent,dev?"DEVELOPMENT":"TEST",employee,dev?List.of("repo1","repo2"):List.of("checks-1"));
                 if (!dev) transition(number,"SUBMIT_TEST",sha);
@@ -585,7 +585,7 @@ class PatrolRuntimeMysqlTest {
             assertEquals(actor.user(),db.item(parent,false).takenBy());
         }
         String agent=id();
-        var cfg=new AgentConfiguration(agent,"synthetic",1L,"synthetic",List.of(scope),1);
+        var cfg=new AgentConfiguration(agent,"synthetic",1L,"synthetic",List.of(scope), null);
         mapper.insertAgent(new AgentDefinitionEntity(agent,agent,cmd.encode(cfg),true,"synthetic-staff",1,cmd.now(),cmd.now()));
         var request=new IterationTicketAiTriggerRequest(ticketMapper.findById(number).getVersion(),"POST_RELEASE_CHECK",agent,null,null);
         assertThrows(IllegalArgumentException.class,()->cmd.transaction(()->tickets.triggerAiStage(number,request,actor.user())));

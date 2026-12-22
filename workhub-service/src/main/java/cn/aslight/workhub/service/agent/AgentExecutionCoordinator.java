@@ -104,10 +104,10 @@ public class AgentExecutionCoordinator {
             store.requireActive(claim.id(), claim.ownerToken());
             chatExecution.execute(claim.id(), claim.ownerToken());
             // 轮次已到终态：先撤掉本轮的心跳监护再跑钩子。否则下一次心跳会因「轮次已不处于执行状态」按失约处理并中断本线程，
-            // 把下面尽力执行的预警与巡检自动建单打断（访问 GitLab 等阻塞调用会抛 InterruptedException）。
+            // 把下面尽力执行的通报与巡检自动建单打断（访问 GitLab 等阻塞调用会抛 InterruptedException）。
             local.remove(claim.id(), execution);
             if (Thread.interrupted()) log.info("Cleared a pending interrupt before turn hooks. runId={}", claim.id());
-            // 预警、工单摄取与修复流转在完成事务之外尽力执行，失败不影响轮次结果。
+            // 通报、工单摄取与修复流转在完成事务之外尽力执行，失败不影响轮次结果。
             hooks.afterTurn(claim.id());
         } catch (AgentRunStore.LeaseLost ex) {
             // 失租约执行器不能完成或复活轮次，交由持久化恢复流程处理。

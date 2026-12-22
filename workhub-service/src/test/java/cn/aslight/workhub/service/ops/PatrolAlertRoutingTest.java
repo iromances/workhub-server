@@ -70,7 +70,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
 
     @Test
     void firstAlertGoesToThePrimaryOncallThroughThePolicyChannelsAndRecordsState() {
-        var result = routing.alert("run-1", "巡检助手", LINE, ENV, finding, null);
+        var result = routing.alert("run-1", "巡检助手", LINE, ENV, finding);
 
         assertTrue(result.sent());
         assertEquals(1, result.inboxRecipients());
@@ -95,31 +95,31 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
     void p2AndMissingOncallFallBackToLineMembersThenAdmin() {
         when(policies.resolve(LINE, ENV, "P2")).thenReturn(policy(List.of("INBOX"), 24));
         when(users.findBusinessLineMembers(LINE)).thenReturn(List.of(new UserOptionResponse("bob", "Bob", "x"), new UserOptionResponse("carol", "Carol", "x")));
-        routing.alert("run-1", "巡检助手", LINE, ENV, severe("P2"), null);
+        routing.alert("run-1", "巡检助手", LINE, ENV, severe("P2"));
         verify(sender).send(anyString(), anyString(), eq(List.of("bob", "carol")), eq(List.of("INBOX")), anyString(), anyString(), anyString());
         verify(roster, never()).resolve(anyString(), anyString(), eq(OncallRole.PRIMARY));
 
         // P1 但主值班没人配：退回业务线成员；业务线也没人：退回系统管理员
         when(roster.resolve(LINE, ENV, OncallRole.PRIMARY)).thenReturn(List.of());
         when(users.findBusinessLineMembers(LINE)).thenReturn(List.of());
-        routing.alert("run-2", "巡检助手", LINE, ENV, finding, null);
+        routing.alert("run-2", "巡检助手", LINE, ENV, finding);
         verify(sender).send(anyString(), anyString(), eq(List.of("admin")), anyList(), anyString(), anyString(), anyString());
     }
 
     @Test
     void staysSilentInsideTheSuppressWindowAndReportsAgainAfterIt() {
         when(policies.resolve(LINE, ENV, "P1")).thenReturn(policy(List.of("INBOX", "WECOM"), 24));
-        assertTrue(routing.alert("run-1", "巡检助手", LINE, ENV, finding, null).sent());
+        assertTrue(routing.alert("run-1", "巡检助手", LINE, ENV, finding).sent());
 
         clock.advance(23 * 3600L);
-        var silent = routing.alert("run-2", "巡检助手", LINE, ENV, finding, null);
+        var silent = routing.alert("run-2", "巡检助手", LINE, ENV, finding);
 
         assertFalse(silent.sent());
         assertEquals("SKIPPED", silent.wecom());
         verify(sender, times(1)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
 
         clock.advance(2 * 3600L);
-        assertTrue(routing.alert("run-3", "巡检助手", LINE, ENV, finding, null).sent(), "过了静默期再次通报");
+        assertTrue(routing.alert("run-3", "巡检助手", LINE, ENV, finding).sent(), "过了静默期再次通报");
         verify(sender).send(eq("[巡检通报]【P1】ELK 错误日志激增"), eq("""
                 数字员工「巡检助手」巡检发现：
                 【P1】ELK 错误日志激增
@@ -137,11 +137,11 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
     @Test
     void severityRiseAlertsImmediatelyAndIsRemembered() {
         when(policies.resolve(LINE, ENV, "P2")).thenReturn(policy(List.of("INBOX"), 24));
-        routing.alert("run-1", "巡检助手", LINE, ENV, severe("P2"), null);
+        routing.alert("run-1", "巡检助手", LINE, ENV, severe("P2"));
         clock.advance(3600L);
-        assertFalse(routing.alert("run-2", "巡检助手", LINE, ENV, severe("P2"), null).sent(), "同级在静默期内");
+        assertFalse(routing.alert("run-2", "巡检助手", LINE, ENV, severe("P2")).sent(), "同级在静默期内");
 
-        assertTrue(routing.alert("run-3", "巡检助手", LINE, ENV, finding, null).sent(), "级别上升不受静默期限制");
+        assertTrue(routing.alert("run-3", "巡检助手", LINE, ENV, finding).sent(), "级别上升不受静默期限制");
 
         var state = stateMapper.find(LINE, ENV, "sig-elk");
         assertEquals("P1", state.getSeverity());
@@ -152,7 +152,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
     void inactiveOncallUsersAreSkippedAndTheFallbackIsReportedForAudit() {
         // 值班表里有 alice 和已停用的 ghost：只发给 alice，原因带回给调用方写审计
         when(roster.resolve(LINE, ENV, OncallRole.PRIMARY)).thenReturn(List.of("alice", "ghost", "gone"));
-        var partial = routing.alert("run-1", "巡检助手", LINE, ENV, finding, null);
+        var partial = routing.alert("run-1", "巡检助手", LINE, ENV, finding);
         assertTrue(partial.sent());
         verify(sender).send(anyString(), anyString(), eq(List.of("alice")), anyList(), anyString(), anyString(), anyString());
         assertEquals("部分值班人不是平台启用的用户，已跳过：ghost、gone", partial.note());
@@ -161,7 +161,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
         clock.advance(25 * 3600L);
         when(roster.resolve(LINE, ENV, OncallRole.PRIMARY)).thenReturn(List.of("ghost"));
         when(users.findBusinessLineMembers(LINE)).thenReturn(List.of(new UserOptionResponse("bob", "Bob", LINE)));
-        var fallback = routing.alert("run-2", "巡检助手", LINE, ENV, finding, null);
+        var fallback = routing.alert("run-2", "巡检助手", LINE, ENV, finding);
         verify(sender).send(anyString(), anyString(), eq(List.of("bob")), anyList(), anyString(), anyString(), anyString());
         assertEquals("值班人不是平台启用的用户，已退回业务线成员：ghost", fallback.note());
 
@@ -175,16 +175,16 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
     void blankSuppressHoursUsesTheConfiguredDefault() {
         when(policies.resolve(LINE, ENV, "P1")).thenReturn(policy(List.of("INBOX"), null));
         assertFalse(routing.covers(LINE, ENV, "P2"), "sanity");
-        routing.alert("run-1", "巡检助手", LINE, ENV, finding, null);
+        routing.alert("run-1", "巡检助手", LINE, ENV, finding);
         clock.advance(23 * 3600L);
-        assertFalse(routing.alert("run-2", "巡检助手", LINE, ENV, finding, null).sent(), "未填静默小时数时按默认 24 小时");
+        assertFalse(routing.alert("run-2", "巡检助手", LINE, ENV, finding).sent(), "未填静默小时数时按默认 24 小时");
         clock.advance(3600L);
-        assertTrue(routing.alert("run-3", "巡检助手", LINE, ENV, finding, null).sent());
+        assertTrue(routing.alert("run-3", "巡检助手", LINE, ENV, finding).sent());
     }
 
     @Test
     void levelWithoutPolicyIsNeitherSentNorRecorded() {
-        var result = routing.alert("run-1", "巡检助手", LINE, ENV, severe("P2"), null);
+        var result = routing.alert("run-1", "巡检助手", LINE, ENV, severe("P2"));
 
         assertFalse(result.sent());
         assertEquals(0, result.inboxRecipients());
@@ -195,7 +195,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
 
     @Test
     void recoverNotifiesOnceThenAReappearanceAlertsAgain() {
-        routing.alert("run-1", "巡检助手", LINE, ENV, finding, null);
+        routing.alert("run-1", "巡检助手", LINE, ENV, finding);
 
         assertTrue(routing.recover("run-2", "巡检助手", LINE, ENV, resolved()), "通报过且未恢复：发一次恢复通知");
         verify(sender, times(2)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
@@ -210,7 +210,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
         verify(sender, times(2)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
 
         // 恢复后同一问题再次出现：即使还在静默期内也立即重新通报
-        assertTrue(routing.alert("run-4", "巡检助手", LINE, ENV, finding, null).sent());
+        assertTrue(routing.alert("run-4", "巡检助手", LINE, ENV, finding).sent());
         var state = stateMapper.find(LINE, ENV, "sig-elk");
         assertEquals(2, state.getAlertCount());
         assertNull(state.getResolvedAt(), "重新进入通报中");
@@ -223,7 +223,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
         assertFalse(routing.recover("run-1", "巡检助手", "BL000013", ENV, resolved()));
         verifyNoSend();
 
-        routing.alert("run-1", "巡检助手", LINE, ENV, finding, null);
+        routing.alert("run-1", "巡检助手", LINE, ENV, finding);
         when(policies.resolve(LINE, ENV, "P1")).thenReturn(null);
         clock.advance(60);
         assertFalse(routing.recover("run-2", "巡检助手", LINE, ENV, resolved()), "策略被删后不再发恢复通知，但仍记为已恢复");
@@ -237,7 +237,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
         var untitled = new ObjectMapper().readTree("""
                 {"key":"F9","severity":"P1","title":"  xxl-job 任务连续失败  ","disposition":"OPEN","verificationStatus":"VERIFIED"}
                 """);
-        routing.alert("run-1", "巡检助手", LINE, " ", untitled, null);
+        routing.alert("run-1", "巡检助手", LINE, " ", untitled);
         verify(sender).send(anyString(), anyString(), anyList(), anyList(), eq(LINE), eq(OncallRosterService.ALL_ENVIRONMENTS),
                 eq("PATROL_ALERT:BL000012::xxl-job 任务连续失败:run-1"));
         var state = stateMapper.find(LINE, OncallRosterService.ALL_ENVIRONMENTS, "xxl-job 任务连续失败");
@@ -267,7 +267,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
     void theAlertWritesTheBusinessLineAsNameAndCodeWhileTheDedupeKeyKeepsTheCode() {
         routing.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
 
-        routing.alert("run-1", "巡检助手", LINE, ENV, finding, null);
+        routing.alert("run-1", "巡检助手", LINE, ENV, finding);
 
         verify(sender).send(anyString(), contains("业务线：测试业务线（BL000012）  环境：PROD"), eq(List.of("alice")), anyList(), eq(LINE),
                 eq(ENV), eq("PATROL_ALERT:BL000012:PROD:sig-elk:run-1"));

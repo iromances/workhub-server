@@ -9,10 +9,12 @@ import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.model.ai.CodexModelCatalogRequest;
 import cn.aslight.workhub.model.ai.CodexModelCatalogResponse;
 import cn.aslight.workhub.model.ai.ZCodeModelCatalogRequest;
+import cn.aslight.workhub.model.system.DictQueryRequest;
 import cn.aslight.workhub.service.ai.AiCliType;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
 import cn.aslight.workhub.service.ai.CodexModelCatalogService;
 import cn.aslight.workhub.service.ai.ZCodeModelCatalogService;
+import cn.aslight.workhub.service.system.DictService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
@@ -39,6 +41,7 @@ public class AgentOptionsService {
     private final AgentMapper mapper;
     private final AiProviderConfigService providers;
     private final BusinessLineMapper businessLines;
+    private final DictService dicts;
     private final ZCodeModelCatalogService zcodeCatalog;
     private final CodexModelCatalogService codexCatalog;
     private final ObjectMapper json;
@@ -49,18 +52,19 @@ public class AgentOptionsService {
 
     @Autowired
     public AgentOptionsService(AgentAccessService access, AgentMapper mapper, AiProviderConfigService providers,
-                               BusinessLineMapper businessLines, ZCodeModelCatalogService zcodeCatalog,
+                               BusinessLineMapper businessLines, DictService dicts, ZCodeModelCatalogService zcodeCatalog,
                                CodexModelCatalogService codexCatalog, ObjectMapper json) {
-        this(access, mapper, providers, businessLines, zcodeCatalog, codexCatalog, json, Clock.systemUTC());
+        this(access, mapper, providers, businessLines, dicts, zcodeCatalog, codexCatalog, json, Clock.systemUTC());
     }
 
     AgentOptionsService(AgentAccessService access, AgentMapper mapper, AiProviderConfigService providers,
-                        BusinessLineMapper businessLines, ZCodeModelCatalogService zcodeCatalog,
+                        BusinessLineMapper businessLines, DictService dicts, ZCodeModelCatalogService zcodeCatalog,
                         CodexModelCatalogService codexCatalog, ObjectMapper json, Clock clock) {
         this.access = access;
         this.mapper = mapper;
         this.providers = providers;
         this.businessLines = businessLines;
+        this.dicts = dicts;
         this.zcodeCatalog = zcodeCatalog;
         this.codexCatalog = codexCatalog;
         this.json = json;
@@ -76,7 +80,20 @@ public class AgentOptionsService {
                 .map(line -> new AgentOptionsResponse.Scope(line.getBusinessLineCode(), line.getBusinessLineName(),
                         line.getSupportedEnvironments() == null ? List.of() : Arrays.stream(line.getSupportedEnvironments().split(","))
                                 .map(String::trim).filter(value -> !value.isEmpty()).toList())).toList();
-        return new AgentOptionsResponse(providerOptions, scopes);
+        return new AgentOptionsResponse(providerOptions, scopes, positions());
+    }
+
+    /** 岗位选项：字典 agentPosition 的在用项，按字典排序（REQ-33693caf）。 */
+    private List<AgentOptionsResponse.Position> positions() {
+        return dicts.query(positionQuery(null)).stream()
+                .map(item -> new AgentOptionsResponse.Position(item.code(), item.name())).toList();
+    }
+
+    static DictQueryRequest positionQuery(String enumCode) {
+        var query = new DictQueryRequest();
+        query.setDictType(AgentWorkbenchService.POSITION_DICT_TYPE);
+        if (enumCode != null) query.setEnumCodeList(List.of(enumCode));
+        return query;
     }
 
     /**
