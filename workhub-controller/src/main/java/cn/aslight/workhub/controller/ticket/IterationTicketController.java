@@ -36,10 +36,19 @@ public class IterationTicketController {
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) String devOwner,
             @RequestParam(required = false) Boolean devUnassigned,
+            @RequestParam(defaultValue = "false") boolean openOnly,
+            @RequestParam(defaultValue = "false") boolean includeReleased,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int pageSize) {
-        return ApiResponse.success(service.list(status, businessLineCode, environmentCode, systemName, severity,
-                sourceType, owner, keyword, devOwner, Boolean.TRUE.equals(devUnassigned), page, pageSize));
+        var filter = new IterationTicketFilter(businessLineCode, environmentCode, systemName, severity, sourceType,
+                owner, keyword, devOwner, Boolean.TRUE.equals(devUnassigned), openOnly, includeReleased);
+        return ApiResponse.success(service.list(status, filter, page, pageSize));
+    }
+
+    @GetMapping("/dashboard/options")
+    @PreAuthorize("hasAuthority('demand:ticket:view') or hasAuthority('agent:patrol-center:view')")
+    public ApiResponse<TicketDashboardOptions> dashboardOptions() {
+        return ApiResponse.success(service.dashboardOptions());
     }
 
     @GetMapping("/options")

@@ -51,6 +51,24 @@ class TicketSlaServiceTest extends PatrolClosedLoopTestBase {
     }
 
     @Test
+    void patrolEditsCannotExtendOrEraseAnOverdueDeadline() {
+        var ticket = new IterationTicketEntity();
+        ticket.setSourceType("AGENT_PATROL");
+        ticket.setSignature("disk");
+        ticket.setCreatedAt(NOW.minusMinutes(45));
+        ticket.setBusinessLineCode(LINE);
+        ticket.setEnvironmentCode(ENV);
+        ticket.setSeverity("P1");
+        ticket.setRespondDueAt(NOW.minusMinutes(20));
+        service.applyDueTimes(ticket, NOW);
+        assertEquals(NOW.minusMinutes(20), ticket.getRespondDueAt());
+        assertEquals(NOW.minusMinutes(45).plusMinutes(240), ticket.getResolveDueAt());
+        when(policies.resolve(LINE, ENV, "P1")).thenReturn(null);
+        service.applyDueTimes(ticket, NOW.plusHours(1));
+        assertEquals(NOW.minusMinutes(20), ticket.getRespondDueAt());
+    }
+
+    @Test
     void dueTimesComeFromThePolicyOnlyWhenTheSwitchIsOn() {
         var ticket = new IterationTicketEntity();
         ticket.setBusinessLineCode(LINE);

@@ -12,6 +12,8 @@ import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentOrgRelationEntity;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
+import cn.aslight.workhub.model.agent.AgentRunSpec;
+import cn.aslight.workhub.service.agent.FindingDecision;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.ops.signal.PatrolRequiredCheckEntity;
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
@@ -218,6 +220,12 @@ public class TicketRecheckService {
             return;
         }
         String environment = environmentOf(ticket, recheck.getTriggerStatus());
+        if (isBlank(environment)) {
+            String missing = "复查目标环境不明确，请补充测试环境后重试";
+            fail(recheck.getId(), missing, now);
+            record(ticket.getId(), missing);
+            return;
+        }
         String agentId = resolveAgent(ticket, environment);
         if (agentId == null) {
             fail(recheck.getId(), NO_AGENT, now);
@@ -243,27 +251,34 @@ public class TicketRecheckService {
         }
     }
 
-    /**
-     * 待上线时修复还在测试环境里，先在测试环境复核；已上线时到工单所在环境确认线上已消除。
-     * 工单没填测试环境时，取这条业务线支持的、除工单所在环境外的第一个环境。
-     */
     /** 工单业务线写给人看的文字：名称（编码），主数据里查不到时是编码。 */
     private String businessLineLabel(IterationTicketEntity ticket) {
         BusinessLineEntity line = businessLines.findByCode(ticket.getBusinessLineCode());
         return BusinessLineLabels.format(ticket.getBusinessLineCode(), line == null ? null : line.getBusinessLineName());
     }
 
+    /** 上线前只在明确的测试环境执行。上线后必须回到原问题所属环境。 */
     String environmentOf(IterationTicketEntity ticket, String triggerStatus) {
         if (!IterationTicketStateRules.PENDING_RELEASE.equals(triggerStatus)) return ticket.getEnvironmentCode();
-        if (!isBlank(ticket.getTestEnvCode())) return ticket.getTestEnvCode().strip().toUpperCase(Locale.ROOT);
-        BusinessLineEntity line = businessLines.findByCode(ticket.getBusinessLineCode());
-        if (line != null && !isBlank(line.getSupportedEnvironments())) {
-            for (String item : line.getSupportedEnvironments().split("[,，\\s]+")) {
-                String candidate = item.strip().toUpperCase(Locale.ROOT);
-                if (!candidate.isEmpty() && !candidate.equalsIgnoreCase(ticket.getEnvironmentCode())) return candidate;
-            }
+        if (isBlank(ticket.getTestEnvCode())) return null;
+        String test = ticket.getTestEnvCode().strip().toUpperCase(Locale.ROOT);
+        return "PROD".equals(test) ? null : test;
+    }
+
+    private FindingDecision recheckDecision(AgentRunEntity run, TicketRecheckEntity attempt, IterationTicketEntity ticket,
+                                            JsonNode report, JsonNode finding, LocalDateTime now) {
+        if (report.path("findings").size() != 1 || !"r1".equals(finding.path("key").asText())) {
+            return FindingDecision.pending("复查须有且仅有原签名对应的 r1 发现");
         }
-        return ticket.getEnvironmentCode();
+        var scope = new AgentScope(ticket.getBusinessLineCode(), environmentOf(ticket, attempt.getTriggerStatus()));
+        try {
+            if (!List.of(scope).equals(json.readValue(run.specificationJson(), AgentRunSpec.class).scopes())) {
+                return FindingDecision.pending("复查轮次与工单的目标环境不符");
+            }
+        } catch (RuntimeException ex) {
+            return FindingDecision.pending("复查授权范围不可读");
+        }
+        return FindingDecision.classify(report, finding, scope, ticket.getSignature(), attempt.getStartedAt(), now);
     }
 
     private String resolveAgent(IterationTicketEntity ticket, String environment) {
@@ -338,10 +353,11 @@ public class TicketRecheckService {
             String summary = null;
             String reason = null;
             if (finding != null) {
-                boolean resolved = "RESOLVED".equals(finding.path("disposition").asText())
-                        && "VERIFIED".equals(finding.path("verificationStatus").asText());
-                outcome = resolved ? RESOLVED : UNRESOLVED;
-                summary = abbreviate(finding.path("title").asText() + "：" + finding.path("analysis").asText(), 1000);
+                var decision = recheckDecision(run, recheck, ticket, report, finding, now);
+                outcome = decision.outcome() == FindingDecision.Outcome.RESOLVED ? RESOLVED : UNRESOLVED;
+                summary = decision.reason() == null
+                        ? abbreviate(finding.path("title").asText() + "：" + finding.path("analysis").asText(), 1000)
+                        : "待补证：" + decision.reason();
             } else if ("COMPLETED".equals(run.status())) {
                 outcome = FAILED;
                 reason = report == null ? "轮次结束了，但没有提交正式报告" : "复查报告没有覆盖工单的签名";
@@ -538,7 +554,8 @@ public class TicketRecheckService {
         for (TicketRecheckEntity item : items) {
             if (!RESOLVED.equals(item.getStatus()) || item.getFinishedAt() == null) continue;
             if (passedAt == null || item.getFinishedAt().isAfter(passedAt)) passedAt = item.getFinishedAt();
-            if (recoveredAt == null || item.getFinishedAt().isBefore(recoveredAt)) recoveredAt = item.getFinishedAt();
+            if (IterationTicketStateRules.RELEASED.equals(item.getTriggerStatus())
+                    && (recoveredAt == null || item.getFinishedAt().isBefore(recoveredAt))) recoveredAt = item.getFinishedAt();
         }
         boolean proposed = !isBlank(ticket.getSignature())
                 && checks.find(ticket.getBusinessLineCode(), ticket.getEnvironmentCode(), checkCodeOf(ticket.getSignature())) != null;

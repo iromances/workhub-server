@@ -98,6 +98,7 @@ public class AgentReportService {
         var result = json.createObjectNode();
         result.put("reportType", stored.reportType()).put("assessment", stored.assessment())
                 .put("title", stored.title()).put("conclusion", stored.conclusion());
+        result.set("scope", json.readTree(stored.scopeJson()));
         result.set("limitations", json.readTree(stored.limitationsJson()));
         result.set("checks", items(mapper.listCheck(stored.id())));
         result.set("findings", items(mapper.listFinding(stored.id())));

@@ -74,7 +74,7 @@ public interface SignalIncidentMapper {
                    @Param("updatedAt") LocalDateTime updatedAt);
 
     /** 已经停止但又来了新信号：旧事件让出位置，新事件另建并关联它。 */
-    @Update("UPDATE ops_signal_incident SET active_key = id WHERE id = #{id}")
+    @Update("UPDATE ops_signal_incident SET active_key = id, pending_dispatch = 0, next_dispatch_at = NULL WHERE id = #{id}")
     int release(@Param("id") long id);
 
     @Update("UPDATE ops_signal_incident SET reason = #{reason}, updated_at = #{now} WHERE id = #{id}")
@@ -126,7 +126,11 @@ public interface SignalIncidentMapper {
             """)
     int markDispatched(@Param("id") long id, @Param("batchId") long batchId, @Param("now") LocalDateTime now);
 
-    /** 批次结束：离开当前批次；仍未解决的隔重派间隔再入批。pending 取 1 或 0。 */
+    /** 已被后续事件接替的旧事件只解除本批次关联，不再重派或改变新事件。 */
+    @Update("UPDATE ops_signal_incident SET current_batch_id = NULL WHERE id = #{id} AND current_batch_id = #{batchId}")
+    int detachBatch(@Param("id") long id, @Param("batchId") long batchId);
+
+    /** 核实待办与物理状态独立。重派不能把已停止的事件重新标为活跃。 */
     @Update("""
             UPDATE ops_signal_incident
                SET current_batch_id = NULL,
@@ -137,7 +141,6 @@ public interface SignalIncidentMapper {
                    verified_at = #{verifiedAt},
                    verification_result = #{result},
                    verification_summary = #{summary},
-                   status = CASE WHEN #{pending} = 1 THEN 'ACTIVE' ELSE status END,
                    updated_at = #{now}
              WHERE id = #{id}
             """)
@@ -161,7 +164,7 @@ public interface SignalIncidentMapper {
     /** 人工标为噪声：事件关闭，不再派。 */
     @Update("""
             UPDATE ops_signal_incident
-               SET status = 'DISMISSED', active_key = id, pending_dispatch = 0, next_dispatch_at = NULL,
+               SET status = 'DISMISSED', active_key = id, pending_dispatch = 0, next_dispatch_at = NULL, current_batch_id = NULL,
                    dismissed_by = #{operator}, dismissed_at = #{now}, dismiss_reason = #{reason}, updated_at = #{now}
              WHERE id = #{id}
             """)
@@ -169,10 +172,12 @@ public interface SignalIncidentMapper {
 
     @Select("SELECT " + COLUMNS + """
               FROM ops_signal_incident
-             WHERE fingerprint = #{fingerprint} AND status IN ('ACTIVE', 'STOPPED')
+             WHERE business_line_code = #{line} AND environment_code = #{environment}
+               AND fingerprint = #{fingerprint} AND status IN ('ACTIVE', 'STOPPED')
              ORDER BY id
             """)
-    List<SignalIncidentEntity> listOpenByFingerprint(@Param("fingerprint") String fingerprint);
+    List<SignalIncidentEntity> listOpenByFingerprint(@Param("line") String line, @Param("environment") String environment,
+                                                     @Param("fingerprint") String fingerprint);
 
     /** 等待派发的事件：待派标记为真，且重派间隔已过（攒批窗口由调用方按 pendingSince 判断）。按首次出现先后。 */
     @Select("SELECT " + COLUMNS + """
@@ -219,7 +224,13 @@ public interface SignalIncidentMapper {
              <where>
               <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
               <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <if test="status != null and status != ''"> AND status = #{status}</if>
+              <choose>
+                <when test="status == 'UNVERIFIED'">
+                  AND status IN ('ACTIVE', 'STOPPED')
+                  AND (verification_result = 'UNVERIFIED' OR pending_dispatch = 1 OR current_batch_id IS NOT NULL)
+                </when>
+                <when test="status != null and status != ''"> AND status = #{status}</when>
+              </choose>
               <if test="reason != null and reason != ''"> AND reason = #{reason}</if>
               <if test="serviceName != null and serviceName != ''"> AND service_name = #{serviceName}</if>
               <if test="keyword != null and keyword != ''">
@@ -241,7 +252,13 @@ public interface SignalIncidentMapper {
              <where>
               <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
               <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <if test="status != null and status != ''"> AND status = #{status}</if>
+              <choose>
+                <when test="status == 'UNVERIFIED'">
+                  AND status IN ('ACTIVE', 'STOPPED')
+                  AND (verification_result = 'UNVERIFIED' OR pending_dispatch = 1 OR current_batch_id IS NOT NULL)
+                </when>
+                <when test="status != null and status != ''"> AND status = #{status}</when>
+              </choose>
               <if test="reason != null and reason != ''"> AND reason = #{reason}</if>
               <if test="serviceName != null and serviceName != ''"> AND service_name = #{serviceName}</if>
               <if test="keyword != null and keyword != ''">

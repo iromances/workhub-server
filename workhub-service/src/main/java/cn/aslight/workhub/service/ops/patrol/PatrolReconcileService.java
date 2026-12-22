@@ -25,6 +25,8 @@ import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
 import cn.aslight.workhub.service.agent.AgentOrgTasks;
 import cn.aslight.workhub.service.agent.AgentReportService;
+import cn.aslight.workhub.service.agent.FindingDecision;
+import cn.aslight.workhub.service.agent.PatrolReportAction;
 import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ops.signal.SignalConfigService;
 import cn.aslight.workhub.service.ops.signal.SignalDefaults;
@@ -399,11 +401,17 @@ public class PatrolReconcileService {
         if (run == null || !"COMPLETED".equals(run.status())) return null;
         JsonNode report = reports.findings(task.getRunId());
         if (report == null || !report.path("findings").isArray()) return null;
+        // 主管例外回报与值班通知使用同一次受理结果，禁止按未核实的原始 P0 或其他环境的发现上报。
+        var scope = new AgentScope(task.getBusinessLineCode(), task.getEnvironmentCode());
+        var event = agents.findEventByKey(run.id(), PatrolReportAction.EVENT_KEY);
+        var urgent = PatrolReportAction.read(event, json).stream()
+                .filter(action -> scope.equals(action.scope()) && action.outcome() == FindingDecision.Outcome.OPEN
+                        && "P0".equals(action.severity())).toList();
         for (JsonNode finding : report.path("findings")) {
-            if ("P0".equals(finding.path("severity").asText()) && !"RESOLVED".equals(finding.path("disposition").asText())) {
+            if (urgent.stream().anyMatch(action -> action.matches(finding))) {
                 return new Reason(" P0 发现：" + cut(finding.path("title").asText(), 80),
                         "下属 " + agentName(task.getAgentId()) + " 的" + trigger(task.getTriggerType()) + "任务 " + task.getTaskNo()
-                                + "，业务线 " + scope(task) + "，报告里有 P0 发现，平台已按通报策略通报值班人并自动建单。\n发现："
+                                + "，业务线 " + scope(task) + "，报告里有 P0 发现，请核对值班通知回执和关联工单。\n发现："
                                 + cut(finding.path("title").asText(), 300) + "\n签名：" + finding.path("signature").asText()
                                 + "\n请判断影响范围与是否需要立即处置。");
             }

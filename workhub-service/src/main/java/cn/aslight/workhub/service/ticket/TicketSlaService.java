@@ -75,15 +75,27 @@ public class TicketSlaService {
         return switches.ticketSla();
     }
 
-    /** 建单或重新打开时按通报策略写入到期时间；开关关闭或没有策略时保持为空。 */
+    /** 同次巡检只收紧时限。存量缺首见时间时用原建单时间，不能因编辑、重开或策略缺失清除逾期。 */
     public void applyDueTimes(IterationTicketEntity ticket, LocalDateTime from) {
-        ticket.setRespondDueAt(null);
-        ticket.setResolveDueAt(null);
+        boolean patrol = ticket.trackedPatrol();
+        if (patrol) {
+            if (ticket.getFirstSeenAt() != null) from = ticket.getFirstSeenAt();
+            else if (ticket.getCreatedAt() != null) from = ticket.getCreatedAt();
+        } else {
+            ticket.setRespondDueAt(null);
+            ticket.setResolveDueAt(null);
+        }
         if (!enabled()) return;
         NotifyPolicyEntity policy = policies.resolve(ticket.getBusinessLineCode(), ticket.getEnvironmentCode(), ticket.getSeverity());
         if (policy == null) return;
-        if (policy.getRespondMinutes() != null) ticket.setRespondDueAt(from.plusMinutes(policy.getRespondMinutes()));
-        if (policy.getResolveMinutes() != null) ticket.setResolveDueAt(from.plusMinutes(policy.getResolveMinutes()));
+        ticket.setRespondDueAt(earlier(ticket.getRespondDueAt(), from, policy.getRespondMinutes()));
+        ticket.setResolveDueAt(earlier(ticket.getResolveDueAt(), from, policy.getResolveMinutes()));
+    }
+
+    private static LocalDateTime earlier(LocalDateTime previous, LocalDateTime from, Integer minutes) {
+        if (minutes == null) return previous;
+        LocalDateTime candidate = from.plusMinutes(minutes);
+        return previous == null || candidate.isBefore(previous) ? candidate : previous;
     }
 
     /** 工单流转的站内信之外，通报策略含企微时把同一条提醒补发到企微机器人。 */

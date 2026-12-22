@@ -26,7 +26,7 @@ import java.util.stream.Collectors;
 /**
  * REQ-8537152e 巡检通报路由：按通报策略把巡检发现发给值班人或业务线成员，按策略配置的渠道发送。
  * 同一问题在静默期内不重复通报，级别上升时立即再报，恢复后发一次恢复通知。
- * 只处理配置了通报策略的级别；没有策略的发现由 AgentRunNotifier 按员工原有预警配置处理。
+ * 只处理配置了通报策略的级别。
  */
 @Service
 public class PatrolAlertRouting {
@@ -85,8 +85,10 @@ public class PatrolAlertRouting {
 
     /** 该业务线在该环境下该级别是否配置了通报策略；开关关闭时恒为 false。 */
     public boolean covers(String businessLineCode, String environmentCode, String severity) {
-        return enabled() && businessLineCode != null
-                && policies.resolve(businessLineCode, environmentCode, normalizeSeverity(severity)) != null;
+        String level = normalizeSeverity(severity);
+        return enabled() && level != null && businessLineCode != null && !businessLineCode.isBlank()
+                && environmentCode != null && !environmentCode.isBlank()
+                && policies.resolve(businessLineCode, environmentCode, level) != null;
     }
 
     /**
@@ -96,6 +98,12 @@ public class PatrolAlertRouting {
     public Result alert(String runId, String agentName, String businessLineCode, String environmentCode,
                         JsonNode finding) {
         String severity = normalizeSeverity(finding.path("severity").asText());
+        if (!enabled() || severity == null || signatureOf(finding).isBlank()
+                || businessLineCode == null || businessLineCode.isBlank() || environmentCode == null || environmentCode.isBlank()
+                || !"VERIFIED".equals(finding.path("verificationStatus").asText())
+                || !Set.of("OPEN", "PARTIAL").contains(finding.path("disposition").asText(""))) {
+            return new Result(false, 0, "SKIPPED", null);
+        }
         NotifyPolicyEntity policy = policies.resolve(businessLineCode, environmentCode, severity);
         if (policy == null) return new Result(false, 0, "SKIPPED", null);
         String env = OncallRosterService.normalizeEnvironment(environmentCode);
@@ -111,6 +119,9 @@ public class PatrolAlertRouting {
         PatrolNoticeSender.Outcome outcome = sender.send(title, content, recipients.names(),
                 NotifyPolicyService.channels(policy), businessLineCode, env,
                 dedupeKey("PATROL_ALERT", businessLineCode, env, signature, runId));
+        if (outcome.inboxRecipients() == 0 && !"SENT".equals(outcome.wecom())) {
+            return new Result(false, 0, outcome.wecom(), recipients.note());
+        }
         recordAlerted(state, businessLineCode, env, signature, severity, now);
         return new Result(true, outcome.inboxRecipients(), outcome.wecom(), recipients.note());
     }
@@ -122,6 +133,7 @@ public class PatrolAlertRouting {
     public Result notice(String title, String content, String businessLineCode, String environmentCode, String severity, String dedupeKey) {
         String env = OncallRosterService.normalizeEnvironment(environmentCode);
         String level = normalizeSeverity(severity);
+        if (level == null) return new Result(false, 0, "SKIPPED", null);
         NotifyPolicyEntity policy = policies.resolve(businessLineCode, env, level);
         List<String> channels = policy == null ? List.of("INBOX") : NotifyPolicyService.channels(policy);
         Recipients recipients = resolveRecipients(businessLineCode, env, level);
@@ -129,15 +141,22 @@ public class PatrolAlertRouting {
                 abbreviate(dedupeKey, MAX_DEDUPE_KEY_LENGTH));
         log.debug("Patrol notice sent. line={}, env={}, severity={}, inboxRecipients={}, wecom={}",
                 businessLineCode, env, level, outcome.inboxRecipients(), outcome.wecom());
-        return new Result(true, outcome.inboxRecipients(), outcome.wecom(), recipients.note());
+        boolean sent = outcome.inboxRecipients() > 0 || "SENT".equals(outcome.wecom());
+        return new Result(sent, outcome.inboxRecipients(), outcome.wecom(), recipients.note());
     }
 
     /** 巡检判定问题已解决：通报过且尚未标记恢复时，发一次恢复通知。@return 是否发出了恢复通知。 */
-    public boolean recover(String runId, String agentName, String businessLineCode, String environmentCode, JsonNode finding) {
+    public boolean recover(String runId, String agentName, String businessLineCode, String environmentCode, JsonNode finding,
+                           LocalDateTime observedAt) {
+        if (!enabled() || signatureOf(finding).isEmpty() || businessLineCode == null || businessLineCode.isBlank()
+                || environmentCode == null || environmentCode.isBlank() || observedAt == null || observedAt.isAfter(now())
+                || !"VERIFIED".equals(finding.path("verificationStatus").asText())
+                || !"RESOLVED".equals(finding.path("disposition").asText())) return false;
         String env = OncallRosterService.normalizeEnvironment(environmentCode);
         String signature = signatureOf(finding);
         PatrolAlertStateEntity state = states.find(businessLineCode, env, signature);
-        if (state == null || state.getResolvedAt() != null) return false;
+        if (state == null || state.getResolvedAt() != null
+                || state.getLastAlertedAt() != null && observedAt.isBefore(state.getLastAlertedAt())) return false;
         LocalDateTime now = now();
         String severity = state.getSeverity() == null ? normalizeSeverity(finding.path("severity").asText()) : state.getSeverity();
         NotifyPolicyEntity policy = policies.resolve(businessLineCode, env, severity);
@@ -207,7 +226,7 @@ public class PatrolAlertRouting {
     /** 静默期内不重复通报；上次已恢复、或本次级别更高时不算静默。 */
     private boolean suppressed(PatrolAlertStateEntity state, String severity, NotifyPolicyEntity policy, LocalDateTime now) {
         if (state.getResolvedAt() != null) return false;
-        if (rank(severity) < rank(state.getSeverity())) return false;
+        if (rank(severity) != rank(state.getSeverity())) return rank(severity) > rank(state.getSeverity());
         int hours = policy.getSuppressHours() == null ? switches.defaultSuppressHours() : policy.getSuppressHours();
         return state.getLastAlertedAt() != null && state.getLastAlertedAt().plusHours(hours).isAfter(now);
     }
@@ -261,11 +280,10 @@ public class PatrolAlertRouting {
         return abbreviate(text.toString(), 1000);
     }
 
-    /** 问题签名取巡检报告里的 signature（与自动建单用的一致），为空时用标题代替。 */
-    static String signatureOf(JsonNode finding) {
-        String signature = finding.path("signature").asText("");
-        if (signature.isBlank()) signature = finding.path("title").asText("");
-        return abbreviate(signature.strip(), MAX_SIGNATURE_LENGTH);
+    /** 缺签名不允许用同名标题替代。 */
+    private static String signatureOf(JsonNode finding) {
+        String signature = finding.path("signature").asText("").strip();
+        return signature.length() > MAX_SIGNATURE_LENGTH ? "" : signature;
     }
 
     private static String dedupeKey(String prefix, String businessLineCode, String environmentCode,
@@ -277,7 +295,7 @@ public class PatrolAlertRouting {
 
     private static String normalizeSeverity(String severity) {
         String normalized = severity == null ? "" : severity.trim().toUpperCase(Locale.ROOT);
-        return SEVERITIES.contains(normalized) ? normalized : "P2";
+        return SEVERITIES.contains(normalized) ? normalized : null;
     }
 
     /** 级别高低：P0 最高；未知级别按最低处理。 */

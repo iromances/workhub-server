@@ -104,7 +104,13 @@ public class SignalIngestService {
             String toStatus = input.toStatus().strip().toUpperCase(Locale.ROOT);
             LocalDateTime occurredAt = input.occurredAt() == null ? LocalDateTime.now(java.time.ZoneOffset.UTC) : input.occurredAt();
             // 只在状态变化时写一行：与这个对象上一次翻转相同的状态不重复写
-            MonitorStatusTransitionEntity latest = transitions.findLatest(input.monitorType().strip(), input.objectKey().strip());
+            MonitorStatusTransitionEntity latest = transitions.findLatest(
+                    abbreviate(input.businessLineCode().strip(), 32), abbreviate(input.environmentCode().strip().toUpperCase(Locale.ROOT), 64),
+                    abbreviate(input.monitorType().strip(), 32), abbreviate(input.objectKey().strip(), 200));
+            if (latest != null && latest.getOccurredAt() != null && occurredAt.isBefore(latest.getOccurredAt())) {
+                sources.countDuplicate(code);
+                return new Result(Outcome.DUPLICATE, latest.getId(), "早于当前状态的历史翻转，已忽略");
+            }
             if (latest != null && toStatus.equals(latest.getToStatus())) {
                 sources.countDuplicate(code);
                 return new Result(Outcome.DUPLICATE, latest.getId(), "状态没有变化，不写翻转流水");

@@ -95,10 +95,7 @@ public final class AgentReportContract {
     }
     /** 巡检可建单问题的统一门槛（REQ-2c66af44 v2.2）：监测域、签名非空、已核实、未解决、级别 P0–P2。 */
     public static boolean ticketable(JsonNode finding) {
-        return Set.of("SYSTEM_ALERT", "BUSINESS_MONITOR", "ACCOUNTING").contains(finding.path("domain").asText())
-                && !finding.path("signature").asText().isBlank() && !"RESOLVED".equals(finding.path("disposition").asText())
-                && "VERIFIED".equals(finding.path("verificationStatus").asText())
-                && Set.of("P0", "P1", "P2").contains(finding.path("severity").asText());
+        return FindingDecision.outcomeOf(finding) == FindingDecision.Outcome.OPEN;
     }
     private static Set<String> keys(JsonNode items, String field) {
         var keys = new HashSet<String>();

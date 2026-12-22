@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.ticket;
 
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
+import cn.aslight.workhub.model.ticket.IterationTicketFilter;
 import cn.aslight.workhub.model.ticket.TicketDashboardOverview;
 import cn.aslight.workhub.model.ticket.TicketDashboardTrend;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -42,14 +43,13 @@ public class TicketDashboardService {
         this.zone = zone;
     }
 
-    /** includeReleased=false 时“当前问题”不含已上线的工单；默认只在关闭后才算解决。 */
+    /** 默认排除已上线和已关闭，勾选 includeReleased 后保留已上线。 */
     public TicketDashboardOverview overview(String businessLineCode, String environmentCode, String sourceType,
                                             boolean includeReleased) {
         LocalDateTime now = LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
         Map<String, IterationTicketMapper.SeveritySlaCount> counts = new HashMap<>();
-        for (IterationTicketMapper.SeveritySlaCount count
-                : tickets.countOpenBySeverity(now, includeReleased, trimToNull(businessLineCode),
-                trimToNull(environmentCode), trimToNull(sourceType))) {
+        var filter = IterationTicketFilter.dashboard(businessLineCode, environmentCode, sourceType, true, includeReleased);
+        for (var count : tickets.countOpenBySeverity(now, filter)) {
             if (count.severity() != null) counts.put(count.severity(), count);
         }
         long openTotal = 0;
@@ -82,9 +82,10 @@ public class TicketDashboardService {
         Map<LocalDate, Map<String, long[]>> buckets = new HashMap<>();
         Map<String, Long> openBySeverity = new HashMap<>();
         for (String severity : SEVERITIES) openBySeverity.put(severity, 0L);
-        for (IterationTicketMapper.TrendRow row : tickets.listForTrend(since, until, trimToNull(businessLineCode),
-                trimToNull(environmentCode), trimToNull(sourceType))) {
-            String severity = SEVERITIES.contains(row.severity()) ? row.severity() : "P2";
+        var filter = IterationTicketFilter.dashboard(businessLineCode, environmentCode, sourceType, false, false);
+        for (var row : tickets.listForTrend(since, until, filter)) {
+            String severity = row.severity();
+            if (severity == null || !SEVERITIES.contains(severity)) continue;
             if (row.createdAt() != null && row.createdAt().isBefore(since)) openBySeverity.merge(severity, 1L, Long::sum);
             if (row.createdAt() != null) bump(buckets, localDate(row.createdAt()), severity, 0);
             if (row.closedAt() != null) bump(buckets, localDate(row.closedAt()), severity, 1);
@@ -114,9 +115,4 @@ public class TicketDashboardService {
         return utc.toInstant(ZoneOffset.UTC).atZone(zone).toLocalDate();
     }
 
-    private static String trimToNull(String value) {
-        if (value == null) return null;
-        String trimmed = value.trim();
-        return trimmed.isEmpty() ? null : trimmed;
-    }
 }

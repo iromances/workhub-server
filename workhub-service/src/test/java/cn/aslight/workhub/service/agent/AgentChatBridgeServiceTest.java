@@ -142,6 +142,8 @@ class AgentChatBridgeServiceTest {
                   resolve_due_at TIMESTAMP,
                   escalation_level INT NOT NULL DEFAULT 0,
                   last_escalated_at TIMESTAMP,
+                  first_seen_at TIMESTAMP, first_seen_source VARCHAR(16),
+                  initial_severity VARCHAR(16), peak_severity VARCHAR(16),
                   closed_at TIMESTAMP,
                   created_by VARCHAR(64) NOT NULL,
                   version BIGINT NOT NULL DEFAULT 0,

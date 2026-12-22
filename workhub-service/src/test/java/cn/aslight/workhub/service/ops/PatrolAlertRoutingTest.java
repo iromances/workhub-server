@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 
@@ -197,7 +199,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
     void recoverNotifiesOnceThenAReappearanceAlertsAgain() {
         routing.alert("run-1", "巡检助手", LINE, ENV, finding);
 
-        assertTrue(routing.recover("run-2", "巡检助手", LINE, ENV, resolved()), "通报过且未恢复：发一次恢复通知");
+        assertTrue(routing.recover("run-2", "巡检助手", LINE, ENV, resolved(), now()), "通报过且未恢复：发一次恢复通知");
         verify(sender, times(2)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
         verify(sender).send(eq("[巡检恢复]【P1】ELK 错误日志激增"), eq("""
                 数字员工「巡检助手」最新一轮巡检判定以下问题已解决：
@@ -206,7 +208,7 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
                 eq(List.of("alice")), eq(List.of("INBOX", "WECOM")), eq(LINE), eq(ENV), eq("PATROL_RECOVERED:BL000012:PROD:sig-elk:run-2"));
         assertEquals(clock.instant().atOffset(java.time.ZoneOffset.UTC).toLocalDateTime(), stateMapper.find(LINE, ENV, "sig-elk").getResolvedAt());
 
-        assertFalse(routing.recover("run-3", "巡检助手", LINE, ENV, resolved()), "同一问题只恢复通知一次");
+        assertFalse(routing.recover("run-3", "巡检助手", LINE, ENV, resolved(), now()), "同一问题只恢复通知一次");
         verify(sender, times(2)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
 
         // 恢复后同一问题再次出现：即使还在静默期内也立即重新通报
@@ -214,34 +216,56 @@ class PatrolAlertRoutingTest extends PatrolClosedLoopTestBase {
         var state = stateMapper.find(LINE, ENV, "sig-elk");
         assertEquals(2, state.getAlertCount());
         assertNull(state.getResolvedAt(), "重新进入通报中");
-        assertTrue(routing.recover("run-5", "巡检助手", LINE, ENV, resolved()));
+        assertTrue(routing.recover("run-5", "巡检助手", LINE, ENV, resolved(), now()));
     }
 
     @Test
     void recoverIgnoresUnknownOrDisabledProblemsQuietly() {
-        assertFalse(routing.recover("run-1", "巡检助手", LINE, ENV, resolved()));
-        assertFalse(routing.recover("run-1", "巡检助手", "BL000013", ENV, resolved()));
+        assertFalse(routing.recover("run-1", "巡检助手", LINE, ENV, resolved(), now()));
+        assertFalse(routing.recover("run-1", "巡检助手", "BL000013", ENV, resolved(), now()));
         verifyNoSend();
 
         routing.alert("run-1", "巡检助手", LINE, ENV, finding);
         when(policies.resolve(LINE, ENV, "P1")).thenReturn(null);
         clock.advance(60);
-        assertFalse(routing.recover("run-2", "巡检助手", LINE, ENV, resolved()), "策略被删后不再发恢复通知，但仍记为已恢复");
+        assertFalse(routing.recover("run-2", "巡检助手", LINE, ENV, resolved(), now()), "策略被删后不再发恢复通知，但仍记为已恢复");
         verify(sender, times(1)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
         assertEquals(clock.instant().atOffset(java.time.ZoneOffset.UTC).toLocalDateTime(), stateMapper.find(LINE, ENV, "sig-elk").getResolvedAt());
     }
 
     @Test
-    void signatureFallsBackToTheTitleAndEnvironmentDefaultsToAll() {
-        when(policies.resolve(LINE, OncallRosterService.ALL_ENVIRONMENTS, "P1")).thenReturn(policy(List.of("INBOX"), 24));
-        var untitled = new ObjectMapper().readTree("""
-                {"key":"F9","severity":"P1","title":"  xxl-job 任务连续失败  ","disposition":"OPEN","verificationStatus":"VERIFIED"}
-                """);
-        routing.alert("run-1", "巡检助手", LINE, " ", untitled);
-        verify(sender).send(anyString(), anyString(), anyList(), anyList(), eq(LINE), eq(OncallRosterService.ALL_ENVIRONMENTS),
-                eq("PATROL_ALERT:BL000012::xxl-job 任务连续失败:run-1"));
-        var state = stateMapper.find(LINE, OncallRosterService.ALL_ENVIRONMENTS, "xxl-job 任务连续失败");
-        assertEquals("P1", state.getSeverity());
+    void missingSignatureEnvironmentOrLevelNeverFallsBack() {
+        when(policies.resolve(LINE, ENV, "P2")).thenReturn(policy(List.of("INBOX"), 24));
+        var noSignature = ((tools.jackson.databind.node.ObjectNode) finding.deepCopy()).put("signature", " ");
+        assertFalse(routing.alert("run-1", "巡检助手", LINE, ENV, noSignature).sent());
+        assertFalse(routing.alert("run-2", "巡检助手", LINE, " ", finding).sent());
+        assertFalse(routing.alert("run-3", "巡检助手", LINE, ENV, severe("UNASSESSED")).sent());
+        assertFalse(routing.covers(LINE, ENV, "UNASSESSED"));
+        verifyNoSend();
+    }
+
+    @Test
+    void earlierRecoveryAndLaterLowerLevelDoNotOverwriteAnActiveAlert() {
+        when(policies.resolve(LINE, ENV, "P2")).thenReturn(policy(List.of("INBOX"), 24));
+        assertTrue(routing.alert("run-1", "巡检助手", LINE, ENV, finding).sent());
+        assertFalse(routing.recover("run-2", "巡检助手", LINE, ENV, resolved(), now().minusSeconds(1)));
+        clock.advance(25 * 3600L);
+        assertFalse(routing.alert("run-3", "巡检助手", LINE, ENV, severe("P2")).sent());
+        assertEquals("P1", stateMapper.find(LINE, ENV, "sig-elk").getSeverity());
+        assertNull(stateMapper.find(LINE, ENV, "sig-elk").getResolvedAt());
+    }
+
+    @Test
+    void totalChannelFailureDoesNotStartTheSilenceWindow() {
+        when(sender.send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString()))
+                .thenReturn(new PatrolNoticeSender.Outcome(0, "FAILED"), new PatrolNoticeSender.Outcome(1, "SENT"));
+        assertFalse(routing.alert("run-1", "巡检助手", LINE, ENV, finding).sent());
+        assertNull(stateMapper.find(LINE, ENV, "sig-elk"));
+        assertTrue(routing.alert("run-2", "巡检助手", LINE, ENV, finding).sent());
+    }
+
+    private LocalDateTime now() {
+        return LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
     }
 
     private void verifyNoSend() {

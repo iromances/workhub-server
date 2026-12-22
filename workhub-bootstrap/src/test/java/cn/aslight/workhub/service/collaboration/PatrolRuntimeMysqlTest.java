@@ -118,8 +118,8 @@ class PatrolRuntimeMysqlTest {
         var users=mock(UserMapper.class);
         when(users.findBusinessLineMembers("A")).thenReturn(List.of(new UserOptionResponse("receiver","合成接收人","A")));
         notifications=mock(NotificationService.class);
-        var notifier=new AgentRunNotifier(mapper,reports,json);
         ticketMapper=session.getMapper(IterationTicketMapper.class);
+        var notifier=new AgentRunNotifier(mapper,reports,json,ticketMapper,null);
         var settings=mock(cn.aslight.workhub.service.system.SysConfigService.class);
         declarations=new AgentDeliveryVerificationService(mapper,store,access,lines,settings,null,json,cmd.tx);
         automation=new IterationTicketAutomationService(ticketMapper,session.getMapper(IterationTicketLogMapper.class),
@@ -196,13 +196,13 @@ class PatrolRuntimeMysqlTest {
             var run=cycle(false,cmd.encode(doc));
             assertEquals(round==0,db.count("select count(*) from pm_collab_disposition where run_id=? and channel='INBOX'",run.id())==1);
             assertEquals(round==0 || round==2,db.count("select count(*) from pm_collab_disposition where run_id=? and channel='TICKET'",run.id())==1);
-            assertEquals(round<2?1:2,ticketMapper.findLatestBySignature("A",team).getOccurrenceCount());
+            assertEquals(round<2?1:2,ticketMapper.findLatestBySignature("A","TEST",team).getOccurrenceCount());
             if(round==1) assertEquals("REFERENCE",db.value("select relation_type from pm_collab_finding_link where run_id=?",run.id()));
             if(round==4) {
                 assertEquals("QUARANTINED",db.forRun(run.id()).status());
                 assertTrue(queries.artifacts(actor,key).isEmpty());
             } else accept(key);
-            System.out.println("C03 C05 window="+round+" run="+run.id()+" "+db.forRun(run.id()).status()+" occurrences="+ticketMapper.findLatestBySignature("A",team).getOccurrenceCount());
+            System.out.println("C03 C05 window="+round+" run="+run.id()+" "+db.forRun(run.id()).status()+" occurrences="+ticketMapper.findLatestBySignature("A","TEST",team).getOccurrenceCount());
             start=start.minusSeconds(3600);
             end=end.minusSeconds(3600);
         }
@@ -327,7 +327,7 @@ class PatrolRuntimeMysqlTest {
         assertFalse(evidence.permits(v2.id(),"findings-1","TICKET"));
         cycle(true,cmd.encode(Map.of("decision","ACCEPT","reason","补证完整")));
         assertEquals("ACCEPTED",db.item(key,false).status());
-        var ticket=ticketMapper.findLatestBySignature("A",team);
+        var ticket=ticketMapper.findLatestBySignature("A","TEST",team);
         assertNotNull(ticket);
         assertEquals(1,ticket.getOccurrenceCount());
         assertEquals(1,db.count("select count(*) from pm_collab_disposition where run_id=? and outcome='SENT'",v1.id()));
@@ -356,12 +356,12 @@ class PatrolRuntimeMysqlTest {
         String key=items.create(actor,new NewItem(id(),null,team,"SPECIAL_INSPECTION",scope,new Window(start,end),
                 worker,reviewer,"合成核对",List.of("checks-1"),"NORMAL",end.plusSeconds(3600))).id();
         var initial=cycle(false,report(true).replace("VERIFIED","UNVERIFIED"));
-        assertNull(ticketMapper.findLatestBySignature("A",team));
+        assertNull(ticketMapper.findLatestBySignature("A","TEST",team));
         assertEquals(0,db.count("select count(*) from pm_collab_disposition where run_id=?",initial.id()));
         String back=cmd.encode(Map.of("decision","RETURN","reason","核实","missingEvidence",List.of("checks-1")));
         cycle(true,back);
         var verified=cycle(false,report(true));
-        var ticket=ticketMapper.findLatestBySignature("A",team);
+        var ticket=ticketMapper.findLatestBySignature("A","TEST",team);
         assertNotNull(ticket);
         assertEquals(1,ticket.getOccurrenceCount());
         cycle(true,cmd.encode(Map.of("decision","ACCEPT","reason","核对完整")));
@@ -387,7 +387,7 @@ class PatrolRuntimeMysqlTest {
         var closed=cycle(false,cmd.encode(doc));
         assertEquals("CLOSED",db.value("select outcome from pm_collab_disposition where run_id=? and channel='TICKET'",closed.id()));
         assertEquals(1,db.count("select count(*) from pm_iteration_ticket where signature=?",team));
-        assertEquals(2,ticketMapper.findLatestBySignature("A",team).getOccurrenceCount());
+        assertEquals(2,ticketMapper.findLatestBySignature("A","TEST",team).getOccurrenceCount());
         cycle(true,cmd.encode(Map.of("decision","ACCEPT","reason","核对完整")));
         System.out.println("C05 C06 reviewer disabled, alert recorded, first verified="+verified.id()+" fresh="+fresh.id()+" closed not recreated");
     }
@@ -468,7 +468,7 @@ class PatrolRuntimeMysqlTest {
                 worker,reviewer,"原开关关闭核对",List.of("checks-1"),"NORMAL",end.plusSeconds(3600)));
         db.db.update("update pm_collab_team set auto_review=false where id=?",team);
         cycle(false,report(true));
-        long number=ticketMapper.findLatestBySignature("A",team).getId();
+        long number=ticketMapper.findLatestBySignature("A","TEST",team).getId();
         for(String step:List.of("START_DEV","MARK_DEV_COMPLETED","SUBMIT_TEST","TEST_PASS")) {
             transition(number,step,"d".repeat(40));
             assertNull(ticketMapper.findById(number).getDevConversationId());
@@ -483,7 +483,7 @@ class PatrolRuntimeMysqlTest {
                 worker,reviewer,"重验意见隔离",List.of("checks-1"),"NORMAL",end.plusSeconds(3600)));
         db.db.update("update pm_collab_team set auto_review=false where id=?",team);
         cycle(false,report(true));
-        long number=ticketMapper.findLatestBySignature("A",team).getId();
+        long number=ticketMapper.findLatestBySignature("A","TEST",team).getId();
         String first="a".repeat(40), next="c".repeat(40);
         for (String step:List.of("START_DEV","MARK_DEV_COMPLETED","SUBMIT_TEST","TEST_REJECT"))
             transition(number,step,first);
@@ -518,7 +518,7 @@ class PatrolRuntimeMysqlTest {
                 worker,reviewer,"合成核对",List.of("checks-1"),"NORMAL",end.plusSeconds(3600))).id();
         db.db.update("update pm_collab_team set auto_review=false where id=?",team);
         cycle(false,report(true));
-        var ticket=ticketMapper.findLatestBySignature("A",team);
+        var ticket=ticketMapper.findLatestBySignature("A","TEST",team);
         long number=ticket.getId();
         var handoff=new TeamHandoff(cmd,acl);
         handoff.items=items;
@@ -722,7 +722,7 @@ class PatrolRuntimeMysqlTest {
             return null;
         });
         cmd.transaction(()->{hooks.afterTurn(original.id());return null;});
-        assertNotNull(ticketMapper.findLatestBySignature("A",signature));
+        assertNotNull(ticketMapper.findLatestBySignature("A","TEST",signature));
         assertFalse(mockingDetails(notifications).getInvocations().isEmpty());
         assertEquals(1,db.count("select count(*) from pm_collab_due where plan_id=? and state='CLAIMED'",plan.id()));
         System.out.println("C20 online unbind, legacy SCHEDULE run="+original.id()+" new ticket and local notice OK");

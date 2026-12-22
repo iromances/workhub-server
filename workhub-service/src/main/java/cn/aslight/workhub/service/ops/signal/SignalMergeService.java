@@ -231,8 +231,12 @@ public class SignalMergeService {
 
         for (Map.Entry<String, List<SignalRowEntity>> entry : groups.entrySet()) {
             List<SignalRowEntity> group = entry.getValue();
-            SignalRowEntity first = group.getFirst();
-            SignalIncidentEntity incident = absorb(context, templates.get(entry.getKey()), group.size(), minuteCounts(group), first);
+            // 日志表的 created_at 是平台收到信号的本地时间。按这次事件取值，不能沿用历史指纹的首见时间。
+            LocalDateTime firstSeen = group.stream().map(SignalRowEntity::getCreatedAt).filter(Objects::nonNull)
+                    .map(time -> time.atZone(ZoneId.systemDefault()).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime())
+                    .filter(time -> !time.isAfter(context.now)).min(LocalDateTime::compareTo).orElse(context.now);
+            SignalIncidentEntity incident = absorb(context, templates.get(entry.getKey()), group.size(), minuteCounts(group),
+                    group.getFirst(), firstSeen);
             List<Long> ids = group.stream().map(SignalRowEntity::getId).toList();
             rows.updateMergeResult(ids, templates.get(entry.getKey()).getFingerprint(), incident == null ? null : incident.getId());
         }
@@ -260,7 +264,7 @@ public class SignalMergeService {
      * @return 事件；指纹被标为噪声时返回 null（丢弃，不建事件）
      */
     private SignalIncidentEntity absorb(Context context, SignalFingerprintEntity template, long count, Map<String, Long> minutes,
-                                        SignalRowEntity representative) {
+                                        SignalRowEntity representative, LocalDateTime firstSeen) {
         String line = template.getBusinessLineCode();
         String environment = template.getEnvironmentCode();
         String fingerprint = template.getFingerprint();
@@ -290,7 +294,7 @@ public class SignalMergeService {
         } else {
             // 没有未结束事件，或者上一个已停止：旧事件让出位置，新事件另建并关联它
             if (open != null) incidents.release(open.getId());
-            incident = newLogIncident(context, template, representative, open, count, minutes);
+            incident = newLogIncident(context, template, representative, open, count, minutes, firstSeen);
         }
         if (dict == null) {
             dict = insertDictionary(context, template, count, incident);
@@ -305,7 +309,7 @@ public class SignalMergeService {
     }
 
     private SignalIncidentEntity newLogIncident(Context context, SignalFingerprintEntity template, SignalRowEntity representative,
-                                                SignalIncidentEntity previous, long count, Map<String, Long> minutes) {
+                                                SignalIncidentEntity previous, long count, Map<String, Long> minutes, LocalDateTime firstSeen) {
         SignalIncidentEntity incident = new SignalIncidentEntity();
         incident.setSignalType(SignalSupport.LOG);
         incident.setSourceCode(representative.getSourceType());
@@ -316,7 +320,7 @@ public class SignalMergeService {
         incident.setStatus(SignalSupport.ACTIVE);
         incident.setReason(SignalSupport.REASON_NONE);
         incident.setActiveKey(0L);
-        incident.setFirstSeenAt(context.now);
+        incident.setFirstSeenAt(firstSeen);
         incident.setLastSeenAt(context.now);
         incident.setSignalCount(count);
         int peak = 1;
@@ -354,7 +358,7 @@ public class SignalMergeService {
         String line = incident.getBusinessLineCode();
         String environment = incident.getEnvironmentCode();
         SignalModels.SignalParams params = context.params(line, environment);
-        IterationTicketEntity ticket = tickets.findActiveBySignature(line, incident.getFingerprint());
+        IterationTicketEntity ticket = tickets.findActivePatrol(line, environment, incident.getFingerprint());
         boolean recurrent = lastSeenBefore != null && lastSeenBefore.plusDays(params.recurrentQuietDays()).isBefore(context.now);
         String reason;
         boolean dispatch = false;
@@ -388,6 +392,9 @@ public class SignalMergeService {
         }
         if (inBatch) {
             // 在未结束批次里的事件由批次收口决定去向
+        } else if (SignalSupport.RESULT_UNVERIFIED.equals(incident.getVerificationResult())
+                && (incident.getDispatchCount() >= defaults.maxDispatchPerIncident() || incident.getNextDispatchAt() != null)) {
+            // 待核实即使已有工单也保留重派间隔。耗尽次数后保持人工待办。
         } else if (dispatch && context.dispatchable(line, environment)) {
             if (!Boolean.TRUE.equals(incident.getPendingDispatch())) {
                 incidents.updatePending(incident.getId(), true, 1, hardSignal ? context.now : null, context.now);
@@ -473,18 +480,21 @@ public class SignalMergeService {
         return batch.size();
     }
 
-    /** 翻转为 ERROR：事件转活跃，白名单类型是硬信号并立即通报；翻转为其他状态：事件转已停止，通报过的发恢复通知。 */
+    /** 翻转为 ERROR：事件转活跃，白名单类型是硬信号并立即通报；明确正常时标记物理信号停止，保留核实结果。 */
     private SignalIncidentEntity applyTransition(Context context, MonitorStatusTransitionEntity transition) {
         String line = transition.getBusinessLineCode();
         String environment = transition.getEnvironmentCode() == null ? "" : transition.getEnvironmentCode();
         String fingerprint = SignalSupport.stateFingerprint(transition.getMonitorType(), transition.getObjectKey());
         SignalIncidentEntity open = incidents.findOpen(line, environment, fingerprint);
         if (!STATE_ERROR.equals(transition.getToStatus())) {
+            if (!Set.of("OK", "UP", "NORMAL", "HEALTHY", "SUCCESS").contains(transition.getToStatus())) return open;
             if (open == null || !SignalSupport.ACTIVE.equals(open.getStatus())) return open;
             incidents.stop(open.getId(), context.now);
             if (open.getDirectNotifiedAt() != null) recover(context, open, transition);
             return open;
         }
+        SignalFingerprintEntity dict = dictionary.find(line, environment, transition.getObjectKey(), fingerprint);
+        if (dict != null && SignalSupport.CATEGORY_NOISE.equals(dict.getCategory())) return null;
         SignalIncidentEntity incident;
         if (open != null && SignalSupport.ACTIVE.equals(open.getStatus())) {
             incidents.accumulate(open.getId(), 1, context.now, open.getPeakPerMinute(), open.getWindowCounts(), null,
@@ -494,7 +504,6 @@ public class SignalMergeService {
             if (open != null) incidents.release(open.getId());
             incident = newStateIncident(context, transition, fingerprint, open);
         }
-        SignalFingerprintEntity dict = dictionary.find(line, environment, transition.getObjectKey(), fingerprint);
         LocalDateTime lastSeenBefore = dict == null ? null : dict.getLastSeenAt();
         if (dict == null) {
             dict = newFingerprint(line, environment, transition.getObjectKey(), fingerprint, SignalSupport.STATE, null, false, null, context.now);
@@ -525,7 +534,8 @@ public class SignalMergeService {
         incident.setStatus(SignalSupport.ACTIVE);
         incident.setReason(SignalSupport.REASON_NONE);
         incident.setActiveKey(0L);
-        incident.setFirstSeenAt(context.now);
+        LocalDateTime received = transition.getCreatedAt();
+        incident.setFirstSeenAt(received == null || received.isAfter(context.now) ? context.now : received);
         incident.setLastSeenAt(context.now);
         incident.setSignalCount(1L);
         incident.setPeakPerMinute(1);
@@ -553,15 +563,15 @@ public class SignalMergeService {
     /** 硬信号直通：立即通报值班人，同时进入攒批查根因。直通开关按业务线配置。 */
     private void directNotify(Context context, SignalIncidentEntity incident, MonitorStatusTransitionEntity transition) {
         if (!context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()).directNotifyEnabled()) return;
-        String title = "[巡检通报]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态翻转为 ERROR";
+        String title = "[巡检通报][待核实]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态翻转为 ERROR";
         String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + businessLineNames.label(incident.getBusinessLineCode())
                 + "  环境：" + incident.getEnvironmentCode() + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）\n"
                 + "上一次状态：" + (transition.getFromStatus() == null ? "无" : transition.getFromStatus()) + "\n"
                 + "监测信息：" + Objects.requireNonNullElse(SignalSupport.blankToNull(transition.getMessage()), "无")
-                + "\n已交给巡检员工核实根因。";
+                + "\n请核实影响范围及根因。";
         PatrolAlertRouting.Result result = notifier.notice(title, content, incident.getBusinessLineCode(), incident.getEnvironmentCode(),
                 NOTICE_SEVERITY, "INCIDENT:" + incident.getId() + ":HARD");
-        incidents.markDirectNotified(incident.getId(), context.now);
+        if (result.sent()) incidents.markDirectNotified(incident.getId(), context.now);
         notifier.audit("SIGNAL_HARD_NOTIFY", "SIGNAL_INCIDENT", String.valueOf(incident.getId()), Map.of("monitorType", incident.getMonitorType(),
                 "objectKey", incident.getObjectKey(), "sent", result.sent(), "inboxRecipients", result.inboxRecipients(), "wecom", result.wecom()));
     }
@@ -569,10 +579,10 @@ public class SignalMergeService {
     private void recover(Context context, SignalIncidentEntity incident, MonitorStatusTransitionEntity transition) {
         if (context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()) == null
                 || !context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()).directNotifyEnabled()) return;
-        String title = "[巡检恢复]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态恢复正常";
+        String title = "[监测状态]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态恢复正常";
         String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + businessLineNames.label(incident.getBusinessLineCode())
                 + "  环境：" + incident.getEnvironmentCode() + "\n当前状态：" + transition.getToStatus()
-                + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）";
+                + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）\n监测信号已恢复，问题是否解决以核实结论为准。";
         PatrolAlertRouting.Result result = notifier.notice(title, content, incident.getBusinessLineCode(), incident.getEnvironmentCode(),
                 NOTICE_SEVERITY, "INCIDENT:" + incident.getId() + ":RECOVERED");
         notifier.audit("SIGNAL_RECOVER_NOTIFY", "SIGNAL_INCIDENT", String.valueOf(incident.getId()), Map.of("monitorType", incident.getMonitorType(),

@@ -67,7 +67,7 @@ public interface SignalFingerprintMapper {
     int updateCategory(@Param("id") long id, @Param("category") String category, @Param("note") String note,
                        @Param("ticketId") Long ticketId, @Param("updatedAt") LocalDateTime updatedAt);
 
-    /** 某个事件核实结束（有结论或没结论都算核实过一次）。 */
+    /** 只有取得有效结论才累计核实次数。 */
     @Update("UPDATE ops_signal_fingerprint SET verified_count = COALESCE(verified_count, 0) + 1, updated_at = #{now} WHERE id = #{id}")
     int bumpVerified(@Param("id") long id, @Param("now") LocalDateTime now);
 
@@ -110,9 +110,10 @@ public interface SignalFingerprintMapper {
     long count(@Param("businessLineCode") String businessLineCode, @Param("environmentCode") String environmentCode,
                @Param("category") String category, @Param("keyword") String keyword);
 
-    /** 同一个指纹在各业务线、各服务的出现（跨线关联）。 */
-    @Select("SELECT " + COLUMNS + " FROM ops_signal_fingerprint WHERE fingerprint = #{fingerprint} ORDER BY last_seen_at DESC")
-    List<SignalFingerprintEntity> listByFingerprint(@Param("fingerprint") String fingerprint);
+    /** 标噪声仅作用于本业务线和环境。 */
+    @Select("SELECT " + COLUMNS + " FROM ops_signal_fingerprint WHERE business_line_code = #{line} AND environment_code = #{environment} AND fingerprint = #{fingerprint} ORDER BY last_seen_at DESC")
+    List<SignalFingerprintEntity> listByFingerprint(@Param("line") String line, @Param("environment") String environment,
+                                                    @Param("fingerprint") String fingerprint);
 
     /** 基数监控：某服务的字典里“首次出现在 since 之后”的指纹数超过 limit 的服务，说明对它的日志格式替换不够。 */
     @Select("""

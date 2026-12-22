@@ -54,7 +54,8 @@ public class MonitorStatusService {
         String monitorPrevious = monitors.lockLastStatus(monitorId);
         if (monitors.updateCheckResult(monitorId, status, truncate(message, 1000)) == 0) return false;
         String objectKey = truncate(monitorKey == null || monitorKey.isBlank() ? String.valueOf(monitorId) : monitorKey, 200);
-        MonitorStatusTransitionEntity latest = monitorType == null ? null : transitions.findLatest(monitorType, objectKey);
+        MonitorStatusTransitionEntity latest = monitorType == null ? null : transitions.findLatest(
+                truncate(businessLineCode, 32), truncate(environmentCode == null ? "" : environmentCode, 64), monitorType, objectKey);
         String previous = latest == null ? monitorPrevious : latest.getToStatus();
         String toStatus = checkFailed ? CHECK_FAILED : status;
         boolean flipped = previous == null ? ERROR.equals(toStatus) : !previous.equals(toStatus);

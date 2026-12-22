@@ -14,5 +14,9 @@ public record TicketSlaInfo(
         /** 0 未升级；1 响应超时，已通知备值班与业务负责人；2 解决超时，已通知平台负责人。 */
         int escalationLevel,
         LocalDateTime lastEscalatedAt,
-        LocalDateTime closedAt) {
+        LocalDateTime closedAt,
+        LocalDateTime firstSeenAt,
+        String firstSeenSource,
+        String initialSeverity,
+        String peakSeverity) {
 }

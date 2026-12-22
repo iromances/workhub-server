@@ -103,7 +103,7 @@ class AgentReportContractTest {
         var result=fixture();
         var finding=(ObjectNode) result.path("report").path("findings").get(0);
         assertTrue(AgentReportContract.ticketable(finding));
-        for (var change : new String[][]{{"verificationStatus","INFERRED"},{"verificationStatus","UNVERIFIED"},{"disposition","RESOLVED"},
+        for (var change : new String[][]{{"verificationStatus","INFERRED"},{"verificationStatus","UNVERIFIED"},{"disposition","RESOLVED"},{"disposition","UNKNOWN"},
                 {"severity","UNASSESSED"},{"severity","P3"},{"domain","CODE_QUALITY"},{"signature",""},{"signature",null}}) {
             var copy=fixture(); var f=(ObjectNode) copy.path("report").path("findings").get(0);
             if (change[1]==null) f.putNull(change[0]); else f.put(change[0],change[1]);

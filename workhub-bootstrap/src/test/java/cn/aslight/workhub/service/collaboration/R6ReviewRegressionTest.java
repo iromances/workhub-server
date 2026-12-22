@@ -342,7 +342,7 @@ class R6ReviewRegressionTest {
                 t.end.plusSeconds(3600))).id();
         t.db.db.update("update pm_collab_team set auto_review=false where id=?", t.team);
         t.cycle(false, t.report(true));
-        long number = t.ticketMapper.findLatestBySignature("A", t.team).getId();
+        long number = t.ticketMapper.findLatestBySignature("A", "TEST", t.team).getId();
         var handoff = new TeamHandoff(t.cmd, t.acl);
         handoff.items = t.items;
         var bridge = new TicketBridge(t.cmd, t.acl, handoff, t.mapper, t.ticketMapper, t.reports, t.declarations);

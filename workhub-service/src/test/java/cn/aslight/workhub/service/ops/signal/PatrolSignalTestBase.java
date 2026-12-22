@@ -165,6 +165,9 @@ public abstract class PatrolSignalTestBase {
                       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id))
                     """);
             for (String sql : stage2Statements()) statement.execute(sql);
+            for (String sql : PatrolClosedLoopSchema.migrationStatements("V20261223_020000__patrol_grading_baseline.sql")) {
+                if (sql.contains("ops_monitor_status_transition")) statement.execute(sql);
+            }
             for (String sql : stage3Statements()) statement.execute(sql);
             for (String sql : stage4Statements()) statement.execute(sql);
             for (String sql : exceptionCheckedStatements()) statement.execute(sql);
@@ -400,7 +403,14 @@ public abstract class PatrolSignalTestBase {
     }
 
     protected static AgentRunEntity run(String id, String status) {
-        return new AgentRunEntity(id, "agent-1", "trigger", "owner-a", "{}", "{}", "{}", status, 0, 0, false,
+        return run(id, status, ENV);
+    }
+
+    protected static AgentRunEntity run(String id, String status, String environment) {
+        String spec = """
+                {"scopes":[{"businessLineCode":"%s","environmentCode":"%s"}]}
+                """.formatted(LINE, environment);
+        return new AgentRunEntity(id, "agent-1", "trigger", "owner-a", "{}", spec, "{}", status, 0, 0, false,
                 null, null, null, null, null, 0, LocalDateTime.of(2026, 12, 19, 2, 0), LocalDateTime.of(2026, 12, 19, 2, 0),
                 "conv-1", "msg-1", null);
     }
@@ -546,12 +556,19 @@ public abstract class PatrolSignalTestBase {
     /** 一份覆盖这些事件的报告发现（全部同一结论），并把报告服务 stub 成“这个轮次有这份报告”。 */
     protected tools.jackson.databind.JsonNode reportCovering(List<SignalIncidentEntity> incidents, String disposition) {
         var array = json.createArrayNode();
+        var evidence = json.createArrayNode();
         int ordinal = 0;
         for (SignalIncidentEntity incident : incidents) {
-            array.add(finding("e" + (++ordinal), incident.getFingerprint(), disposition, "VERIFIED"));
+            String key = "e" + (++ordinal);
+            array.add(finding(key, incident.getFingerprint(), disposition, "VERIFIED"));
+            evidence.addObject().put("key", "proof-" + key).put("targetType", "FINDING").put("targetKey", key)
+                    .put("source", "巡检日志").put("result", "核实完成").put("environment", incident.getEnvironmentCode())
+                    .put("observedAt", clock.instant().toString());
         }
         var findings = json.createObjectNode();
         findings.set("findings", array);
+        findings.set("evidence", evidence);
+        findings.put("reportType", "INSPECTION");
         findings.put("title", "信号核实报告").put("conclusion", "核实完成");
         when(reportService.count(anyString())).thenReturn((long) incidents.size());
         when(reportService.findings(anyString())).thenReturn(findings);

@@ -49,6 +49,19 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void failedDeliveryCannotBeRecordedAsSentOrTriggerRecovery() {
+        org.mockito.Mockito.doThrow(new IllegalStateException("模拟投递失败")).when(notifications)
+                .createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+        flip("ERROR", "失败");
+        merge.ingest();
+        assertNull(hardIncident().getDirectNotifiedAt());
+        flip("OK", "恢复");
+        merge.ingest();
+        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
+                anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
     void anXxlJobFailureIsNotifiedOnTheNextScanAndTheRecoveryOnce() {
         flip("ERROR", "执行失败：连接超时");
 
@@ -83,6 +96,34 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         merge.ingest();
         verify(notifications, times(1)).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
                 anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void theSameObjectInTwoEnvironmentsHasIndependentTransitionsIncidentsAndTickets() {
+        flip("ERROR", "生产失败");
+        var testError = new SignalIngestService.TransitionInput("XXL_JOB", "XXL_JOB", 8L, "job-1", LINE, "TEST", "ERROR", "测试失败", null);
+        assertEquals(SignalIngestService.Outcome.ACCEPTED, ingest.recordTransition(testError).outcome());
+        var fp = SignalSupport.stateFingerprint("XXL_JOB", "job-1");
+        var ticket = ticket(LINE, fp, "PENDING_DEV");
+        merge.ingest();
+        var prod = incidentMapper.findOpen(LINE, ENV, fp);
+        var test = incidentMapper.findOpen(LINE, "TEST", fp);
+        assertEquals(ticket.getId(), prod.getRelatedTicketId());
+        assertNull(test.getRelatedTicketId());
+        assertEquals(2, ticketMapper.findById(ticket.getId()).getOccurrenceCount());
+
+        flip("UNKNOWN", "暂时没有样本");
+        merge.ingest();
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(prod.getId()).getStatus());
+        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
+                anyString(), anyString(), anyString(), anyString());
+        flip("UP", "生产恢复");
+        merge.ingest();
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(prod.getId()).getStatus());
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(test.getId()).getStatus());
+        queries.dismiss(prod.getId(), "仅生产噪声", "ops");
+        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(test.getId()).getStatus());
+        assertEquals(SignalSupport.CATEGORY_UNKNOWN, dictionaryMapper.find(LINE, "TEST", "job-1", fp).getCategory());
     }
 
     @Test

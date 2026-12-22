@@ -137,6 +137,9 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
 
     private ObjectNode findings(String signature, String disposition, String verification) {
         ObjectNode report = json.createObjectNode();
+        report.put("reportType", "INSPECTION");
+        report.putArray("evidence").addObject().put("key", "proof").put("targetType", "FINDING").put("targetKey", "r1")
+                .put("source", "巡检日志").put("result", "已查询").put("environment", ENV).put("observedAt", clock.instant().toString());
         report.putArray("findings").addObject().put("key", "r1").put("title", "原报错已清零").put("severity", "P1")
                 .put("signature", signature).put("disposition", disposition).put("verificationStatus", verification)
                 .put("domain", "SYSTEM_ALERT").put("analysis", "复查 24 小时日志，没有再出现");
@@ -292,7 +295,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void pendingReleaseFallsBackToTheFirstOtherEnvironmentWhenNoTestEnvironmentWasRecorded() {
+    void pendingReleaseRequiresAnExplicitTestEnvironment() {
         BusinessLineMapper lines = org.mockito.Mockito.mock(BusinessLineMapper.class);
         var line = new BusinessLineEntity();
         line.setBusinessLineCode(LINE);
@@ -308,9 +311,10 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
 
         withLines.trigger(ticket.getId(), IterationTicketStateRules.PENDING_RELEASE, false);
 
-        // 取业务线支持的、除工单所在环境外的第一个环境
-        verify(conversations).startPatrolTurn(eq("agent-1"), anyString(), anyString(), anyString(), contains("环境：TEST"), anyString(),
-                eq(new AgentScope(LINE, "TEST")));
+        var attempt = recheckMapper.listByTicket(ticket.getId()).getFirst();
+        assertEquals(TicketRecheckService.FAILED, attempt.getStatus());
+        assertTrue(attempt.getFailureReason().contains("补充测试环境"));
+        verify(conversations, never()).startPatrolTurn(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any());
     }
 
     @Test
@@ -331,10 +335,34 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
     // ---- 回写 ----
 
     @Test
+    void releaseRequiresDirectEvidenceFromTheTargetEnvironmentAfterTheRecheckStarted() {
+        for (String problem : List.of("missing", "other-env", "stale")) {
+            var item = startedRecheck(IterationTicketStateRules.RELEASED, IterationTicketStateRules.RELEASED);
+            var report = findings(SIGNATURE, "RESOLVED", "VERIFIED");
+            var proof = (ObjectNode) report.path("evidence").get(0);
+            switch (problem) {
+                case "missing" -> report.remove("evidence");
+                case "other-env" -> proof.put("environment", "TEST");
+                case "stale" -> proof.put("observedAt", clock.instant().minusSeconds(10).toString());
+            }
+            when(agentMapper.findRun(item.getRunId())).thenReturn(run(item.getRunId(), "COMPLETED"));
+            when(reportService.findings(item.getRunId())).thenReturn(report);
+
+            service.afterTurn(item.getRunId());
+
+            assertEquals(TicketRecheckService.UNRESOLVED, recheckMapper.findById(item.getId()).getStatus(), problem);
+            assertNull(service.view(item.getTicketId()).recoveredAt());
+            assertFalse(service.view(item.getTicketId()).backflowProposed());
+        }
+    }
+
+    @Test
     void aResolvedVerifiedFindingPassesTheRecheckAndTellsTheCreator() {
         TicketRecheckEntity recheck = startedRecheck(IterationTicketStateRules.PENDING_RELEASE);
-        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
-        when(reportService.findings("run-1")).thenReturn(findings(SIGNATURE, "RESOLVED", "VERIFIED"));
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED", "TEST"));
+        var report = findings(SIGNATURE, "RESOLVED", "VERIFIED");
+        ((ObjectNode) report.path("evidence").get(0)).put("environment", "TEST");
+        when(reportService.findings("run-1")).thenReturn(report);
 
         service.afterTurn("run-1");
 
@@ -351,7 +379,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         var view = service.view(recheck.getTicketId());
         assertEquals(1, view.count());
         assertEquals(T0, view.passedAt());
-        assertEquals(T0, view.recoveredAt());
+        assertNull(view.recoveredAt(), "待上线复查通过不代表生产问题已恢复");
 
         // 重复触发与对账并发都是幂等的
         service.afterTurn("run-1");

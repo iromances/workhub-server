@@ -28,6 +28,10 @@ public final class PatrolClosedLoopSchema {
         try (Statement statement = connection.createStatement()) {
             for (String text : ticketTableStatements()) statement.execute(text);
             for (String text : stage1Statements()) statement.execute(text);
+            for (String text : migrationStatements("V20261223_020000__patrol_grading_baseline.sql")) {
+                // 阶段一没有状态翻转表。该索引在信号测试的阶段二建表后验证。
+                if (!text.contains("ops_monitor_status_transition")) statement.execute(text);
+            }
         }
     }
 
@@ -39,8 +43,12 @@ public final class PatrolClosedLoopSchema {
     }
 
     static List<String> stage1Statements() throws Exception {
+        return migrationStatements(STAGE1_MIGRATION);
+    }
+
+    public static List<String> migrationStatements(String name) throws Exception {
         List<String> statements = new ArrayList<>();
-        for (String text : split(migrationText(STAGE1_MIGRATION))) {
+        for (String text : split(migrationText(name))) {
             if (text.startsWith("ALTER TABLE ") && text.contains("\n")) {
                 // 多子句 ALTER：迁移里一行一个子句，拆成等价的多条
                 String[] lines = text.split("\n");

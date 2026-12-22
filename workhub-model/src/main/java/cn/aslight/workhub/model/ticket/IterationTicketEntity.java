@@ -29,6 +29,10 @@ public class IterationTicketEntity {
     private String fixSuggestion;
     /** 巡检自动建单（v2.2）：同一签名被巡检发现的累计次数、最近一次发现时间、「问题引入人」线索与核实结果（JSON 文本）。 */
     private int occurrenceCount;
+    private LocalDateTime firstSeenAt;
+    private String firstSeenSource;
+    private String initialSeverity;
+    private String peakSeverity;
     private LocalDateTime lastSeenAt;
     private String introducerJson;
 
@@ -132,6 +136,20 @@ public class IterationTicketEntity {
     public void setFixSuggestion(String fixSuggestion) { this.fixSuggestion = fixSuggestion; }
     public int getOccurrenceCount() { return occurrenceCount; }
     public void setOccurrenceCount(int occurrenceCount) { this.occurrenceCount = occurrenceCount; }
+    public boolean trackedPatrol() {
+        return "AGENT_PATROL".equals(sourceType) && signature != null && !signature.isBlank()
+                && businessLineCode != null && !businessLineCode.isBlank()
+                && environmentCode != null && !environmentCode.isBlank();
+    }
+
+    public LocalDateTime getFirstSeenAt() { return firstSeenAt; }
+    public void setFirstSeenAt(LocalDateTime firstSeenAt) { this.firstSeenAt = firstSeenAt; }
+    public String getFirstSeenSource() { return firstSeenSource; }
+    public void setFirstSeenSource(String firstSeenSource) { this.firstSeenSource = firstSeenSource; }
+    public String getInitialSeverity() { return initialSeverity; }
+    public void setInitialSeverity(String initialSeverity) { this.initialSeverity = initialSeverity; }
+    public String getPeakSeverity() { return peakSeverity; }
+    public void setPeakSeverity(String peakSeverity) { this.peakSeverity = peakSeverity; }
     public LocalDateTime getLastSeenAt() { return lastSeenAt; }
     public void setLastSeenAt(LocalDateTime lastSeenAt) { this.lastSeenAt = lastSeenAt; }
     public String getIntroducerJson() { return introducerJson; }

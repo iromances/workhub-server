@@ -233,7 +233,10 @@ public interface AgentMapper {
     long nextEventOrdinal(String runId);
 
     /** 加锁读：取最新已提交的最大序号，不受所在事务快照的影响；用于撞上 uk_agent_event_order 之后重取。 */
-    @Select("SELECT COALESCE(MAX(ordinal),0)+1 FROM pm_agent_event WHERE run_id=#{runId} FOR UPDATE")
+    @Select("""
+            SELECT COALESCE((SELECT ordinal FROM pm_agent_event WHERE run_id=#{runId}
+                             ORDER BY ordinal DESC LIMIT 1 FOR UPDATE), 0) + 1
+            """)
     long nextEventOrdinalForUpdate(String runId);
 
     @Insert("""

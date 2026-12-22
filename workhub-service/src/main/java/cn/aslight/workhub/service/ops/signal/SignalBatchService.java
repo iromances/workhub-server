@@ -16,6 +16,7 @@ import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import cn.aslight.workhub.service.agent.AgentReportService;
+import cn.aslight.workhub.service.agent.FindingDecision;
 import cn.aslight.workhub.service.ops.PatrolAlertRouting;
 import cn.aslight.workhub.service.project.BusinessLineNames;
 import tools.jackson.databind.JsonNode;
@@ -41,7 +42,7 @@ import java.util.Objects;
  *
  * <p>批次结束时的去向：
  * <ul>
- *   <li>报告判定已解决，或已经建了工单：不再派（工单接管，之后只累加工单的发生次数）。</li>
+ *   <li>报告已核实且解决，或已核实未解决且已有活动工单：不再派（工单接管，之后只累加工单的发生次数）。</li>
  *   <li>没有结论（报告没有覆盖这个事件）或仍未解决且没有工单：隔重派间隔再入批，每个事件最多派 maxDispatchPerIncident 次，
  *       超过后转人工（发一次站内信）。</li>
  * </ul>
@@ -203,18 +204,29 @@ public class SignalBatchService {
             int resolved = 0;
             for (SignalBatchItemEntity item : batches.listItems(batchId)) {
                 SignalIncidentEntity incident = incidents.lockById(item.getIncidentId());
-                if (incident == null) continue;
-                JsonNode finding = hasReport ? findingOf(findings, incident.getFingerprint()) : null;
-                String result = finding == null ? SignalSupport.RESULT_UNVERIFIED
-                        : "RESOLVED".equals(text(finding, "disposition")) ? SignalSupport.RESULT_RESOLVED : SignalSupport.RESULT_UNRESOLVED;
-                String conclusion = finding == null ? (hasReport ? "报告没有覆盖这个事件" : reason)
+                if (incident == null || !Objects.equals(incident.getCurrentBatchId(), batchId)) continue;
+                var target = SignalBinding.bind(batch, item, incident);
+                if (target == null) {
+                    incidents.detachBatch(incident.getId(), batchId);
+                    continue;
+                }
+                JsonNode finding = hasReport ? findingOf(findings, target.signature()) : null;
+                FindingDecision decision = target.classify(findings, finding, now);
+                String result = switch (decision.outcome()) {
+                    case RESOLVED -> SignalSupport.RESULT_RESOLVED;
+                    case OPEN -> SignalSupport.RESULT_UNRESOLVED;
+                    case UNVERIFIED -> SignalSupport.RESULT_UNVERIFIED;
+                };
+                boolean verified = decision.outcome() != FindingDecision.Outcome.UNVERIFIED;
+                String conclusion = !hasReport ? reason : !verified ? decision.reason()
                         : SignalSupport.abbreviate(text(finding, "title") + "：" + text(finding, "analysis"), 1000);
-                IterationTicketEntity ticket = tickets.findLatestBySignature(incident.getBusinessLineCode(), incident.getFingerprint());
-                boolean again = ticket == null && !SignalSupport.RESULT_RESOLVED.equals(result)
-                        && incident.getDispatchCount() < defaults.maxDispatchPerIncident();
+                IterationTicketEntity ticket = tickets.findActivePatrol(incident.getBusinessLineCode(),
+                        incident.getEnvironmentCode(), incident.getFingerprint());
+                boolean needsVerification = !verified || ticket == null && decision.outcome() == FindingDecision.Outcome.OPEN;
+                boolean again = needsVerification && incident.getDispatchCount() < defaults.maxDispatchPerIncident();
                 LocalDateTime next = again ? now.plusMinutes(params.redispatchMinutes()) : null;
                 incidents.settleAfterBatch(incident.getId(), again ? 1 : 0, next,
-                        incident.getLastSeenAt() == null ? now : incident.getLastSeenAt(), now, result, conclusion, now);
+                        incident.getLastSeenAt() == null ? now : incident.getLastSeenAt(), verified ? now : null, result, conclusion, now);
                 if (ticket != null) incidents.updateTicket(incident.getId(), ticket.getId(), now);
                 if (SignalSupport.RESULT_RESOLVED.equals(result)) {
                     incidents.stop(incident.getId(), now);
@@ -222,12 +234,12 @@ public class SignalBatchService {
                 } else {
                     incidents.stopIfQuiet(incident.getId(), now.minusMinutes(quietMinutes(incident, params)), now);
                 }
-                if (finding != null && !text(finding, "key").isBlank()) batches.updateItemFinding(item.getId(), text(finding, "key"));
+                if (finding != null && target.key().equals(text(finding, "key"))) batches.updateItemFinding(item.getId(), text(finding, "key"));
                 SignalFingerprintEntity dict = dictionary.find(incident.getBusinessLineCode(), incident.getEnvironmentCode(),
                         incident.getServiceName(), incident.getFingerprint());
-                if (dict != null) dictionary.bumpVerified(dict.getId(), now);
+                if (verified && dict != null) dictionary.bumpVerified(dict.getId(), now);
                 if (again) redispatched++;
-                if (!again && !SignalSupport.RESULT_RESOLVED.equals(result) && ticket == null) giveUp(batch, incident, now);
+                if (!again && needsVerification) giveUp(batch, incident, now);
             }
             batches.finish(batchId, status, now, runId, reportId, summary, reason);
             // 巡检任务：失败的批次（起轮次失败或轮次异常结束）在这里直接落失败，没有报告也就没有缺项可算；

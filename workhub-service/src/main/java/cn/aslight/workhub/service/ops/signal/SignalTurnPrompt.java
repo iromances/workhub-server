@@ -58,7 +58,7 @@ final class SignalTurnPrompt {
                 .append("domain=SYSTEM_ALERT，每个事件恰好一条发现，key 用“e事件序号”，signature 原样照抄该事件的指纹（不要改写、不要截断）。\n");
         text.append("4. 结论口径：问题真实且仍未解决 → disposition=OPEN 或 PARTIAL；确认已不再发生或已修复 → RESOLVED；")
                 .append("无法确认 → verificationStatus=UNVERIFIED 并说明缺什么。级别按影响定，核实不了的不要拔高。\n");
-        text.append("5. 平台会按报告里的发现逐条通报值班人并自动建单，签名相同的发现会合并到同一张工单；所以签名必须照抄。\n\n");
+        text.append("5. 每条发现附 FINDING 证据，targetKey 对应发现 key，注明来源、结果、环境和带时区的 observedAt。平台核对后按权限和策略处理。\n\n");
         text.append("事件清单（时间均为 UTC）：\n");
 
         int reserved = checklist == null ? 0 : Math.min(checklist.length(), MAX_CONTENT / 3);
