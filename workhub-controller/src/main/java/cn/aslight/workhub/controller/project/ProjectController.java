@@ -53,7 +53,7 @@ public class ProjectController {
     }
 
     /**
-     * 查询业务线列表。
+     * 查询业务线列表。各页面的业务线下拉都走这里，登录即可访问，不要求业务线管理权限（REQ-f5c2ebde）。
      *
      * @param keyword 关键字
      * @param page 页码
@@ -61,7 +61,6 @@ public class ProjectController {
      * @return 业务线列表
      */
     @GetMapping("/business-lines")
-    @PreAuthorize("hasAuthority('project:business-line:view') or hasAuthority('project:business-line:manage')")
     public ApiResponse<PageResponse<BusinessLineResponse>> listBusinessLines(@RequestParam(required = false) String keyword,
                                                                              @RequestParam(required = false) Integer page,
                                                                              @RequestParam(required = false) Integer pageSize) {
