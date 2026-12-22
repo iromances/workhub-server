@@ -299,6 +299,28 @@ class DatabaseDiagnosticServiceTest {
     }
 
     @Test
+    void employeeMetadataDoesNotReadCommentsEnumValuesOrOrdinaryCache() {
+        ScriptedMetadata metadata = new ScriptedMetadata();
+        metadata.tables = List.of(table("example", "orders", "BASE TABLE", "SYNTHETIC-SECRET", 1L, 1L));
+        var service = service(metadata, FETCHED_AT, null);
+        var detail = request(target("readonly"), null, null, List.of("orders"), null, null);
+        assertTrue(service.describeBusinessSchema(detail).toString().contains("SYNTHETIC-SECRET"));
+        assertEquals(3, metadata.statements.size());
+        var employee = service.describeAgentSchema(detail);
+        assertFalse(employee.toString().contains("SYNTHETIC-SECRET"));
+        assertEquals(6, metadata.statements.size());
+        assertFalse(metadata.statements.get(3).contains("TABLE_COMMENT"));
+        assertTrue(metadata.statements.get(4).contains("DATA_TYPE AS col_type"));
+        assertFalse(metadata.statements.get(4).contains("COLUMN_TYPE"));
+        assertFalse(metadata.statements.get(4).contains("COLUMN_COMMENT"));
+        assertEquals(0, service.describeAgentSchema(request(target("readonly"), null, "SYNTHETIC-SECRET",
+                null, null, null)).get("total"));
+        assertEquals(true, service.describeAgentSchema(detail).get("cached"));
+        assertTrue(service.describeBusinessSchema(detail).toString().contains("SYNTHETIC-SECRET"));
+        assertEquals(6, metadata.statements.size());
+    }
+
+    @Test
     void describeBusinessSchema_listsTablesWithoutColumnsAndPagesInMemory() throws Exception {
         ScriptedMetadata metadata = new ScriptedMetadata();
         metadata.tables = List.of(

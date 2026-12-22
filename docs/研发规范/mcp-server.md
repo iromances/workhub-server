@@ -13,14 +13,15 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 - 端点：`POST /api/mcp/runtime`，JSON 请求与响应，无状态、不建会话。只接受 `POST`：`GET` 返回 405，其余非 POST 方法没有单独处理（返回 500）；携带 `Origin` 头的请求直接 403，禁止浏览器内直连。
 - 协议：同一个端点并存两代 MCP 协议，按请求自动识别，行为见下文[两代协议](#两代协议)。已配置的旧版客户端不需要改配置。
-- 鉴权（三类调用者，REQ-12f7aadf）：
-  1. **内部共享 Token**：`workhub.mcp.access-token`（环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先），供平台数字员工 CLI 与内部系统调用，身份为 `workhub-mcp`，拥有全部已注册工具，行为与此前一致；未配置时该通道关闭。
-  2. **OAuth 2.1 Access Token**（`wh_at_` 前缀）：员工经浏览器登录授权后由客户端持有，识别到具体员工与角色，按角色授权裁剪工具与数据范围。默认关闭，需管理员在「开放治理」打开总开关。
-  3. **个人访问令牌 PAT**（`wh_pat_` 前缀）默认关闭。员工可在「系统管理 → MCP → 个人访问令牌」创建和吊销自己的令牌，详见[个人访问令牌](#个人访问令牌)。
+- MCP 鉴权支持四类调用者（REQ-12f7aadf、REQ-dce4da93）。
+  1. **内部共享 Token** 由 `workhub.mcp.access-token` 提供，环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先。内部系统保留 `workhub-mcp` 身份。服务端也用该密钥签发数字员工轮次凭据。
+  2. **数字员工轮次凭据** 使用 `wh_agent_v1_` 前缀，须匹配唯一 `turn`、员工、运行中的 CLI 轮次及有效租约。未配置内部密钥时不接入平台 MCP。
+  3. **OAuth 2.1 Access Token**（`wh_at_` 前缀）：员工经浏览器登录授权后由客户端持有，识别到具体员工与角色，按角色授权裁剪工具与数据范围。默认关闭，需管理员在「开放治理」打开总开关。
+  4. **个人访问令牌 PAT**（`wh_pat_` 前缀）默认关闭。员工可在「系统管理 → MCP → 个人访问令牌」创建和吊销自己的令牌，详见[个人访问令牌](#个人访问令牌)。
   后两类统称「外部调用」。未带或带了无效凭据访问 `/api/mcp/runtime` 返回 `401`，客户端从响应头 `WWW-Authenticate` 的 `Bearer` 质询中读取 `resource_metadata`，据此发现 OAuth 入口。资源维护等其余 `/api/mcp/**` 接口走常规登录认证与相应权限。
 - 配置：`workhub.mcp.public-base-url` 为页面展示与 OAuth 对外地址的默认值；页面上配置的「对外访问地址」优先，其次本配置，留空时按请求的协议、主机与端口拼接（兼容内网 `http://IP:端口`，将来换公网 HTTPS 域名只改配置）。`workhub.mcp.oauth.authorize-page-url` 可选，配置后 `/oauth2/authorize` 转到该前端页面，否则由后端直出同源登录授权页。
 - 管理员在 MCP 页「AI 插件与一键接入」查看接入信息。`GET /api/mcp/access` 需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`，返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。内部共享 Token 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人得到 `null`。每次返回明文记操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。
-- 数字员工（2026-11-10 起）：CLI 渠道运行时也经此入口访问，注入本端点与同一内部共享 Token（地址默认 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖；未配置 Token 时 CLI 无 MCP 运行），AI 依据职责描述自行选择工具，ZCode 会话允许清单为 `McpRuntimeService.toolNames()` 全量；工具调用计入本文件所述审计与策略守卫。
+- 数字员工 CLI 的工具地址默认为 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖。CLI 只接收本轮签名凭据和带 `turn` 的地址。ZCode 通过 `McpRuntimeService.toolNames()` 取得工具名清单。数据库调用另经轮次、业务线、环境及结果脱敏校验。
 
 下表的 `<地址>` 指 MCP 接入地址。员工应使用个人凭据，勿分发管理页中的内部共享 Token。Claude Code 示例中的 `WORKHUB_AUTH_HEADER` 环境变量保存完整的 `Authorization` 请求头，头部值由 `Bearer`、一个空格和访问令牌组成。
 
@@ -183,7 +184,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 REQ-a365eca5。三个入口都是为了减少往返：一次调用拿到原来要分几步拼出来的信息。都不改变现有工具的入参、返回和默认行为。
 
 - `get_troubleshooting_context`：目录过滤、业务线匹配和共用信息与 `get_business_line_context` 走同一段代码，业务线范围和环境限制一致；环境须是调用方可见目录里已启用的环境；仓库段还要求环境在该业务线配置的支持范围里，否则报错并列出支持的环境。仓库段沿用仓库读取的判定：最多 8 个仓库同时解析，整体最多等待 20 秒，到上限时已完成的仓库照常返回，没完成的标 `TIMEOUT`；只查远端提交，不做本地快照。所有仓库因同一个原因没解析出分支时（测试环境不指定需求时常见），仓库段 `available=false`，`reason` 写这一次原因并注明涉及几个仓库，`items` 只列 `projectPath`；有仓库解析成功或原因不全相同时仍 `available=true`，失败逐个写在各项的 `error` 里。外部调用的结果仍经过外部脱敏，其中两类字段原样放行：各仓库的 `commitSha`、`deploymentSha`；访问地址里的登录凭据，且只在调用方同时获授对应工具时放行（业务线的看 `get_business_line_context`，需求段的看 `get_requirement_test_context`）。新工具不扩大登录凭据的可见范围。存在多个启用的日志范围或一个都没有时，`logScopeNote` 说明 `search_business_logs` 会拒绝查询。
-- `describe_business_schema`：目标只从调用方可见的目录里选，参数校验先于目标选择，服务里再核一遍目标属于所传的业务线与环境。连接方式与 `run_readonly_query` 相同（只读 profile、同一连接缓存、堡垒机隧道）。三条元数据语句的文本由服务端固定，条件按参数绑定，语句仍经过只读校验并沿用 profile 的查询超时。两层缓存在进程内、跨服务实例共享，24 小时过期，每层最多 20 项，缓存键带连接位置。不限定库名时跳过 `information_schema`、`mysql`、`performance_schema`、`sys`。表清单超过 5,000 张且没有关键词时报错；传了关键词时在库里过滤并按关键词单独缓存。响应按估算超过 200,000 字符时报错，不静默截断。每次调用写一条 MCP 审计（`tool=describe_business_schema`、目标、profile、状态、耗时、`cached`），不记元数据内容。
+- `describe_business_schema`：目标只从调用方可见的目录里选，参数校验先于目标选择，服务里再核一遍目标属于所传的业务线与环境。数字员工访问 `DATABASE_VIEW` 时只返回批准的视图与列清单，不读取普通元数据缓存。其余目标使用只读 profile 和配置的堡垒机隧道。数字员工的普通字典单独缓存，清除表列注释。三条元数据语句的文本由服务端固定，条件按参数绑定，语句仍经过只读校验并沿用 profile 的查询超时。两层缓存在进程内、跨服务实例共享，24 小时过期，每层最多 20 项，缓存键带连接位置、账号及调用通道。不限定库名时跳过 `information_schema`、`mysql`、`performance_schema`、`sys`。表清单超过 5,000 张且没有关键词时报错；传了关键词时在库里过滤并按关键词单独缓存。响应按估算超过 200,000 字符时报错，不静默截断。MCP 审计记录目标、profile、状态和 `cached`，不记元数据内容。
 - `search_business_logs` 的 `view=clustered`：恒为两次请求（计数聚合、样本），不开 PIT，不产生查询回执。样本数不少于总命中数时 `countKind=EXACT`，各类条数是精确值；否则 `SAMPLE`，各类条数只是样本内的条数，`coverage` 给出样本覆盖比例；聚合被拒绝时没有总数，`note` 写明原因。调用方应核对响应里的 `view` 字段：回滚到没有这个功能的版本时，`view` 会被忽略并返回原始视图。
 
 ## 需求读取与企微审批回退
@@ -326,6 +327,8 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 
 ## 安全边界
 
+- [数字员工数据库脱敏与受限视图](数字员工数据库脱敏/README.md)适用于 `run_readonly_query` 和数据库发现。`APPLICATION` 表示 JDBC 仍可能读取敏感值，返回前强制处理来源列、JSON 和自由文本。`DATABASE_VIEW` 仅允许专用账号查询审核视图，同时执行应用层保护。`dataMasked=true` 不能用来判断是否已在数据库完成脱敏。
+
 - SQL：`SqlPolicyGuard` 只允许 `SELECT`/`WITH`/`SHOW`/`DESC`/`DESCRIBE`/`EXPLAIN` 开头；拒绝注释、多语句和高风险关键字（insert、update、delete、drop、alter、set、use 等）；`SELECT`/`WITH` 未带 `LIMIT` 时自动追加。应用层守卫只是防御纵深，数据库账号权限必须在 MySQL 侧收敛为只读。
 - 命令：`CommandPolicyGuard` 仅放行白名单固定程序（状态查询、journalctl、tail、grep 等），SSH 不接受任意 shell；远端不安装脚本、不执行被读取的业务脚本。
 - 文件：见下文[文件与目录读取白名单](#文件与目录读取白名单)——白名单目录、逐级 O_NOFOLLOW 打开、拒绝软链接与二进制、敏感内容脱敏。
@@ -372,6 +375,8 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 可选数值参数声明为 `integer`，传数字或整数字符串都可以；非法、零或负数拒绝，超出上限收敛。目录截断或文件 truncated=true 时不能认定已读取全部内容。明文检索无匹配保留退出码 1 与空输出。
 
 `run_readonly_query` 的行数上限有两层：没有 LIMIT 的查询自动补 `LIMIT`，驱动的行数上限由 profile 决定。两层都会直接丢掉多出来的行，调用方看不出后面还有没有数据，所以实现上两层都按上限多取一行：取满上限且还有下一行时 `truncatedByRows` 为 `true`，多出的一行不返回，自动追加的 `LIMIT` 因此比上限多 1。按字节截断时 `truncatedByBytes` 为 `true`，此时不会同时报行数截断。
+
+数字员工固定使用 `readonly`。通过目标的 `maskingStage` 和返回的 `masking.stage` 区分两条查询路径。受限视图仅支持单视图显式列或 `COUNT(*)`、已批准的条件与排序及 `LIMIT`，先用 `describe_business_schema` 查列。两条路径都不回显 SQL、参数或底层异常。
 
 所有路径必须在已授权目录内。固定 Python 3 读取程序按目录描述符逐级 O_NOFOLLOW 打开，日志文件也不能通过软链接越界；软链接仅可在目录中展示元数据。拒绝特殊文件、常见敏感凭据目录、私钥和密钥库；文本接口只支持 UTF-8，拒绝二进制和控制字符。内容中的常见密码、token、认证信息及跨行敏感值脱敏，未知自定义格式仍需依赖最小目录授权。
 

@@ -53,7 +53,11 @@ public class AgentPlatformGuide {
                 .append('\n').append(MONITOR_LIMITS);
         if (!mcp) return guide.toString();
 
-        guide.append('\n').append(MONITOR_GUIDE);
+        guide.append('\n').append(MONITOR_GUIDE)
+                .append("\n查库先用 describe_business_schema。DATABASE_VIEW 仅允许单个授权视图的显式列或 COUNT(*)，")
+                .append("按 filterable 列做 AND 比较、按 sortable 列排序，可加 LIMIT。")
+                .append("已隐藏的备注、密文和摘要不可还原，不得换目标或借日志补取原文。")
+                .append("不得按掩码判断两个客户相同。查询被拒时说明限制，不得推断业务无数据。");
         if (monitors == null || scopes.isEmpty()) return guide.toString();
         // 配置按业务线查询一次，按该业务线授权的环境过滤后再查规则，不把不同业务线的环境混用。
         var environments = new LinkedHashMap<String, Set<String>>();

@@ -19,8 +19,10 @@ public record McpCallerContext(
 ) {
 
     public enum CallerType {
-        /** 既有共享静态 Token（平台内部数字员工 CLI / 内部系统调用），保持全量兼容。 */
+        /** 内部服务共享凭据。 */
         INTERNAL_SERVICE,
+        /** 仅在一次有效 CLI 轮次内可用。 */
+        DIGITAL_EMPLOYEE,
         /** 通过 WorkHub OAuth 2.1 登录授权的外部 AI 客户端。 */
         EXTERNAL_OAUTH,
         /** 通过可选个人访问令牌 PAT 接入的外部客户端。 */
@@ -49,8 +51,17 @@ public record McpCallerContext(
         );
     }
 
+    public static McpCallerContext employee(String runId, String agentId) {
+        return new McpCallerContext(CallerType.DIGITAL_EMPLOYEE, ClientTier.INTERNAL_CLIENT,
+                null, "workhub-agent", "数字员工", List.of(), List.of(), runId, agentId, null);
+    }
+
+    public boolean isEmployee() {
+        return callerType == CallerType.DIGITAL_EMPLOYEE;
+    }
+
     public boolean isExternal() {
-        return callerType != CallerType.INTERNAL_SERVICE;
+        return callerType != CallerType.INTERNAL_SERVICE && !isEmployee();
     }
 
     public boolean isCloudAi() {
