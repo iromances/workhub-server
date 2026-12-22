@@ -235,7 +235,7 @@ class AgentWorkspaceServiceTest {
         when(organization.guideSection(any(), any(), any())).thenReturn("");
         service.setOrganization(organization);
         assertEquals(bare, service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.CLI_WITH_MCP));
-        assertEquals(bare, Files.readString(service.workspaceRoot(agent.id()).resolve("AGENTS.md")));
+        assertFalse(Files.exists(service.workspaceRoot(agent.id()).resolve("AGENTS.md")));
         verify(organization).guideSection("agent-1", "run-1", AgentPlatformGuide.Channel.CLI_WITH_MCP);
 
         // 有关系时：段落在模板之后、通道说明之前，并写进工位文件
@@ -247,7 +247,7 @@ class AgentWorkspaceServiceTest {
         int noteAt = api.indexOf("本轮 API 无工具");
         assertTrue(templateEnd > 0 && templateEnd < sectionAt && sectionAt < noteAt, api);
         assertTrue(api.contains("## 组织关系\n你负责以下数字员工的工作：\n- 「保费巡检员」：范围 BL000012/PROD\n\n本轮 API 无工具"), api);
-        assertEquals(api, Files.readString(service.workspaceRoot(agent.id()).resolve("AGENTS.md")));
+        assertFalse(Files.exists(service.workspaceRoot(agent.id()).resolve("AGENTS.md")));
         // 带工具的通道没有通道说明：段落在末尾；不带轮次标识的渲染（配置回显）同样带上
         when(organization.guideSection("agent-1", "run-1", AgentPlatformGuide.Channel.CLI_WITH_MCP)).thenReturn(section);
         assertEquals(bare + "\n\n" + section.stripTrailing(), service.prepareAgentsMd(agent, context, AgentPlatformGuide.Channel.CLI_WITH_MCP));

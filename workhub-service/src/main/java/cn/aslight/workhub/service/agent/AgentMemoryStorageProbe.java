@@ -1,0 +1,191 @@
+package cn.aslight.workhub.service.agent;
+
+import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.model.agent.AgentMemoryData.Operation;
+import cn.aslight.workhub.service.runtime.PrivateFiles;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.*;
+import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import static cn.aslight.workhub.service.agent.AgentMemoryException.unavailable;
+import static cn.aslight.workhub.service.agent.AgentMemoryFiles.*;
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+
+/**
+ * 活动节点在共享目录持有一个随机校验文件的排他锁。其他节点须读到同一随机内容，
+ * 并观察到持有者的文件锁。整盘复制可以复制文件，不能复制活锁。
+ * 持有者定期续期。进程退出主动注销，崩溃后等待 90 秒且原校验文件仍匹配才能接管。
+ */
+final class AgentMemoryStorageProbe implements AutoCloseable {
+    private record Held(String id, Path file, Object fileKey, FileChannel channel, FileLock lock) {}
+    // POSIX 关闭同一进程内指向同一文件的另一描述符可能解除文件锁，进程内复用原描述符。
+    private static final Map<String, Held> LOCAL = new ConcurrentHashMap<>();
+    private final AgentMapper mapper;
+    private final Path root;
+    private final Path folder;
+    private Held held;
+
+    AgentMemoryStorageProbe(AgentMapper mapper, Path root) {
+        this.mapper = mapper;
+        this.root = root;
+        folder = root.resolve(".memory-store");
+    }
+
+    String identity(boolean create) {
+        Path identity = checked(root, folder.resolve(".identity"));
+        if (create && Files.notExists(identity, NOFOLLOW_LINKS)) initialize(identity);
+        String value = utf8(read(root, identity, 64));
+        if (value.length() != 36) throw unavailable();
+        verify(key(value));
+        return value;
+    }
+
+    private void initialize(Path identity) {
+        synchronized (AgentMemoryStorageProbe.class) {
+            if (Files.exists(identity, NOFOLLOW_LINKS)) return;
+            directory(root, folder);
+            Path lock = checked(root, folder.resolve(".initialize"));
+            try (var channel = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE, NOFOLLOW_LINKS);
+                 var ignored = channel.lock()) {
+                if (Files.exists(identity, NOFOLLOW_LINKS)) return;
+                if (mapper.storageProbe() != null || !mapper.committedMemoryStores().isEmpty()) throw unavailable();
+                Path pending = folder.resolve(".identity-" + id());
+                PrivateFiles.writeNew(pending, bytes(id()));
+                Files.move(pending, identity, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                throw unavailable();
+            }
+        }
+    }
+
+    private synchronized void verify(String store) {
+        try {
+            for (int retry = 0; retry < 3; retry++) {
+                Operation probe = mapper.storageProbe();
+                if (held != null && (probe == null || !probe.operationId().equals(held.id()))) release();
+                if (probe == null) {
+                    if (register(store)) return;
+                    continue;
+                }
+                if (!store.equals(probe.versionId())) throw unavailable();
+                Path file = checked(root, folder.resolve(".proof-" + key(probe.operationId())));
+                if (!active(probe, file)) {
+                    if (mapper.memoryDatabaseTime().isBefore(probe.createdAt().plusSeconds(90))) throw unavailable();
+                    if (mapper.expireStorageProbe(probe) == 1) Files.deleteIfExists(file);
+                    continue;
+                }
+                return;
+            }
+        } catch (IOException | OverlappingFileLockException ex) {
+            throw unavailable();
+        }
+        throw unavailable();
+    }
+
+    private static Object fileKey(Path file) throws IOException {
+        var attributes = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile() || attributes.size() != 36 || attributes.fileKey() == null) throw unavailable();
+        if (file.getFileSystem().supportedFileAttributeViews().contains("unix")
+                && ((Number) Files.getAttribute(file, "unix:nlink", NOFOLLOW_LINKS)).intValue() != 1) throw unavailable();
+        return attributes.fileKey();
+    }
+
+    private boolean active(Operation probe, Path file) throws IOException {
+        var local = LOCAL.get(probe.operationId());
+        if (local != null) {
+            if (!local.lock().isValid() || !local.fileKey().equals(fileKey(file))
+                    || !Files.isSameFile(local.file(), file)) throw unavailable();
+            verifyContent(local.channel(), probe);
+            return true;
+        }
+        fileKey(file);
+        try (var channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE, NOFOLLOW_LINKS)) {
+            verifyContent(channel, probe);
+            try (var lock = channel.tryLock()) { return lock == null; }
+        }
+    }
+
+    private static void verifyContent(FileChannel channel, Operation probe) throws IOException {
+        ByteBuffer bytes = ByteBuffer.allocate(36);
+        if (channel.read(bytes, 0) != 36 || !hash(bytes.array()).equals(probe.payloadHash())) throw unavailable();
+    }
+
+    private boolean register(String store) throws IOException {
+        // 进程全部退出后仍必须与已有正式版本属于同一存储，不能让另一块空盘先行登记。
+        if (mapper.committedMemoryStores().stream().anyMatch(id -> !store.equals(id))) throw unavailable();
+        // 只在选举持锁者时逐一验证已发布清单，防止带有同一标识的过期备份抢占登记。
+        for (var manifest : mapper.publishedMemoryManifests()) {
+            Path file = folder.resolve(key(manifest.agentId())).resolve("versions")
+                    .resolve(key(manifest.versionId())).resolve("manifest.json");
+            if (!hash(read(root, file, AgentMemoryStore.MAX_MANIFEST)).equals(manifest.manifestSha256())) throw unavailable();
+        }
+        String id = id();
+        byte[] nonce = bytes(id());
+        Path file = checked(root, folder.resolve(".proof-" + id));
+        PrivateFiles.writeNew(file, nonce);
+        FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE, NOFOLLOW_LINKS);
+        try {
+            FileLock lock = channel.tryLock();
+            if (lock == null) throw unavailable();
+            Held candidate = new Held(id, file, fileKey(file), channel, lock);
+            LOCAL.put(id, candidate);
+            if (mapper.registerStorageProbe(id, hash(nonce), store) != 1) return false;
+            held = candidate;
+            return true;
+        } finally {
+            if (held == null) {
+                LOCAL.remove(id);
+                channel.close();
+                Files.deleteIfExists(file);
+            }
+        }
+    }
+
+    private void release() throws IOException {
+        Held previous = held;
+        held = null;
+        LOCAL.remove(previous.id(), previous);
+        previous.channel().close();
+        Files.deleteIfExists(previous.file());
+    }
+
+    /** 只续期已建立的本机凭证。无业务访问的节点不创建目录或数据库记录。 */
+    synchronized void renew() {
+        if (held == null) return;
+        Operation probe = mapper.storageProbe();
+        try {
+            if (probe == null || !probe.operationId().equals(held.id())) {
+                release();
+                return;
+            }
+            if (!active(probe, held.file())) throw unavailable();
+            mapper.refreshStorageProbe(held.id());
+        } catch (IOException e) {
+            throw unavailable();
+        }
+    }
+
+    @Override public synchronized void close() {
+        if (held == null) return;
+        boolean deregistered = false;
+        try {
+            mapper.releaseStorageProbe(held.id());
+            deregistered = true;
+        } finally {
+            try {
+                if (deregistered) release();
+                else {
+                    // 数据库暂不可用时保留随机文件，以便之后核验和接管过期登记。
+                    LOCAL.remove(held.id(), held);
+                    held.channel().close();
+                    held = null;
+                }
+            } catch (IOException e) { throw unavailable(); }
+        }
+    }
+}

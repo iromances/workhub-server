@@ -1,6 +1,9 @@
 package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
+import cn.aslight.workhub.model.agent.AgentMemoryEntryResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import cn.aslight.workhub.model.agent.AgentCounterpartView;
 import cn.aslight.workhub.model.agent.AgentDefinitionResponse;
 import cn.aslight.workhub.model.agent.AgentOrgRelationEntity;
@@ -63,6 +66,63 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
         relate(lead, second, "BL000013");
         relate(lead, third, null);
         leadTurn = useToken(startTurn(lead, "admin"));
+    }
+
+    @Test
+    void delegatedTaskOnlyProjectsItsExactPairAndStopsWhenRelationIsRemoved(
+            @org.junit.jupiter.api.io.TempDir Path root) throws Exception {
+        var employee = agent("多线巡检员", "alice", List.of(test, prod, other));
+        var relation = relate(lead, employee, null);
+        var workspace = mock(AgentWorkspaceService.class);
+        when(workspace.configuredRoot()).thenReturn(root);
+        try (var versions = new AgentMemoryStore(mapper, access, workspace, json, clock, transaction)) {
+            var runtime = new AgentMemoryRuntime(versions, new AgentMemoryGrants(versions), store);
+            var memory = new AgentMemoryService(versions, runtime);
+            var markers = new java.util.HashMap<>(Map.of(test, UUID.randomUUID().toString(), prod, UUID.randomUUID().toString(),
+                    other, UUID.randomUUID().toString()));
+            memory.create(employee.id(), new AgentMemoryEntryResponse.CreateRequest("probe", "", null, "private-flag"), "alice");
+            long generation = 1;
+            for (var scope : List.of(test, prod, other)) {
+                memory.create(employee.id(), new AgentMemoryEntryResponse.CreateRequest("probe", "巡检", null, markers.get(scope)),
+                        "alice", scope, generation++, UUID.randomUUID().toString());
+            }
+            for (var scope : List.of(test, prod, other)) {
+                var taskId = assign(employee, scope, "我的巡检标记是什么", "检查授权", null, false);
+                var run = activate(task(taskId).runId());
+                try (var turn = runtime.open(run, store.context(run), "API", "guide")) {
+                    String prompt = turn.selection("我的巡检标记是什么", 10);
+                    assertTrue(prompt.contains(markers.get(scope)));
+                    assertFalse(prompt.contains("private-flag"));
+                    for (var peer : markers.keySet()) if (!peer.equals(scope)) assertFalse(prompt.contains(markers.get(peer)));
+                    assertTrue(turn.workspace("ZCODE", false));
+                    Path nativeRoot = AgentMemoryFiles.nativeDirectory(turn.root());
+                    try (var files = Files.list(nativeRoot)) {
+                        assertEquals(List.of("MEMORY.md", "probe.md"), files.map(p -> p.getFileName().toString()).sorted().toList());
+                    }
+                    String body = Files.readString(nativeRoot.resolve("probe.md"));
+                    assertTrue(body.contains(markers.get(scope)));
+                    for (var peer : markers.keySet()) if (!peer.equals(scope)) assertFalse(body.contains(markers.get(peer)));
+                    assertTrue(turn.workspace("CODEX", false));
+                    assertFalse(Files.exists(AgentMemoryFiles.nativeDirectory(turn.root())));
+                    assertTrue(turn.workspace("ZCODE", false));
+                    String updated = UUID.randomUUID().toString();
+                    Files.writeString(AgentMemoryFiles.nativeDirectory(turn.root()).resolve("probe.md"), updated);
+                    if (scope.equals(other)) {
+                        organization.remove(lead.id(), relation.id(), "admin");
+                        assertThrows(AccessDeniedException.class, turn::check);
+                        assertThrows(AccessDeniedException.class, () -> turn.finish(() -> org.junit.jupiter.api.Assertions.fail("不可发布")));
+                    } else {
+                        turn.finish(() -> store.finishChat(run.id(), run.ownerToken(), "ok", null, null, null));
+                        markers.put(scope, updated);
+                        orgTasks.afterTurn(run.id());
+                    }
+                }
+                for (var peer : markers.keySet()) {
+                    assertEquals(markers.get(peer), memory.list(employee.id(), "alice", peer).getFirst().content());
+                }
+                assertEquals("private-flag", memory.list(employee.id(), "alice").getFirst().content());
+            }
+        }
     }
 
     private AgentOrgRelationEntity relate(AgentDefinitionResponse superior, AgentDefinitionResponse subordinate, String line) {
@@ -519,6 +579,8 @@ class AgentOrgTasksTest extends AgentOrgTestBase {
         var followUpRun = mapper.findRun(followUp.run().id());
         assertEquals("alice", followUpRun.requestedBy());
         assertEquals(List.of(test, prod), json.readValue(followUpRun.specificationJson(), AgentRunSpec.class).scopes());
+        assertEquals(cn.aslight.workhub.model.agent.AgentMemoryData.Mode.NONE,
+                mapper.memoryContext(followUpRun.id()).memoryMode(), "人工追问不得沿用已经解除的委派记忆");
     }
 
     @Test

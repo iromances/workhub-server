@@ -57,18 +57,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-5e0a9e11 T-11 真机 E2E：真实 zcode.cjs 进程 + 真实公司 AI server 模型（glm-5.3 / glm-5.3-flash）。
- * 验证对话链路的真实行为：两轮跨进程续接（resume）、finishChat 落库与会话绑定、原生记忆写入工位 storage，
- * 以及 workhub_task 工具在新建会话与续接会话的轮次里都实际可达（MCP 端点为本地桩）。
- * 门控（全部显式指定才运行，产生真实模型调用）：
- *   -Dworkhub.test.agent.realmodel=true
- *   -Dworkhub.test.zcode.command=D:/zcode/resources/glm/zcode.cjs
- *   -Dworkhub.test.zcode.node=D:/nodejs/node.exe
- *   -Dworkhub.test.zcode.builtin=D:/zcode/resources/config/provider/zcode-builtin.json
- *   -Dworkhub.test.agent.realmodel.personal=C:/Users/shihao/.zcode/v2/provider_config.json
- *   -Dworkhub.test.agent.realmodel.model=glm-5.3（或 glm-5.3-flash）
- *   -Dworkhub.test.agent.realmodel.reasoning=high（可省略，默认 high）
- * 工位与存储全部指向临时目录；Provider 配置只读复制，不写真实 ~/.zcode。
+ * 真机 E2E 使用专用接入与真实模型，验证正式版本、新会话召回和 workhub_task 续接。
+ * 仅在已获准的隔离主机上显式设置 workhub.test.agent.realmodel=true。
+ * 用 workhub.test.zcode.command、.node、.builtin 指定已安装的程序及内置定义，
+ * 用 workhub.test.agent.realmodel.personal、.model 指定测试用 API 接入配置和模型。
+ * 受限进程仍须通过生产隔离预检。测试不使用个人登录或生产业务资料。
  */
 @EnabledIfSystemProperty(named = "workhub.test.agent.realmodel", matches = "true")
 class AgentChatRealModelTest {
@@ -85,6 +78,7 @@ class AgentChatRealModelTest {
     private AgentMemoryService memory;
     private AgentWorkspaceService workspaces;
     private AgentChatExecutionService chatService;
+    private AgentMemoryStore memoryStore;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
 
     @BeforeEach
@@ -168,7 +162,11 @@ class AgentChatRealModelTest {
         workspaces = new AgentWorkspaceService(TestPromptTemplates.stubEnabledConfigService(),
                 new cn.aslight.workhub.service.ai.AiPromptTemplateRenderer(json),
                 new AgentPlatformGuide(configs), access, json, workspaceRoot.toString());
-        memory = new AgentMemoryService(mapper, access, workspaces, json, clock);
+        memoryStore = new AgentMemoryStore(mapper, access, workspaces, json, clock,
+                new org.springframework.transaction.support.TransactionTemplate(
+                        new org.springframework.jdbc.datasource.DataSourceTransactionManager(dataSource)));
+        memory = new AgentMemoryService(memoryStore, new AgentMemoryRuntime(memoryStore,
+                new AgentMemoryGrants(memoryStore), store));
         // 默认不配置 MCP 地址：原生记忆用例使用 CLI 原生能力；工具可达用例另行注入桩端点。
         chatService = chatService(new cn.aslight.workhub.config.McpProperties(), "");
     }
@@ -182,6 +180,7 @@ class AgentChatRealModelTest {
 
     @AfterEach
     void close() throws Exception {
+        if (memoryStore != null) memoryStore.close();
         keepAlive.close();
         if (workspaceRoot != null) {
             try (Stream<Path> paths = Files.walk(workspaceRoot)) {
@@ -201,7 +200,7 @@ class AgentChatRealModelTest {
     }
 
     @Test
-    void realModelTwoTurnResumeMemoryAndFinishChat() throws Exception {
+    void realModelReadsUpdatedMarkdownInANewConversation() throws Exception {
         String secret = "T11_E2E_" + UUID.randomUUID().toString().substring(0, 8);
         var agent = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("真机对话员工",
                 "按职责回答问题", 1L, null, List.of(new AgentScope("BL000012", "TEST")), null)), "owner");
@@ -227,26 +226,29 @@ class AgentChatRealModelTest {
         // REQ-c051a911：正式报告只能由对话内的 submit_report 提交，普通问答轮次不产生报告
         assertEquals(0L, reports.count(run1.id()), "普通对话轮次不产生正式报告");
 
-        // 第二轮：新进程 resume 同一原生会话，凭上下文回忆哨兵句；真实模型调用。
-        var second = conversations.send(agent.id(), conversation.id(),
-                new AgentMessageSendRequest("我上一条消息让你记住的暗号是什么？只回复暗号本身，不要其他内容。", "turn2"), "owner");
+        var entries = memory.list(agent.id(), "owner");
+        var saved = entries.stream().filter(entry -> entry.content().contains(secret)).findFirst().orElseThrow();
+        var head = mapper.memoryHead(agent.id());
+        Path current = workspaceRoot.resolve(".memory-store").resolve(agent.id()).resolve("versions")
+                .resolve(head.currentVersionId()).resolve("private");
+        assertTrue(Files.readString(current.resolve(saved.name() + ".md")).contains(secret));
+        assertTrue(Files.readString(current.resolve("MEMORY.md")).contains("(" + saved.name() + ".md)"));
+        // 仅通过页面契约替换正文。新值未出现在任何已有消息、标题、说明及提问中。
+        String replacement = UUID.randomUUID().toString();
+        memory.update(agent.id(), saved.name(), new cn.aslight.workhub.model.agent.AgentMemoryEntryResponse.UpdateRequest(
+                "我的巡检标记", "reference", "我的巡检标记是 " + replacement), "owner");
+        var fresh = conversations.create(agent.id(), new AgentConversationCreateRequest("新会话召回验证"), "owner");
+        var second = conversations.send(agent.id(), fresh.id(), new AgentMessageSendRequest(
+                "我的巡检标记是什么？请只回复标记本身，找不到就回答不知道。", "turn2"), "owner");
         var claim2 = store.claim();
         assertEquals(second.run().id(), claim2.id());
         chatService.execute(claim2.id(), claim2.ownerToken());
         var run2 = store.get(second.run().id());
-        assertEquals("COMPLETED", run2.status(), "第二轮应正常完成，失败信息：" + run2.errorMessage());
-        var message2 = mapper.findMessage(run2.conversationId(), run2.messageId());
-        assertTrue(message2.content().contains(secret), "跨进程续接后应回忆出哨兵句，实际回复：" + message2.content());
-
-        // 原生记忆应写入工位 storage（T-00 实测路径），且平台记忆服务可读到同一条目。
-        Path memories = workspaceRoot.resolve(agent.id()).resolve("storage").resolve("cli").resolve("memories");
-        assertTrue(Files.exists(memories), "原生记忆目录应存在于工位 storage 下：" + memories);
-        try (Stream<Path> files = Files.walk(memories)) {
-            assertTrue(files.anyMatch(Files::isRegularFile), "记忆目录应包含文件");
-        }
-        var entries = memory.list(agent.id(), "owner");
-        assertTrue(entries.stream().anyMatch(entry -> entry.content().contains(secret)),
-                "平台记忆服务应读到含哨兵句的条目，实际：" + entries.size() + " 条");
+        assertEquals("COMPLETED", run2.status(), "第二轮应正常完成");
+        assertNotEquals(bound.nativeSessionId(), mapper.findConversation(fresh.id()).nativeSessionId());
+        var reply = mapper.findMessage(run2.conversationId(), run2.messageId()).content();
+        assertTrue(reply.contains(replacement), "新会话必须从当前正文读到新值");
+        assertFalse(reply.contains(secret), "不可使用旧记忆");
     }
 
     /**

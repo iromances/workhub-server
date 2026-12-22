@@ -10,7 +10,7 @@ import java.util.List;
  * 所有状态变更使用版本或持有者条件；锁仅覆盖数据库事务，不跨外部调用。
  */
 @Mapper
-public interface AgentMapper {
+public interface AgentMapper extends AgentMemoryMapper {
     String AGENT_COLUMNS = "id, name, configuration_json, enabled, owner_name, version, created_at, updated_at, "
             + "schedule_mode, cron_expression, zone_id, misfire_policy, schedule_enabled, next_run_at, "
             + "schedule_instruction, last_scheduled_at, schedule_version";

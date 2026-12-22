@@ -253,6 +253,18 @@ public class TicketRecheckService {
         return BusinessLineLabels.format(ticket.getBusinessLineCode(), line == null ? null : line.getBusinessLineName());
     }
 
+    /** 用这条复查记录的实际触发点校验绑定，禁止沿用同工单另一环境的上下文。 */
+    public boolean authorizesMemory(String runId, AgentConversationEntity chat, AgentScope scope) {
+        var recheck = rechecks.findByRunId(runId);
+        if (recheck == null || !Set.of(QUEUED, RUNNING).contains(recheck.getStatus())
+                || !runId.equals(recheck.getRunId()) || !chat.agentId().equals(recheck.getAgentId())
+                || !chat.id().equals(recheck.getConversationId())
+                || !String.valueOf(recheck.getTicketId()).equals(chat.sourceRef())) return false;
+        var ticket = tickets.findById(recheck.getTicketId());
+        return ticket != null && scope.equals(new AgentScope(ticket.getBusinessLineCode(),
+                environmentOf(ticket, recheck.getTriggerStatus())));
+    }
+
     String environmentOf(IterationTicketEntity ticket, String triggerStatus) {
         if (!IterationTicketStateRules.PENDING_RELEASE.equals(triggerStatus)) return ticket.getEnvironmentCode();
         if (!isBlank(ticket.getTestEnvCode())) return ticket.getTestEnvCode().strip().toUpperCase(Locale.ROOT);
