@@ -286,3 +286,9 @@ ALTER TABLE pm_agent_definition DROP COLUMN alert_webhook;
   2. 迁移测试在 H2 上为 `JSON_VALID`、`JSON_CONTAINS_PATH`、`JSON_REMOVE` 建别名（等价实现用 Jackson 重写 JSON），并把 `CAST(… AS CHAR)` 换成 `VARCHAR`：H2 里 `CHAR` 是定长 1 个字符，MySQL 是变长字符串。迁移原文不变。
   3. 报告提交工具的返回说明抽成 `AgentReportToolService.note(boolean)`，用单测固定文案（AC-14）。
 - 契约、ADR 及 Tasks 的关联链接：[Proposal v2.0](proposal.md)、[Tasks v2.0](tasks.md)；无独立契约文件和 ADR。
+
+## v2.1 补充：数字员工列表精简（2026-12-22，已确认）
+
+对应 [Proposal v2.1](proposal.md) 的 AC-08、AC-16 和 [Tasks v2.1](tasks.md) 的 T-09。工作台前端 `feature/agent-generic-config-33693caf`（691b1f2）和本地 main（b119613）均显示六列。提交 1578228 把基于 `configuration.scopes` 的「授权」列改为「业务线」。
+
+从 `AgentWorkbenchView.vue` 移除「模型」「业务线」两个列定义，清理专用于该列的展示函数及相应用例，保留岗位、创建表单的选项加载及所有权限判断。同步前端架构文档，核验四列表头及表单配置。无接口、存储、错误处理或部署依赖变更。回滚可恢复本轮前端差异。
