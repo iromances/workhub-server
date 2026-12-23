@@ -13,6 +13,8 @@ import cn.aslight.workhub.service.ai.ChatConversation;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
 import cn.aslight.workhub.service.auth.PermissionContextService;
 import cn.aslight.workhub.service.collaboration.PatrolExecution;
+import cn.aslight.workhub.service.runtime.HostTools;
+import cn.aslight.workhub.service.runtime.PrivateFiles;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
@@ -64,6 +66,7 @@ abstract class AgentChatExecutionFixture {
     protected AgentWorkbenchService workbench;
     protected AgentConversationService conversations;
     protected AgentRunStore store;
+    protected AgentReportService storedReports;
     protected AiProviderConfigService providers;
     protected SysConfigService configs;
     protected AgentWorkspaceService workspaces;
@@ -87,6 +90,11 @@ abstract class AgentChatExecutionFixture {
 
     @BeforeEach
     void setUp() throws Exception {
+        if (HostTools.windows()) {
+            // 在 JUnit 临时目录内新建私有工位，不更改父目录已有的 ACL。
+            workspaceRoot = PrivateFiles.directory(workspaceRoot.resolve("wh"));
+            legacyRoot = PrivateFiles.directory(legacyRoot.resolve("old"));
+        }
         var dataSource = new JdbcDataSource();
         dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000");
         keepAlive = dataSource.getConnection();
@@ -144,8 +152,8 @@ abstract class AgentChatExecutionFixture {
         var workbenchProxy = new ProxyFactory(new AgentWorkbenchService(mapper, access, providers, json, clock));
         workbenchProxy.addAdvice(interceptor);
         workbench = (AgentWorkbenchService) workbenchProxy.getProxy();
-        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench,
-                new AgentReportService(sessions.getMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class), json),
+        storedReports = new AgentReportService(sessions.getMapper(cn.aslight.workhub.dao.agent.AgentReportMapper.class), json);
+        var conversationProxy = new ProxyFactory(new AgentConversationService(mapper, access, workbench, storedReports,
                 sessions.getMapper(cn.aslight.workhub.dao.agent.AgentMonitorRunMapper.class), json, clock));
         conversationProxy.addAdvice(interceptor);
         conversations = (AgentConversationService) conversationProxy.getProxy();

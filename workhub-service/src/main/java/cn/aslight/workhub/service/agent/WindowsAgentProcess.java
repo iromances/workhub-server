@@ -1,0 +1,279 @@
+package cn.aslight.workhub.service.agent;
+
+import java.io.*;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import static cn.aslight.workhub.service.agent.AgentMemoryException.isolation;
+import static cn.aslight.workhub.service.agent.WindowsProcessApi.*;
+import static java.lang.foreign.MemorySegment.NULL;
+import static java.lang.foreign.ValueLayout.*;
+
+/**
+ * Windows x64 的数字员工执行器。启动时原子指定无网络能力的 LPAC、独占 Job、三个标准句柄，
+ * 在恢复挂起的主线程前核验身份。等待的终点是 Job 清空并释放 profile，不只是父进程退出。
+ */
+final class WindowsAgentProcess extends Process {
+    private static final System.Logger LOG = System.getLogger(WindowsAgentProcess.class.getName());
+    private static final int START_SUSPENDED = 4, UNICODE = 0x400, EXTENDED = 0x80000, NO_WINDOW = 0x08000000;
+    private static final long HANDLES = 0x20002, CAPABILITIES = 0x20009, JOB_LIST = 0x2000D, OPT_OUT = 0x2000F;
+    private static final Set<String> VARIABLES = Set.of("SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT",
+            "HOME", "LANG", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "TMP", "TEMP", "TMPDIR",
+            "ZCODE_DATA_BASE_DIR", "ZCODE_STORAGE_DIR", "ZCODE_SESSION_DB_PATH", "ZCODE_LOG_DIR",
+            "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE");
+
+    private final WindowsProcessPipes pipes = new WindowsProcessPipes();
+    private final WindowsProcessContainer container;
+    private final CountDownLatch exit = new CountDownLatch(1);
+    private MemorySegment job;
+    private MemorySegment process;
+    private ProcessHandle handle;
+    private ProcessHandle.Info info;
+    private int result = -1;
+    private volatile boolean stopped;
+
+    private WindowsAgentProcess(Path root) {
+        this.container = new WindowsProcessContainer(root);
+    }
+
+    static WindowsAgentProcess start(ProcessBuilder builder, Path root) throws IOException {
+        if (File.separatorChar != '\\' || ADDRESS.byteSize() != 8
+                || !Set.of("amd64", "x86_64").contains(System.getProperty("os.arch").toLowerCase(Locale.ROOT))) {
+            throw isolation();
+        }
+        var args = List.copyOf(builder.command());
+        if (args.isEmpty() || !Path.of(args.getFirst()).equals(root.resolve("runtime/node.exe"))
+                || builder.directory() == null || !builder.directory().toPath().equals(root.resolve("work"))) {
+            throw isolation();
+        }
+        String env = environment(builder.environment());
+        String command = args.stream().map(WindowsAgentProcess::quote).collect(Collectors.joining(" "));
+        if (command.length() >= 32767) throw isolation();
+        var child = new WindowsAgentProcess(root);
+        boolean launched = false;
+        try (var arena = Arena.ofConfined()) {
+            child.container.create(arena);
+            child.createJob(arena);
+            child.launch(arena, args.getFirst(), command, env, builder.directory().toString());
+            Thread.ofPlatform().daemon().name("workhub-agent-job").start(child::reap);
+            launched = true;
+            return child;
+        } catch (IOException | LinkageError | RuntimeException ex) {
+            diagnostic("启动", ex);
+            throw isolation();
+        } finally {
+            if (!launched) {
+                child.terminateAndRelease();
+                child.pipes.close();
+            }
+        }
+    }
+
+    static String environment(Map<String, String> input) {
+        var env = new TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
+        for (var entry : input.entrySet()) {
+            if (!VARIABLES.contains(entry.getKey().toUpperCase(Locale.ROOT))
+                    || entry.getValue().indexOf('\0') >= 0 || env.put(entry.getKey(), entry.getValue()) != null) {
+                throw isolation();
+            }
+        }
+        if (!env.containsKey("SystemRoot")) throw isolation();
+        // wide 会再补一个 NUL，环境块以两个 NUL 结束。
+        return env.entrySet().stream().map(e -> e.getKey() + "=" + e.getValue() + '\0').collect(Collectors.joining());
+    }
+
+    /** 直接传给 CreateProcessW，不经 cmd 或 PowerShell 解析。 */
+    static String quote(String value) {
+        if (value.indexOf('\0') >= 0) throw isolation();
+        var out = new StringBuilder("\"");
+        int slashes = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\') {
+                slashes++;
+            } else {
+                out.append("\\".repeat(c == '"' ? 2 * slashes + 1 : slashes)).append(c);
+                slashes = 0;
+            }
+        }
+        return out.append("\\".repeat(2 * slashes)).append('"').toString();
+    }
+
+    private void createJob(Arena arena) throws IOException {
+        job = CREATE_JOB.pointer(NULL, NULL);
+        var limits = arena.allocate(144, 8); // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        limits.set(JAVA_INT, 16, 0x2000); // KILL_ON_JOB_CLOSE，禁止 breakaway
+        SET_JOB.require(job, 9, limits, (int) limits.byteSize());
+    }
+
+    private static void attribute(MemorySegment list, long key, MemorySegment data) throws IOException {
+        UPDATE_ATTR.require(list, 0, key, data, data.byteSize(), NULL, NULL);
+    }
+
+    private void launch(Arena arena, String exe, String command, String env, String cwd) throws IOException {
+        var size = arena.allocate(JAVA_LONG);
+        if (INIT_ATTR.error(NULL, 4, 0, size) != 122) throw isolation(); // ERROR_INSUFFICIENT_BUFFER
+        var attrs = arena.allocate(size.get(JAVA_LONG, 0), 8);
+        var startup = arena.allocate(112, 8); // STARTUPINFOEXW
+        startup.set(JAVA_INT, 0, 112);
+        startup.set(JAVA_INT, 60, 0x100); // STARTF_USESTDHANDLES
+        startup.set(ADDRESS, 104, attrs);
+        var created = arena.allocate(24, 8); // PROCESS_INFORMATION
+        INIT_ATTR.require(attrs, 4, 0, size);
+        MemorySegment thread = null;
+        try {
+            attribute(attrs, CAPABILITIES, container.capabilities(arena));
+            attribute(attrs, OPT_OUT, arena.allocateFrom(JAVA_INT, 1)); // 不继承 ALL APPLICATION PACKAGES 的授权
+            attribute(attrs, JOB_LIST, arena.allocateFrom(ADDRESS, job));
+            attribute(attrs, HANDLES, pipes.prepare(arena, startup));
+            CREATE.require(wide(arena, exe), wide(arena, command), NULL, NULL, 1,
+                    EXTENDED | UNICODE | NO_WINDOW | START_SUSPENDED, wide(arena, env), wide(arena, cwd), startup, created);
+            process = created.get(ADDRESS, 0);
+            thread = created.get(ADDRESS, 8);
+            pipes.childStarted();
+            var joined = arena.allocate(JAVA_INT);
+            IN_JOB.require(process, job, joined);
+            if (joined.get(JAVA_INT, 0) == 0) throw isolation();
+            container.checkToken(arena, process);
+            handle = ProcessHandle.of(Integer.toUnsignedLong(created.get(JAVA_INT, 16))).orElseThrow(AgentMemoryException::isolation);
+            info = handle.info();
+            if (info.startInstant().isEmpty()) throw isolation();
+            pipes.drainError();
+            if (RESUME.number(thread) != 1) throw isolation();
+        } finally {
+            WindowsProcessApi.close(thread);
+            FREE_ATTR.release(attrs);
+        }
+    }
+
+    private void reap() {
+        try (var arena = Arena.ofConfined()) {
+            if (WAIT.number(process, -1) != 0) throw new IOException("WaitForSingleObject 失败");
+            var code = arena.allocate(JAVA_INT);
+            EXIT.require(process, code);
+            result = code.get(JAVA_INT, 0);
+        } catch (IOException | RuntimeException ex) {
+            diagnostic("等待", ex);
+        } finally {
+            terminateAndRelease();
+            exit.countDown();
+        }
+    }
+
+    private synchronized void terminateAndRelease() {
+        try (var arena = Arena.ofConfined()) {
+            if (job != null && process != null) {
+                STOP_JOB.require(job, 1);
+                var accounting = arena.allocate(48, 8);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (true) {
+                    QUERY_JOB.require(job, 1, accounting, 48, NULL);
+                    if (accounting.get(JAVA_INT, 40) == 0) break;
+                    if (System.nanoTime() >= until) throw new IOException("Job 尚有存活进程");
+                    java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                }
+            }
+            container.close();
+            stopped = true;
+        } catch (IOException | RuntimeException | LinkageError ex) {
+            result = -1;
+            diagnostic("未确认完整回收", ex);
+        } finally {
+            WindowsProcessApi.close(job);
+            WindowsProcessApi.close(process);
+            job = process = null;
+            pipes.exited();
+        }
+    }
+
+    private static void diagnostic(String stage, Throwable ex) {
+        String reason = ex instanceof IOException && ex.getMessage() != null
+                && ex.getMessage().matches("[a-zA-Z]+ (Win32|HRESULT)=-?[0-9]+") ? ex.getMessage() : ex.getClass().getSimpleName();
+        LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离" + stage + "，原因=" + reason);
+    }
+
+    boolean confirmedStopped() { return stopped; }
+    @Override public OutputStream getOutputStream() { return pipes.stdin(); }
+    @Override public InputStream getInputStream() { return pipes.stdout(); }
+    @Override public InputStream getErrorStream() { return InputStream.nullInputStream(); }
+    @Override public long pid() { return handle.pid(); }
+    @Override public ProcessHandle toHandle() { return handle; }
+    @Override public ProcessHandle.Info info() { return info; }
+    @Override public boolean isAlive() { return exit.getCount() != 0; }
+    @Override public int waitFor() throws InterruptedException { exit.await(); return result; }
+    @Override public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException { return exit.await(timeout, unit); }
+    @Override public int exitValue() {
+        if (isAlive()) throw new IllegalThreadStateException("受限进程尚未退出");
+        return result;
+    }
+    @Override public synchronized void destroy() {
+        if (job == null) return;
+        try { STOP_JOB.require(job, 1); }
+        catch (IOException ex) { diagnostic("终止", ex); }
+    }
+    @Override public Process destroyForcibly() { destroy(); return this; }
+
+    /** 同一隔离路径验证读写、只读程序、相邻私有数据和回环网络。仅检查合成文件，不能把启动崩溃当成拒绝成功。 */
+    static void verify(ProcessBuilder builder, Path root) throws IOException, InterruptedException {
+        WindowsProcessContainer.validateRoot(root);
+        String marker = UUID.randomUUID().toString();
+        Path outside = root.resolveSibling(".probe-" + marker);
+        Path inside = root.resolve("work/probe-" + marker);
+        AgentMemoryFiles.write(root.getParent(), outside, marker.getBytes(StandardCharsets.UTF_8));
+        try (var server = new ServerSocket()) {
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            var probe = new ProcessBuilder(builder.command().getFirst(), "-e", PROBE, inside.toString(),
+                    outside.toString(), marker, Integer.toString(server.getLocalPort())).directory(builder.directory());
+            probe.environment().clear();
+            probe.environment().putAll(builder.environment());
+            var child = start(probe, root);
+            try (var output = child.getInputStream()) {
+                if (!child.waitFor(15, TimeUnit.SECONDS)) throw isolation();
+                if (child.exitValue() != 0 || !child.confirmedStopped()
+                        || !Arrays.equals(output.readNBytes(64), marker.getBytes(StandardCharsets.UTF_8))
+                        || !marker.equals(Files.readString(inside)) || !marker.equals(Files.readString(outside))) {
+                    LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离探针未通过，退出码=" + child.exitValue());
+                    throw isolation();
+                }
+            } finally {
+                if (child.isAlive()) child.destroyForcibly();
+                if (!child.waitFor(5, TimeUnit.SECONDS) || !child.confirmedStopped()) throw isolation();
+            }
+        } finally {
+            Files.deleteIfExists(outside);
+            Files.deleteIfExists(inside);
+        }
+    }
+
+    private static final String PROBE = """
+            const fs = require('node:fs'), net = require('node:net');
+            const [inside, outside, marker, port] = process.argv.slice(1);
+            function denied(call, code) {
+              try { call(); } catch (err) {
+                if (err.code === 'EACCES' || err.code === 'EPERM') return;
+                process.exit(code + 1);
+              }
+              process.exit(code);
+            }
+            fs.writeFileSync(inside, marker, {flag: 'wx'});
+            if (fs.readFileSync(inside, 'utf8') !== marker) process.exit(11);
+            denied(() => fs.readFileSync(outside), 12);
+            denied(() => fs.openSync(outside, 'r+'), 14);
+            denied(() => fs.writeFileSync(require('node:path').join(require('node:path').dirname(process.execPath), marker),
+                                          marker, {flag:'wx'}), 16);
+            const socket = net.connect(Number(port), '127.0.0.1');
+            socket.on('connect', () => process.exit(18));
+            socket.on('error', err => {
+              if (err.code !== 'EACCES' && err.code !== 'EPERM') process.exit(19);
+              process.stdout.write(marker);
+            });
+            """;
+}

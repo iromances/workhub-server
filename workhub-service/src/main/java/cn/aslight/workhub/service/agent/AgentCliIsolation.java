@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.service.ai.*;
 import cn.aslight.workhub.service.runtime.PrivateFiles;
+import cn.aslight.workhub.service.runtime.HostTools;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -57,6 +58,17 @@ final class AgentCliIsolation implements AgentCliLauncher {
             for (int i = 0; i < split; i++) args.set(i, Path.of(args.get(i)).toRealPath().toString());
             List<String> program = args.subList(0, split);
             step = "SANDBOX";
+            if (HostTools.windows()) {
+                if (!zcode || split != 2) throw isolation();
+                var sandbox = new WindowsZCodeSandbox(root, relay.port());
+                var builder = sandbox.prepare(launch.builder().command(args));
+                WindowsAgentProcess.verify(builder, root);
+                step = "PROTOCOL";
+                sandbox.checkHelp(builder);
+                turn.check();
+                ready = true;
+                return new Prepared(launch, relay::close, () -> sandbox.start(builder));
+            }
             var sandbox = new AgentCliSandbox(root, program, relay.port(), zcode ? turn.socketDirectory() : root.resolve("tmp"));
             sandbox.verify();
             step = "PROTOCOL";
