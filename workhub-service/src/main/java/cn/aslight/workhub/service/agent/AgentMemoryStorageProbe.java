@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.AgentMemoryData.Operation;
+import cn.aslight.workhub.service.runtime.HostTools;
 import cn.aslight.workhub.service.runtime.PrivateFiles;
 
 import java.io.IOException;
@@ -22,6 +23,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
  * 持有者定期续期。进程退出主动注销，崩溃后等待 90 秒且原校验文件仍匹配才能接管。
  */
 final class AgentMemoryStorageProbe implements AutoCloseable {
+    private static final int NONCE_LENGTH = 36;
     private record Held(String id, Path file, Object fileKey, FileChannel channel, FileLock lock) {}
     // POSIX 关闭同一进程内指向同一文件的另一描述符可能解除文件锁，进程内复用原描述符。
     private static final Map<String, Held> LOCAL = new ConcurrentHashMap<>();
@@ -88,8 +90,9 @@ final class AgentMemoryStorageProbe implements AutoCloseable {
     }
 
     private static Object fileKey(Path file) throws IOException {
+        if (HostTools.windows()) return WindowsAgentFiles.proofKey(file, NONCE_LENGTH);
         var attributes = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
-        if (!attributes.isRegularFile() || attributes.size() != 36 || attributes.fileKey() == null) throw unavailable();
+        if (!attributes.isRegularFile() || attributes.size() != NONCE_LENGTH || attributes.fileKey() == null) throw unavailable();
         if (file.getFileSystem().supportedFileAttributeViews().contains("unix")
                 && ((Number) Files.getAttribute(file, "unix:nlink", NOFOLLOW_LINKS)).intValue() != 1) throw unavailable();
         return attributes.fileKey();
@@ -103,16 +106,24 @@ final class AgentMemoryStorageProbe implements AutoCloseable {
             verifyContent(local.channel(), probe);
             return true;
         }
-        fileKey(file);
+        Object before = fileKey(file);
         try (var channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE, NOFOLLOW_LINKS)) {
             verifyContent(channel, probe);
-            try (var lock = channel.tryLock()) { return lock == null; }
+            try (var lock = proofLock(channel)) {
+                if (!before.equals(fileKey(file))) throw unavailable();
+                return lock == null;
+            }
         }
     }
 
+    /** Windows 强制字节区间锁也阻止其他进程读取。只锁随机内容之后的一字节，不扩展文件。 */
+    static FileLock proofLock(FileChannel channel) throws IOException {
+        return HostTools.windows() ? channel.tryLock(NONCE_LENGTH, 1, false) : channel.tryLock();
+    }
+
     private static void verifyContent(FileChannel channel, Operation probe) throws IOException {
-        ByteBuffer bytes = ByteBuffer.allocate(36);
-        if (channel.read(bytes, 0) != 36 || !hash(bytes.array()).equals(probe.payloadHash())) throw unavailable();
+        ByteBuffer bytes = ByteBuffer.allocate(NONCE_LENGTH);
+        if (channel.read(bytes, 0) != NONCE_LENGTH || !hash(bytes.array()).equals(probe.payloadHash())) throw unavailable();
     }
 
     private boolean register(String store) throws IOException {
@@ -130,7 +141,7 @@ final class AgentMemoryStorageProbe implements AutoCloseable {
         PrivateFiles.writeNew(file, nonce);
         FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE, NOFOLLOW_LINKS);
         try {
-            FileLock lock = channel.tryLock();
+            FileLock lock = proofLock(channel);
             if (lock == null) throw unavailable();
             Held candidate = new Held(id, file, fileKey(file), channel, lock);
             LOCAL.put(id, candidate);

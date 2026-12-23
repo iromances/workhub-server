@@ -40,6 +40,23 @@ public interface AgentMemoryMapper {
     @Select("SELECT " + HEAD + " FROM pm_agent_memory_head WHERE agent_id=#{id} FOR UPDATE")
     Head lockMemoryHead(String id);
 
+    // 只接受升级时留下的空白头。曾预检、迁移、发布或参与共享的员工留给原流程处理。
+    String INITIAL_MEMORY = "SELECT " + HEAD + " FROM pm_agent_memory_head h " + """
+            WHERE h.state='BLOCKED' AND h.generation=0 AND h.store_id IS NULL AND h.current_version_id IS NULL
+              AND EXISTS (SELECT 1 FROM pm_agent_definition a WHERE a.id=h.agent_id)
+              AND NOT EXISTS (SELECT 1 FROM pm_agent_memory_operation o WHERE o.agent_id=h.agent_id)
+              AND NOT EXISTS (SELECT 1 FROM pm_agent_memory_version v WHERE v.agent_id=h.agent_id)
+              AND NOT EXISTS (SELECT 1 FROM pm_agent_memory_grant g WHERE g.source_agent_id=h.agent_id OR g.target_agent_id=h.agent_id)
+              AND NOT EXISTS (SELECT 1 FROM pm_agent_memory_context c WHERE c.agent_id=h.agent_id AND c.status='ACTIVE')
+              AND NOT EXISTS (SELECT 1 FROM pm_agent_run r WHERE r.agent_id=h.agent_id AND r.status IN ('QUEUED','RUNNING','CANCELLING'))
+            """;
+
+    @Select(INITIAL_MEMORY + " ORDER BY h.agent_id")
+    List<Head> idleInitialMemoryHeads();
+
+    @Select(INITIAL_MEMORY + " AND h.agent_id=#{id} FOR UPDATE")
+    Head lockIdleInitialMemoryHead(String id);
+
     @Update("""
             UPDATE pm_agent_memory_head SET current_version_id=#{currentVersionId},store_id=#{storeId},
             generation=generation+1,state='READY',updated_at=#{updatedAt}
