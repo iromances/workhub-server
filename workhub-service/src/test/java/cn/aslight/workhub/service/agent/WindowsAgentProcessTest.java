@@ -50,6 +50,39 @@ class WindowsAgentProcessTest {
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)
+    void runtimePackageInheritsReadOnlyAccess(@TempDir Path temp) throws Exception {
+        Path root = temp.toRealPath().resolve(".agent-turns/employee").resolve(UUID.randomUUID().toString());
+        for (String folder : List.of("work", "runtime/glm", "tmp", "home", "storage", "turn/logs")) {
+            Files.createDirectories(root.resolve(folder));
+        }
+        Path packages = Files.createDirectory(temp.resolve("packages"));
+        Files.writeString(Files.createDirectory(packages.resolve("plugin")).resolve("probe.cjs"), "module.exports=123");
+        Path node = Files.copy(Path.of(HostTools.executable("node")), root.resolve("runtime/node.exe"));
+        var builder = new ProcessBuilder(node.toString(), "-e", """
+                const fs = require('node:fs');
+                const target = '../runtime/glm/packages/plugin/probe.cjs';
+                if (require(target) !== 123) process.exit(31);
+                for (const check of [() => fs.openSync(target, 'r+'), () => fs.unlinkSync(target),
+                                     () => fs.writeFileSync(target+'.replacement', 'x')]) {
+                  try { check(); process.exit(32); } catch (e) {
+                    if (e.code !== 'EPERM' && e.code !== 'EACCES') process.exit(33);
+                  }
+                }
+                """).directory(root.resolve("work").toFile());
+        WindowsZCodeSandbox.configureEnvironment(builder, root);
+        var process = WindowsAgentProcess.start(builder, root, true, packages);
+        try (var ignored = process.getInputStream()) {
+            try {
+                assertTrue(process.waitFor(20, TimeUnit.SECONDS));
+                assertEquals(0, process.exitValue(), process::diagnosticTags);
+                assertTrue(process.confirmedStopped());
+            } finally {
+                assertTrue(AgentCliProcessProbe.stopTree(process, new java.util.LinkedHashMap<>()));
+            }
+        }
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
     void isolatedCommandStreams(@TempDir Path temp) throws Exception {
         Path root = temp.toRealPath().resolve(".agent-turns/employee").resolve(UUID.randomUUID().toString());
         for (String folder : List.of("work", "runtime", "tmp", "home", "storage", "turn/logs")) {

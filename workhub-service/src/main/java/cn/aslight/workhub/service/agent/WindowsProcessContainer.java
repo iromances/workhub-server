@@ -84,12 +84,13 @@ final class WindowsProcessContainer implements AutoCloseable {
         String app = sidText(arena, sid);
         // 根、程序和本轮配置只读。可写目录本身不能被移除，目录里的文件可改名和删除。
         try (var readonly = security(arena, owner, app, false, false);
+             var extensions = security(arena, owner, app, false, true);
              var folder = security(arena, owner, app, true, true);
              var writable = security(arena, owner, app, true, false)) {
             WindowsAgentFiles.updateTreeSecurity(root, (relative, handle) -> {
                 boolean write = WRITABLE.contains(relative.getName(0).toString()) || relative.startsWith("turn/logs");
                 boolean top = relative.getNameCount() == 1 || relative.equals(Path.of("turn/logs"));
-                var descriptor = !write ? readonly : top ? folder : writable;
+                var descriptor = relative.equals(Path.of("runtime/glm")) ? extensions : !write ? readonly : top ? folder : writable;
                 descriptor.apply(handle);
             });
         }
@@ -103,7 +104,8 @@ final class WindowsProcessContainer implements AutoCloseable {
                     : "(A;OICI;0x1301bf;;;" + app + ")";
             dacl += "S:(ML;OICI;NW;;;LW)";
         } else {
-            dacl += "(A;;0x1200a9;;;" + app + ")";
+            // 只有本轮程序目录需要对后续创建的扩展包继承只读执行权限。
+            dacl += "(A;" + (top ? "OICI" : "") + ";0x1200a9;;;" + app + ")";
         }
         var result = arena.allocate(ADDRESS);
         SECURITY.require(wide(arena, dacl), 1, result, NULL);

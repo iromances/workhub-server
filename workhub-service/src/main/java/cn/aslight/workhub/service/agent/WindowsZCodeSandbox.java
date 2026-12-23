@@ -13,6 +13,8 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 final class WindowsZCodeSandbox {
     private final Path root;
     private final int port;
+    private Path packages;
+    private static final System.Logger LOG = System.getLogger(WindowsZCodeSandbox.class.getName());
 
     WindowsZCodeSandbox(Path root, int port) {
         this.root = root;
@@ -20,6 +22,7 @@ final class WindowsZCodeSandbox {
     }
 
     ProcessBuilder prepare(ProcessBuilder builder) throws IOException, InterruptedException {
+        long begin = System.nanoTime();
         var args = new ArrayList<>(builder.command());
         Path node = Path.of(args.get(0)).toRealPath();
         Path script = Path.of(args.get(1)).toRealPath();
@@ -35,9 +38,11 @@ final class WindowsZCodeSandbox {
         WindowsAgentProcess.verify(builder, root);
         Path glm = directory(root, runtime.resolve("glm"));
         copy(script, glm.resolve("zcode.cjs"));
-        Path packages = script.resolveSibling("packages");
-        if (Files.isDirectory(packages, NOFOLLOW_LINKS)) {
-            WindowsAgentFiles.project(packages, glm.resolve("packages"), true);
+        // 帮助命令只需入口。正式进程创建前复制完整扩展，避免给每一个静态文件反复重写 ACL。
+        Path bundle = script.resolveSibling("packages");
+        if (Files.isDirectory(bundle, NOFOLLOW_LINKS)) {
+            WindowsAgentFiles.check(bundle);
+            packages = bundle;
         }
         Path defaults = script.getParent().getParent().resolve("config/default.json");
         if (Files.isRegularFile(defaults, NOFOLLOW_LINKS)) {
@@ -47,6 +52,7 @@ final class WindowsZCodeSandbox {
         write(root, bridge, WindowsAgentBridge.module(port));
         args.set(1, glm.resolve("zcode.cjs").toString());
         args.addAll(1, List.of("--require", projectStdio(root).toString(), "--require", bridge.toString()));
+        LOG.log(System.Logger.Level.INFO, "Windows runtime prepareMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin));
         return builder.command(args);
     }
 
@@ -98,24 +104,33 @@ final class WindowsZCodeSandbox {
                 .directory(builder.directory());
         probe.environment().clear();
         probe.environment().putAll(builder.environment());
-        Process process = WindowsAgentProcess.start(probe, root);
+        long begin = System.nanoTime();
+        var process = WindowsAgentProcess.start(probe, root, true);
         try {
             var data = new ByteArrayOutputStream();
             var reader = Thread.ofVirtual().start(() -> {
                 try (var input = process.getInputStream()) { data.writeBytes(input.readNBytes(65537)); }
                 catch (IOException ignored) { }
             });
-            if (!process.waitFor(20, TimeUnit.SECONDS)) throw isolation();
+            if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                LOG.log(System.Logger.Level.WARNING, "Windows runtime help=TIMEOUT");
+                throw isolation();
+            }
             reader.join(1500);
             if (reader.isAlive() || process.exitValue() != 0 || data.size() > 65536
-                    || !utf8(data.toByteArray()).contains("app-server")) throw isolation();
+                    || !utf8(data.toByteArray()).contains("app-server")) {
+                LOG.log(System.Logger.Level.WARNING, "Windows runtime helpExit=" + process.exitValue()
+                        + " bytes=" + data.size() + " probe=" + process.diagnosticTags());
+                throw isolation();
+            }
+            LOG.log(System.Logger.Level.INFO, "Windows runtime helpMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin));
         } finally {
             if (!AgentCliProcessProbe.stopTree(process, new LinkedHashMap<>())) throw isolation();
         }
     }
 
     Process start(ProcessBuilder builder) throws IOException {
-        var process = WindowsAgentProcess.start(builder, root);
+        var process = WindowsAgentProcess.start(builder, root, false, packages);
         try {
             return new WindowsAgentBridge(process, port);
         } catch (IOException | RuntimeException ex) {

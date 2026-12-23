@@ -49,6 +49,10 @@ final class WindowsAgentProcess extends Process {
     }
 
     static WindowsAgentProcess start(ProcessBuilder builder, Path root, boolean synthetic) throws IOException {
+        return start(builder, root, synthetic, null);
+    }
+
+    static WindowsAgentProcess start(ProcessBuilder builder, Path root, boolean synthetic, Path packages) throws IOException {
         if (File.separatorChar != '\\' || ADDRESS.byteSize() != 8
                 || !Set.of("amd64", "x86_64").contains(System.getProperty("os.arch").toLowerCase(Locale.ROOT))) {
             throw isolation();
@@ -73,7 +77,16 @@ final class WindowsAgentProcess extends Process {
         var child = new WindowsAgentProcess(root);
         boolean launched = false;
         try (var arena = Arena.ofConfined()) {
+            long begin = System.nanoTime();
             child.container.create(arena);
+            long granted = System.nanoTime();
+            // 当前进程尚未创建。包目录必须全新创建，每一项均继承本轮独占的只读目录权限。
+            if (packages != null) {
+                var target = root.resolve("runtime/glm/packages");
+                WindowsAgentFiles.project(packages, target, true);
+                LOG.log(System.Logger.Level.INFO, "Windows runtime grantMs=" + TimeUnit.NANOSECONDS.toMillis(granted - begin)
+                        + " projectMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - granted));
+            }
             child.createJob(arena);
             child.launch(arena, args.getFirst(), command, env, builder.directory().toString(), synthetic);
             Thread.ofPlatform().daemon().name("workhub-agent-job").start(child::reap);

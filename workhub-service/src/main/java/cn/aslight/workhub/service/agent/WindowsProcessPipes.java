@@ -54,7 +54,7 @@ final class WindowsProcessPipes implements AutoCloseable {
         Thread.ofPlatform().daemon().name("workhub-agent-stderr").start(() -> {
             try (error) {
                 if (synthetic) {
-                    // 仅处理写死的独立 Node 探针，不解析 CLI 错误输出。只保留已知标记名。
+                    // 仅处理固定探针、帮助检查及合成脚本。只保留已知标记名，正式会话不解析。
                     String diagnostic = new String(error.readNBytes(16384), java.nio.charset.StandardCharsets.US_ASCII);
                     StringBuilder tags = new StringBuilder();
                     for (var tag : java.util.List.of("WH_PROBE_RUNTIME", "WH_PROBE_WRITE", "WH_PROBE_BOUNDARY",
