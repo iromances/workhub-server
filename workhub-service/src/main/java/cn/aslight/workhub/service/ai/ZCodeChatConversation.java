@@ -330,10 +330,18 @@ public final class ZCodeChatConversation implements ChatConversation {
         boolean stopped = "stopped".equals(payload.path("phase").asText("")) || payload.has("completedAt")
                 || (!status.isBlank() && !SUBAGENT_RUNNING.contains(status));
         if (!stopped) {
-            subagentStarts.add(child);
-        } else if (subagentStops.add(child) && subagentStarts.contains(child) && "completed".equals(status)) {
+            if (subagentStarts.add(child) && !subagentStops.contains(child)
+                    && WAITING_BACKGROUND.equals(phase) && backgroundRunning() == 1) {
+                // 在短暂的投递等待期内又有子代理启动，仍须等它实际结束。
+                armBackgroundWatchdog(backgroundWaitMillis);
+            }
+        } else if (subagentStops.add(child) && subagentStarts.contains(child)) {
             // 同一后台任务会同时报告任务清单和子会话终态，按首条终态去重。
-            resultAwaitingDelivery = true;
+            if ("completed".equals(status)) resultAwaitingDelivery = true;
+            // 续接轮次可能先于子代理的终态通知结束。最后一条终态到达后只需等待可能的续接。
+            if (WAITING_BACKGROUND.equals(phase) && backgroundRunning() == 0) {
+                armBackgroundWatchdog(Math.min(backgroundWaitMillis, RESULT_DELIVERY_GRACE_MILLIS));
+            }
         }
         if (log.isDebugEnabled()) log.debug("ZCode subagent {}. running={}, {}", stopped ? "stopped" : "started", backgroundRunning(), describeSubagent(payload));
     }
