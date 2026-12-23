@@ -43,7 +43,8 @@ function privatePipe(value) {
     if (!lower.startsWith('\\\\.\\pipe\\') && !lower.startsWith('\\\\?\\pipe\\')) return;
     const name = lower.slice(9);
     if (!name || name.startsWith('local\\')) return;
-    return pipe + '-' + createHash('sha256').update(name).digest('hex');
+    // 长度与现有 LOCAL 中继相近，避免长管道名触发客户端的路径限制。
+    return '\\\\.\\pipe\\LOCAL\\wh-' + createHash('sha256').update(pipe).update(name).digest('hex').slice(0, 32);
 }
 const listen = net.Server.prototype.listen;
 net.Server.prototype.listen = function (...args) {

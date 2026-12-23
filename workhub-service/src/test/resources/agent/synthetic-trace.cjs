@@ -7,9 +7,18 @@ const tags = new Set();
 function mark(tag) {
     if (tags.has(tag)) return;
     tags.add(tag);
-    try { fs.writeFileSync(file, [...tags].join(',')); } catch { /* 不改变被测结果 */ }
+    try { fs.appendFileSync(file, (tags.size > 1 ? ',' : '') + tag); } catch { /* 不改变被测结果 */ }
 }
 mark('ENTRY');
+const net = require('node:net');
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (...args) {
+    const name = typeof args[0] === 'string' ? args[0] : args[0]?.path;
+    const kind = !name ? 'OTHER' : name.toLowerCase().includes('local') ? 'LOCAL' : 'IPC';
+    mark('START_' + kind);
+    this.once('listening', () => mark('LISTENING_' + kind));
+    return listen.apply(this, args);
+};
 function classify(value) {
     const text = String(value).toUpperCase();
     for (const tag of [
@@ -28,6 +37,7 @@ process.on('uncaughtExceptionMonitor', error => {
     classify(error?.stack);
 });
 process.on('exit', code => mark(code ? 'NONZERO' : 'ZERO'));
+mark('HOOKS');
 const stderr = process.stderr.write;
 process.stderr.write = function (chunk, ...args) {
     mark('STDERR');
@@ -41,3 +51,4 @@ process.stdout.write = function (chunk, ...args) {
     return stdout.call(this, chunk, ...args);
 };
 setImmediate(() => mark('EVENT_LOOP'));
+mark('PRELOADED');

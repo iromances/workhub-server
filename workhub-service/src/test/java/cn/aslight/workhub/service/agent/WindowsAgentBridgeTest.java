@@ -68,11 +68,15 @@ class WindowsAgentBridgeTest {
                       const endpoint = net.createServer(s => s.end('local-only'));
                       endpoint.listen(path);
                       await require('node:events').once(endpoint, 'listening');
-                      if (!endpoint.address().startsWith(prefix+'LOCAL\\\\wh-')) throw Error('ipc namespace');
-                      const client = net.connect({path}, () => endpoint.close());
-                      let result = '';
-                      for await (const data of client) result += data;
-                      if (result !== 'local-only') throw Error('ipc reply');
+                      try {
+                        if (!endpoint.address().startsWith(prefix+'LOCAL\\\\wh-')) throw Error('IPC_NAMESPACE');
+                        const client = net.connect({path});
+                        let result = '';
+                        for await (const data of client) result += data;
+                        if (result !== 'local-only') throw Error('IPC_REPLY');
+                      } finally {
+                        endpoint.close();
+                      }
                     };
                     input.once('line', async line => {
                       const req = JSON.parse(line);
@@ -83,7 +87,17 @@ class WindowsAgentBridgeTest {
                         const text = await response.text();
                         if(response.status !== 200 || text !== path+'答'.repeat(30000)) throw Error('unexpected');
                       };
-                      await Promise.all([run('/chat/completions'), run('/mcp'), ipc()]);
+                      try {
+                        await ipc();
+                        await Promise.all([run('/chat/completions'), run('/mcp')]);
+                      } catch (error) {
+                        const tag = ['IPC_REPLY','IPC_NAMESPACE','unexpected'].includes(error.message)
+                            ? error.message : ['EPIPE','EADDRINUSE','ENOENT','EACCES','EINVAL','ECONNRESET',
+                               'EPERM','ECONNREFUSED','EIO','ENOTSUP'].includes(error.code) ? error.code : 'OTHER';
+                        console.log('PROBE_' + tag);
+                        process.exitCode = 1;
+                        return;
+                      }
                       console.log(JSON.stringify({ok:req.body.data.length}));
                     });
                     """).directory(root.toFile());
@@ -118,6 +132,7 @@ class WindowsAgentBridgeTest {
                 process.getOutputStream().write((line + "\n").getBytes(UTF_8));
                 var reply = new BufferedReader(new InputStreamReader(process.getInputStream(), UTF_8)).readLine();
                 process.getOutputStream().close();
+                if (reply != null && reply.matches("PROBE_[A-Za-z_]{1,32}")) fail(reply);
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS));
                 assertEquals(0, process.exitValue(), () -> {
                     if (nativeProcess instanceof WindowsAgentProcess windows) return "probe=" + windows.diagnosticTags();
