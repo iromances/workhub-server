@@ -48,16 +48,18 @@ final class WindowsAgentProcess extends Process {
         return start(builder, root, false);
     }
 
-    private static WindowsAgentProcess start(ProcessBuilder builder, Path root, boolean synthetic) throws IOException {
+    static WindowsAgentProcess start(ProcessBuilder builder, Path root, boolean synthetic) throws IOException {
         if (File.separatorChar != '\\' || ADDRESS.byteSize() != 8
                 || !Set.of("amd64", "x86_64").contains(System.getProperty("os.arch").toLowerCase(Locale.ROOT))) {
             throw isolation();
         }
-        var args = List.copyOf(builder.command());
+        var args = new ArrayList<>(builder.command());
         if (args.isEmpty() || !Path.of(args.getFirst()).equals(root.resolve("runtime/node.exe"))
                 || builder.directory() == null || !builder.directory().toPath().equals(root.resolve("work"))) {
             throw isolation();
         }
+        // 所有程序和工作目录已经逐段拒绝重解析点。避免 Node 从 C 盘根目录重新解析宿主祖先。
+        args.addAll(1, List.of("--preserve-symlinks", "--preserve-symlinks-main", "--no-global-search-paths"));
         String env = environment(builder.environment());
         String command = args.stream().map(WindowsAgentProcess::quote).collect(Collectors.joining(" "));
         if (command.length() >= 32767) throw isolation();
@@ -228,6 +230,7 @@ final class WindowsAgentProcess extends Process {
         LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离" + stage + "，原因=" + reason + "，位置=" + location);
     }
 
+    String diagnosticTags() { return pipes.probeStage(); }
     boolean confirmedStopped() { return stopped; }
     @Override public OutputStream getOutputStream() { return pipes.stdin(); }
     @Override public InputStream getInputStream() { return pipes.stdout(); }

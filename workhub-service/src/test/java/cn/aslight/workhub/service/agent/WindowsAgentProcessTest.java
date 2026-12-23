@@ -64,7 +64,7 @@ class WindowsAgentProcessTest {
         var builder = new ProcessBuilder(node.toString(), script.toString()).directory(root.resolve("work").toFile());
         WindowsZCodeSandbox.configureEnvironment(builder, root);
         WindowsAgentProcess.verify(builder, root);
-        var process = WindowsAgentProcess.start(builder, root);
+        var process = WindowsAgentProcess.start(builder, root, true);
         try {
             assertTrue(process.waitFor(45, TimeUnit.SECONDS), "标准流验证超时");
             assertTrue(process.confirmedStopped());
@@ -73,7 +73,7 @@ class WindowsAgentProcessTest {
                 result = new String(output.readNBytes(512), StandardCharsets.US_ASCII);
             }
             assertEquals(0, process.exitValue(), () -> result.lines().filter(line ->
-                    line.matches("(FAIL|TIMEOUT) [a-zA-Z_0-9 .:-]{1,125}")).findFirst().orElse("未完成"));
+                    line.matches("(FAIL|TIMEOUT) [a-zA-Z_0-9 .:-]{1,125}")).findFirst().orElse("probe=" + process.diagnosticTags()));
             assertTrue(result.contains("PASS Windows LOCAL"));
         } finally {
             assertTrue(AgentCliProcessProbe.stopTree(process, new java.util.LinkedHashMap<>()));
@@ -111,7 +111,7 @@ class WindowsAgentProcessTest {
         WindowsAgentProcess.verify(builder, root);
         // 同一个工位切换 profile，模型入口不继承探针的身份。验证正常退出与主动取消两种收尾。
         for (boolean cancel : List.of(false, true)) {
-            var process = WindowsAgentProcess.start(builder, root);
+            var process = WindowsAgentProcess.start(builder, root, true);
             var stdout = process.inputReader(StandardCharsets.UTF_8);
             try {
                 assertTrue(process.info().startInstant().isPresent());
@@ -120,7 +120,9 @@ class WindowsAgentProcessTest {
                     catch (java.io.IOException ex) { throw new java.io.UncheckedIOException(ex); }
                 });
                 var printed = line.get(15, TimeUnit.SECONDS);
-                assertNotNull(printed, () -> "未取得子进程号，退出码=" + (process.isAlive() ? "未知" : process.exitValue()));
+                if (printed == null) process.waitFor(5, TimeUnit.SECONDS);
+                assertNotNull(printed, () -> "未取得子进程号，退出码=" + (process.isAlive() ? "未知" : process.exitValue())
+                        + " probe=" + process.diagnosticTags());
                 var pid = Long.parseLong(printed);
                 var child = ProcessHandle.of(pid).orElseThrow();
                 assertTrue(child.isAlive());

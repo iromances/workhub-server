@@ -60,6 +60,10 @@ final class WindowsProcessPipes implements AutoCloseable {
                     for (var tag : java.util.List.of("WH_PROBE_RUNTIME", "WH_PROBE_WRITE", "WH_PROBE_BOUNDARY",
                             "FATAL ERROR", "Fatal error", "Assertion", "Check failed", "node::", "v8::", "uv_",
                             "crypto", "openssl", "ICU", "Initialize", "EACCES", "EPERM", "ENOENT", "ERR_",
+                            "MODULE_NOT_FOUND", "realpath", "lstat", "statSync", "openSync", "readFileSync", "mkdir",
+                            "EISDIR", "ENOTDIR", "EINVAL", "EIO", "ENOTSUP", "UNKNOWN", "spawn", "EPIPE",
+                            "Cannot find module", "SyntaxError", "TypeError", "ReferenceError", "RangeError",
+                            "ERR_ACCESS_DENIED", "ERR_INVALID_ARG", "ERR_UNKNOWN", "internal/modules/cjs",
                             "socket", "permission denied", "access is denied", "Access is denied", "allocation")) {
                         if (diagnostic.contains(tag)) tags.append(tag).append(',');
                     }

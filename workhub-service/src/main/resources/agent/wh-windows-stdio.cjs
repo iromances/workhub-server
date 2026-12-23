@@ -84,7 +84,7 @@ function install(cp, pair, tmp) {
     // 只为同一份 Node 的直接子进程保留适配，不改宿主或子进程的 NODE_OPTIONS。
     const childArgs = (file, args) => affected && typeof file === 'string'
         && path.resolve(file).toLowerCase() === process.execPath.toLowerCase()
-        ? ['--require', __filename, ...args] : args;
+        ? ['--preserve-symlinks', '--preserve-symlinks-main', '--no-global-search-paths', '--require', __filename, ...args] : args;
 
     cp.spawn = (file, args, options) => {
         if (!Array.isArray(args)) { options = args ?? options; args = []; }
