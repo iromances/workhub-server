@@ -18,6 +18,28 @@ class AgentCliIsolationTest {
     @TempDir Path root;
     private final ObjectMapper json = new ObjectMapper();
 
+    @Test void slowWindowsHelpStillRequiresSuccessfulExitAndJobCleanup() throws Exception {
+        for (String mode : List.of("slow", "timeout", "failed", "missingProtocol", "notReclaimed")) {
+            var process = org.mockito.Mockito.mock(WindowsAgentProcess.class);
+            var text = mode.equals("missingProtocol") ? "usage" : "app-server";
+            org.mockito.Mockito.when(process.getInputStream()).thenReturn(
+                    new java.io.ByteArrayInputStream(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            org.mockito.Mockito.when(process.waitFor(90, java.util.concurrent.TimeUnit.SECONDS)).thenReturn(!mode.equals("timeout"));
+            org.mockito.Mockito.when(process.exitValue()).thenReturn(mode.equals("failed") ? 1 : 0);
+            org.mockito.Mockito.when(process.confirmedStopped()).thenReturn(!mode.equals("notReclaimed"));
+            if (mode.equals("timeout")) org.mockito.Mockito.when(process.isAlive()).thenReturn(true, false);
+            long begin = System.nanoTime() - java.util.concurrent.TimeUnit.SECONDS.toNanos(38);
+            if (mode.equals("slow")) {
+                WindowsZCodeSandbox.verifyHelp(process, begin);
+            } else {
+                var ex = assertThrows(AgentMemoryException.class, () -> WindowsZCodeSandbox.verifyHelp(process, begin), mode);
+                assertEquals("ISOLATION_UNAVAILABLE", ex.code());
+            }
+            org.mockito.Mockito.verify(process).confirmedStopped();
+            if (mode.equals("timeout")) org.mockito.Mockito.verify(process).destroy();
+        }
+    }
+
     @Test @EnabledOnOs(OS.MAC)
     void processCanOnlyReadOneTurnAndReachItsAssignedPort() throws Exception {
         Path turn = Files.createDirectories(root.resolve(".agent-turns/agent/turn1")).toRealPath();

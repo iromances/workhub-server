@@ -56,7 +56,10 @@ public final class ZCodeChatConversation implements ChatConversation {
     private OutputStream input;
     private String sessionId;
     private String turnId;
-    private String phase = "NEW";
+    private volatile String phase = "NEW";
+
+    /** 只返回本地状态机的阶段，不能在诊断里拼入客户端事件文本、参数或会话标识。 */
+    public String protocolPhase() { return phase; }
     private long lastSequence;
     private final StringBuilder streamedText = new StringBuilder();
     private String finalText;
@@ -327,10 +330,18 @@ public final class ZCodeChatConversation implements ChatConversation {
         boolean stopped = "stopped".equals(payload.path("phase").asText("")) || payload.has("completedAt")
                 || (!status.isBlank() && !SUBAGENT_RUNNING.contains(status));
         if (!stopped) {
-            subagentStarts.add(child);
-        } else if (subagentStops.add(child) && subagentStarts.contains(child) && "completed".equals(status)) {
+            if (subagentStarts.add(child) && !subagentStops.contains(child)
+                    && WAITING_BACKGROUND.equals(phase) && backgroundRunning() == 1) {
+                // 在短暂的投递等待期内又有子代理启动，仍须等它实际结束。
+                armBackgroundWatchdog(backgroundWaitMillis);
+            }
+        } else if (subagentStops.add(child) && subagentStarts.contains(child)) {
             // 同一后台任务会同时报告任务清单和子会话终态，按首条终态去重。
-            resultAwaitingDelivery = true;
+            if ("completed".equals(status)) resultAwaitingDelivery = true;
+            // 续接轮次可能先于子代理的终态通知结束。最后一条终态到达后只需等待可能的续接。
+            if (WAITING_BACKGROUND.equals(phase) && backgroundRunning() == 0) {
+                armBackgroundWatchdog(Math.min(backgroundWaitMillis, RESULT_DELIVERY_GRACE_MILLIS));
+            }
         }
         if (log.isDebugEnabled()) log.debug("ZCode subagent {}. running={}, {}", stopped ? "stopped" : "started", backgroundRunning(), describeSubagent(payload));
     }
@@ -499,6 +510,8 @@ public final class ZCodeChatConversation implements ChatConversation {
             default -> "unknown";
         };
         JsonNode error = message.path("error");
+        log.warn("ZCode protocol rejected phase={} method={} rpcCode={}", phase, method,
+                error.path("code").isInt() ? error.path("code").asInt() : 0);
         String detail = error.path("message").asText("");
         if (token != null && !token.isBlank()) detail = detail.replace(token, "[REDACTED]");
         detail = new ServerFileContentMasker().mask(detail).replaceAll("\\s+", " ").trim();

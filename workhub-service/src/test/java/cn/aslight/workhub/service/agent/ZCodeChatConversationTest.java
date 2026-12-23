@@ -406,6 +406,28 @@ class ZCodeChatConversationTest {
     }
 
     @Test
+    void lastChildStatusAfterContinuationShortensTheWait() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null,
+                selection(), "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        var closed = new java.util.concurrent.CountDownLatch(1);
+        var out = new ByteArrayOutputStream();
+        String inputId = send(conversation, out, new java.io.FilterOutputStream(out) {
+            @Override public void close() { closed.countDown(); }
+        });
+        spawned(conversation, 2, "child-1", "call-1");
+        conversation.accept(event(5, "turn-1", "turn.completed",
+                Map.of("resultType", "success", "response", "等待", "inputId", inputId)));
+        conversation.accept(event(6, "turn-2", "turn.started", Map.of("inputId", "from-cli")));
+        conversation.accept(event(7, "turn-2", "turn.completed", Map.of("resultType", "success",
+                "response", "续接结论", "inputId", "from-cli", "backgroundSubagentResultConsumed", true)));
+        assertThrows(IllegalStateException.class, conversation::resultText);
+        conversation.accept(event(8, "turn-1", "session.updated", taskPayload("child-1", "call-1", "completed", true)));
+        conversation.accept(event(9, "turn-1", "session.updated", stopPayload("child-1", "call-1", "completed")));
+        assertTrue(closed.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals("续接结论", conversation.resultText());
+    }
+
+    @Test
     void olderCliWithoutContinuationOnlyWaitsForDeliveryGrace() throws Exception {
         var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
                 "核实这批事件", null, null, new Recorded(), LONG_WAIT);

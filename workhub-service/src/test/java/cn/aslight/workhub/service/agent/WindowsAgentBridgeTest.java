@@ -12,23 +12,88 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.file.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.when;
 
 /** 使用现有 Node 和本地合成端点验证转发协议、并发、私有 IPC 和双向帧边界。 */
-@EnabledIfSystemProperty(named = "workhub.test.isolated", matches = "true")
 class WindowsAgentBridgeTest {
     @TempDir Path root;
+
+    @Test @Timeout(15)
+    void refusedStreamClosesOnceWithoutStoppingAnotherStreamOrCli() throws Exception {
+        var child = mock(Process.class);
+        try (var listener = new ServerSocket();
+             var stdout = new PipedInputStream();
+             var frames = new PipedOutputStream(stdout);
+             var stdin = new PipedInputStream();
+             var replies = new BufferedReader(new InputStreamReader(stdin, UTF_8))) {
+            when(child.getInputStream()).thenReturn(stdout);
+            when(child.getOutputStream()).thenReturn(new PipedOutputStream(stdin));
+            when(child.isAlive()).thenReturn(true);
+            listener.bind(new InetSocketAddress("127.0.0.1", 0));
+            listener.setSoTimeout(5000);
+            var bridge = new WindowsAgentBridge(child, listener.getLocalPort());
+            var protocol = new BufferedReader(new InputStreamReader(bridge.getInputStream(), UTF_8));
+            frames.write("!1:O\n".getBytes(UTF_8));
+            frames.flush();
+            try (var first = listener.accept()) {
+                // 监听已关闭，第二条连接必然被拒。第一条已建立的连接仍可双向读写。
+                listener.close();
+                first.setSoTimeout(5000);
+                frames.write("!2:O\n!2:DQQ==\n".getBytes(UTF_8));
+                frames.flush();
+                assertEquals("!2:C", replies.readLine());
+                // 迟到的数据、关闭帧不能污染第一条流，也不能再次通知。
+                frames.write("!2:DQg==\n!2:C\n!1:DQw==\n{}\n".getBytes(UTF_8));
+                frames.flush();
+                assertEquals("{}", protocol.readLine());
+                assertEquals('C', first.getInputStream().read());
+                first.getOutputStream().write('D');
+                first.getOutputStream().flush();
+                assertEquals("!1:DRA==", replies.readLine());
+                frames.write("!1:C\n[]\n".getBytes(UTF_8));
+                frames.flush();
+                assertEquals("[]", protocol.readLine());
+                org.mockito.Mockito.verify(child, never()).destroyForcibly();
+            }
+        }
+    }
+
+    @Test @Timeout(10)
+    void dataForAnUnopenedStreamStillTerminatesTheChild() throws Exception {
+        var child = mock(Process.class);
+        var stopped = new CountDownLatch(1);
+        when(child.getInputStream()).thenReturn(new java.io.ByteArrayInputStream("!1:DQQ==\n".getBytes(UTF_8)));
+        when(child.getOutputStream()).thenReturn(java.io.OutputStream.nullOutputStream());
+        when(child.isAlive()).thenReturn(true);
+        when(child.destroyForcibly()).thenAnswer(call -> {
+            stopped.countDown();
+            return child;
+        });
+        new WindowsAgentBridge(child, 12345);
+        assertTrue(stopped.await(5, TimeUnit.SECONDS));
+        org.mockito.Mockito.verify(child).destroyForcibly();
+    }
+
+    @EnabledIfSystemProperty(named = "workhub.test.isolated", matches = "true")
     @Test @Timeout(35)
     void separatesCliAndModelAndMcpStreams() throws Exception {
         verify(false);
     }
 
+    @EnabledIfSystemProperty(named = "workhub.test.isolated", matches = "true")
     @Test @Timeout(95) @EnabledOnOs(OS.WINDOWS)
     void isolatedClientForwardsModelAndMcp() throws Exception {
         verify(true);

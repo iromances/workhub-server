@@ -309,3 +309,11 @@ Windows 4b4bc959 第一段预验 38 项通过、1 项按系统跳过，包含扩
 11:54:56 修复提交 7a6f887d 的独立副本完成 9 模块构建，核对 364 份 Surefire XML，2,535 通过、82 跳过、0 失败和错误。另以只读 turn 目录（日志除外）及标准流转发的 Mac 临时副本复测成功，9 轮均有回执。
 
 2026-12-23 Windows 第十三批 7a6f887d 在 IT-ShiHao 用已安装的 JDK 25、IDEA Maven 离线运行 WindowsAgentProcessTest、WindowsAgentFilesTest、WindowsAgentBridgeTest、AgentMemoryInitializationTest、ZCodeChatConversationTest、AgentCliIsolationTest、AgentCliLocalMemoryTest#zcodeWithSyntheticLoopbackModel。11:53:46 开始，12:24:28 Maven 退出码为 0。Windows LPAC 内真实 ZCode 使用合成模型、模拟 MCP 和 H2 完成 first、second、prod、peer、new、save、report、schedule、subagent 全部九轮。12:21:00 定时用例通过，验证同一到期点只派发一次、无记忆投影、MCP 仅归档一份报告、回读成功、不改记忆版本。12:23:49 子代理续接通过。12:24:30 回收核对显示回收异常日志为 0、WorkHub 临时身份目录为 0、测试窗口内残留 Java 和 Node 进程为 0。未读取注册表核对。T08、T09 通过，可进入 T10。线上会话与自然触发巡检仍需分别验收。
+
+2026-12-23 内置浏览器发布后复验
+
+- b176b2a0 在 IT-ShiHao 于 12:42:47 恢复服务。12:43:34 的质量工程师已通过存量记忆初始化和隔离检查，CLI 退出码 1。12:43:47 的信号核实进程已启动但协议失败。13:00:03 的 PT20261223-0032 预检未通过，13:00:41 的日志显示 help=TIMEOUT 和 PROTOCOL。未对业务调度做人工改动。
+- 合成 Messages 端点复现 ZCode 双认证头在转发前被拒。e3ac3968 修正后在 Windows 独立导出测试了 48 项，46 项通过、2 项跳过。正式启动器、合成服务、无会话监测脚本，13:07:33 通过合成会话，13:11:19 通过定时报告。
+- bf221649 修复最后一条子代理终态晚于续接完成时可能等待 30 分钟的问题。Windows 补验 27 项通过，13:09:21 通过合成会话，13:12:57 通过定时报告。两批结束均未发现回收异常、临时身份目录或孤立 Java / Node 进程。
+- 058db4bd 调整 Windows 帮助检查冷启动上限。新增模拟慢启动、超时、进程异常退出、协议缺失、未确认回收五种情况。13:09:40 本机独立归档全仓 9 模块、365 份测试报告共 2626 项，2544 通过、82 跳过、失败和错误均为 0。
+- 058db4bd 在 IT-ShiHao 完成第十六批独立验证。13:16:30 开始，13:30:19 正常退出，8 组共 50 项，48 通过、2 跳过，0 失败、0 错误。13:22:55 合成消息通过，模型请求 1 次、工具协议请求 4 次。13:28:39 定时任务报告提交、回读通过，模型请求 3 次、工具协议请求 5 次，两个实际执行轮次转发失败均为 0。13:30:23 回收诊断、WorkHub 临时身份目录、孤立进程均为 0。线上真实验收与合成回环测试分开记录。
