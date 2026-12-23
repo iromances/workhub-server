@@ -47,7 +47,9 @@ net.Socket.prototype.connect = function (...args) {
 };
 // Node 会把 --require 传给 Worker。Worker 与主线程共享本轮管道名，
 // 只由主线程监听和处理标准流，避免 Worker 争用或替换自身的标准输入输出。
-if (!require('node:worker_threads').isMainThread) return;
+// 插件宿主用 process.execArgv 重新启动同一入口，也会带上预加载模块。
+// 它有自己的标准流协议，不能在子进程中再次监听或改写其 stdin。
+if (!require('node:worker_threads').isMainThread || process.argv[2]?.startsWith('__zcode-')) return;
 const input = process.stdin;
 const cli = new PassThrough();
 const connections = new Map();

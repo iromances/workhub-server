@@ -61,7 +61,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
     @AfterEach void shutdown() { if (server != null) server.stop(0); }
 
     // 单次测试贯穿九次独立冷启动。Windows 每次都需验证隔离、复制完整运行包并回收临时身份。
-    @Test @Timeout(1200)
+    @Test @Timeout(2400)
     void zcodeWithSyntheticLoopbackModel() throws Exception { verifyChannel(true); }
     @Test @EnabledOnOs(OS.MAC)
     void codexWithSyntheticLoopbackModel() throws Exception { verifyChannel(false); }

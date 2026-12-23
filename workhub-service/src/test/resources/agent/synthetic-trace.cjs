@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const file = path.resolve(__dirname, '../tmp/probe.tags');
 const tags = new Set();
-if (!require('node:worker_threads').isMainThread) return;
+if (!require('node:worker_threads').isMainThread || process.argv[2]?.startsWith('__zcode-')) return;
 function mark(tag) {
     if (tags.has(tag)) return;
     tags.add(tag);
