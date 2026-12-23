@@ -37,6 +37,8 @@ public final class ZCodeChatConversation implements ChatConversation {
      * 联调与 2026-12-20 的真实轮次里，单个子代理最长跑了约 16 分钟，这里留出一倍余量。
      */
     static final long DEFAULT_BACKGROUND_WAIT_MILLIS = 30 * 60 * 1000L;
+    /** 后台任务已成功结束，给 CLI 留出发送紧随其后的续接事件的时间。 */
+    private static final long RESULT_DELIVERY_GRACE_MILLIS = 2_000L;
     private static final String WAITING_BACKGROUND = "WAITING_BACKGROUND";
     /** 子代理还没结束的 status；CLI 0.18.4 实测启动是 running，结束是 completed、failed、stopped、cancelled。 */
     private static final Set<String> SUBAGENT_RUNNING = Set.of("running", "pending", "queued", "starting");
@@ -67,6 +69,7 @@ public final class ZCodeChatConversation implements ChatConversation {
     private final Set<String> describedNotices = new java.util.HashSet<>();
     /** 当前轮是不是续接轮次（CLI 在后台子代理返回结果后自行发起）。 */
     private boolean continuation;
+    private boolean resultAwaitingDelivery;
     /** 进入等待时的阶段性回复：续接轮次没有正文时作为最终回复。 */
     private String stageText;
     private Thread backgroundWatchdog;
@@ -196,6 +199,7 @@ public final class ZCodeChatConversation implements ChatConversation {
                 if (event.path("turnId").asText().isBlank()) throw invalid("续接轮次缺少标识");
                 turnId = event.path("turnId").asText();
                 continuation = true;
+                resultAwaitingDelivery = false;
                 cancelBackgroundWatchdog();
                 streamedText.setLength(0);
                 phase = "RUNNING";
@@ -218,8 +222,11 @@ public final class ZCodeChatConversation implements ChatConversation {
                 cancelBackgroundWatchdog();
                 throw invalid("对话未成功完成：" + safeCode(payload.path("resultType").asText()));
             }
-            // 还有后台子代理在跑：本轮不是终点，等 CLI 在它们返回结果后发起的续接轮次
-            if (backgroundRunning() > 0) return waitForBackground(payload);
+            // 实际协议允许后台任务先结束，主轮完成后再由 CLI 另起一轮投递结果。
+            int running = backgroundRunning();
+            if (running > 0 || (resultAwaitingDelivery && !payload.path("backgroundSubagentResultConsumed").asBoolean(false))) {
+                return waitForBackground(payload, running);
+            }
             cancelBackgroundWatchdog();
             complete(payload);
             return null;
@@ -280,18 +287,22 @@ public final class ZCodeChatConversation implements ChatConversation {
     }
 
     /**
-     * 主会话本轮已结束但后台子代理还在跑：不收口，保持进程，等 CLI 在它们返回结果后发起的续接轮次。
+     * 主会话本轮已结束，后台子代理仍在运行或其结果可能还未送达，等 CLI 发起续接。
      * 本轮的回复作为阶段性回复留给使用者看，续接轮次没有正文时也用它收口。
      */
-    private String waitForBackground(JsonNode payload) {
+    private String waitForBackground(JsonNode payload, int running) {
         String response = payload.has("response") && payload.path("response").isString() ? payload.path("response").asText() : "";
         if (!response.isBlank()) stageText = response;
         else if (stageText == null || stageText.isBlank()) stageText = streamedText.toString();
         streamedText.setLength(0);
         phase = WAITING_BACKGROUND;
-        armBackgroundWatchdog();
-        log.info("ZCode 主会话已结束本轮，还有 {} 个后台子代理在运行；保持进程，等 CLI 在它们返回结果后发起续接轮次", backgroundRunning());
-        return "主会话已给出阶段性回复，还有 " + backgroundRunning() + " 个后台子代理在运行，等它们的结果返回后继续";
+        if (running == 0) {
+            armBackgroundWatchdog(Math.min(backgroundWaitMillis, RESULT_DELIVERY_GRACE_MILLIS));
+            return "后台子代理已完成，等待主会话接收结果";
+        }
+        armBackgroundWatchdog(backgroundWaitMillis);
+        log.info("ZCode 主会话已结束本轮，还有 {} 个后台子代理在运行；保持进程，等 CLI 在它们返回结果后发起续接轮次", running);
+        return "主会话已给出阶段性回复，还有 " + running + " 个后台子代理在运行，等它们的结果返回后继续";
     }
 
     /** 还在跑的子代理个数：已启动的减去已结束的。 */
@@ -315,20 +326,25 @@ public final class ZCodeChatConversation implements ChatConversation {
         String status = payload.path("status").asText("");
         boolean stopped = "stopped".equals(payload.path("phase").asText("")) || payload.has("completedAt")
                 || (!status.isBlank() && !SUBAGENT_RUNNING.contains(status));
-        (stopped ? subagentStops : subagentStarts).add(child);
+        if (!stopped) {
+            subagentStarts.add(child);
+        } else if (subagentStops.add(child) && subagentStarts.contains(child) && "completed".equals(status)) {
+            // 同一后台任务会同时报告任务清单和子会话终态，按首条终态去重。
+            resultAwaitingDelivery = true;
+        }
         if (log.isDebugEnabled()) log.debug("ZCode subagent {}. running={}, {}", stopped ? "stopped" : "started", backgroundRunning(), describeSubagent(payload));
     }
 
     /** 等后台子代理结果的上限：超过后以阶段性回复收口，不让轮次无限挂着。 */
-    private void armBackgroundWatchdog() {
+    private void armBackgroundWatchdog(long timeoutMillis) {
         cancelBackgroundWatchdog();
         backgroundWatchdog = Thread.ofVirtual().start(() -> {
             try {
-                Thread.sleep(backgroundWaitMillis);
+                Thread.sleep(timeoutMillis);
             } catch (InterruptedException interrupted) {
                 return;
             }
-            giveUpWaiting();
+            giveUpWaiting(timeoutMillis);
         });
     }
 
@@ -338,9 +354,9 @@ public final class ZCodeChatConversation implements ChatConversation {
         backgroundWatchdog = null;
     }
 
-    private synchronized void giveUpWaiting() {
-        if (!WAITING_BACKGROUND.equals(phase)) return;
-        log.warn("ZCode 等待后台子代理的结果超时，以阶段性回复收口。waitedMillis={}, running={}", backgroundWaitMillis, backgroundRunning());
+    private synchronized void giveUpWaiting(long timeoutMillis) {
+        if (Thread.currentThread() != backgroundWatchdog || !WAITING_BACKGROUND.equals(phase)) return;
+        log.warn("ZCode 等待后台子代理的结果超时，以阶段性回复收口。waitedMillis={}, running={}", timeoutMillis, backgroundRunning());
         finalText = stageText == null || stageText.isBlank() ? "等待后台子代理的结果超时，本轮没有得出结论" : stageText;
         phase = "COMPLETE";
         try {
