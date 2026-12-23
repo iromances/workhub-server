@@ -309,7 +309,7 @@ class IntakeControllerTest {
     @Test
     void list_shouldExposeStructuredColumnsInApiResponse() throws Exception {
         IntakeService intakeService = mock(IntakeService.class);
-        when(intakeService.page(eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(2), eq(10))).thenReturn(new IntakePageResponse(21L, List.of(
+        when(intakeService.page(eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(null), eq(2), eq(10), any())).thenReturn(new IntakePageResponse(21L, List.of(
                 new IntakeSummaryResponse(
                         1L,
                         "需求截图附件录入",
@@ -389,7 +389,7 @@ class IntakeControllerTest {
     @Test
     void list_shouldPassBusinessLineFilterToService() throws Exception {
         IntakeService intakeService = mock(IntakeService.class);
-        when(intakeService.page(eq(null), eq(null), eq(null), eq(null), eq("资产业务"), eq(null), eq(null), eq(null), eq(null), eq(1), eq(10)))
+        when(intakeService.page(eq(null), eq(null), eq(null), eq(null), eq("资产业务"), eq(null), eq(null), eq(null), eq(null), eq(1), eq(10), any()))
                 .thenReturn(new IntakePageResponse(0, List.of()));
 
         MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller(intakeService)).build();
@@ -400,13 +400,13 @@ class IntakeControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(0));
 
-        verify(intakeService).page(eq(null), eq(null), eq(null), eq(null), eq("资产业务"), eq(null), eq(null), eq(null), eq(null), eq(1), eq(10));
+        verify(intakeService).page(eq(null), eq(null), eq(null), eq(null), eq("资产业务"), eq(null), eq(null), eq(null), eq(null), eq(1), eq(10), any());
     }
 
     @Test
     void list_shouldPassRequirementTypeFilterToService() throws Exception {
         IntakeService intakeService = mock(IntakeService.class);
-        when(intakeService.page(eq(null), eq(null), eq(null), eq(null), eq(null), eq("研发需求"), eq(null), eq(null), eq(null), eq(1), eq(10)))
+        when(intakeService.page(eq(null), eq(null), eq(null), eq(null), eq(null), eq("研发需求"), eq(null), eq(null), eq(null), eq(1), eq(10), any()))
                 .thenReturn(new IntakePageResponse(0, List.of()));
 
         MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller(intakeService)).build();
@@ -417,7 +417,7 @@ class IntakeControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(0));
 
-        verify(intakeService).page(eq(null), eq(null), eq(null), eq(null), eq(null), eq("研发需求"), eq(null), eq(null), eq(null), eq(1), eq(10));
+        verify(intakeService).page(eq(null), eq(null), eq(null), eq(null), eq(null), eq("研发需求"), eq(null), eq(null), eq(null), eq(1), eq(10), any());
     }
 
     @Test

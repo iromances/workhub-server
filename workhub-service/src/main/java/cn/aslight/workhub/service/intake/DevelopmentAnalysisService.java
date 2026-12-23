@@ -134,6 +134,14 @@ public class DevelopmentAnalysisService {
         this.zentaoClient = zentaoClient;
     }
 
+    /** 阶段处理人（REQ-d4ba7da5）：「评估完成」只有研发负责人能确认。单测用旧构造器时没有注入，不校验。 */
+    private IntakeStageHandlerService stageHandlers;
+
+    @Autowired(required = false)
+    void setStageHandlers(IntakeStageHandlerService stageHandlers) {
+        this.stageHandlers = stageHandlers;
+    }
+
     DevelopmentAnalysisService(IntakeMapper intakeMapper,
                                IntakeHistoryMapper intakeHistoryMapper,
                                DevelopmentAnalysisMapper developmentAnalysisMapper,
@@ -369,6 +377,9 @@ public class DevelopmentAnalysisService {
         if (draft.businessLine() != null) {
             validateDraftSystemTags(draft, draft.businessLine(), draft);
         }
+        // 谁该处理这一步（REQ-d4ba7da5）：在创建工作项之前校验。
+        boolean override = stageHandlers != null
+                && stageHandlers.check(intake, IntakeDemandStatusRules.ACTION_COMPLETE_EVALUATION, operatorUserName);
         List<Long> workItemIds = new ArrayList<>();
         if (draft.projectId() != null && draft.workItems() != null && !draft.workItems().isEmpty()) {
             boolean sddMode = "SDD".equalsIgnoreCase(trimToNull(intake.getDevelopmentStandard()));
@@ -406,7 +417,16 @@ public class DevelopmentAnalysisService {
             historySummary += " SDD 三件套已发布到需求归档目录。";
         }
         scheduleArchive(intakeId, entity.getId(), draft, operatorUserName);
-        recordHistory(intakeId, "确认研发评估", historySummary, operatorUserName);
+        recordHistory(intakeId, "确认研发评估" + (override ? "（代操作）" : ""), historySummary, operatorUserName);
+        if (stageHandlers != null) {
+            // 阶段进入待排期，通知下一位处理人；通知失败不影响已经完成的确认。
+            try {
+                stageHandlers.notifyStageChanged(intakeMapper.findById(intakeId), IntakeDemandStatusRules.PENDING_SCHEDULING,
+                        operatorUserName);
+            } catch (RuntimeException ex) {
+                log.warn("阶段变化通知失败，需求 ID={}，异常={}", intakeId, ex.getClass().getSimpleName());
+            }
+        }
         return new DevelopmentAnalysisConfirmResponse(intakeId, workItemIds, "RESERVED", historySummary);
     }
 

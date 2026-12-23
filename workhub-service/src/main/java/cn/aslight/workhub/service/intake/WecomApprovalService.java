@@ -2,7 +2,9 @@ package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
+import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.model.intake.IntakeDetailResponse;
+import cn.aslight.workhub.model.intake.IntakeStructuredField;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
@@ -10,6 +12,7 @@ import cn.aslight.workhub.service.intake.WecomApprovalAccess.Scope;
 import cn.aslight.workhub.service.intake.WecomApprovalClient.Download;
 import cn.aslight.workhub.service.intake.WecomApprovalParser.Media;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 
@@ -48,25 +51,45 @@ public class WecomApprovalService {
     private final IntakeMapper mapper;
     private final WecomApprovalSyncMapper syncMapper;
     private final IntakeService intake;
+    private final UserMapper userMapper;
     private final Map<String, Cursor> pages = new LinkedHashMap<>();
 
     public WecomApprovalService(WecomApprovalClient client, WecomApprovalAccess access, IntakeMapper mapper,
-                                WecomApprovalSyncMapper syncMapper, IntakeService intake) {
+                                WecomApprovalSyncMapper syncMapper, IntakeService intake, UserMapper userMapper) {
         this.client = client;
         this.access = access;
         this.mapper = mapper;
         this.syncMapper = syncMapper;
         this.intake = intake;
+        this.userMapper = userMapper;
     }
 
-    /** 列表数据只查本地同步表（审批人姓名的取法见类注释）。mineOnly 按当前登录人绑定的企微账号筛选；没绑定时按不限审批人返回，me 为 null。 */
+    /** 有需求录入权限的人调用：行为与放开前一致。 */
     public WecomApproval.Page search(WecomApproval.Search request, String operator) {
+        return search(request, operator, true);
+    }
+
+    /**
+     * 列表数据只查本地同步表（审批人姓名的取法见类注释）。mineOnly 按当前登录人绑定的企微账号筛选；没绑定时按不限审批人返回，me 为 null。
+     * 没有需求录入权限的人（canCreate 为 false，REQ-d4ba7da5）只能看自己是审批人的单：强制按「我」筛、不返回候选审批人，
+     * 没绑定企微账号时返回空页，restricted 为 true。
+     */
+    public WecomApproval.Page search(WecomApproval.Search request, String operator, boolean canCreate) {
         Scope scope = access.require();
+        String me = blankToNull(syncMapper.findWecomUserid(operator));
+        if (!canCreate) {
+            if (me == null) {
+                long now = Instant.now().getEpochSecond();
+                return new WecomApproval.Page(List.of(), null, List.of(), null,
+                        syncState(syncMapper.findState(scope.corpId()), now), true);
+            }
+            request = new WecomApproval.Search(request.templateType(), request.startTime(), request.endTime(),
+                    request.cursor(), request.alreadyImported(), me, true);
+        }
         String type = request.templateType() == null ? "" : request.templateType().trim();
         if (!type.isEmpty() && !scope.templates().containsKey(type)) {
             throw new IllegalArgumentException("当前审批模板未启用");
         }
-        String me = blankToNull(syncMapper.findWecomUserid(operator));
         String approver = Boolean.TRUE.equals(request.mineOnly()) ? me : blankToNull(request.approverUserid());
         if (approver != null && !USERID.matcher(approver).matches()) {
             throw new IllegalArgumentException("审批人账号无效");
@@ -89,9 +112,10 @@ public class WecomApprovalService {
                     row.applyTime(), row.status(), row.applicantName(), row.alreadyImported()));
         }
         return new WecomApproval.Page(List.copyOf(items), next,
-                approvers(scope, types, cursor.start(), cursor.end()),
+                canCreate ? approvers(scope, types, cursor.start(), cursor.end()) : List.of(),
                 me == null ? null : new WecomApproval.Approver(me, approverName(scope, me)),
-                syncState(syncMapper.findState(scope.corpId()), now));
+                syncState(syncMapper.findState(scope.corpId()), now),
+                !canCreate);
     }
 
     /**
@@ -180,7 +204,25 @@ public class WecomApprovalService {
     }
 
     public WecomApproval.Preview preview(String code) {
-        return load(access.require(), code).preview();
+        return preview(code, null, true);
+    }
+
+    /**
+     * 预览实时读企微原单。有需求录入权限的人不按账号设限；没有的人只能看审批人表里有自己的单
+     * （REQ-d4ba7da5），否则报「只能查看自己是审批人的审批单」。先按同步表里的审批人校验，再调企微。
+     */
+    public WecomApproval.Preview preview(String code, String operator, boolean canCreate) {
+        Scope scope = access.require();
+        if (!validCode(code)) {
+            throw new IllegalArgumentException("请输入有效的审批编号");
+        }
+        if (!canCreate) {
+            String me = blankToNull(syncMapper.findWecomUserid(operator));
+            if (me == null || !syncMapper.existsApprover(scope.corpId(), code, me)) {
+                throw new AccessDeniedException("只能查看自己是审批人的审批单");
+            }
+        }
+        return load(scope, code).preview();
     }
 
     /** 企微审批编号：纯数字。MCP 用它判断需求清单未命中的编号是否去同步表查一次。 */
@@ -269,8 +311,22 @@ public class WecomApprovalService {
                 names.add(fallback);
             }
         }
+        // 表单的开发负责人、质量负责人换算成账号（REQ-d4ba7da5）：预览给前端做默认值，收录时测试负责人落到需求上。
+        String suggestedOwner = FormNameAccounts.resolve(userMapper, fieldValue(content.fields(), "开发负责人"));
+        String suggestedTester = FormNameAccounts.resolve(userMapper, fieldValue(content.fields(), "质量负责人"));
         return new Source(externalId, new WecomApproval.Preview(summary, content.department(), content.fields(),
-                content.opinions(), content.comments(), List.copyOf(names), fingerprint, List.copyOf(notices)), parsed.media());
+                content.opinions(), content.comments(), List.copyOf(names), fingerprint, List.copyOf(notices),
+                suggestedOwner, suggestedTester), parsed.media());
+    }
+
+    /** 表单里某个栏目的值，取第一个有内容的。 */
+    private static String fieldValue(List<IntakeStructuredField> fields, String label) {
+        for (var field : fields) {
+            if (label.equals(field.label()) && field.value() != null && !field.value().isBlank()) {
+                return field.value();
+            }
+        }
+        return null;
     }
 
     /** 旧的“无权访问”、本地大小限制和其他失败都不能代替企微 830002。预览不请求原件。 */
@@ -381,7 +437,8 @@ public class WecomApprovalService {
         }
         if (!notices.isEmpty()) {
             var resolved = new WecomApproval.Preview(preview.summary(), preview.department(), preview.fields(),
-                    preview.opinions(), preview.comments(), List.copyOf(names), preview.fingerprint(), List.copyOf(notices));
+                    preview.opinions(), preview.comments(), List.copyOf(names), preview.fingerprint(), List.copyOf(notices),
+                    preview.suggestedOwnerUserName(), preview.suggestedTesterUserName());
             source = new Source(source.externalId(), resolved, source.media());
         }
         return new Prepared(source, files);

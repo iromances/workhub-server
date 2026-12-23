@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.dao.intake.IntakeMapper;
+import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.integration.wecom.WecomContactClient;
 import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
@@ -26,7 +27,7 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
     @BeforeEach
     void setUp() {
         service = new WecomApprovalService(client, new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)),
-                mock(IntakeMapper.class), mapper, null);
+                mock(IntakeMapper.class), mapper, null, mock(UserMapper.class));
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");

@@ -57,6 +57,7 @@ public class NotificationSchemaInitializer {
                       `business_line_code` VARCHAR(128) NULL,
                       `environment_code` VARCHAR(64) NULL,
                       `dedupe_key` VARCHAR(255) NOT NULL,
+                      `target_path` VARCHAR(255) NULL,
                       `read_flag` TINYINT(1) NOT NULL DEFAULT 0,
                       `read_at` DATETIME NULL,
                       `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,

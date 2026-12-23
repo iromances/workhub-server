@@ -59,7 +59,7 @@ class WecomApprovalServiceTest {
             new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(), enrichment,
             null, null, json, null, users, null);
     private final WecomApprovalService service = new WecomApprovalService(client,
-            new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)), records, syncMapper, intake);
+            new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)), records, syncMapper, intake, users);
     private final ObjectNode info = (ObjectNode) json.readTree("""
             {"sp_no":"0001234567890123","sp_status":2,"sp_name":"示例审批","template_id":"dev",
              "apply_time":1710000023,"applyer":{"userid":"u1","partyid":8},

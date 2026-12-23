@@ -21,6 +21,7 @@ public interface NotificationMapper {
                    business_line_code AS businessLineCode,
                    environment_code AS environmentCode,
                    dedupe_key AS dedupeKey,
+                   target_path AS targetPath,
                    read_flag AS readFlag,
                    read_at AS readAt,
                    created_at AS createdAt
@@ -50,6 +51,7 @@ public interface NotificationMapper {
                 business_line_code,
                 environment_code,
                 dedupe_key,
+                target_path,
                 read_flag
             ) VALUES (
                 #{recipientUserName},
@@ -59,6 +61,7 @@ public interface NotificationMapper {
                 #{businessLineCode},
                 #{environmentCode},
                 #{dedupeKey},
+                #{targetPath},
                 0
             )
             """)

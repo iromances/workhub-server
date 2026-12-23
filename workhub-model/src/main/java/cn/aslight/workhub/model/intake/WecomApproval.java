@@ -113,9 +113,18 @@ public final class WecomApproval {
                             Long historyCoveredUntil, boolean running) {
     }
 
-    public record Page(List<Summary> items, String nextCursor, List<Approver> approvers, Approver me, SyncState sync) {
+    /**
+     * restricted 为 true 表示这个人没有需求录入权限，只能看自己是审批人的单（REQ-d4ba7da5）：
+     * 此时按「我」筛，不返回候选审批人；没绑定企微账号时 items 为空。
+     */
+    public record Page(List<Summary> items, String nextCursor, List<Approver> approvers, Approver me, SyncState sync,
+                       boolean restricted) {
+        public Page(List<Summary> items, String nextCursor, List<Approver> approvers, Approver me, SyncState sync) {
+            this(items, nextCursor, approvers, me, sync, false);
+        }
+
         public Page(List<Summary> items, String nextCursor) {
-            this(items, nextCursor, List.of(), null, null);
+            this(items, nextCursor, List.of(), null, null, false);
         }
     }
 
@@ -127,9 +136,20 @@ public final class WecomApproval {
     /** position 从 1 开始，按原单顺序定位同名文件。说明项没有附件 ID 或下载地址。 */
     public record AttachmentNotice(int position, String fileName, String note) {}
 
+    /**
+     * suggestedOwnerUserName、suggestedTesterUserName（REQ-d4ba7da5）由表单的「开发负责人」「质量负责人」两栏
+     * 换算成 WorkHub 账号；没填、没有账号或重名时为空。
+     */
     public record Preview(Summary summary, String department, List<IntakeStructuredField> fields,
                           List<String> opinions, List<String> comments, List<String> attachments, String fingerprint,
-                          List<AttachmentNotice> attachmentNotices) {
+                          List<AttachmentNotice> attachmentNotices,
+                          String suggestedOwnerUserName, String suggestedTesterUserName) {
+        public Preview(Summary summary, String department, List<IntakeStructuredField> fields,
+                       List<String> opinions, List<String> comments, List<String> attachments, String fingerprint,
+                       List<AttachmentNotice> attachmentNotices) {
+            this(summary, department, fields, opinions, comments, attachments, fingerprint, attachmentNotices, null, null);
+        }
+
         public Preview(Summary summary, String department, List<IntakeStructuredField> fields,
                        List<String> opinions, List<String> comments, List<String> attachments, String fingerprint) {
             this(summary, department, fields, opinions, comments, attachments, fingerprint, List.of());

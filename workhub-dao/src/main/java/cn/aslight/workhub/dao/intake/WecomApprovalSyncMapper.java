@@ -292,4 +292,18 @@ public interface WecomApprovalSyncMapper {
             </script>
             """)
     List<WecomApproval.WecomUser> findWecomUsers(@Param("userids") List<String> userids);
+
+    /** 这张审批单的审批人表里有没有这个企微账号（REQ-d4ba7da5：没有录入权限的人只能看自己是审批人的单）。 */
+    @Select("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM pm_intake_wecom_approval_approver ap
+                JOIN pm_intake_wecom_approval a ON a.id = ap.approval_id
+                WHERE a.corp_id = #{corpId}
+                  AND a.approval_code = #{approvalCode}
+                  AND ap.userid = #{userid})
+            """)
+    boolean existsApprover(@Param("corpId") String corpId,
+                           @Param("approvalCode") String approvalCode,
+                           @Param("userid") String userid);
 }
