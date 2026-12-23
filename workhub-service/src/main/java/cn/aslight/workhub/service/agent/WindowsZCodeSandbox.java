@@ -108,7 +108,7 @@ final class WindowsZCodeSandbox {
         var process = WindowsAgentProcess.start(probe, root, true);
         try {
             var data = new ByteArrayOutputStream();
-            var reader = Thread.ofVirtual().start(() -> {
+            var reader = Thread.ofPlatform().daemon().name("agent-help-read").start(() -> {
                 try (var input = process.getInputStream()) { data.writeBytes(input.readNBytes(65537)); }
                 catch (IOException ignored) { }
             });

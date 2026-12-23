@@ -5,6 +5,10 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -18,6 +22,9 @@ final class WindowsAgentBridge extends Process {
     private final Map<Integer, Socket> sockets = new ConcurrentHashMap<>();
     private final PipedInputStream protocol = new PipedInputStream(65536);
     private final OutputStream sink;
+    // Win32 同步管道会阻塞原生线程。每轮独立读写，避免并发员工占尽虚拟线程的载体。
+    private final ExecutorService writer = Executors.newSingleThreadExecutor(
+            Thread.ofPlatform().daemon().name("agent-stdio-write").factory());
     private final OutputStream commands = new OutputStream() {
         @Override public void write(int b) throws IOException { write(new byte[]{(byte) b}); }
         @Override public void write(byte[] buf, int off, int len) throws IOException {
@@ -32,7 +39,7 @@ final class WindowsAgentBridge extends Process {
         this.port = port;
         sink = child.getOutputStream();
         var out = new PipedOutputStream(protocol);
-        Thread.ofVirtual().name("agent-stdio").start(() -> pump(out));
+        Thread.ofPlatform().daemon().name("agent-stdio-read").start(() -> pump(out));
     }
 
     static byte[] module(int port) throws IOException {
@@ -47,8 +54,20 @@ final class WindowsAgentBridge extends Process {
     private synchronized void frame(int id, byte[] bytes, int offset, int count) throws IOException {
         String data = count < 0 ? "C" : "D" + Base64.getEncoder().encodeToString(
                 Arrays.copyOfRange(bytes, offset, offset + count));
-        sink.write(("!" + id + ":" + data + "\n").getBytes(StandardCharsets.US_ASCII));
-        sink.flush();
+        byte[] bytesToSend = ("!" + id + ":" + data + "\n").getBytes(StandardCharsets.US_ASCII);
+        // 同步等待本帧完成再接收下一帧，保留背压和原始顺序。
+        try {
+            writer.submit(() -> {
+                sink.write(bytesToSend);
+                sink.flush();
+                return null;
+            }).get();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("轮次通信中断");
+        } catch (ExecutionException | RejectedExecutionException ex) {
+            throw new IOException("轮次管道已关闭", ex);
+        }
     }
 
     private void pump(OutputStream out) {
@@ -77,6 +96,7 @@ final class WindowsAgentBridge extends Process {
         } catch (IOException | RuntimeException ex) {
             if (child.isAlive()) child.destroyForcibly();
         } finally {
+            writer.shutdown();
             sockets.values().forEach(WindowsAgentBridge::closeSocket);
             sockets.clear();
         }

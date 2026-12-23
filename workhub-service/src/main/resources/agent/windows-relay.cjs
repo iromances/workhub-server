@@ -3,7 +3,7 @@
 // 将本轮模型和 MCP 的 HTTP 字节流转成标准输入输出帧，保留 CLI 原来的 JSON 行协议。
 const net = require('node:net');
 const { PassThrough } = require('node:stream');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const { join } = require('node:path');
 const port = Number('__WORKHUB_PORT__');
 const pipe = process.platform === 'win32'
@@ -35,10 +35,32 @@ const server = net.createServer(socket => {
 });
 server.listen(pipe);
 server.unref();
+// Windows 的应用容器只能创建 LOCAL 管道。ZCode 另有自己的本地 IPC，
+// 监听和连接必须使用同一私有名称，不能连到宿主或另一个工位的同名管道。
+function privatePipe(value) {
+    if (process.platform !== 'win32' || typeof value !== 'string') return;
+    const lower = value.toLowerCase();
+    if (!lower.startsWith('\\\\.\\pipe\\') && !lower.startsWith('\\\\?\\pipe\\')) return;
+    const name = lower.slice(9);
+    if (!name || name.startsWith('local\\')) return;
+    return pipe + '-' + createHash('sha256').update(name).digest('hex');
+}
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (...args) {
+    const first = args[0];
+    const local = privatePipe(typeof first === 'string' ? first : first?.path);
+    if (local) args[0] = typeof first === 'string' ? local : { ...first, path:local };
+    return listen.apply(this, args);
+};
 const connect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function (...args) {
     const normalized = Array.isArray(args[0]) ? args[0] : args;
     const opts = normalized[0];
+    const local = privatePipe(typeof opts === 'string' ? opts : opts?.path);
+    if (local) {
+        const endpoint = typeof opts === 'string' ? local : { ...opts, path:local };
+        return connect.call(this, endpoint, ...normalized.slice(1));
+    }
     const host = typeof opts === 'object' ? opts.host : normalized[1];
     const dest = typeof opts === 'object' ? opts.port : opts;
     if (host === '127.0.0.1' && Number(dest) === port) {

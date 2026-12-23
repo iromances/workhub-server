@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** 使用现有 Node 和本地合成端点验证转发协议、并发和双向帧边界。此测试不声称具备 OS 沙箱。 */
+/** 使用现有 Node 和本地合成端点验证转发协议、并发、私有 IPC 和双向帧边界。 */
 @EnabledIfSystemProperty(named = "workhub.test.isolated", matches = "true")
 class WindowsAgentBridgeTest {
     @TempDir Path root;
@@ -60,6 +60,20 @@ class WindowsAgentBridgeTest {
             var bridge = Files.write(root.resolve("bridge.cjs"), WindowsAgentBridge.module(relay.port()));
             var builder = new ProcessBuilder(HostTools.executable("node"), "--require", bridge.toString(), "-e", """
                     const input = require('node:readline').createInterface({input:process.stdin});
+                    const net = require('node:net');
+                    const ipc = async () => {
+                      if (process.platform !== 'win32') return;
+                      const prefix = '\\\\\\\\.\\\\pipe\\\\';
+                      const path = prefix + 'wh-test-' + require('node:crypto').randomUUID();
+                      const endpoint = net.createServer(s => s.end('local-only'));
+                      endpoint.listen(path);
+                      await require('node:events').once(endpoint, 'listening');
+                      if (!endpoint.address().startsWith(prefix+'LOCAL\\\\wh-')) throw Error('ipc namespace');
+                      const client = net.connect({path}, () => endpoint.close());
+                      let result = '';
+                      for await (const data of client) result += data;
+                      if (result !== 'local-only') throw Error('ipc reply');
+                    };
                     input.once('line', async line => {
                       const req = JSON.parse(line);
                       const url = req.url;
@@ -69,7 +83,7 @@ class WindowsAgentBridgeTest {
                         const text = await response.text();
                         if(response.status !== 200 || text !== path+'答'.repeat(30000)) throw Error('unexpected');
                       };
-                      await Promise.all([run('/chat/completions'), run('/mcp')]);
+                      await Promise.all([run('/chat/completions'), run('/mcp'), ipc()]);
                       console.log(JSON.stringify({ok:req.body.data.length}));
                     });
                     """).directory(root.toFile());
