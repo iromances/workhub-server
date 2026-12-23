@@ -1214,6 +1214,24 @@ class McpRuntimeServiceTest {
                 WecomApproval.ContentStatus.SYNCED);
     }
 
+    @Test
+    void oversizedWecomMediaOnlyExposesTheNoticeAlongsideAvailableOriginals() throws Exception {
+        var notice = new WecomApproval.Attachment("原件.zip", null, null, null, "OVERSIZED",
+                "文件过大，未下载，请到企微审批原单查看（企微错误码 830002）");
+        var content = new WecomApproval.Content("研发部", List.of(), List.of(), List.of(),
+                List.of(syncedContent().attachments().getFirst(), notice));
+        var approval = new WecomApproval.Synced(syncedSummary(), content, WecomApproval.ContentStatus.INCOMPLETE);
+        var runtime = runtimeWithWecom(new FakeIntakeService(), wecomApprovals(approval), emptyResourceService());
+        var detail = resultOf(callTool(runtime, "get_intake_detail", "{\"approvalCode\":\"" + WECOM_CODE + "\"}"));
+        assertEquals("PARTIAL", detail.path("contentStatus").asText());
+        assertEquals(501L, detail.at("/attachments/0/attachmentId").asLong());
+        var skipped = detail.at("/attachments/1");
+        assertEquals("OVERSIZED", skipped.path("status").asText());
+        assertEquals(notice.note(), skipped.path("note").asText());
+        assertEquals(notice.fileName(), skipped.path("fileName").asText());
+        assertFalse(skipped.has("attachmentId") || skipped.has("fileSha256") || skipped.has("fileSize"));
+    }
+
     /** 同步表里只有概要：加列之前同步的存量行还没补读。 */
     private WecomApproval.Synced summaryOnlyApproval() {
         return new WecomApproval.Synced(syncedSummary(), null, WecomApproval.ContentStatus.PENDING);

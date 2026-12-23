@@ -309,6 +309,96 @@ class WecomApprovalServiceTest {
     }
 
     @Test
+    void only830002SkipsBothCommentFilesAndStillStoresTheFormExcel() {
+        var contents = info.path("apply_data").path("contents").get(1).path("value").path("files").asArray();
+        contents.remove(1);
+        info.withArray("comments").get(0).asObject().putArray("media_id").add("comment-one").add("comment-two");
+        for (String id : List.of("comment-one", "comment-two")) {
+            doThrow(new WecomApprovalClient.MediaTooLarge()).when(client).download("demo", "mock-only", id, LIMIT);
+        }
+        when(client.mediaFilename("demo", "mock-only", "comment-one")).thenReturn("../第一份合同.zip");
+        when(client.mediaFilename("demo", "mock-only", "comment-two")).thenReturn("第二份合同.zip");
+
+        var detail = service.importApproval(selection(), OPERATOR);
+        assertEquals(List.of(new WecomApproval.AttachmentNotice(2, "第一份合同.zip", WecomApprovalContent.OVERSIZED_NOTE),
+                new WecomApproval.AttachmentNotice(3, "第二份合同.zip", WecomApprovalContent.OVERSIZED_NOTE)),
+                detail.attachmentNotices());
+        assertTrue(detail.rawContent().contains("原始需求"));
+        assertTrue(detail.rawContent().contains("第一份合同.zip"));
+        assertFalse(saved.get().getWecomAttachmentNoticesJson().contains("comment-"));
+        assertEquals(detail.attachmentNotices(), intake.detail(42L, null, false).attachmentNotices());
+        verify(attachments, times(1)).saveIntakeAttachment(anyLong(), any(), any(), any());
+        verify(attachments).saveIntakeAttachment(42L, "文档.xlsx", "application/octet-stream", new byte[]{1, 2});
+    }
+
+    @Test
+    void onlyUsesCachedProviderOmissionWhenTheLiveApprovalAndMediaMatch() {
+        var row = new WecomApprovalRecordEntity();
+        row.setCorpId("demo");
+        row.setTemplateId("dev");
+        row.setApprovalCode(CODE);
+        var first = WecomApprovalContent.StoredAttachment.toDownload("a", "附件1").oversized("大文件.zip");
+        var removed = WecomApprovalContent.StoredAttachment.toDownload("removed", "附件2").oversized("已删除.zip");
+        var stored = new WecomApprovalContent.Stored("部门", List.of(), List.of(), List.of(), List.of(removed, first));
+        row.setContentJson(WecomApprovalContent.toJson(stored));
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(row);
+        var preview = service.preview(CODE);
+        assertEquals(List.of("大文件.zip", "附件2"), preview.attachments());
+        assertEquals(1, preview.attachmentNotices().size());
+        assertEquals(1, preview.attachmentNotices().getFirst().position());
+        assertTrue(preview.attachmentNotices().getFirst().note().contains("企微审批原单"));
+        assertFalse(json.writeValueAsString(preview).contains("removed"));
+        verify(client, never()).download(any(), any(), any(), anyInt());
+        // 上轮在查询文件名前预算耗尽，只读响应头即可补齐，保留原件下载的终态。
+        row.setContentJson(WecomApprovalContent.toJson(stored.with(List.of(first.oversized("附件1")))));
+        when(client.mediaFilename("demo", "mock-only", "a")).thenReturn("大文件.zip");
+        assertEquals(preview.attachmentNotices(), service.preview(CODE).attachmentNotices());
+        row.setContentJson(WecomApprovalContent.toJson(stored));
+        row.setTemplateId("other");
+        assertTrue(service.preview(CODE).attachmentNotices().isEmpty());
+        row.setTemplateId("dev");
+
+        var detail = service.importApproval(selection(), OPERATOR);
+        assertEquals(preview.attachmentNotices(), detail.attachmentNotices());
+        verify(client, never()).download(eq("demo"), any(), eq("a"), anyInt());
+        verify(attachments).saveIntakeAttachment(42L, "附件2", "image/png", new byte[]{3});
+    }
+
+    @Test
+    void unverifiedLegacyPermissionErrorCannotJustifySkippingANormalFailure() {
+        var row = new WecomApprovalRecordEntity();
+        row.setCorpId("demo");
+        row.setTemplateId("dev");
+        row.setApprovalCode(CODE);
+        var failed = WecomApprovalContent.StoredAttachment.toDownload("b", "附件2")
+                .gaveUp("企微审批数据不可用或无权访问，请核对单据和应用权限");
+        row.setContentJson(WecomApprovalContent.toJson(
+                new WecomApprovalContent.Stored("部门", List.of(), List.of(), List.of(), List.of(failed))));
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(row);
+        doThrow(new WecomApprovalClient.MediaTooLarge()).when(client).download("demo", "mock-only", "a", LIMIT);
+        doThrow(new IllegalArgumentException("企微错误码 40007")).when(client).download("demo", "mock-only", "b", LIMIT);
+        var request = selection();
+        var error = assertThrows(IllegalArgumentException.class, () -> service.importApproval(request, OPERATOR));
+        assertTrue(error.getMessage().contains("40007"));
+        verify(records, never()).insert(any());
+        verifyNoInteractions(attachments, enrichment);
+    }
+
+    @Test
+    void canCollectWithOnlyNoticesAndDoesNotExposeASubstituteFileOrMediaIdentifier() {
+        info.path("apply_data").path("contents").get(1).path("value").path("files").get(0).asObject()
+                .put("file_name", "归档.zip");
+        doThrow(new WecomApprovalClient.MediaTooLarge()).when(client).download(any(), any(), any(), anyInt());
+        when(client.mediaFilename("demo", "mock-only", "b")).thenReturn("b");
+        var detail = service.importApproval(selection(), OPERATOR);
+        assertTrue(detail.attachments().isEmpty());
+        assertEquals(List.of("归档.zip", "附件2"),
+                detail.attachmentNotices().stream().map(WecomApproval.AttachmentNotice::fileName).toList());
+        verify(client, never()).mediaFilename(any(), any(), eq("a"));
+        verify(attachments, never()).saveIntakeAttachment(anyLong(), any(), any(), any());
+    }
+
+    @Test
     void callbackCannotReadOrReserveApprovalSourcesButStillDeduplicatesMessages() {
         var request = new WecomCallbackRequest();
         request.setExternalMessageId("wecom:demo:" + CODE);

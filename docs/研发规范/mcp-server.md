@@ -200,7 +200,9 @@ REQ-47e72fa4（v1.3）。`get_intake_detail`、`search_intakes`、`get_requireme
 - 概要字段：`approvalCode`、`templateType`、`templateName`、`applyTime`（Unix 秒）、`appliedAt`（北京时间）、`status`、`statusLabel`、`applicant`。`statusLabel` 只覆盖企微已定义的状态（1 审批中、2 已通过、3 已驳回、4 已撤销、6 通过后撤销、7 已删除、10 已支付），其余取值为 null，以 `status` 的数字为准。
 - 正文字段（`contentSynced=true` 时才有）：`department`（提单部门）、`fields`（表单字段，`label`、`value` 的数组）、`opinions`（审批意见）、`comments`（流程备注）、`attachments`（附件列表，每项含 `fileName`、`status`，已入库的还有 `attachmentId`、`fileSize`、`fileSha256`，没同步成功的带 `note` 说明原因）。正文是同步任务读企微详情后的解析结果，与需求清单页预览的口径一致；不含素材标识。已入库的附件（`status=SYNCED`）不必先收录，按[需求附件读取与原件下载](#需求附件读取与原件下载)传 `approvalCode` 读正文或下载原件。
 - `contentStatus` 说明同步到哪一步：`SYNCED` 正文与附件都已同步；`PENDING` 还没同步完（加正文、附件列之前同步的存量记录在等同步任务补读，或上一轮没做完）；`PARTIAL` 有附件没能同步；`FAILED` 正文解析失败。`contentSynced=false` 时这条记录只有概要，不返回正文字段，`note` 如实说明，可稍后重试或先收录。
-- 附件同步的边界：单个附件不超过 20 MB、一张审批单合计不超过 50 MB，超出的不入库，该附件 `status=FAILED` 并在 `note` 写明；其余下载失败（素材失效、限流、网络）满 1 小时重试，最多 3 次。企微素材可能已失效（企微文档对临时素材写明有效期 3 天），较早单据的附件可能取不到，这时正文照常可读，该附件如实标为失败。
+- REQ-4f18f847 v1.2 仅在企微素材接口明确返回数字错误码 830002 时允许跳过原件继续收录。表单、审批意见和流程备注的此类附件均记为 `status=OVERSIZED`，只显示文件名和查看企微原单的说明，没有 `attachmentId`、下载地址或可读原件。缺少文件名时使用 HEAD 请求读取响应头，仍不可用时显示原单附件序号。审批单的 `contentStatus` 为 `PARTIAL`，已同步的其他文件照常读取。
+- 已收录需求的 `attachments` 仅含实际文件。`attachmentNotices` 中的 `position` 从 1 开始，表示收录时的原附件序号，另有 `fileName` 和 `note`。只有说明的条目请去企微审批原单查看。已确认 830002 的同单同素材不重复下载。旧版通用错误在正常复读时补试一次，以实际结果为准。
+- 工作台单件 20 MiB、整单 50 MiB 校验保持不变。触发本地限制仍记为 `FAILED` 并阻止收录。其余下载失败（素材失效、限流、网络）满 1 小时重试，最多 3 次。这些失败都不作为 830002 跳过。
 - 同步与补读：定时任务每轮预算 6,000 次调用、30 分钟、2,000 张单（页面手动同步仍是 100 次、20 秒），调用间隔不变，约 400 次/分钟，低于企微详情接口 600 次/分钟的限频；任务使用独立调度线程，不占用其他任务的线程。升级后存量记录从下一轮起立即补读正文与附件，不用再等一天；附件逐个入库并记进度，一轮没做完下一轮接着做，不重复下载。
 - 可读范围是已启用的审批模板（系统配置 `wecom.approval` 的 `developmentTemplateId`、`operationsTemplateId`），不看审批状态。需求名称、关键词不参与同步表匹配。
 - 不按账号设限，系统配置 `wecom.approval.allowedUsers` 已取消：页面的查询、预览、收录和手动同步只要求 `intake:record:create`；MCP 外部调用（OAuth/PAT）先通过该工具的角色授权与风控，平台内部共享 Token 不另设限。`wecom.approval.enabled` 关闭，或模板、企业标识、应用密钥未配置时不回退。

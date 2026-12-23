@@ -337,7 +337,7 @@ public class WecomApprovalSyncService {
                 id = existing.getId();
                 replaceApprovers(id, approvers);
                 run.updated++;
-            } else if (content != null && (needsContent(existing.getContentStatus()) || identityChanged)) {
+            } else if (content != null && (needsContent(existing.getContentStatus(), row.getContentStatus()) || identityChanged)) {
                 // 加正文、附件列之前同步的存量行，或上次没做完的行：摘要没变也要把正文与附件补上。
                 // 提出人或部门也变了时连它们一起写。
                 if (identityChanged) {
@@ -366,8 +366,11 @@ public class WecomApprovalSyncService {
         download(run, scope, code, saved.id(), saved.stored());
     }
 
-    /** 正文或附件还没按当前口径同步完的状态；已同步与重试用完的不用再写。 */
-    private static boolean needsContent(Integer status) {
+    /** 补试旧错误时先落库待下载状态，避免本轮预算用完后这张单无法继续。 */
+    private static boolean needsContent(Integer status, int nextStatus) {
+        if (nextStatus == WecomApproval.ContentStatus.PENDING.code) {
+            return true;
+        }
         return status != null && status != WecomApproval.ContentStatus.SYNCED.code
                 && status != WecomApproval.ContentStatus.INCOMPLETE.code;
     }
@@ -491,7 +494,7 @@ public class WecomApprovalSyncService {
             int maxBytes = (int) Math.min(ATTACHMENT_LIMIT, ATTACHMENT_TOTAL_LIMIT - used);
             try {
                 var file = client.download(scope.corpId(), scope.secret(), entry.mediaId(), maxBytes);
-                String name = storedName(file.filename(), entry);
+                String name = WecomApprovalContent.safeMediaName(file.filename(), entry.mediaId(), entry.fileName());
                 used += transaction.execute(status -> {
                     var saved = attachments.store(id, name, file.contentType(), file.bytes());
                     current.set(at, entry.downloaded(saved.id(), name, saved.fileSize(), saved.fileSha256()));
@@ -499,6 +502,21 @@ public class WecomApprovalSyncService {
                     return saved.fileSize();
                 });
                 run.consecutiveFailures = 0;
+            } catch (WecomApprovalClient.MediaTooLarge oversize) {
+                // 只有素材下载明确返回 830002 才是展示项，不占用本单已下载字节额度。
+                run.consecutiveFailures = 0;
+                String fallback = "附件" + (index + 1);
+                String name = WecomApprovalContent.safeMediaName(entry.fileName(), entry.mediaId(), fallback);
+                save(id, stored, current, at, entry.oversized(name));
+                if (fallback.equals(name)) {
+                    // 无名的备注可能只有素材标识。先记录终态，取名预算耗尽也不再下载原件。
+                    beforeCall(run, scope.corpId());
+                    String filename = client.mediaFilename(scope.corpId(), scope.secret(), entry.mediaId());
+                    String resolved = WecomApprovalContent.safeMediaName(filename, entry.mediaId(), fallback);
+                    if (!resolved.equals(fallback)) {
+                        save(id, stored, current, at, entry.oversized(resolved));
+                    }
+                }
             } catch (WecomApprovalClient.TooLarge oversize) {
                 // 放不下不是临时问题：不重试，也不算读取失败，原因如实记在这个附件上。
                 log.warn("Wecom approval attachment too large. code={}, file={}", code, entry.fileName());
@@ -529,17 +547,6 @@ public class WecomApprovalSyncService {
     private void save(Long id, WecomApprovalContent.Stored stored, List<WecomApprovalContent.StoredAttachment> current) {
         var progress = stored.with(current);
         mapper.updateContent(id, WecomApprovalContent.toJson(progress), progress.status().code);
-    }
-
-    /** 入库的文件名：优先企微下载响应里的名字，没有或就是素材标识本身时用详情里的名字。 */
-    private static String storedName(String downloaded, WecomApprovalContent.StoredAttachment entry) {
-        try {
-            String name = WecomApprovalContent.safeName(downloaded, entry.fileName());
-            return name.equals(entry.mediaId()) || (entry.mediaId().length() > 16 && name.contains(entry.mediaId()))
-                    ? entry.fileName() : name;
-        } catch (IllegalArgumentException ex) {
-            return entry.fileName();
-        }
     }
 
     private void replaceApprovers(Long approvalId, List<Approver> approvers) {

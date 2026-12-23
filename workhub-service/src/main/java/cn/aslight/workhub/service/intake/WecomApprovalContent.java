@@ -21,6 +21,9 @@ final class WecomApprovalContent {
     static final String SYNCED = "SYNCED";
     static final String FAILED = "FAILED";
     static final String PENDING = "PENDING";
+    static final String OVERSIZED = "OVERSIZED";
+    static final String OVERSIZED_NOTE = "文件过大，未下载，请到企微审批原单查看（企微错误码 830002）";
+    private static final String LEGACY_DOWNLOAD_ERROR = "企微审批数据不可用或无权访问，请核对单据和应用权限";
     /** 同一个附件最多尝试下载的次数，用完不再自动重试。 */
     static final int MAX_ATTEMPTS = 3;
     /** 附件下载失败后隔这么久再试一次（秒）。 */
@@ -108,7 +111,7 @@ final class WecomApprovalContent {
         }
     }
 
-    /** 文件名只留最后一段路径并去掉控制字符；为空或是素材标识本身时用兜底名。 */
+    /** 文件名只留最后一段路径并去掉控制字符；为空时用兜底名。 */
     static String safeName(String filename, String fallback) {
         if (filename == null || filename.isBlank()) {
             return fallback;
@@ -124,6 +127,17 @@ final class WecomApprovalContent {
         return name;
     }
 
+    /** 企微响应头中的文件名仅作参考，不回显素材标识。fallback 可为 null。 */
+    static String safeMediaName(String name, String mediaId, String fallback) {
+        try {
+            String safe = safeName(name, null);
+            return safe == null || safe.equals(mediaId) || (mediaId != null && mediaId.length() >= 8 && safe.contains(mediaId))
+                    ? fallback : safe;
+        } catch (IllegalArgumentException tooLong) {
+            return fallback;
+        }
+    }
+
     /**
      * 同步表保存的正文。比对外结构多记每个附件的素材标识，用来去重与补下载；只在服务端使用，
      * 经 {@link #toPublic()} 去掉素材标识后才能对外。
@@ -136,7 +150,7 @@ final class WecomApprovalContent {
                     attachments.stream().map(WecomApprovalContent.StoredAttachment::toPublic).toList());
         }
 
-        /** 有附件还没尝试过是待补读；有可重试的失败是部分同步；只剩重试用完的失败是不再重试；其余已同步。 */
+        /** 企微明确拒绝下载的大附件与耗尽重试的附件均不再自动重试，不视为原件已同步。 */
         WecomApproval.ContentStatus status() {
             boolean retryable = false;
             boolean exhausted = false;
@@ -146,7 +160,7 @@ final class WecomApprovalContent {
                 }
                 if (FAILED.equals(attachment.status()) && attachment.attempts() < MAX_ATTEMPTS) {
                     retryable = true;
-                } else if (FAILED.equals(attachment.status())) {
+                } else if (FAILED.equals(attachment.status()) || OVERSIZED.equals(attachment.status())) {
                     exhausted = true;
                 }
             }
@@ -178,9 +192,8 @@ final class WecomApprovalContent {
         }
 
         /**
-         * 以本次解析为准，沿用上一次已入库的附件（同一个素材标识不重复下载）。
-         * 上一次失败的附件：详情变了就重新给满尝试次数马上重试；否则到了可重试的时间才转回待下载，
-         * 次数用完的维持失败。
+         * 以本次解析为准，同一素材已入库或已确认 830002 时不重复下载。
+         * 其他失败按详情变化和重试间隔处理，旧版未区分具体错误码的失败另补试一次。
          */
         Stored keepSynced(Stored previous, boolean detailChanged, boolean retryDue) {
             if (previous == null) {
@@ -230,6 +243,10 @@ final class WecomApprovalContent {
             return new StoredAttachment(mediaId, fileName, null, null, null, FAILED, reason, MAX_ATTEMPTS, null);
         }
 
+        StoredAttachment oversized(String name) {
+            return new StoredAttachment(mediaId, name, null, null, null, OVERSIZED, OVERSIZED_NOTE, attempts + 1, null);
+        }
+
         StoredAttachment downloaded(Long attachmentId, String storedFileName, Long fileSize, String fileSha256) {
             return new StoredAttachment(mediaId, storedFileName, attachmentId, fileSize, fileSha256, SYNCED, null, attempts,
                     null);
@@ -237,11 +254,15 @@ final class WecomApprovalContent {
 
         /** 上一次已入库的沿用原样；上一次失败或没轮到的，详情变了或到了重试时间才转回待下载。 */
         StoredAttachment followUp(boolean detailChanged, boolean retryDue) {
-            if (SYNCED.equals(status)) {
+            if (SYNCED.equals(status) || OVERSIZED.equals(status)) {
                 return this;
             }
-            if (FAILED.equals(status) && !detailChanged && !(retryDue && attempts < MAX_ATTEMPTS)) {
-                return this;
+            if (FAILED.equals(status) && !detailChanged) {
+                // 只有精确匹配的旧提示在正常复读时补试。补试再失败会记为第 4 次，不能重复激活。
+                boolean legacy = attempts == MAX_ATTEMPTS && LEGACY_DOWNLOAD_ERROR.equals(note);
+                if (!legacy && !(retryDue && attempts < MAX_ATTEMPTS)) {
+                    return this;
+                }
             }
             return new StoredAttachment(mediaId, fileName, null, null, null, PENDING, null, detailChanged ? 0 : attempts, null);
         }

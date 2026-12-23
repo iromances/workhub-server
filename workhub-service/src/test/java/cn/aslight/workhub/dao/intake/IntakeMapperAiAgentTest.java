@@ -1,5 +1,6 @@
 package cn.aslight.workhub.dao.intake;
 
+import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.SqlSession;
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.time.LocalDateTime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -35,9 +37,10 @@ class IntakeMapperAiAgentTest {
             statement.execute("CREATE ALIAS IF NOT EXISTS JSON_SET FOR 'cn.aslight.workhub.dao.intake.H2MySqlJsonSupport.jsonSet'");
             statement.execute("""
                     CREATE TABLE pm_intake_record (
-                        id BIGINT PRIMARY KEY, source_type VARCHAR(64), source_channel VARCHAR(64),
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY, source_type VARCHAR(64), source_channel VARCHAR(64),
                         external_message_id VARCHAR(128), sender_name VARCHAR(128), received_at TIMESTAMP,
-                        raw_content CLOB, development_owner_user_name VARCHAR(64), development_standard VARCHAR(32),
+                        raw_content CLOB, wecom_attachment_notices_json CLOB,
+                        development_owner_user_name VARCHAR(64), development_standard VARCHAR(32),
                         ai_agent_id VARCHAR(64), structured_data_json CLOB, ai_draft_json CLOB,
                         intake_status VARCHAR(32), demand_status VARCHAR(32), pause_previous_demand_status VARCHAR(32),
                         pause_reason VARCHAR(500), pause_date DATE, enrichment_status VARCHAR(32),
@@ -88,6 +91,29 @@ class IntakeMapperAiAgentTest {
             var entity = session.getMapper(IntakeMapper.class).findById(277L);
             assertEquals("agent-dev-1", entity.getAiAgentId(), "findById 列清单必须包含 ai_agent_id 并映射到实体");
             assertEquals("SDD", entity.getDevelopmentStandard(), "findById 列清单必须包含 development_standard");
+        }
+    }
+
+    @Test
+    void approvalNoticesSurviveInsertAndEnrichmentWithoutChangingExistingRows() {
+        try (SqlSession session = sqlSessionFactory.openSession()) {
+            IntakeMapper mapper = session.getMapper(IntakeMapper.class);
+            assertNull(mapper.findById(277L).getWecomAttachmentNoticesJson());
+            String notices = """
+                    [{"position":2,"fileName":"数据.zip","note":"企微限制，文件过大"}]
+                    """;
+            var row = new IntakeRecordEntity();
+            row.setSourceType("企微审批导入");
+            row.setExternalMessageId("WECOM:demo:202612170001");
+            row.setRawContent("需求正文");
+            row.setDeleted(false);
+            row.setWecomAttachmentNoticesJson(notices);
+            assertEquals(1, mapper.insert(row));
+            assertEquals(notices, mapper.findById(row.getId()).getWecomAttachmentNoticesJson());
+            assertEquals(1, mapper.updateStructuredDataAndEnrichment(row.getId(), "{}", "已收录", "SUCCEEDED",
+                    null, LocalDateTime.now()));
+            assertEquals(notices, mapper.findById(row.getId()).getWecomAttachmentNoticesJson());
+            assertEquals(notices, mapper.findByExternalMessageId(row.getExternalMessageId()).getWecomAttachmentNoticesJson());
         }
     }
 

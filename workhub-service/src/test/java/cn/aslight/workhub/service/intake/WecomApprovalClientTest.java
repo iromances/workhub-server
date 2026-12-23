@@ -163,6 +163,58 @@ class WecomApprovalClientTest {
         assertEquals(6, requests.size());
     }
 
+    @Test
+    void onlyExplicitMediaErrorAllowsOmissionAndHeadReadsNoOriginalBytes() {
+        json(TOKEN);
+        reply(200, Map.of("Content-Type", List.of("application/octet-stream")),
+                "{\"errcode\":830002,\"errmsg\":\"media download too large, private\"}");
+        var error = assertThrows(WecomApprovalClient.MediaTooLarge.class,
+                () -> client.download("c", "s", "file-id", 3));
+        assertTrue(error.getMessage().contains("830002"));
+        assertFalse(error.getMessage().contains("private"));
+        reply(206, Map.of("Content-Range", List.of("bytes 0-0/2257156858"),
+                "Content-Disposition", List.of("attachment; filename=\"../sample.zip\"")), "");
+        assertEquals("sample.zip", client.mediaFilename("c", "s", "file-id"));
+        assertEquals("HEAD", requests.getLast().method());
+        assertEquals("bytes=0-0", requests.getLast().headers().firstValue("Range").orElseThrow());
+        assertEquals(3, requests.size());
+    }
+
+    @Test
+    void nameProbeRequiresValidatedPartialHeaderAndNeverFallsBackToGet() {
+        json(TOKEN);
+        for (String range : List.of("bytes 1-1/100", "bytes 0-0/0", "bytes 0-0/100")) {
+            reply(206, Map.of("Content-Range", List.of(range),
+                    "Content-Disposition", List.of("attachment; filename=\"private-media-id.zip\"")), "");
+            assertNull(client.mediaFilename("c", "s", "private-media-id"));
+        }
+        reply(302, Map.of("Location", List.of("https://example.invalid/")), "");
+        assertNull(client.mediaFilename("c", "s", "file-id"));
+        responses.add(CompletableFuture.failedFuture(new IOException("private URL")));
+        assertNull(client.mediaFilename("c", "s", "file-id"));
+        assertEquals(6, requests.size());
+        assertTrue(requests.stream().skip(1).allMatch(r -> r.method().equals("HEAD")));
+    }
+
+    @Test
+    void ignoresErrorLikeFieldsInsideARealFileAndRejectsLookalikeCodesAndOtherOperations() {
+        json(TOKEN);
+        json("{\"errcode\":830002,\"errmsg\":\"private\"}");
+        var detail = assertThrows(IllegalArgumentException.class, () -> client.detail("c", "s", "001"));
+        assertFalse(detail instanceof WecomApprovalClient.MediaTooLarge);
+        assertTrue(detail.getMessage().contains("审批详情") && detail.getMessage().contains("830002"));
+        for (String raw : List.of("\"830002\"", "830002.1", "4295797298", "40007", "48002", "45009", "999999")) {
+            json("{\"errcode\":" + raw + ",\"errmsg\":\"media download too large, private\"}");
+            var failure = assertThrows(IllegalArgumentException.class, () -> client.download("c", "s", "file-id", 100));
+            assertFalse(failure instanceof WecomApprovalClient.TooLarge);
+            assertFalse(failure.getMessage().contains("private"));
+            assertTrue(failure.getMessage().contains("下载企微附件"));
+        }
+        String body = "{\"errcode\":830002}";
+        reply(200, Map.of("Content-Disposition", List.of("attachment; filename=\"sample.json\"")), body);
+        assertArrayEquals(body.getBytes(StandardCharsets.UTF_8), client.download("c", "s", "file-id", 100).bytes());
+    }
+
     /** 超过读取上限与网络故障分开报：附件放不下不是临时问题，调用方据此不重试。 */
     @Test
     void oversizeAttachmentIsReportedAsTooLarge() {
