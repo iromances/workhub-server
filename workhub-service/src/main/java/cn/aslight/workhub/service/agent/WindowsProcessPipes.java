@@ -63,6 +63,18 @@ final class WindowsProcessPipes implements AutoCloseable {
                             "socket", "permission denied", "access is denied", "Access is denied", "allocation")) {
                         if (diagnostic.contains(tag)) tags.append(tag).append(',');
                     }
+                    // Windows libuv 在中止前写出 syscall: (Win32 数字码) 描述。仅取固定函数名和数字。
+                    var win32 = java.util.regex.Pattern.compile("(?m)^([A-Za-z_0-9]{1,64}): \\(([0-9]{1,10})\\)")
+                            .matcher(diagnostic);
+                    if (win32.find()) {
+                        if (java.util.Set.of("WSAStartup", "WSASocketW", "WSASocket", "CreateIoCompletionPort",
+                                "GetQueuedCompletionStatus", "GetProcAddress", "RegisterWaitForSingleObject",
+                                "GetModuleHandleW", "WSAIoctl", "GetFileType", "GetStdHandle", "CreateFileW",
+                                "SetHandleInformation", "CreateEventW", "DuplicateHandle", "LoadLibraryW",
+                                "GetConsoleMode", "SetConsoleMode", "CreateNamedPipeW", "bind", "socket")
+                                .contains(win32.group(1))) tags.append(win32.group(1));
+                        tags.append(" Win32=").append(win32.group(2));
+                    }
                     stage = tags.isEmpty() ? diagnostic.isEmpty() ? "empty" : "other" : tags.toString();
                 }
                 error.transferTo(OutputStream.nullOutputStream());
