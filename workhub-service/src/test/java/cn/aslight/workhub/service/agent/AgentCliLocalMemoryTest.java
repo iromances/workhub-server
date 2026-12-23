@@ -119,7 +119,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         }
         AgentCliProtocol protocol = zcode ? new ZCodeAgentCliProtocol(new ZCodeCliClient(json)) : new CodexAgentCliProtocol(json);
         var cli = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "");
+                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "", WindowsSyntheticTrace.launcher(json));
         var scope = new AgentScope("BL000012", "TEST");
         var prod = new AgentScope("BL000012", "PROD");
         var peer = new AgentScope("BL000013", "TEST");
@@ -157,7 +157,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         memory.delete(agent.id(), "obsolete", "owner", scope, 6L, "delete");
         reopenMemoryStore();
         cli = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "");
+                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "", WindowsSyntheticTrace.launcher(json));
         assertEquals(List.of("added", "approved"), memory.list(agent.id(), "owner", scope).stream()
                 .map(AgentMemoryEntryResponse::name).sorted().toList());
         String other = conversations.create(agent.id(), new AgentConversationCreateRequest(
@@ -169,7 +169,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         requests.clear();
         String endpoint = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
         var withMcp = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, new McpProperties(), LocalMemoryMcp.KEY, "8080", endpoint);
+                List.of(protocol), broadcaster, json, new McpProperties(), LocalMemoryMcp.KEY, "8080", endpoint, WindowsSyntheticTrace.launcher(json));
         conversations.send(agent.id(), other, new AgentMessageSendRequest("使用本轮记忆工具保存测试材料", "save"), "owner");
         var run = store.claim();
         tools = new LocalMemoryMcp(memory, new AgentMcpAuthentication(mapper, json, clock), run.toolToken());
@@ -209,7 +209,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
             return new CliTaskLaunch(launch.builder(), dialog);
         }).when(protocol).prepareChat(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         var cli = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "");
+                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "", WindowsSyntheticTrace.launcher(json));
         String chat = conversations.create(agent, new AgentConversationCreateRequest("子代理验证", null, null, scope), "owner").id();
         conversations.send(agent, chat, new AgentMessageSendRequest(nestedQuestion, "subagent"), "owner");
         var run = store.claim();
