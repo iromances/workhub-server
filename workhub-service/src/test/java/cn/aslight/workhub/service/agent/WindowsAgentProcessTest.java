@@ -38,6 +38,18 @@ class WindowsAgentProcessTest {
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)
+    void isolatedRuntimeStartup(@TempDir Path temp) throws Exception {
+        Path root = temp.toRealPath().resolve(".agent-turns/employee").resolve(UUID.randomUUID().toString());
+        for (String folder : List.of("work", "runtime", "tmp", "home", "storage", "turn/logs")) {
+            Files.createDirectories(root.resolve(folder));
+        }
+        Path node = Files.copy(Path.of(HostTools.executable("node")), root.resolve("runtime/node.exe"));
+        var builder = new ProcessBuilder(node.toString()).directory(root.resolve("work").toFile());
+        WindowsZCodeSandbox.configureEnvironment(builder, root);
+        WindowsAgentProcess.verify(builder, root, true);
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
     void realWindowsAccountAndJob(@TempDir Path temp) throws Exception {
         Path root = temp.toRealPath().resolve(".agent-turns/employee").resolve(UUID.randomUUID().toString());
         for (String folder : List.of("work", "runtime", "tmp", "home", "storage", "turn/logs")) {

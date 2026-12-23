@@ -19,6 +19,8 @@ final class WindowsProcessContainer implements AutoCloseable {
     private final String name = "WorkHub." + UUID.randomUUID().toString().replace("-", "");
     private final Path root;
     private MemorySegment sid;
+    private MemorySegment systemRead;
+    private MemorySegment entry;
     private boolean created;
 
     WindowsProcessContainer(Path root) {
@@ -35,11 +37,15 @@ final class WindowsProcessContainer implements AutoCloseable {
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("缺少工位目录");
     }
 
-    void create(Arena arena) throws IOException {
+    void create(Arena arena, boolean probeSystemRead) throws IOException {
         validateRoot(root);
         var profile = wide(arena, name);
         var result = arena.allocate(ADDRESS);
-        int status = CREATE_PROFILE.number(profile, profile, profile, NULL, 0, result);
+        if (probeSystemRead) {
+            systemRead = WindowsRuntimeCapability.registryRead(arena);
+            entry = WindowsRuntimeCapability.entry(arena, systemRead);
+        }
+        int status = CREATE_PROFILE.number(profile, profile, profile, entry == null ? NULL : entry, entry == null ? 0 : 1, result);
         if (status != 0) throw new IOException("CreateAppContainerProfile HRESULT=" + status);
         created = true;
         sid = result.get(ADDRESS, 0);
@@ -51,7 +57,7 @@ final class WindowsProcessContainer implements AutoCloseable {
         var token = openToken(arena, process);
         try {
             if (tokenInfo(arena, token, 29).get(JAVA_INT, 0) != 1 // TokenIsAppContainer
-                    || tokenInfo(arena, token, 30).get(JAVA_INT, 0) != 0 // TokenCapabilities
+                    || !WindowsRuntimeCapability.matches(tokenInfo(arena, token, 30), systemRead) // TokenCapabilities
                     || EQUAL_SID.number(sid, tokenInfo(arena, token, 31).get(ADDRESS, 0)) == 0) {
                 throw new IOException("AppContainer 身份或能力不匹配");
             }
@@ -60,10 +66,14 @@ final class WindowsProcessContainer implements AutoCloseable {
         }
     }
 
-    /** SECURITY_CAPABILITIES 只设置 package SID。Capabilities、CapabilityCount、Reserved 均保持为零。 */
+    /** SECURITY_CAPABILITIES 仅指定当轮 package SID 和 Node 启动需要的注册表读能力。 */
     MemorySegment capabilities(Arena arena) {
         var security = arena.allocate(24, 8);
         security.set(ADDRESS, 0, sid);
+        if (entry != null) {
+            security.set(ADDRESS, 8, entry);
+            security.set(JAVA_INT, 16, 1);
+        }
         return security;
     }
 

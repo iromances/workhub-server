@@ -22,7 +22,8 @@ final class WindowsProcessApi {
         return SymbolLookup.libraryLookup(dll, Arena.global());
     }
 
-    private static final SymbolLookup WINDOWS = library("kernel32").or(library("advapi32")).or(library("userenv"));
+    private static final SymbolLookup WINDOWS = library("kernel32").or(library("advapi32")).or(library("userenv"))
+            .or(library("kernelbase"));
 
     static final class Function {
         private final String name;
@@ -95,6 +96,8 @@ final class WindowsProcessApi {
             TOKEN = new Function("OpenProcessToken", I, P, I, P),
             TOKEN_INFO = new Function("GetTokenInformation", I, P, I, P, I, P),
             SID_STRING = new Function("ConvertSidToStringSidW", I, P, P),
+            DERIVE = new Function("DeriveCapabilitySidsFromName", I, P, P, P, P, P),
+            SID_LENGTH = new Function("GetLengthSid", I, P),
             EQUAL_SID = new Function("EqualSid", I, P, P),
             SECURITY = new Function("ConvertStringSecurityDescriptorToSecurityDescriptorW", I, P, I, P, P),
             GET_DACL = new Function("GetSecurityDescriptorDacl", I, P, P, P, P),
