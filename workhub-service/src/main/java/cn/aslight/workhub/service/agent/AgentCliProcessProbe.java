@@ -38,9 +38,14 @@ public class AgentCliProcessProbe {
         do {
             descendants.values().forEach(child -> { if (child.isAlive()) child.destroyForcibly(); });
             if (process.isAlive()) process.destroyForcibly();
-            if (!process.isAlive() && descendants.values().stream().noneMatch(ProcessHandle::isAlive)) return true;
+            if (!process.isAlive() && descendants.values().stream().noneMatch(ProcessHandle::isAlive)) return confirmed(process);
             try { Thread.sleep(20); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); return false; }
         } while (System.nanoTime() < until);
-        return !process.isAlive() && descendants.values().stream().noneMatch(ProcessHandle::isAlive);
+        return !process.isAlive() && descendants.values().stream().noneMatch(ProcessHandle::isAlive) && confirmed(process);
+    }
+
+    private static boolean confirmed(Process process) {
+        if (process instanceof WindowsAgentBridge bridge) return bridge.confirmedStopped();
+        return !(process instanceof WindowsAgentProcess job) || job.confirmedStopped();
     }
 }

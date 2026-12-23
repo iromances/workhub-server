@@ -89,6 +89,15 @@ class AgentCliIsolationTest {
             String projected = Files.readString(root.resolve("turn/provider.json"));
             assertTrue(projected.contains(relay.key()));
             assertFalse(projected.contains("synthetic-key") || projected.contains("internal-key") || projected.contains(upstream));
+            // 客户端会比较 JSON.stringify 结果并尝试原地迁移，按字符串核对只读配置的字段顺序。
+            String expected = """
+                    {"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[{"providerId":"fixture",\
+                    "providerName":"fixture","config":{"group":"standard-personal","access":{"type":"api-key","apiKey":"KEY"},\
+                    "api":{"type":"openai-chat-completions","baseUrl":"BASE"},"personalModelIds":["mock"]}}]},\
+                    "modelConfigRules":{"providerModelRules":[],"manualProviderModelRules":[]},\
+                    "defaultModelSelection":{"providerId":"fixture","modelId":"mock","options":{"reasoningLevel":"disabled"}}}}
+                    """;
+            assertEquals(expected.strip(), projected.replace(relay.key(), "KEY").replace(relay.base(), "BASE"));
             assertFalse(relay.mcpUrl().contains("turn="));
             assertEquals(200, send(client, relay.base() + "/chat/completions", relay.key(), "mock"));
             assertEquals(200, send(client, relay.mcpUrl(), relay.key(), "mock"));

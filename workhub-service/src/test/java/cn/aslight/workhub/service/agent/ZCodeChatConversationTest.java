@@ -266,7 +266,11 @@ class ZCodeChatConversationTest {
 
     /** 建会话、订阅并发送消息，返回平台的 inputId；之后处于 RUNNING 之前的 SEND 阶段。 */
     private String send(ZCodeChatConversation conversation, ByteArrayOutputStream out) throws IOException {
-        conversation.start(stub(out));
+        return send(conversation, out, stub(out));
+    }
+
+    private String send(ZCodeChatConversation conversation, ByteArrayOutputStream out, java.io.OutputStream input) throws IOException {
+        conversation.start(input);
         request(out);
         assertNull(conversation.accept(parse(createResult())));
         assertEquals("session/subscribe", request(out).path("method").asText());
@@ -366,6 +370,55 @@ class ZCodeChatConversationTest {
         assertNull(conversation.accept(event(7, "turn-1", "session.updated", Map.of("foo", "bar"))));
         assertNull(conversation.accept(event(8, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "结论", "inputId", inputId))));
         assertEquals("结论", conversation.resultText());
+    }
+
+    /** 原生 Agent 实测先收到两个 completed，再收到父轮完成和 CLI 的后台通知续接。 */
+    private static void completedEarly(ZCodeChatConversation conversation) throws IOException {
+        spawned(conversation, 2, "child-1", "call-1");
+        assertNull(conversation.accept(event(5, "turn-1", "session.updated", taskPayload("child-1", "call-1", "completed", true))));
+        assertNull(conversation.accept(event(6, "turn-1", "session.updated", stopPayload("child-1", "call-1", "completed"))));
+    }
+
+    @Test
+    void earlyBackgroundResultCanArriveInTheNextTurn() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        completedEarly(conversation);
+        assertNotNull(conversation.accept(event(7, "turn-1", "turn.completed",
+                Map.of("resultType", "success", "response", "等待结果", "inputId", inputId))));
+        assertThrows(IllegalStateException.class, conversation::resultText);
+        conversation.accept(event(8, "turn-2", "turn.started", Map.of("inputId", "generated-by-cli", "inputSource", "background-task")));
+        assertNull(conversation.accept(event(9, "turn-2", "turn.completed", Map.of("resultType", "success", "response", "最终结果",
+                "inputId", "generated-by-cli", "backgroundSubagentResultConsumed", true))));
+        assertEquals("最终结果", conversation.resultText());
+    }
+
+    @Test
+    void alreadyConsumedBackgroundResultClosesImmediately() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        String inputId = send(conversation, new ByteArrayOutputStream());
+        completedEarly(conversation);
+        assertNull(conversation.accept(event(7, "turn-1", "turn.completed", Map.of("resultType", "success", "response", "最终结果",
+                "inputId", inputId, "backgroundSubagentResultConsumed", true))));
+        assertEquals("最终结果", conversation.resultText());
+    }
+
+    @Test
+    void olderCliWithoutContinuationOnlyWaitsForDeliveryGrace() throws Exception {
+        var conversation = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"), null, selection(),
+                "核实这批事件", null, null, new Recorded(), LONG_WAIT);
+        var closed = new java.util.concurrent.CountDownLatch(1);
+        var out = new ByteArrayOutputStream();
+        String inputId = send(conversation, out, new java.io.FilterOutputStream(out) {
+            @Override public void close() { closed.countDown(); }
+        });
+        completedEarly(conversation);
+        assertNotNull(conversation.accept(event(7, "turn-1", "turn.completed",
+                Map.of("resultType", "success", "response", "原有结果", "inputId", inputId))));
+        assertTrue(closed.await(5, java.util.concurrent.TimeUnit.SECONDS), "旧版 CLI 没有续接时不应等到长超时");
+        assertEquals("原有结果", conversation.resultText());
     }
 
     /** 前台子代理在同一轮里同步等结果，拖不住本轮：只报了启动、还没结束也不影响收口。 */

@@ -8,7 +8,12 @@ import java.io.IOException;
 
 /** 启动环境必须与本次尝试同寿命。关闭时先撤销网络访问能力。 */
 interface AgentCliLauncher {
-    record Prepared(CliTaskLaunch launch, Runnable release) implements AutoCloseable {
+    @FunctionalInterface
+    interface Starter { Process start() throws IOException; }
+
+    record Prepared(CliTaskLaunch launch, Runnable release, Starter starter) implements AutoCloseable {
+        Prepared(CliTaskLaunch launch, Runnable release) { this(launch, release, launch.builder()::start); }
+        Process start() throws IOException { return starter.start(); }
         @Override public void close() { release.run(); }
     }
 

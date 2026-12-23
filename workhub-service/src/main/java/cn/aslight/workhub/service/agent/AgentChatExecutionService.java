@@ -305,7 +305,7 @@ public class AgentChatExecutionService {
                     AgentTurnKey.of(run.toolToken()));
             intentSaved = true;
             turn.check();
-            process = launch.builder().start();
+            process = prepared.start();
             String startedAt = process.info().startInstant().map(Instant::toString)
                     .orElseThrow(() -> new IllegalStateException("无法取得 CLI 进程启动身份"));
             store.nativeStarted(runId, owner, attempt, process.pid(), startedAt);

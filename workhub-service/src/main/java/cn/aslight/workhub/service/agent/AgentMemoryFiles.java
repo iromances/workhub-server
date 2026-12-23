@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.mcp.security.ServerFileContentMasker;
 import cn.aslight.workhub.model.agent.AgentScope;
+import cn.aslight.workhub.service.runtime.HostTools;
 import cn.aslight.workhub.service.runtime.PrivateFiles;
 
 import java.io.IOException;
@@ -131,11 +132,23 @@ final class AgentMemoryFiles {
         return workspace.resolve("storage/cli/memories/projects").resolve(slug(workspace.resolve("work"))).resolve("memory");
     }
 
-    /** 调用者给出可信根。所有路径分量都要检查，最后一个文件再以 NOFOLLOW 打开。 */
-    static Path checked(Path root, Path target) {
+    private static Path within(Path root, Path target) {
         root = root.toAbsolutePath().normalize();
         Path p = target.toAbsolutePath().normalize();
-        if (!p.startsWith(root) || Files.isSymbolicLink(root)) throw denied();
+        if (!p.startsWith(root)) throw denied();
+        // Windows Path 比较默认忽略大小写，不能让调用者在大小写敏感目录中替换可信前缀。
+        return HostTools.windows() ? root.resolve(root.relativize(p)) : p;
+    }
+
+    /** 调用者给出可信根。所有路径分量都要检查，最后一个文件再以 NOFOLLOW 打开。 */
+    static Path checked(Path root, Path target) {
+        Path p = within(root, target);
+        if (HostTools.windows()) {
+            WindowsAgentFiles.checkTarget(p);
+            return p;
+        }
+        root = root.toAbsolutePath().normalize();
+        if (Files.isSymbolicLink(root)) throw denied();
         Path cursor = root;
         for (Path name : root.relativize(p)) {
             cursor = cursor.resolve(name);
@@ -145,6 +158,7 @@ final class AgentMemoryFiles {
     }
 
     static byte[] read(Path root, Path file, int max) {
+        if (HostTools.windows()) return WindowsAgentFiles.read(within(root, file), max);
         Path p = checked(root, file);
         try {
             if (!Files.isRegularFile(p, NOFOLLOW_LINKS)) throw unavailable();
@@ -165,10 +179,11 @@ final class AgentMemoryFiles {
      * 避免路径检查通过后把某级目录改成链接。无法相对描述符安全打开则不读取产出。
      */
     static byte[] readLive(Path work, Path file, int max) {
-        Path target = checked(work, file);
+        Path target = HostTools.windows() ? within(work, file) : checked(work, file);
         Path attempt = work.getParent();
         Path relative = attempt.relativize(target);
         if (relative.getNameCount() < 2 || relative.getNameCount() > 64 || !relative.startsWith("work")) throw denied();
+        if (HostTools.windows()) return WindowsAgentFiles.read(target, max);
         try (var stream = Files.newDirectoryStream(attempt)) {
             if (!(stream instanceof SecureDirectoryStream<Path> secure)) throw isolation();
             return readRelative(secure, relative, target, max);
@@ -217,6 +232,10 @@ final class AgentMemoryFiles {
     }
 
     static void removeTree(Path path) throws IOException {
+        if (HostTools.windows()) {
+            WindowsAgentFiles.removeTree(path);
+            return;
+        }
         if (Files.notExists(path, NOFOLLOW_LINKS)) return;
         try (var stream = Files.walk(path)) {
             for (Path p : stream.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);

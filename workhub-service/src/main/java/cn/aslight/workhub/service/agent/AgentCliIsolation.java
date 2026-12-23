@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import cn.aslight.workhub.service.ai.*;
 import cn.aslight.workhub.service.runtime.PrivateFiles;
+import cn.aslight.workhub.service.runtime.HostTools;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -57,6 +58,16 @@ final class AgentCliIsolation implements AgentCliLauncher {
             for (int i = 0; i < split; i++) args.set(i, Path.of(args.get(i)).toRealPath().toString());
             List<String> program = args.subList(0, split);
             step = "SANDBOX";
+            if (HostTools.windows()) {
+                if (!zcode || split != 2) throw isolation();
+                var sandbox = new WindowsZCodeSandbox(root, relay.port());
+                var builder = sandbox.prepare(launch.builder().command(args));
+                step = "PROTOCOL";
+                sandbox.checkHelp(builder);
+                turn.check();
+                ready = true;
+                return new Prepared(launch, relay::close, () -> sandbox.start(builder));
+            }
             var sandbox = new AgentCliSandbox(root, program, relay.port(), zcode ? turn.socketDirectory() : root.resolve("tmp"));
             sandbox.verify();
             step = "PROTOCOL";
@@ -98,13 +109,22 @@ final class AgentCliIsolation implements AgentCliLauncher {
             if (!"api-key".equals(access.path("type").asText())) throw isolation();
             relay.bind(new AgentCliRelay.Upstream(api.path("baseUrl").asText(), access.path("apiKey").asText(),
                     modelId, route));
-            var scoped = Map.of("providerId", providerId, "providerName", providerId, "config", Map.of(
-                    "group", "standard-personal", "access", Map.of("type", "api-key", "apiKey", relay.key()),
-                    "api", Map.of("type", type, "baseUrl", relay.base()), "personalModelIds", List.of(modelId)));
-            var provider = Map.of("schemaVersion", 1, "config", Map.of("providerConfigRules",
-                    Map.of("providerRules", List.of(scoped)), "modelConfigRules",
-                    Map.of("providerModelRules", List.of(), "manualProviderModelRules", List.of()),
-                    "defaultModelSelection", selected));
+            // ZCode 按序列化结果检查是否需要升级配置。无序 Map 会触发改写只读文件，
+            // 使客户端回退到空供应商列表。按该版本原生格式逐层固定字段顺序。
+            var provider = json.createObjectNode().put("schemaVersion", 1);
+            var settings = provider.putObject("config");
+            var scoped = settings.putObject("providerConfigRules").putArray("providerRules").addObject();
+            scoped.put("providerId", providerId).put("providerName", providerId);
+            var props = scoped.putObject("config").put("group", "standard-personal");
+            props.putObject("access").put("type", "api-key").put("apiKey", relay.key());
+            props.putObject("api").put("type", type).put("baseUrl", relay.base());
+            props.putArray("personalModelIds").add(modelId);
+            var rulesForModels = settings.putObject("modelConfigRules");
+            rulesForModels.putArray("providerModelRules");
+            rulesForModels.putArray("manualProviderModelRules");
+            var selection = settings.putObject("defaultModelSelection");
+            selection.put("providerId", providerId).put("modelId", modelId);
+            selection.set("options", json.valueToTree(selected.get("options")));
             write(root, root.resolve("turn/provider.json"), json.writeValueAsBytes(provider));
             var builtin = read(staging, staging.resolve("builtin.json"), 2_000_000);
             validateBuiltin(json.readTree(builtin));

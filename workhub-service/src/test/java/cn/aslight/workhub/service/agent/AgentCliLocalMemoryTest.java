@@ -4,21 +4,32 @@ import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.service.ai.*;
 import cn.aslight.workhub.service.runtime.HostTools;
+import cn.aslight.workhub.service.runtime.PrivateFiles;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.*;
+import java.time.Clock;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.*;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.JsonNode;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 /** 仅显式选择该测试才使用已安装程序。临时配置、本机合成模型，不读宿主的账号资料。 */
-@EnabledOnOs(OS.MAC)
+@EnabledOnOs({OS.MAC, OS.WINDOWS})
 @EnabledIfSystemProperty(named = "workhub.test.isolated", matches = "true")
-@Timeout(100)
+@Timeout(300)
 class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
     private static final String MODEL = "fixture-model";
     private static final String SENTINEL = marker();
@@ -38,14 +49,26 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
     private HttpServer server;
     private volatile LocalMemoryMcp tools;
     private static final String CALL = "{\"name\":\"saved\",\"content\":\"MCP-SAVED-LOCAL\"}";
+    private final String reportTitle = "隔离巡检-" + UUID.randomUUID();
+    private final String scheduledInstruction = "提交定时合成巡检报告-" + UUID.randomUUID();
+    private final String nestedQuestion = "仅委派合成任务-" + UUID.randomUUID();
+    private final String childPrompt = "只处理本次合成探针-" + UUID.randomUUID();
+    private final String childReply = "完成合成探针-" + UUID.randomUUID();
+    private final String toolCall = "call_" + UUID.randomUUID();
+    private final CountDownLatch parentTurnCompleted = new CountDownLatch(1);
+    private volatile boolean nested;
 
     @AfterEach void shutdown() { if (server != null) server.stop(0); }
 
-    @Test void zcodeWithSyntheticLoopbackModel() throws Exception { verifyChannel(true); }
-    @Test void codexWithSyntheticLoopbackModel() throws Exception { verifyChannel(false); }
+    // 单次测试贯穿九次独立冷启动。Windows 每次都需验证隔离、复制完整运行包并回收临时身份。
+    @Test @Timeout(2400)
+    void zcodeWithSyntheticLoopbackModel() throws Exception { verifyChannel(true); }
+    @Test @EnabledOnOs(OS.MAC)
+    void codexWithSyntheticLoopbackModel() throws Exception { verifyChannel(false); }
 
     private void verifyChannel(boolean zcode) throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 10);
+        server.setExecutor(Thread::startVirtualThread);
         server.createContext("/mcp", exchange -> tools.handle(exchange));
         server.createContext("/", exchange -> {
             try (exchange) {
@@ -57,14 +80,14 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
                 }
                 requests.add(body.toString());
                 String toolName = null;
-                if (tools != null && tools.turn != null && requests.size() == 1) {
+                if (tools != null && requests.size() == ("submit_report".equals(tools.tool) ? 2 : 1)) {
                     for (var function : body.path("tools")) {
                         var name = (zcode ? function.path("function") : function).path("name").asText();
-                        if ("mcp__workhub_task".equals(name) && function.toString().contains("memory_save")) toolName = "memory_save";
-                        if (name.endsWith("memory_save")) toolName = name;
+                        if ("mcp__workhub_task".equals(name) && function.toString().contains(tools.tool)) toolName = tools.tool;
+                        if (name.endsWith(tools.tool)) toolName = name;
                     }
                 }
-                var response = zcode ? chatCompletion(body.toString(), toolName) : responses(toolName, answer(body.toString()));
+                var response = zcode ? chatCompletion(body, toolName) : responses(toolName, answer(body.toString()));
                 exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
                 exchange.sendResponseHeaders(200, 0);
                 exchange.getResponseBody().write(AgentMemoryFiles.bytes(response));
@@ -79,14 +102,13 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         provider.setDefaultReasoningLevel(zcode ? "disabled" : "low");
         if (zcode) {
             var personal = workspaceRoot.resolve("fixture-provider.json");
-            var builtin = Path.of("/Applications/ZCode.app/Contents/resources/config/provider/zcode-builtin.json");
             var rule = Map.of("providerId", "fixture", "providerName", "Local", "config",
                     Map.of("group", "standard-personal", "access", Map.of("type", "api-key", "apiKey", "fixture-only"),
                     "api", Map.of("type", "openai-chat-completions", "baseUrl", base), "personalModelIds", List.of(MODEL)));
-            Files.write(personal, json.writeValueAsBytes(Map.of("schemaVersion", 1, "config",
+            PrivateFiles.writeNew(personal, json.writeValueAsBytes(Map.of("schemaVersion", 1, "config",
                     Map.of("providerConfigRules", Map.of("providerRules", List.of(rule))))));
             provider.setCliPersonalConfigPath(personal.toString());
-            provider.setCliBuiltinConfigPath(builtin.toString());
+            // 客户端从已安装的 zcode.cjs 位置解析同一发行包的内置定义，个人配置始终指向上面的合成文件。
             provider.setCliCommand("zcode");
             provider.setCliRuntimeCommand(HostTools.executable("node"));
         } else {
@@ -97,7 +119,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         }
         AgentCliProtocol protocol = zcode ? new ZCodeAgentCliProtocol(new ZCodeCliClient(json)) : new CodexAgentCliProtocol(json);
         var cli = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "");
+                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "", WindowsSyntheticTrace.launcher(json));
         var scope = new AgentScope("BL000012", "TEST");
         var prod = new AgentScope("BL000012", "PROD");
         var peer = new AgentScope("BL000013", "TEST");
@@ -135,7 +157,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         memory.delete(agent.id(), "obsolete", "owner", scope, 6L, "delete");
         reopenMemoryStore();
         cli = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "");
+                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "", WindowsSyntheticTrace.launcher(json));
         assertEquals(List.of("added", "approved"), memory.list(agent.id(), "owner", scope).stream()
                 .map(AgentMemoryEntryResponse::name).sorted().toList());
         String other = conversations.create(agent.id(), new AgentConversationCreateRequest(
@@ -147,7 +169,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         requests.clear();
         String endpoint = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
         var withMcp = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
-                List.of(protocol), broadcaster, json, new McpProperties(), LocalMemoryMcp.KEY, "8080", endpoint);
+                List.of(protocol), broadcaster, json, new McpProperties(), LocalMemoryMcp.KEY, "8080", endpoint, WindowsSyntheticTrace.launcher(json));
         conversations.send(agent.id(), other, new AgentMessageSendRequest("使用本轮记忆工具保存测试材料", "save"), "owner");
         var run = store.claim();
         tools = new LocalMemoryMcp(memory, new AgentMcpAuthentication(mapper, json, clock), run.toolToken());
@@ -164,6 +186,144 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         assertTrue(memory.list(agent.id(), "owner").stream().noneMatch(row -> "MCP-SAVED-LOCAL".equals(row.content())));
         assertNull(mapper.memoryBinding(other).sessionStore(), "变更后不能继续使用旧会话存储");
         trace(run.id(), agent.id(), other, "save", zcode ? "ZCODE" : "CODEX", tools.operation);
+        if (zcode) {
+            verifyReport(withMcp, agent.id(), scope);
+            verifyScheduledReport(withMcp, agent.id());
+            verifyNativeAgent(agent.id(), scope);
+        }
+    }
+
+    /** 真实 Agent 后台委派。只有子代理独立请求才能取得随机回执，父轮收到结果后才能答复。 */
+    private void verifyNativeAgent(String agent, AgentScope scope) throws Exception {
+        var protocol = spy(new ZCodeAgentCliProtocol(new ZCodeCliClient(json)));
+        // 只观察真实协议事件，确保子代理完成晚于父会话首轮，避免以固定延时碰运气。
+        doAnswer(invocation -> {
+            var launch = (CliTaskLaunch) invocation.callRealMethod();
+            var dialog = spy((ZCodeChatConversation) launch.conversation());
+            doAnswer(frame -> {
+                JsonNode event = frame.getArgument(0);
+                var result = frame.callRealMethod();
+                if ("turn.completed".equals(event.at("/params/type").asText())) parentTurnCompleted.countDown();
+                return result;
+            }).when(dialog).accept(any());
+            return new CliTaskLaunch(launch.builder(), dialog);
+        }).when(protocol).prepareChat(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        var cli = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
+                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "", WindowsSyntheticTrace.launcher(json));
+        String chat = conversations.create(agent, new AgentConversationCreateRequest("子代理验证", null, null, scope), "owner").id();
+        conversations.send(agent, chat, new AgentMessageSendRequest(nestedQuestion, "subagent"), "owner");
+        var run = store.claim();
+        assertEquals(chat, run.conversationId());
+        requests.clear();
+        tools = null;
+        nested = true;
+        try {
+            cli.execute(run.id(), run.ownerToken());
+        } finally {
+            nested = false;
+        }
+        var completed = store.get(run.id());
+        assertEquals("COMPLETED", completed.status(), completed::errorMessage);
+        assertEquals("收到子代理合成回执", completed.resultText().strip());
+        assertTrue(requests.getFirst().contains(nestedQuestion));
+        assertFalse(requests.getFirst().contains(childPrompt) || requests.getFirst().contains(childReply));
+        assertTrue(requests.stream().anyMatch(r -> r.contains(childPrompt) && !r.contains(nestedQuestion)
+                && !r.contains(childReply)), "独立子代理收到委派指令");
+        assertTrue(requests.stream().anyMatch(r -> r.contains(nestedQuestion) && r.contains(toolCall)
+                && r.contains(childReply)), "主会话收到同一次工具调用的子代理结果");
+        assertTrue(requests.stream().noneMatch(r -> r.contains(OTHER) || r.contains(PROD) || r.contains(PEER)
+                || r.contains(LocalMemoryMcp.KEY) || r.contains(AgentMcpAuthentication.PREFIX)
+                || r.contains(run.toolToken()) || r.contains("fixture-only")));
+        assertTrue(store.events(run.id()).stream().anyMatch(e -> "CHAT_ACTIVITY".equals(e.kind())
+                && "Agent".equals(json.readTree(e.payloadJson()).path("label").asText())));
+        trace(run.id(), agent, chat, "subagent", "ZCODE", childReply);
+    }
+
+    private String nestedReply(JsonNode body) {
+        boolean parent = false;
+        boolean hasCall = false;
+        for (var message : body.path("messages")) {
+            String role = message.path("role").asText();
+            String text = message.path("content").toString();
+            if ("user".equals(role) && text.contains(nestedQuestion)) parent = true;
+            if (parent && "tool".equals(role) && toolCall.equals(message.path("tool_call_id").asText())) hasCall = true;
+            // 当前 ZCode 先给工具启动回执，子代理结果作为 user 通知触发主会话续接。
+            if (hasCall && "user".equals(role) && text.contains(childReply)) return "收到子代理合成回执";
+            if (!parent && "user".equals(role) && text.contains(childPrompt)) {
+                try {
+                    return parentTurnCompleted.await(15, TimeUnit.SECONDS) ? childReply : "父会话首轮未完成";
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return "子代理等待中断";
+                }
+            }
+        }
+        return hasCall ? "等待子代理" : "缺少预期的合成调用";
+    }
+
+    private void verifyReport(AgentChatExecutionService cli, String agent, AgentScope scope) {
+        String chat = conversations.create(agent, new AgentConversationCreateRequest("合成巡检", null, null, scope), "owner").id();
+        conversations.send(agent, chat, new AgentMessageSendRequest("写入并提交合成报告", "report"), "owner");
+        var run = store.claim();
+        assertEquals(chat, run.conversationId());
+        submitReport(cli, run, "report");
+    }
+
+    /** 仅推进 H2 夹具中的时钟，普通定时使用真实派发、原生 CLI 和报告工具。 */
+    private void verifyScheduledReport(AgentChatExecutionService cli, String agent) {
+        var before = memoryStore.head(agent);
+        var schedule = workbench.updateSchedule(agent, new AgentScheduleRequest(
+                workbench.schedule(agent, "owner").version(), "CRON", "0 */5 * * * *", "UTC", "RUN_ONCE", true),
+                scheduledInstruction, "owner", "owner");
+        var due = Clock.fixed(schedule.nextRunAt().toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
+        var dispatcher = new AgentScheduleDispatcher(mapper, conversations, json,
+                new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource())), due);
+        dispatcher.dispatchDue();
+        dispatcher.dispatchDue();
+        assertEquals(1, mapper.countActiveRuns(agent), "同一到期点只派发一次");
+        assertTrue(mapper.findAgent(agent).nextRunAt().isAfter(schedule.nextRunAt()));
+        var run = store.claim();
+        assertNotNull(run);
+        assertEquals(agent, run.agentId());
+        var chat = mapper.findConversation(run.conversationId());
+        assertEquals(AgentConversationEntity.SCHEDULE, chat.source());
+        assertNull(chat.sourceRef());
+        assertEquals("owner", run.requestedBy());
+        assertEquals(AgentMemoryData.Mode.NONE, mapper.memoryContext(run.id()).memoryMode());
+        submitReport(cli, run, "schedule");
+        var context = mapper.memoryContext(run.id());
+        assertEquals("COMMITTED", context.status());
+        assertEquals("[]", context.consumedRefs());
+        assertEquals(before, memoryStore.head(agent));
+        assertTrue(requests.getFirst().contains(scheduledInstruction));
+        assertTrue(requests.stream().noneMatch(r -> MARKER.matcher(r).find() || r.contains("MCP-SAVED-LOCAL")
+                || r.contains("LOCAL-ADDED") || r.contains("OLD-UNUSED-ROW") || r.contains("(approved.md)")
+                || r.contains("(saved.md)") || r.contains("(added.md)") || r.contains("(obsolete.md)")));
+    }
+
+    private void submitReport(AgentChatExecutionService cli, AgentRunEntity run, String probe) {
+        var proxy = new ProxyFactory(new AgentReportToolService(mapper, store, storedReports, memory.runtime(), json));
+        var transaction = new TransactionInterceptor();
+        transaction.setTransactionManager(new DataSourceTransactionManager(jdbc.getDataSource()));
+        transaction.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        proxy.addAdvice(transaction);
+        requests.clear();
+        tools = new LocalMemoryMcp(memory, (AgentReportToolService) proxy.getProxy(),
+                new AgentMcpAuthentication(mapper, json, clock), run.toolToken());
+        cli.execute(run.id(), run.ownerToken());
+        var completed = store.get(run.id());
+        assertEquals("COMPLETED", completed.status(), completed::errorMessage);
+        assertTrue(tools.reportAccepted, () -> tools.methods().toString());
+        assertEquals("本轮合成报告已存档", completed.resultText().strip());
+        assertEquals(1, storedReports.count(run.id()));
+        var report = storedReports.read(run.id());
+        assertEquals(reportTitle, report.path("title").asText());
+        assertEquals("PASS", report.at("/checks/0/outcome").asText());
+        assertTrue(store.events(run.id()).stream().anyMatch(e -> "REPORT_SUBMITTED".equals(e.kind())));
+        assertTrue(requests.stream().noneMatch(r -> r.contains(OTHER) || r.contains(PROD) || r.contains(PEER)
+                || r.contains(LocalMemoryMcp.KEY) || r.contains(AgentMcpAuthentication.PREFIX)
+                || r.contains(tools.turn) || r.contains("fixture-only")));
+        trace(run.id(), run.agentId(), run.conversationId(), probe, "ZCODE", reportTitle);
     }
 
     private String ask(AgentChatExecutionService cli, String agent, String conversation, String expected, String key) {
@@ -203,25 +363,68 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
 
     private static String tag(String id) { return AgentMemoryFiles.hash(id).substring(0, 12); }
 
-    /** 让模拟模型根据实际收到的原生索引发起一次 Read，正文及路径都不由用户消息提供。 */
-    private String chatCompletion(String input, String tool) throws IOException {
+    /** 先解开 JSON 字符串中的反斜杠，再识别供应商实际看到的原生索引。只准操作本次合成投影。 */
+    private Path projectedRoot(JsonNode body) throws IOException {
+        var text = new StringBuilder();
+        for (var message : body.path("messages")) {
+            var content = message.path("content");
+            if (content.isString()) text.append(content.asText()).append('\n');
+            else for (var block : content) text.append(block.path("text").asText("")).append('\n');
+        }
+        String rendered = text.toString().replace('\\', '/');
+        int end = rendered.indexOf("/memory/MEMORY.md (user's auto-memory");
+        int start = rendered.lastIndexOf("Contents of ", end);
+        if (start < 0 || end <= start) throw new IOException("模拟模型未收到原生索引路径");
+        Path memory = Path.of(rendered.substring(start + "Contents of ".length(), end), "memory").normalize();
+        Path turns = workspaceRoot.toRealPath().resolve(".agent-turns");
+        if (!memory.startsWith(turns) || memory.getNameCount() < turns.getNameCount() + 2) throw new IOException("合成目录不匹配");
+        Path root = turns.resolve(turns.relativize(memory).subpath(0, 2));
+        if (!memory.equals(AgentMemoryFiles.nativeDirectory(root))) throw new IOException("合成记忆目录不匹配");
+        return root;
+    }
+
+    private String reportBody() {
+        return """
+                {"reportType":"INSPECTION","title":"%s","conclusion":"仅验证本地合成数据","assessment":"NORMAL",
+                 "scope":{"businessLines":["BL000012"],"environments":["TEST"],"window":{"from":null,"to":null,
+                 "basis":"合成样本"},"repositories":[],"included":[],"excluded":[]},
+                 "checks":[{"key":"probe","category":"合成","title":"读写","outcome":"PASS","result":"已验证"}],
+                 "findings":[],"evidence":[],"actions":[],"limitations":[]}
+                """.formatted(reportTitle);
+    }
+
+    /** 从实际请求生成本轮工具调用。报告文件只能由受限 CLI 自己写入。 */
+    private String chatCompletion(JsonNode body, String tool) throws IOException {
+        String input = body.toString();
         List<?> chunks;
-        int end = input.indexOf("/memory/MEMORY.md (user's auto-memory");
-        int start = input.lastIndexOf("Contents of /", end);
+        boolean report = tools != null && "submit_report".equals(tools.tool);
+        String arguments = report ? "{\"path\":\"work/probe.json\"}" : CALL;
+        if (nested) {
+            if (requests.size() == 1 && input.contains(nestedQuestion)) {
+                for (var entry : body.path("tools")) {
+                    if ("Agent".equals(entry.at("/function/name").asText())) tool = "Agent";
+                }
+                arguments = json.writeValueAsString(Map.of("description", "回传合成标记", "prompt", childPrompt,
+                        "subagent_type", "general-purpose"));
+            }
+        } else if (requests.size() == 1 && report) {
+            tool = "Write";
+            // 普通定时未挂载记忆索引，直接在本轮工作目录写入相对路径。
+            Path path = input.contains(scheduledInstruction) ? Path.of("probe.json") : projectedRoot(body).resolve("work/probe.json");
+            arguments = json.writeValueAsString(Map.of("file_path", path.toString(), "content", reportBody()));
+        } else if (requests.size() == 1 && tool == null && input.contains("(approved.md)")) {
+            tool = "Read";
+            Path path = AgentMemoryFiles.nativeDirectory(projectedRoot(body)).resolve("approved.md");
+            arguments = json.writeValueAsString(Map.of("file_path", path.toString()));
+        }
         if (tool != null) {
-            var function = Map.of("name", tool, "arguments", CALL);
-            var call = Map.of("index", 0, "type", "function", "id", "call_save", "function", function);
-            chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "tool_calls", List.of(call))),
-                    Map.of("index", 0, "delta", Map.of(), "finish_reason", "tool_calls"));
-        } else if (requests.size() == 1 && end > start && start >= 0 && input.contains("(approved.md)")) {
-            Path path = Path.of(input.substring(start + "Contents of ".length(), end), "memory/approved.md").normalize();
-            if (!path.startsWith(workspaceRoot.toRealPath().resolve(".agent-turns"))) throw new IOException("合成目录不匹配");
-            var function = Map.of("name", "Read", "arguments", json.writeValueAsString(Map.of("file_path", path.toString())));
-            var call = Map.of("index", 0, "type", "function", "id", "call_" + AgentMemoryFiles.id(), "function", function);
+            var function = Map.of("name", tool, "arguments", arguments);
+            var call = Map.of("index", 0, "type", "function", "id", nested ? toolCall : "call_" + AgentMemoryFiles.id(), "function", function);
             chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "tool_calls", List.of(call))),
                     Map.of("index", 0, "delta", Map.of(), "finish_reason", "tool_calls"));
         } else {
-            chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "content", answer(input))),
+            String output = nested ? nestedReply(body) : report && tools.reportAccepted ? "本轮合成报告已存档" : answer(input);
+            chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "content", output)),
                     Map.of("index", 0, "delta", Map.of(), "finish_reason", "stop"));
         }
         var s = new StringBuilder();

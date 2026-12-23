@@ -3,11 +3,14 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.model.agent.AgentMemoryData.*;
+import cn.aslight.workhub.service.runtime.HostTools;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
@@ -143,6 +146,47 @@ public class AgentMemoryStore implements AutoCloseable {
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 15_000)
     public void renewStorageProbe() { storage.renew(); }
+
+    /** 只建立新的版本链。旧工位留给管理员盘点和归属人归类，不能据此认定旧库为空或已迁移。 */
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 30_000)
+    public void initializeWindowsMemory() {
+        if (HostTools.windows()) initializeIdleAgents();
+    }
+
+    void initializeIdleAgents() {
+        for (Head head : mapper.idleInitialMemoryHeads()) {
+            try {
+                initializeIsolated(head);
+            } catch (RuntimeException ex) {
+                String reason = ex instanceof AgentMemoryException memory ? memory.code() : ex.getClass().getSimpleName();
+                org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                        "员工新记忆版本初始化未确认，员工={}，原因码={}", head.agentId(), reason);
+            }
+        }
+    }
+
+    boolean initializeIsolated(Head head) {
+        if (!"BLOCKED".equals(head.state()) || head.generation() != 0
+                || head.currentVersionId() != null || head.storeId() != null) return false;
+        // 存储标识、活锁和正式清单均由原版本库核验。准备期间不占用员工锁。
+        var candidate = prepare(head, List.of(), "INITIALIZE_ISOLATED", "system", null);
+        Path version = versionPath(head.agentId(), candidate.version().versionId());
+        boolean published = transaction(() -> {
+            // 定时重试前回收已确认回滚的候选。提交结果不明时保留文件。
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCompletion(int status) {
+                    if (status == STATUS_ROLLED_BACK) clean(version);
+                }
+            });
+            // 与入队、迁移预检和创建共享保持相同的锁顺序，锁内重新检查所有资格。
+            if (mapper.lockAgent(head.agentId()) == null
+                    || !head.equals(mapper.lockIdleInitialMemoryHead(head.agentId()))) return false;
+            publish(candidate, Map.of("source", "WINDOWS", "legacyState", "ISOLATED_PENDING_REVIEW"));
+            return true;
+        });
+        if (!published) clean(version);
+        return published;
+    }
 
     @jakarta.annotation.PreDestroy
     @Override public void close() { storage.close(); }
