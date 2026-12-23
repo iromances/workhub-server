@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.file.*;
-import java.util.ArrayList;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -80,21 +79,13 @@ final class WindowsProcessContainer implements AutoCloseable {
         // 根、程序和本轮配置只读。可写目录本身不能被移除，目录里的文件可改名和删除。
         try (var readonly = security(arena, owner, app, false, false);
              var folder = security(arena, owner, app, true, true);
-             var writable = security(arena, owner, app, true, false);
-             var paths = Files.walk(root)) {
-            // 按句柄确认整棵树没有链接后，从叶到根设置受保护的 ACL，防止父级传播覆盖已定权限。
-            var verified = new ArrayList<Path>();
-            for (Path file : (Iterable<Path>) paths::iterator) {
-                WindowsAgentFiles.check(file);
-                verified.add(file);
-            }
-            for (Path file : verified.reversed()) {
-                var relative = root.relativize(file);
+             var writable = security(arena, owner, app, true, false)) {
+            WindowsAgentFiles.updateTreeSecurity(root, (relative, handle) -> {
                 boolean write = WRITABLE.contains(relative.getName(0).toString()) || relative.startsWith("turn/logs");
                 boolean top = relative.getNameCount() == 1 || relative.equals(Path.of("turn/logs"));
                 var descriptor = !write ? readonly : top ? folder : writable;
-                descriptor.apply(file);
-            }
+                descriptor.apply(handle);
+            });
         }
     }
 
@@ -129,17 +120,15 @@ final class WindowsProcessContainer implements AutoCloseable {
     }
 
     private record Descriptor(MemorySegment value, MemorySegment dacl, MemorySegment label) implements AutoCloseable {
-        void apply(Path file) throws IOException {
-            WindowsAgentFiles.updateSecurity(file, handle -> {
-                try {
-                    int flags = 0x80000004 | (label.address() == 0 ? 0 : 16);
-                    int error = SET_SECURITY.number(handle, 1, flags, NULL, NULL, dacl, label);
-                    if (error != 0) throw new IOException("SetSecurityInfo Win32=" + error);
-                } catch (IOException ex) {
-                    System.getLogger(WindowsProcessContainer.class.getName()).log(System.Logger.Level.ERROR, ex.getMessage());
-                    throw AgentMemoryException.isolation();
-                }
-            });
+        void apply(MemorySegment handle) {
+            try {
+                int flags = 0x80000004 | (label.address() == 0 ? 0 : 16);
+                int error = SET_SECURITY.number(handle, 1, flags, NULL, NULL, dacl, label);
+                if (error != 0) throw new IOException("SetSecurityInfo Win32=" + error);
+            } catch (IOException ex) {
+                System.getLogger(WindowsProcessContainer.class.getName()).log(System.Logger.Level.ERROR, ex.getMessage());
+                throw AgentMemoryException.isolation();
+            }
         }
         @Override public void close() throws IOException { FREE_LOCAL.release(value); }
     }

@@ -9,7 +9,10 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static cn.aslight.workhub.service.agent.AgentMemoryFiles.*;
 import static java.nio.file.StandardOpenOption.*;
@@ -57,7 +60,11 @@ class WindowsAgentFilesTest {
         Path link = Files.createLink(work.resolve("link"), original);
         assertThrows(AgentMemoryException.class, () -> readLive(work, link, 50));
         assertThrows(AgentMemoryException.class, () -> read(root, original, 50));
-        assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.updateSecurity(link, ignored -> fail()));
+        Files.writeString(work.resolve("allowed"), "synthetic");
+        var grants = new AtomicInteger();
+        assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.updateTreeSecurity(work,
+                (path, handle) -> grants.incrementAndGet()));
+        assertEquals(0, grants.get(), "文件树全部通过检查之前不得授予任何权限");
         Files.delete(link);
         // 仅在隔离的测试目录内创建合成目录联接，Windows 普通账号无需符号链接特权。
         var process = new ProcessBuilder("cmd.exe", "/d", "/c", "mklink", "/J", "work\\junction", "other")
@@ -68,11 +75,45 @@ class WindowsAgentFilesTest {
             assertThrows(AgentMemoryException.class, () -> checked(work, junction.resolve("missing")));
             assertThrows(AgentMemoryException.class, () -> readLive(work, junction.resolve("result"), 50));
             assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.check(junction));
+            assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.updateTreeSecurity(work,
+                    (path, handle) -> grants.incrementAndGet()));
+            assertEquals(0, grants.get());
             assertThrows(IOException.class, () -> removeTree(work));
         } finally {
             Files.delete(junction);
         }
         assertEquals("synthetic", Files.readString(original));
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void securityWalkUsesPinnedHandlesInPostOrderAndReleasesEachAfterUse() throws Exception {
+        Path tree = Files.createDirectory(root.resolve("projection"));
+        Path packages = Files.createDirectories(tree.resolve("runtime/glm/packages"));
+        Path live = Files.writeString(packages.resolve("fixture"), "synthetic");
+        for (int i = 0; i < 64; i++) Files.writeString(packages.resolve("sample-" + i), "synthetic");
+        var grants = new ArrayList<Path>();
+        try (var writer = FileChannel.open(live, WRITE)) {
+            assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.updateTreeSecurity(tree,
+                    (path, handle) -> grants.add(path)));
+            assertTrue(grants.isEmpty());
+        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            grants.clear();
+            WindowsAgentFiles.updateTreeSecurity(tree, (path, handle) -> {
+                assertNotEquals(0, handle.address());
+                grants.add(path);
+                if (path.equals(tree.relativize(live))) {
+                    assertThrows(IOException.class, () -> Files.writeString(live, "changed"));
+                    assertThrows(IOException.class, () -> Files.move(packages, tree.resolve("moved")));
+                }
+            });
+            assertEquals(69, grants.size());
+            assertEquals(grants.size(), new HashSet<>(grants).size());
+            assertEquals(List.of(Path.of("runtime/glm/packages"), Path.of("runtime/glm"), Path.of("runtime"), Path.of("")),
+                    grants.subList(grants.size() - 4, grants.size()));
+        }
+        assertEquals("synthetic", Files.readString(live));
+        assertDoesNotThrow(() -> Files.move(packages, tree.resolve("moved")));
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)

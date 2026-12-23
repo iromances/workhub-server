@@ -62,7 +62,6 @@ final class AgentCliIsolation implements AgentCliLauncher {
                 if (!zcode || split != 2) throw isolation();
                 var sandbox = new WindowsZCodeSandbox(root, relay.port());
                 var builder = sandbox.prepare(launch.builder().command(args));
-                WindowsAgentProcess.verify(builder, root);
                 step = "PROTOCOL";
                 sandbox.checkHelp(builder);
                 turn.check();

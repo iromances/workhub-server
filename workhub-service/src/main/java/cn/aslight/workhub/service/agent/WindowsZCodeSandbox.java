@@ -19,7 +19,7 @@ final class WindowsZCodeSandbox {
         this.port = port;
     }
 
-    ProcessBuilder prepare(ProcessBuilder builder) throws IOException {
+    ProcessBuilder prepare(ProcessBuilder builder) throws IOException, InterruptedException {
         var args = new ArrayList<>(builder.command());
         Path node = Path.of(args.get(0)).toRealPath();
         Path script = Path.of(args.get(1)).toRealPath();
@@ -27,8 +27,13 @@ final class WindowsZCodeSandbox {
                 || !script.getFileName().toString().equalsIgnoreCase("zcode.cjs")
                 || !args.subList(2, 4).equals(List.of("app-server", "--stdio"))) throw isolation();
         Path runtime = directory(root, root.resolve("runtime"));
-        Path glm = directory(root, runtime.resolve("glm"));
         copy(node, runtime.resolve("node.exe"));
+        args.set(0, runtime.resolve("node.exe").toString());
+        configureEnvironment(builder, root);
+        builder.command(args).directory(root.resolve("work").toFile());
+        // 探针只运行已投影的 Node 内置模块。先验证工位，再为协议预检及正式 CLI 逐项投影扩展包。
+        WindowsAgentProcess.verify(builder, root);
+        Path glm = directory(root, runtime.resolve("glm"));
         copy(script, glm.resolve("zcode.cjs"));
         Path packages = script.resolveSibling("packages");
         if (Files.isDirectory(packages, NOFOLLOW_LINKS)) {
@@ -51,11 +56,9 @@ final class WindowsZCodeSandbox {
         }
         Path bridge = runtime.resolve("bridge.cjs");
         write(root, bridge, WindowsAgentBridge.module(port));
-        args.set(0, runtime.resolve("node.exe").toString());
         args.set(1, glm.resolve("zcode.cjs").toString());
         args.addAll(1, List.of("--require", bridge.toString()));
-        configureEnvironment(builder, root);
-        return builder.command(args).directory(root.resolve("work").toFile());
+        return builder.command(args);
     }
 
     /** 正式进程与各项探针共享同一份清单，所有用户目录都指向本轮工位。 */

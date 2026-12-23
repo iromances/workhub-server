@@ -6,8 +6,10 @@ import java.lang.invoke.MethodHandle;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-import java.util.function.Consumer;
+import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
 
 import static cn.aslight.workhub.service.agent.AgentMemoryException.*;
@@ -26,6 +28,8 @@ final class WindowsAgentFiles {
             "(?i)(?:CON|PRN|AUX|NUL|CONIN[$]|CONOUT[$]|CLOCK[$]|(?:COM|LPT)[0-9¹²³]) *");
     private static final int DIRECTORY = 0x10, DEVICE_ATTRIBUTE = 0x40, REPARSE = 0x400;
     private static final int READ_DATA = 1, DELETE = 0x10000, READ_CONTROL = 0x20000, WRITE_DAC = 0x40000, WRITE_OWNER = 0x80000;
+    private static final int SECURITY_ACCESS = READ_DATA | READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+    private static final int MAX_TREE_DEPTH = 128, MAX_GRANT_ENTRIES = 32_768;
 
     static void checkName(String name) {
         int dot = name.indexOf('.');
@@ -44,13 +48,20 @@ final class WindowsAgentFiles {
         visit(file, false, 0, (handles, info) -> null);
     }
 
-    /** 只允许在已核实、仍受保护的末级句柄上设置临时授权。句柄归 visit 持有。 */
-    static void updateSecurity(Path file, Consumer<MemorySegment> operation) {
-        if (file.toAbsolutePath().normalize().getNameCount() == 0) throw denied();
-        visit(file, false, READ_DATA | READ_CONTROL | WRITE_DAC | WRITE_OWNER, (handles, info) -> {
-            var leaf = handles.open.getLast();
-            operation.accept(leaf);
-            if (!info.id().equals(handles.info(leaf).id())) throw denied();
+    /**
+     * 仅在启动进程之前执行。第一遍核完整树，第二遍按原父目录、名称、卷和文件标识复核，
+     * 叶到根授权。根句柄跨两遍持有，子句柄与当前递归同寿命，回调不得保存或释放句柄。
+     */
+    static void updateTreeSecurity(Path root, BiConsumer<Path, MemorySegment> operation) {
+        Path path = root.toAbsolutePath().normalize();
+        if (path.getNameCount() == 0 || operation == null) throw denied();
+        visit(path, false, SECURITY_ACCESS, (handles, info) -> {
+            if (!info.directory()) throw denied();
+            var verified = new HashMap<Id, Node>();
+            int limit = Math.min(MAX_TREE_DEPTH, 256 - path.getNameCount());
+            handles.security(info, null, Path.of(""), limit, verified, null);
+            handles.security(info, null, Path.of(""), limit, verified, operation);
+            if (!verified.isEmpty()) throw denied();
             return null;
         });
     }
@@ -92,10 +103,16 @@ final class WindowsAgentFiles {
 
     private record Id(long volume, long low, long high) {}
     private record Info(Id id, boolean directory, long size, long written) {}
+    private record Node(Id parent, String name, Info file) {}
 
     @FunctionalInterface
     private interface Operation<T> {
         T run(Handles handles, Info info) throws Throwable;
+    }
+
+    @FunctionalInterface
+    private interface Child {
+        void visit(String name, Handles handles, Info info) throws Throwable;
     }
 
     private static <T> T visit(Path input, boolean missingAllowed, int access, Operation<T> operation) {
@@ -168,31 +185,56 @@ final class WindowsAgentFiles {
             return info(handle);
         }
 
-        void remove(Info file, int depth) throws Throwable {
-            if (depth > 128) throw denied();
+        void children(Info file, int access, Child visitor) throws Throwable {
+            if (!file.directory()) return;
             var handle = open.getLast();
-            if (file.directory()) {
-                var ioStatus = arena.allocate(16, 8);
-                var entry = arena.allocate(1024, 8);
-                while (true) {
-                    // FileNamesInformation，每次仅取一个目录项。子句柄在其父目录前回收。
-                    int status = (int) Win.NEXT.invokeExact(handle, NULL, NULL, NULL, ioStatus, entry,
-                            1024, 12, (byte) 1, NULL, (byte) 0);
-                    if (status == 0x80000006) break; // STATUS_NO_MORE_FILES
-                    if (status != 0) throw unavailable();
-                    int length = entry.get(JAVA_INT, 8);
-                    if (length <= 0 || length > 510 || length % 2 != 0
-                            || ioStatus.get(JAVA_LONG, 8) < length + 12) throw denied();
-                    String name = new String(entry.asSlice(12, length).toArray(JAVA_CHAR));
-                    if (name.equals(".") || name.equals("..")) continue;
-                    checkName(name);
-                    try (var sub = new Handles()) {
-                        var node = sub.child(handle, name, true, READ_DATA | DELETE);
-                        if (node == null || node.id().volume() != file.id().volume()) throw denied();
-                        sub.remove(node, depth + 1);
-                    }
+            var ioStatus = arena.allocate(16, 8);
+            var entry = arena.allocate(1024, 8);
+            // FileNamesInformation。第二遍仍使用同一个根目录句柄，须显式重置枚举位置。
+            byte restart = 1;
+            while (true) {
+                int status = (int) Win.NEXT.invokeExact(handle, NULL, NULL, NULL, ioStatus, entry,
+                        1024, 12, (byte) 1, NULL, restart);
+                restart = 0;
+                if (status == 0x80000006) break; // STATUS_NO_MORE_FILES
+                if (status != 0) throw unavailable();
+                int length = entry.get(JAVA_INT, 8);
+                if (length <= 0 || length > 510 || length % 2 != 0
+                        || ioStatus.get(JAVA_LONG, 8) < length + 12) throw denied();
+                String name = new String(entry.asSlice(12, length).toArray(JAVA_CHAR));
+                if (name.equals(".") || name.equals("..")) continue;
+                checkName(name);
+                try (var sub = new Handles()) {
+                    var node = sub.child(handle, name, true, access);
+                    if (node == null || node.id().volume() != file.id().volume()) throw denied();
+                    visitor.visit(name, sub, node);
                 }
             }
+        }
+
+        void security(Info file, Id parent, Path relative, int remaining, Map<Id, Node> verified,
+                      BiConsumer<Path, MemorySegment> apply) throws Throwable {
+            if (remaining < 0 || Thread.currentThread().isInterrupted()) throw denied();
+            var expected = new Node(parent, relative.getFileName().toString(), file);
+            if (apply == null) {
+                if (verified.size() >= MAX_GRANT_ENTRIES || verified.putIfAbsent(file.id(), expected) != null) throw denied();
+            } else if (!expected.equals(verified.remove(file.id()))) {
+                throw denied();
+            }
+            // READ_DATA 在目录上即 FILE_LIST_DIRECTORY。两遍都拒绝共享写入和删除。
+            children(file, SECURITY_ACCESS, (name, sub, node) ->
+                    sub.security(node, file.id(), relative.resolve(name), remaining - 1, verified, apply));
+            var handle = open.getLast();
+            if (file.directory() && !file.equals(info(handle))) throw denied();
+            if (apply == null) return;
+            apply.accept(relative, handle);
+            if (!file.id().equals(info(handle).id())) throw denied();
+        }
+
+        void remove(Info file, int depth) throws Throwable {
+            if (depth > MAX_TREE_DEPTH) throw denied();
+            var handle = open.getLast();
+            children(file, READ_DATA | DELETE, (name, sub, node) -> sub.remove(node, depth + 1));
             if (!file.id().equals(info(handle).id())) throw denied();
             // FileDispositionInfo 仅删除已核实的对象，非空目录、重解析点、硬链接等留待补偿。
             var delete = arena.allocateFrom(JAVA_BYTE, (byte) 1);
