@@ -171,7 +171,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         assertTrue(memory.list(agent.id(), "owner").stream().noneMatch(row -> "MCP-SAVED-LOCAL".equals(row.content())));
         assertNull(mapper.memoryBinding(other).sessionStore(), "变更后不能继续使用旧会话存储");
         trace(run.id(), agent.id(), other, "save", zcode ? "ZCODE" : "CODEX", tools.operation);
-        if (zcode && HostTools.windows()) verifyReport(withMcp, agent.id(), scope);
+        if (zcode) verifyReport(withMcp, agent.id(), scope);
     }
 
     private void verifyReport(AgentChatExecutionService cli, String agent, AgentScope scope) {

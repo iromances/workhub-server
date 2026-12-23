@@ -57,6 +57,13 @@ final class WindowsAgentProcess extends Process {
         String env = environment(builder.environment());
         String command = args.stream().map(WindowsAgentProcess::quote).collect(Collectors.joining(" "));
         if (command.length() >= 32767) throw isolation();
+        try {
+            // 先完成全部系统函数绑定。缺少本机 API 时不得进入需要依赖这些函数的收尾。
+            Objects.requireNonNull(CREATE_PROFILE);
+        } catch (LinkageError | RuntimeException ex) {
+            diagnostic("系统接口", ex);
+            throw isolation();
+        }
         var child = new WindowsAgentProcess(root);
         boolean launched = false;
         try (var arena = Arena.ofConfined()) {
@@ -163,14 +170,26 @@ final class WindowsAgentProcess extends Process {
         } catch (IOException | RuntimeException ex) {
             diagnostic("等待", ex);
         } finally {
-            terminateAndRelease();
-            exit.countDown();
+            try { terminateAndRelease(); }
+            finally { exit.countDown(); }
         }
     }
 
+    private static Closeable releaseHandle(MemorySegment handle) {
+        return () -> {
+            if (handle != null && handle.address() != 0) CLOSE.require(handle);
+        };
+    }
+
     private synchronized void terminateAndRelease() {
-        try (var arena = Arena.ofConfined()) {
-            if (job != null && process != null) {
+        // 反序关闭。即便终止或查询失败，也先关闭唯一的 Job 句柄触发 KILL_ON_JOB_CLOSE，
+        // 再释放进程句柄、profile 和 SID。兜底关闭不能代替 Job 清空的证据。
+        try (var profile = container;
+             var releaseProcess = releaseHandle(process);
+             var releaseJob = releaseHandle(job);
+             var arena = Arena.ofConfined()) {
+            if (process != null) {
+                if (job == null) throw new IOException("无法确认已关闭的 Job");
                 STOP_JOB.require(job, 1);
                 var accounting = arena.allocate(48, 8);
                 long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
@@ -181,17 +200,16 @@ final class WindowsAgentProcess extends Process {
                     java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
                 }
             }
-            container.close();
-            stopped = true;
         } catch (IOException | RuntimeException | LinkageError ex) {
             result = -1;
             diagnostic("未确认完整回收", ex);
+            for (var failure : ex.getSuppressed()) diagnostic("清理", failure);
+            return;
         } finally {
-            WindowsProcessApi.close(job);
-            WindowsProcessApi.close(process);
             job = process = null;
             pipes.exited();
         }
+        stopped = true;
     }
 
     private static void diagnostic(String stage, Throwable ex) {
@@ -217,7 +235,13 @@ final class WindowsAgentProcess extends Process {
     @Override public synchronized void destroy() {
         if (job == null) return;
         try { STOP_JOB.require(job, 1); }
-        catch (IOException ex) { diagnostic("终止", ex); }
+        catch (IOException | RuntimeException | LinkageError ex) {
+            // 等待线程可能仍在等父进程退出，不能等它返回才触发最后一个 Job 句柄关闭。
+            diagnostic("终止", ex);
+            var failedJob = job;
+            job = null;
+            WindowsProcessApi.close(failedJob);
+        }
     }
     @Override public Process destroyForcibly() { destroy(); return this; }
 
@@ -236,16 +260,21 @@ final class WindowsAgentProcess extends Process {
             probe.environment().putAll(builder.environment());
             var child = start(probe, root);
             try (var output = child.getInputStream()) {
-                if (!child.waitFor(15, TimeUnit.SECONDS)) throw isolation();
-                if (child.exitValue() != 0 || !child.confirmedStopped()
-                        || !Arrays.equals(output.readNBytes(64), marker.getBytes(StandardCharsets.UTF_8))
-                        || !marker.equals(Files.readString(inside)) || !marker.equals(Files.readString(outside))) {
+                try {
+                    if (!child.waitFor(15, TimeUnit.SECONDS)) throw isolation();
+                } finally {
+                    // 先停止进程树再关管道，防止超时或中断时 close 等待仍持有写端的子进程。
+                    if (child.isAlive()) child.destroyForcibly();
+                    if (!child.waitFor(5, TimeUnit.SECONDS) || !child.confirmedStopped()) throw isolation();
+                }
+                byte[] expected = marker.getBytes(StandardCharsets.UTF_8);
+                if (child.exitValue() != 0
+                        || !Arrays.equals(output.readNBytes(64), expected)
+                        || !Arrays.equals(WindowsAgentFiles.read(inside, 64), expected)
+                        || !Arrays.equals(WindowsAgentFiles.read(outside, 64), expected)) {
                     LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离探针未通过，退出码=" + child.exitValue());
                     throw isolation();
                 }
-            } finally {
-                if (child.isAlive()) child.destroyForcibly();
-                if (!child.waitFor(5, TimeUnit.SECONDS) || !child.confirmedStopped()) throw isolation();
             }
         } finally {
             Files.deleteIfExists(outside);

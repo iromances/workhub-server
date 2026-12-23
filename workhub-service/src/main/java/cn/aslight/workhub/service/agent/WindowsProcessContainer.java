@@ -7,6 +7,8 @@ import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static cn.aslight.workhub.service.agent.WindowsProcessApi.*;
 import static java.lang.foreign.MemorySegment.NULL;
@@ -144,12 +146,25 @@ final class WindowsProcessContainer implements AutoCloseable {
 
     @Override public void close() throws IOException {
         if (!created) return;
-        created = false;
-        try (var arena = Arena.ofConfined()) {
-            if (sid != null && sid.address() != 0) FREE_SID.release(sid);
+        // 删除 profile 和释放 SID 独立收尾。即使删除抛错，也必须且只能释放一次 SID。
+        var identity = sid;
+        sid = null;
+        try (java.io.Closeable releaseSid = () -> {
+            if (identity != null && identity.address() != 0) FREE_SID.release(identity);
+        }; var arena = Arena.ofConfined()) {
             var profile = wide(arena, name);
-            int status = DELETE_PROFILE.number(profile);
-            if (status != 0) throw new IOException("DeleteAppContainerProfile HRESULT=" + status);
+            // 只重试本轮创建的 profile。清理有过失败时保留首次错误，不把补救成功当作可提交。
+            IOException failure = null;
+            for (int attempt = 0; attempt < 4; attempt++) {
+                if (attempt != 0) LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50L << (attempt - 1)));
+                int status = DELETE_PROFILE.number(profile);
+                if (status == 0) {
+                    created = false;
+                    break;
+                }
+                if (failure == null) failure = new IOException("DeleteAppContainerProfile HRESULT=" + status);
+            }
+            if (failure != null) throw failure;
         }
     }
 }

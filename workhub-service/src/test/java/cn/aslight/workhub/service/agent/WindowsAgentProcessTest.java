@@ -46,6 +46,9 @@ class WindowsAgentProcessTest {
         Path node = root.resolve("runtime/node.exe");
         Files.copy(Path.of(HostTools.executable("node")), node);
         var builder = new ProcessBuilder(node.toString(), "-e", """
+                const shell = require('node:child_process').spawnSync(process.env.ComSpec, ['/d','/c','echo WH-NATIVE'],
+                                                                     { encoding:'utf8', timeout:5000 });
+                if (shell.status !== 0 || shell.stdout.trim() !== 'WH-NATIVE') process.exit(21);
                 const child = require('node:child_process').spawn(process.execPath, ['-e','setInterval(()=>{},5000)'],
                                                                  {stdio:'ignore'});
                 child.on('error', () => process.exit(20));
@@ -59,6 +62,7 @@ class WindowsAgentProcessTest {
         var env = builder.environment();
         env.clear();
         env.put("SystemRoot", System.getenv("SystemRoot"));
+        env.put("ComSpec", Path.of(System.getenv("SystemRoot"), "System32", "cmd.exe").toString());
         env.put("USERPROFILE", root.resolve("home").toString());
         env.put("TEMP", root.resolve("tmp").toString());
         WindowsAgentProcess.verify(builder, root);
@@ -72,7 +76,9 @@ class WindowsAgentProcessTest {
                     try { return stdout.readLine(); }
                     catch (java.io.IOException ex) { throw new java.io.UncheckedIOException(ex); }
                 });
-                var pid = Long.parseLong(line.get(15, TimeUnit.SECONDS));
+                var printed = line.get(15, TimeUnit.SECONDS);
+                assertNotNull(printed, () -> "未取得子进程号，退出码=" + (process.isAlive() ? "未知" : process.exitValue()));
+                var pid = Long.parseLong(printed);
                 var child = ProcessHandle.of(pid).orElseThrow();
                 assertTrue(child.isAlive());
                 if (cancel) {

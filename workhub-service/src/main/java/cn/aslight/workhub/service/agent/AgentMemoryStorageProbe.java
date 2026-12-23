@@ -24,6 +24,9 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
  */
 final class AgentMemoryStorageProbe implements AutoCloseable {
     private static final int NONCE_LENGTH = 36;
+    // Windows 的强制锁按请求的缓冲范围检查，JDK 整读 36 字节也可能请求 8192 字节。
+    // 在文件末尾之外单独保留锁位，所有探测者锁同一字节，不改变证明文件长度。
+    private static final long WINDOWS_LOCK_POSITION = 1024 * 1024;
     private record Held(String id, Path file, Object fileKey, FileChannel channel, FileLock lock) {}
     // POSIX 关闭同一进程内指向同一文件的另一描述符可能解除文件锁，进程内复用原描述符。
     private static final Map<String, Held> LOCAL = new ConcurrentHashMap<>();
@@ -118,7 +121,7 @@ final class AgentMemoryStorageProbe implements AutoCloseable {
 
     /** Windows 强制字节区间锁也阻止其他进程读取。只锁随机内容之后的一字节，不扩展文件。 */
     static FileLock proofLock(FileChannel channel) throws IOException {
-        return HostTools.windows() ? channel.tryLock(NONCE_LENGTH, 1, false) : channel.tryLock();
+        return HostTools.windows() ? channel.tryLock(WINDOWS_LOCK_POSITION, 1, false) : channel.tryLock();
     }
 
     private static void verifyContent(FileChannel channel, Operation probe) throws IOException {

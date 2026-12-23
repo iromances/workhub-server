@@ -98,7 +98,12 @@ class WindowsAgentFilesTest {
         try (var channel = FileChannel.open(file, READ, WRITE);
              var lock = AgentMemoryStorageProbe.proofLock(channel)) {
             assertTrue(lock.isValid());
-            assertFalse(lock.overlaps(0, nonce.length()));
+            assertFalse(lock.overlaps(0, 8192));
+            assertEquals(nonce.length(), channel.size());
+            try (var peer = FileChannel.open(file, READ, WRITE)) {
+                assertThrows(java.nio.channels.OverlappingFileLockException.class,
+                        () -> AgentMemoryStorageProbe.proofLock(peer));
+            }
             assertEquals(nonce, Files.readString(file));
             assertEquals(old, WindowsAgentFiles.proofKey(file, nonce.length()));
         }
