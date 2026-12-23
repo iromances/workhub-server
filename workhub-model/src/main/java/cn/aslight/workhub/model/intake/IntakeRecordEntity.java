@@ -36,6 +36,8 @@ public class IntakeRecordEntity {
      * 原始文本内容。
      */
     private String rawContent;
+    /** 企微收录时的超限附件说明，独立于可编辑、可重新增强的结构化内容。 */
+    private String wecomAttachmentNoticesJson;
     /**
      * 研发负责人用户名。
      */
@@ -323,6 +325,14 @@ public class IntakeRecordEntity {
 
     public void setRawContent(String rawContent) {
         this.rawContent = rawContent;
+    }
+
+    public String getWecomAttachmentNoticesJson() {
+        return wecomAttachmentNoticesJson;
+    }
+
+    public void setWecomAttachmentNoticesJson(String wecomAttachmentNoticesJson) {
+        this.wecomAttachmentNoticesJson = wecomAttachmentNoticesJson;
     }
 
     public String getDevelopmentOwnerUserName() {

@@ -43,6 +43,7 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     private static final long DAY = WecomApprovalSyncService.DAY;
     private static final long HOUR = 3600;
     private static final int MB = 1024 * 1024;
+    private static final String LEGACY_DOWNLOAD_ERROR = "企微审批数据不可用或无权访问，请核对单据和应用权限";
 
     private final SysConfigService config = mock(SysConfigService.class);
     private final WecomApprovalClient client = mock(WecomApprovalClient.class);
@@ -59,6 +60,7 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
     private final Set<String> unreadable = new HashSet<>();
     /** 下载会失败的素材标识。 */
     private final Set<String> undownloadable = new HashSet<>();
+    private final Set<String> oversized = new HashSet<>();
     /** 各素材的文件内容与下载响应里的文件名；没配置的素材内容是「内容:素材标识」，响应不带文件名。 */
     private final Map<String, byte[]> bytes = new HashMap<>();
     private final Map<String, String> downloadNames = new HashMap<>();
@@ -605,6 +607,118 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
         assertEquals(3, attachmentRows(row("960").getId()).size());
     }
 
+    @Test
+    void onlyAnExplicitMediaSizeErrorCreatesANoticeAndOtherFilesStillDownload() {
+        ObjectNode info = detailed("dev", "961", NOW - DAY, 1);
+        ((ObjectNode) info.path("sp_record").get(0).path("details").get(0)).put("media_id", "MEDIA-ID-2");
+        info.putArray("comments").addObject().putArray("media_ids").add("MEDIA-ID-3").add("MEDIA-ID-4");
+        remote("dev", info);
+        oversized.addAll(List.of("MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3"));
+        when(client.mediaFilename(any(), any(), eq("MEDIA-ID-2"))).thenReturn("D:\\目录\\审批\r意见.zip");
+        when(client.mediaFilename(any(), any(), eq("MEDIA-ID-3"))).thenReturn("MEDIA-ID-3.zip");
+
+        assertEquals(0, service.runScheduled().failed());
+        var files = publicContent("961").attachments();
+        assertEquals(List.of("需求说明.pdf", "审批意见.zip", "附件3", "附件4"), files.stream()
+                .map(WecomApproval.Attachment::fileName).toList());
+        for (var notice : files.subList(0, 3)) {
+            assertEquals("OVERSIZED", notice.status());
+            assertEquals("文件过大，未下载，请到企微审批原单查看（企微错误码 830002）", notice.note());
+            assertNull(notice.attachmentId());
+            assertNull(notice.fileSize());
+            assertNull(notice.fileSha256());
+        }
+        assertFalse(json.writeValueAsString(files).contains("MEDIA-ID"));
+        assertEquals("SYNCED", files.get(3).status());
+        assertEquals(1, attachmentRows(row("961").getId()).size());
+        assertEquals(WecomApproval.ContentStatus.INCOMPLETE.code, row("961").getContentStatus());
+
+        info.put("sp_status", 2);
+        clock.advance(HOUR);
+        service.runScheduled();
+        assertEquals(files, publicContent("961").attachments(), "审批状态变化不应重复尝试同一份大附件");
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3", "MEDIA-ID-4"), downloadCalls);
+        verify(client, times(2)).mediaFilename(any(), any(), any());
+        verify(client, never()).mediaFilename(any(), any(), eq("MEDIA-ID-1"));
+    }
+
+    @Test
+    void savesTheNoticeBeforeAnOptionalFileNameRequestCanExhaustTheBudget() {
+        when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn(null);
+        var info = detailed("dev", "962", NOW - DAY, 1);
+        info.putArray("comments").addObject().putArray("media_ids").add("MEDIA-ID-2").add("MEDIA-ID-3");
+        remote("dev", info);
+        oversized.add("MEDIA-ID-2");
+        // 列表、详情、普通附件、830002 响应，下一次取名请求前预算用完。
+        clock.stepSeconds = WecomApprovalSyncService.SCHEDULED_TIME_BUDGET / 4;
+        assertTrue(service.runScheduled().message().contains("本轮时间用完"));
+        assertEquals("OVERSIZED", publicContent("962").attachments().get(1).status());
+        assertEquals("附件2", publicContent("962").attachments().get(1).fileName());
+        assertEquals(WecomApproval.ContentStatus.PENDING.code, row("962").getContentStatus());
+        clock.stepSeconds = 0;
+        service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-1", "MEDIA-ID-2", "MEDIA-ID-3"), downloadCalls);
+        verify(client, never()).mediaFilename(any(), any(), any());
+        assertEquals(WecomApproval.ContentStatus.INCOMPLETE.code, row("962").getContentStatus());
+        assertEquals(2, attachmentRows(row("962").getId()).size());
+    }
+
+    @Test
+    void rechecksOnlyExhaustedLegacyErrorsOnceAndKeepsCompletedFilesAcrossInterruption() {
+        when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn(null);
+        var info = detailed("dev", "963", NOW - 6 * DAY, 2);
+        info.putArray("comments").addObject().putArray("media_ids")
+                .add("MEDIA-ID-2").add("MEDIA-ID-3").add("MEDIA-ID-4");
+        remote("dev", info);
+        undownloadable.addAll(List.of("MEDIA-ID-2", "MEDIA-ID-3", "MEDIA-ID-4"));
+        service.runScheduled();
+        var row = row("963");
+        var stored = WecomApprovalContent.fromJson(row.getContentJson());
+        var previous = stored.attachments();
+        var legacy = stored.with(List.of(previous.get(0), previous.get(1).gaveUp(LEGACY_DOWNLOAD_ERROR),
+                previous.get(2).gaveUp(LEGACY_DOWNLOAD_ERROR), previous.get(3).gaveUp("企微应用缺少审批读取权限，请联系管理员")));
+        mapper.updateContent(row.getId(), WecomApprovalContent.toJson(legacy), legacy.status().code);
+        downloadCalls.clear();
+        undownloadable.clear();
+        oversized.add("MEDIA-ID-2");
+        doAnswer(call -> {
+            downloadCalls.add("MEDIA-ID-3");
+            throw new IllegalArgumentException(LEGACY_DOWNLOAD_ERROR);
+        }).when(client).download(any(), any(), eq("MEDIA-ID-3"), anyInt());
+
+        // 已结束且未满一天的审批单不为旧错误额外发请求。
+        clock.advance(HOUR);
+        service.runScheduled();
+        assertTrue(downloadCalls.isEmpty());
+        clock.advance(DAY);
+        clock.stepSeconds = WecomApprovalSyncService.SCHEDULED_TIME_BUDGET / 2;
+        assertTrue(service.runScheduled().message().contains("本轮时间用完"));
+        assertEquals(WecomApproval.ContentStatus.PENDING.code, row("963").getContentStatus());
+        assertTrue(downloadCalls.isEmpty());
+        clock.stepSeconds = 0;
+        assertEquals(1, service.runScheduled().failed());
+        var files = WecomApprovalContent.fromJson(row("963").getContentJson()).attachments();
+        assertEquals(previous.get(0), files.get(0));
+        assertEquals("OVERSIZED", files.get(1).status());
+        assertEquals("附件2", files.get(1).fileName());
+        assertEquals("FAILED", files.get(2).status());
+        assertEquals(4, files.get(2).attempts());
+        assertEquals(legacy.attachments().get(3), files.get(3));
+        assertEquals(1, attachmentRows(row.getId()).size());
+        clock.advance(DAY);
+        service.runScheduled();
+        assertEquals(List.of("MEDIA-ID-2", "MEDIA-ID-3"), downloadCalls);
+        verify(client).mediaFilename(any(), any(), eq("MEDIA-ID-2"));
+    }
+
+    @Test
+    void unknownUnsafeOrOverlongMediaNamesUseTheProvidedFallback() {
+        assertNull(WecomApprovalContent.safeMediaName("../..", "MEDIA-ID", null));
+        assertNull(WecomApprovalContent.safeMediaName(null, "MEDIA-ID", null));
+        assertEquals("附件1", WecomApprovalContent.safeMediaName("a".repeat(256), "MEDIA-ID", "附件1"));
+        assertEquals("附件1", WecomApprovalContent.safeMediaName("目录/MEDIA-ID.pdf", "MEDIA-ID", "附件1"));
+    }
+
     /** 一张单的附件总大小上限 50 MB（与页面收录一致）：超出的附件不再下载，如实标记，不算读取失败。 */
     @Test
     void givesUpAttachmentsBeyondTheTotalSizeOfOneApproval() {
@@ -1030,6 +1144,9 @@ class WecomApprovalSyncServiceTest extends WecomApprovalSyncTestBase {
             clock.tick();
             String mediaId = call.getArgument(2);
             downloadCalls.add(mediaId);
+            if (oversized.contains(mediaId)) {
+                throw new WecomApprovalClient.MediaTooLarge();
+            }
             if (undownloadable.contains(mediaId)) {
                 throw new IllegalArgumentException("企微附件不存在或已失效");
             }

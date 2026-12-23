@@ -37,7 +37,48 @@ public record IntakeDetailResponse(Long id,
                                    LocalDateTime createdAt,
                                    LocalDateTime updatedAt,
                                    IntakeProcessInfoResponse processInfo,
-                                   String aiAgentId) {
+                                   String aiAgentId,
+                                   List<WecomApproval.AttachmentNotice> attachmentNotices) {
+
+    public IntakeDetailResponse {
+        attachmentNotices = attachmentNotices == null ? List.of() : List.copyOf(attachmentNotices);
+    }
+
+    public IntakeDetailResponse(Long id,
+                                String sourceType,
+                                String sourceChannel,
+                                String externalMessageId,
+                                String senderName,
+                                String developmentOwnerUserName,
+                                String developmentStandard,
+                                LocalDateTime receivedAt,
+                                String demandStatus,
+                                String pausePreviousDemandStatus,
+                                String pauseReason,
+                                LocalDate pauseDate,
+                                String rawContent,
+                                IntakeStructuredData structuredData,
+                                List<String> involvedSystems,
+                                List<IntakeRelatedWorkItemResponse> relatedWorkItems,
+                                List<IntakeHistoryResponse> histories,
+                                String status,
+                                String enrichmentStatus,
+                                String enrichmentErrorSummary,
+                                LocalDateTime enrichmentUpdatedAt,
+                                IntakeAIDraft aiDraft,
+                                List<AttachmentResponse> attachments,
+                                List<IntakeTodoResponse> todos,
+                                Long convertedWorkItemId,
+                                LocalDateTime createdAt,
+                                LocalDateTime updatedAt,
+                                IntakeProcessInfoResponse processInfo,
+                                String aiAgentId) {
+        this(id, sourceType, sourceChannel, externalMessageId, senderName, developmentOwnerUserName, developmentStandard,
+                receivedAt, demandStatus, pausePreviousDemandStatus, pauseReason, pauseDate, rawContent, structuredData,
+                involvedSystems, relatedWorkItems, histories, status, enrichmentStatus, enrichmentErrorSummary,
+                enrichmentUpdatedAt, aiDraft, attachments, todos, convertedWorkItemId, createdAt, updatedAt, processInfo,
+                aiAgentId, List.of());
+    }
 
     public IntakeDetailResponse(Long id,
                                    String sourceType,

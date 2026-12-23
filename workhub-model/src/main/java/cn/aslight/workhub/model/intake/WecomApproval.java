@@ -52,8 +52,8 @@ public final class WecomApproval {
 
     /**
      * 企微审批同步入库的一个附件（REQ-47e72fa4 v1.3）。attachmentId 是附件表的主键，用它经
-     * get_intake_attachment 读正文、经 download_intake_attachment 下载原件。status 取 SYNCED、FAILED、PENDING，
-     * 未同步成功时没有 attachmentId，note 说明原因。
+     * get_intake_attachment 读正文、经 download_intake_attachment 下载原件。status 取 SYNCED、FAILED、PENDING、
+     * OVERSIZED。OVERSIZED 表示企微明确报 830002，仅显示名称和说明，没有原件或 attachmentId。
      */
     public record Attachment(String fileName, Long attachmentId, Long fileSize, String fileSha256, String status,
                              String note) {
@@ -124,7 +124,15 @@ public final class WecomApproval {
                              boolean historyComplete, Long historyCoveredUntil) {
     }
 
+    /** position 从 1 开始，按原单顺序定位同名文件。说明项没有附件 ID 或下载地址。 */
+    public record AttachmentNotice(int position, String fileName, String note) {}
+
     public record Preview(Summary summary, String department, List<IntakeStructuredField> fields,
-                          List<String> opinions, List<String> comments, List<String> attachments, String fingerprint) {
+                          List<String> opinions, List<String> comments, List<String> attachments, String fingerprint,
+                          List<AttachmentNotice> attachmentNotices) {
+        public Preview(Summary summary, String department, List<IntakeStructuredField> fields,
+                       List<String> opinions, List<String> comments, List<String> attachments, String fingerprint) {
+            this(summary, department, fields, opinions, comments, attachments, fingerprint, List.of());
+        }
     }
 }

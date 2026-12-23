@@ -57,6 +57,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
@@ -1341,6 +1342,10 @@ public class IntakeService {
         entity.setDevelopmentStandard(normalizeDevelopmentStandard(request.developmentStandard()));
         entity.setAiAgentId(trimToNull(request.aiAgentId()));
         List<IntakeStructuredField> fields = WecomApprovalMaterial.apply(entity, source.preview(), line);
+        var notices = source.preview().attachmentNotices();
+        if (notices != null && !notices.isEmpty()) {
+            entity.setWecomAttachmentNoticesJson(objectMapper.writeValueAsString(notices));
+        }
         insertPending(entity);
         var values = intakeStructuredFieldNormalizer.toFieldEntitiesFromList(entity.getId(), fields);
         if (!values.isEmpty()) {
@@ -1898,8 +1903,27 @@ public class IntakeService {
                 entity.getCreatedAt(),
                 entity.getUpdatedAt(),
                 IntakeProcessInfoSupport.read(entity, structuredData, objectMapper),
-                entity.getAiAgentId()
+                entity.getAiAgentId(),
+                readAttachmentNotices(entity)
         );
+    }
+
+    private List<WecomApproval.AttachmentNotice> readAttachmentNotices(IntakeRecordEntity entity) {
+        String json = entity.getWecomAttachmentNoticesJson();
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<WecomApproval.AttachmentNotice> notices = objectMapper.readValue(json, new TypeReference<>() {});
+            return notices == null ? List.of() : notices.stream()
+                    .filter(item -> item != null && item.position() > 0
+                            && trimToNull(item.fileName()) != null && trimToNull(item.note()) != null)
+                    .toList();
+        } catch (JacksonException ex) {
+            // 说明损坏不能阻止下载已入库的附件，也不将外部文件名或原始数据写入日志。
+            log.warn("企微附件说明解析失败，需求 ID={}", entity.getId());
+            return List.of();
+        }
     }
 
     private IntakeStructuredData toStructuredData(IntakeRecordEntity entity) {

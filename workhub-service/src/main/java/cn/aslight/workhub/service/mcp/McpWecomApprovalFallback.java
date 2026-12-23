@@ -30,9 +30,9 @@ public class McpWecomApprovalFallback {
     /** 正文与附件都已同步：三个工具共用。 */
     static final String SYNCED_NOTE = NOT_IN_INTAKE_LIST
             + "；以下为企微审批同步记录的概要、表单正文与附件，该审批单尚未录入需求清单。"
-            + "附件用 attachmentId 经 get_intake_attachment 读取正文、经 download_intake_attachment 下载原件，两者都传 approvalCode。";
+            + "已同步的附件用 attachmentId 经 get_intake_attachment 读取正文、经 download_intake_attachment 下载原件，两者都传 approvalCode。";
     /** 有附件没能从企微同步下来。 */
-    static final String PARTIAL_NOTE = SYNCED_NOTE + "有附件未能同步，见各附件的 status 与 note。";
+    static final String PARTIAL_NOTE = SYNCED_NOTE + "部分附件没有原件，请按各附件的 status 与 note 核对原因。";
     /** 企微返回的数据解析失败，没有正文。 */
     static final String FAILED_NOTE = NOT_IN_INTAKE_LIST
             + "；以下为企微审批同步记录的概要，该审批单尚未录入需求清单。表单正文与附件未能同步（企微返回的数据解析失败），可先收录后读取。";

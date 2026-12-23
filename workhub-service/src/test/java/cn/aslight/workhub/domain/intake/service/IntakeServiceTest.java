@@ -15,6 +15,7 @@ import cn.aslight.workhub.model.intake.IntakeStageActionRequest;
 import cn.aslight.workhub.model.intake.IntakeUploadRequest;
 import cn.aslight.workhub.model.intake.IntakeZentaoLinkRequest;
 import cn.aslight.workhub.model.intake.IntakeSummaryResponse;
+import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import org.junit.jupiter.api.Test;
@@ -43,6 +44,62 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class IntakeServiceTest {
+
+    @Test
+    void approvalKeepsOnlyDisplayNoticesAlongsideRealFiles() {
+        IntakeMapper mapper = mock(IntakeMapper.class);
+        AttachmentService files = mock(AttachmentService.class);
+        ObjectMapper json = new ObjectMapper();
+        IntakeService service = new IntakeService(mapper, mock(IntakeHistoryMapper.class), files,
+                new IntakeStructuredDataExtractor(), mock(IntakeEnrichmentService.class),
+                mock(CodexCliSqlDraftGenerator.class), json);
+        when(mapper.insert(any())).thenAnswer(call -> {
+            IntakeRecordEntity row = call.getArgument(0);
+            row.setId(323L);
+            when(mapper.findById(323L)).thenReturn(row);
+            return 1;
+        });
+        var notices = List.of(
+                new WecomApproval.AttachmentNotice(2, "归档.zip", WecomApprovalContent.OVERSIZED_NOTE),
+                new WecomApproval.AttachmentNotice(3, "归档.zip", WecomApprovalContent.OVERSIZED_NOTE));
+        var summary = new WecomApproval.Summary("202612170001", "DEVELOPMENT", "研发需求", 1766200000L,
+                2, "张三", false);
+        var preview = new WecomApproval.Preview(summary, "研发部", List.of(), List.of(), List.of(),
+                List.of("清单.xlsx", "归档.zip", "归档.zip"), "fingerprint", notices);
+        var source = new WecomApprovalService.Source("WECOM:demo:202612170001", preview, List.of(
+                new WecomApprovalParser.Media("private-1", "清单.xlsx"),
+                new WecomApprovalParser.Media("private-2", "归档.zip"),
+                new WecomApprovalParser.Media("private-3", "归档.zip")));
+        var request = new WecomApproval.Import(summary.approvalCode(), preview.fingerprint(), "BL_TEST",
+                "owner", null, null);
+        var file = new WecomApprovalClient.Download("清单.xlsx", "application/octet-stream", new byte[]{1});
+        var detail = service.saveApproval(request, "admin", source, List.of(file));
+
+        verify(files).saveIntakeAttachment(any(), any(), any(), any());
+        verify(files).saveIntakeAttachment(323L, file.filename(), file.contentType(), file.bytes());
+        assertEquals(notices, detail.attachmentNotices());
+        var stored = mapper.findById(323L);
+        assertEquals(json.writeValueAsString(notices), stored.getWecomAttachmentNoticesJson());
+        stored.setRawContent("企微附件：无关的展示文字");
+        stored.setStructuredDataJson("{\"attachmentSummaries\":[]}");
+        assertEquals(notices, service.detail(323L).attachmentNotices());
+    }
+
+    @Test
+    void oldAndMalformedNoticesDoNotCreateFakeAttachmentsOrBlockDetails() {
+        IntakeMapper mapper = mock(IntakeMapper.class);
+        IntakeService service = identityService(mapper, mock(IntakeHistoryMapper.class));
+        var row = importedIntake("企微审批导入", "张三", "研发部", null, "企微附件：仅有原文.zip");
+        when(mapper.findById(323L)).thenReturn(row);
+        assertEquals(List.of(), service.detail(323L).attachmentNotices());
+
+        for (String invalid : List.of("invalid", "[null]", "[{}]")) {
+            row.setWecomAttachmentNoticesJson(invalid);
+            var detail = service.detail(323L);
+            assertEquals(List.of(), detail.attachmentNotices());
+            assertTrue(detail.attachments().isEmpty());
+        }
+    }
 
     @Test
     void initialUploadDefersExportWhileAppendedAndReplacedMaterialsScheduleExport() {

@@ -28,7 +28,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
- * 查询和下载均在写事务之外进行，保存时只信任本次从企微重新取得的数据。
+ * 查询和下载均在写事务之外进行，收录以实时原单为准。已确认 830002 的同单同素材可复用文件名和原因。
  * 列表的数据查同步表（REQ-1a5980f6），不调企微；预览与收录仍实时读企微。
  * MCP 在需求清单未命中审批编号时回退查同步表的概要与正文（REQ-47e72fa4），同样不调企微。
  * 列表里审批人的姓名在 WorkHub 没有对应账号时会读一次企微通讯录（REQ-c90e9b73，带缓存，读不到就用 userid）。
@@ -223,9 +223,9 @@ public class WecomApprovalService {
         if (!source.preview().fingerprint().equals(request.fingerprint())) {
             throw new IllegalArgumentException("审批单内容或状态已变化，请重新预览");
         }
-        List<Download> files = download(scope, source);
+        var prepared = download(scope, source);
         try {
-            return intake.saveApproval(request, operator, source, files);
+            return intake.saveApproval(request, operator, prepared.source(), prepared.files());
         } catch (DuplicateKeyException duplicate) {
             if (mapper.existsApproval(source.externalId(), request.approvalCode())) {
                 throw new IllegalArgumentException("该审批单已录入，请勿重复导入");
@@ -252,9 +252,50 @@ public class WecomApprovalService {
         String externalId = externalId(scope, code);
         String fingerprint = fingerprint(externalId + "\n" + type + "\n" + summary.applicant()
                 + "\n" + content.department() + "\n" + info);
+        var known = oversizedNames(scope, summary, parsed.media());
+        var names = new ArrayList<String>();
+        var notices = new ArrayList<WecomApproval.AttachmentNotice>();
+        for (var item : parsed.media()) {
+            String fallback = content.attachments().get(names.size()).fileName();
+            if (known.containsKey(item.id())) {
+                String name = WecomApprovalContent.safeMediaName(known.get(item.id()), item.id(), null);
+                // 同步轮次可能刚好在查文件名前结束。只补读响应头，不再尝试获取已确认过大的原件。
+                if (name == null || name.matches("附件[0-9]+")) {
+                    name = oversizedName(scope, item, fallback);
+                }
+                notices.add(notice(names.size() + 1, name));
+                names.add(name);
+            } else {
+                names.add(fallback);
+            }
+        }
         return new Source(externalId, new WecomApproval.Preview(summary, content.department(), content.fields(),
-                content.opinions(), content.comments(),
-                content.attachments().stream().map(WecomApproval.Attachment::fileName).toList(), fingerprint), parsed.media());
+                content.opinions(), content.comments(), List.copyOf(names), fingerprint, List.copyOf(notices)), parsed.media());
+    }
+
+    /** 旧的“无权访问”、本地大小限制和其他失败都不能代替企微 830002。预览不请求原件。 */
+    private Map<String, String> oversizedNames(Scope scope, WecomApproval.Summary summary, List<Media> media) {
+        if (media.isEmpty()) {
+            return Map.of();
+        }
+        var row = syncMapper.findApproval(scope.corpId(), summary.approvalCode());
+        if (row == null || row.getContentJson() == null || !scope.corpId().equals(row.getCorpId())
+                || !summary.approvalCode().equals(row.getApprovalCode())
+                || !scope.templates().get(summary.templateType()).equals(row.getTemplateId())) {
+            return Map.of();
+        }
+        var names = new HashMap<String, String>();
+        try {
+            for (var item : WecomApprovalContent.fromJson(row.getContentJson()).attachments()) {
+                if (WecomApprovalContent.OVERSIZED.equals(item.status()) && item.mediaId() != null) {
+                    names.put(item.mediaId(), item.fileName());
+                }
+            }
+        } catch (IllegalStateException invalid) {
+            // 缓存不可读时重新走正常下载校验，不能仅凭历史错误跳过。
+            return Map.of();
+        }
+        return names;
     }
 
     private boolean validCode(String code) {
@@ -282,10 +323,34 @@ public class WecomApprovalService {
         return "WECOM:" + scope.corpId() + ":" + code;
     }
 
-    private List<Download> download(Scope scope, Source source) {
+    private record Prepared(Source source, List<Download> files) {}
+
+    private static WecomApproval.AttachmentNotice notice(int position, String name) {
+        return new WecomApproval.AttachmentNotice(position, name, WecomApprovalContent.OVERSIZED_NOTE);
+    }
+
+    private String oversizedName(Scope scope, Media medium, String fallback) {
+        String name = medium.filename();
+        if (name == null || name.isBlank()) {
+            name = client.mediaFilename(scope.corpId(), scope.secret(), medium.id());
+        }
+        return WecomApprovalContent.safeMediaName(name, medium.id(), fallback);
+    }
+
+    private Prepared download(Scope scope, Source source) {
+        var preview = source.preview();
+        var names = new ArrayList<>(preview.attachments());
+        var notices = new ArrayList<WecomApproval.AttachmentNotice>();
+        var known = new HashMap<Integer, WecomApproval.AttachmentNotice>();
+        preview.attachmentNotices().forEach(item -> known.put(item.position(), item));
         List<Download> files = new ArrayList<>();
         int remaining = 50 * MB;
-        for (Media medium : source.media()) {
+        for (int index = 0; index < source.media().size(); index++) {
+            Media medium = source.media().get(index);
+            if (known.containsKey(index + 1)) {
+                notices.add(known.get(index + 1));
+                continue;
+            }
             int limit = Math.min(20 * MB, remaining);
             if (limit <= 0) {
                 throw new IllegalArgumentException("审批单附件总大小不能超过 50 MB");
@@ -293,21 +358,33 @@ public class WecomApprovalService {
             Download file;
             try {
                 file = client.download(scope.corpId(), scope.secret(), medium.id(), limit);
+            } catch (WecomApprovalClient.MediaTooLarge ex) {
+                String name = oversizedName(scope, medium, names.get(index));
+                names.set(index, name);
+                notices.add(notice(index + 1, name));
+                continue;
             } catch (WecomApprovalClient.TooLarge ex) {
                 throw new IllegalArgumentException("附件为空或超过大小限制，单个 20 MB，合计 50 MB");
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalArgumentException("附件 " + (index + 1) + "，" + ex.getMessage());
             }
             if (file.bytes() == null || file.bytes().length == 0 || file.bytes().length > limit) {
                 throw new IllegalArgumentException("附件为空或超过大小限制，单个 20 MB，合计 50 MB");
             }
             remaining -= file.bytes().length;
-            String fallback = source.preview().attachments().get(files.size());
+            String fallback = names.get(index);
             String name = WecomApprovalContent.safeName(file.filename(), fallback);
             if (name.equals(medium.id()) || (medium.id().length() > 16 && name.contains(medium.id()))) {
                 name = fallback;
             }
             files.add(new Download(name, file.contentType(), file.bytes()));
         }
-        return files;
+        if (!notices.isEmpty()) {
+            var resolved = new WecomApproval.Preview(preview.summary(), preview.department(), preview.fields(),
+                    preview.opinions(), preview.comments(), List.copyOf(names), preview.fingerprint(), List.copyOf(notices));
+            source = new Source(source.externalId(), resolved, source.media());
+        }
+        return new Prepared(source, files);
     }
 
     private String fingerprint(String value) {
