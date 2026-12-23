@@ -6,9 +6,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import tools.jackson.databind.ObjectMapper;
 
-import java.io.*;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.nio.file.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,6 +26,15 @@ class WindowsAgentBridgeTest {
     @TempDir Path root;
     @Test @Timeout(35)
     void separatesCliAndModelAndMcpStreams() throws Exception {
+        verify(false);
+    }
+
+    @Test @Timeout(95) @EnabledOnOs(OS.WINDOWS)
+    void isolatedClientForwardsModelAndMcp() throws Exception {
+        verify(true);
+    }
+
+    private void verify(boolean confined) throws Exception {
         var calls = new AtomicInteger();
         var auth = new AtomicInteger();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
@@ -65,7 +77,27 @@ class WindowsAgentBridgeTest {
             env.keySet().removeIf(k -> !k.equalsIgnoreCase("SystemRoot") && !k.equalsIgnoreCase("WINDIR"));
             env.put("HOME", root.toString());
             env.put("USERPROFILE", root.toString());
-            var process = new WindowsAgentBridge(builder.start(), relay.port());
+            Process nativeProcess;
+            if (confined) {
+                Path turn = root.toRealPath().resolve(".agent-turns/employee").resolve(java.util.UUID.randomUUID().toString());
+                for (String folder : java.util.List.of("work", "runtime", "tmp", "home", "storage", "turn/logs")) {
+                    Files.createDirectories(turn.resolve(folder));
+                }
+                var node = Files.copy(Path.of(HostTools.executable("node")), turn.resolve("runtime/node.exe"));
+                builder.command().set(0, node.toString());
+                builder.command().set(2, Files.copy(bridge, turn.resolve("runtime/bridge.cjs")).toString());
+                builder.command().addAll(1, java.util.List.of("--require", WindowsZCodeSandbox.projectStdio(turn).toString()));
+                builder.directory(turn.resolve("work").toFile());
+                WindowsZCodeSandbox.configureEnvironment(builder, turn);
+                WindowsAgentProcess.verify(builder, turn);
+                nativeProcess = WindowsAgentProcess.start(builder, turn, true);
+            } else nativeProcess = builder.start();
+            var process = new WindowsAgentBridge(nativeProcess, relay.port());
+            var deadline = Thread.ofVirtual().start(() -> {
+                try {
+                    if (!process.waitFor(40, TimeUnit.SECONDS)) process.destroyForcibly();
+                } catch (InterruptedException ignored) { }
+            });
             try {
                 var line = new ObjectMapper().writeValueAsString(java.util.Map.of("url", relay.base(), "key", relay.key(),
                         "body", java.util.Map.of("model", "fixture", "data", "测".repeat(42000))));
@@ -74,14 +106,16 @@ class WindowsAgentBridgeTest {
                 process.getOutputStream().close();
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS));
                 assertEquals(0, process.exitValue(), () -> {
-                    try { return new String(process.getErrorStream().readNBytes(1000), UTF_8); }
-                    catch (IOException ex) { return "通信中断"; }
+                    if (nativeProcess instanceof WindowsAgentProcess windows) return "probe=" + windows.diagnosticTags();
+                    return "合成模型或 MCP 通信未完成";
                 });
                 assertEquals("{\"ok\":42000}", reply);
                 assertEquals(2, calls.get());
                 assertEquals(4, auth.get());
             } finally {
+                deadline.interrupt();
                 if (process.isAlive()) process.destroyForcibly();
+                if (confined) assertTrue(AgentCliProcessProbe.stopTree(process, new java.util.LinkedHashMap<>()));
             }
         } finally { server.stop(0); }
     }
