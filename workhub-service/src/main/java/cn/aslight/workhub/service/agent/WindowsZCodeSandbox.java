@@ -11,6 +11,8 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /** 只投影已选定的 Node 和 ZCode 运行文件，绝不向 AppContainer 授予原安装目录访问权。 */
 final class WindowsZCodeSandbox {
+    // Windows 的 --help 也要加载整个入口并回收独立 Job。并发冷启动实测会超过 30 秒。
+    private static final int HELP_TIMEOUT_SECONDS = 90;
     private final Path root;
     private final int port;
     private Path packages;
@@ -105,14 +107,17 @@ final class WindowsZCodeSandbox {
         probe.environment().clear();
         probe.environment().putAll(builder.environment());
         long begin = System.nanoTime();
-        var process = WindowsAgentProcess.start(probe, root, true);
+        verifyHelp(WindowsAgentProcess.start(probe, root, true), begin);
+    }
+
+    static void verifyHelp(WindowsAgentProcess process, long begin) throws InterruptedException {
         try {
             var data = new ByteArrayOutputStream();
             var reader = Thread.ofPlatform().daemon().name("agent-help-read").start(() -> {
                 try (var input = process.getInputStream()) { data.writeBytes(input.readNBytes(65537)); }
                 catch (IOException ignored) { }
             });
-            if (!process.waitFor(30, TimeUnit.SECONDS)) {
+            if (!process.waitFor(HELP_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 LOG.log(System.Logger.Level.WARNING, "Windows runtime help=TIMEOUT");
                 throw isolation();
             }
