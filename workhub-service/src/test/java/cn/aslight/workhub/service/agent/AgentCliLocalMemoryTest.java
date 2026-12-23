@@ -13,6 +13,8 @@ import java.time.Clock;
 import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.*;
 import org.springframework.aop.framework.ProxyFactory;
@@ -49,6 +51,12 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
     private static final String CALL = "{\"name\":\"saved\",\"content\":\"MCP-SAVED-LOCAL\"}";
     private final String reportTitle = "隔离巡检-" + UUID.randomUUID();
     private final String scheduledInstruction = "提交定时合成巡检报告-" + UUID.randomUUID();
+    private final String nestedQuestion = "仅委派合成任务-" + UUID.randomUUID();
+    private final String childPrompt = "只处理本次合成探针-" + UUID.randomUUID();
+    private final String childReply = "完成合成探针-" + UUID.randomUUID();
+    private final String toolCall = "call_" + UUID.randomUUID();
+    private final CountDownLatch parentTurnCompleted = new CountDownLatch(1);
+    private volatile boolean nested;
 
     @AfterEach void shutdown() { if (server != null) server.stop(0); }
 
@@ -58,6 +66,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
 
     private void verifyChannel(boolean zcode) throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 10);
+        server.setExecutor(Thread::startVirtualThread);
         server.createContext("/mcp", exchange -> tools.handle(exchange));
         server.createContext("/", exchange -> {
             try (exchange) {
@@ -178,7 +187,76 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         if (zcode) {
             verifyReport(withMcp, agent.id(), scope);
             verifyScheduledReport(withMcp, agent.id());
+            verifyNativeAgent(agent.id(), scope);
         }
+    }
+
+    /** 真实 Agent 后台委派。只有子代理独立请求才能取得随机回执，父轮收到结果后才能答复。 */
+    private void verifyNativeAgent(String agent, AgentScope scope) throws Exception {
+        var protocol = spy(new ZCodeAgentCliProtocol(new ZCodeCliClient(json)));
+        // 只观察真实协议事件，确保子代理完成晚于父会话首轮，避免以固定延时碰运气。
+        doAnswer(invocation -> {
+            var launch = (CliTaskLaunch) invocation.callRealMethod();
+            var dialog = spy((ZCodeChatConversation) launch.conversation());
+            doAnswer(frame -> {
+                JsonNode event = frame.getArgument(0);
+                var result = frame.callRealMethod();
+                if ("turn.completed".equals(event.at("/params/type").asText())) parentTurnCompleted.countDown();
+                return result;
+            }).when(dialog).accept(any());
+            return new CliTaskLaunch(launch.builder(), dialog);
+        }).when(protocol).prepareChat(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        var cli = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
+                List.of(protocol), broadcaster, json, new McpProperties(), "", "8080", "");
+        String chat = conversations.create(agent, new AgentConversationCreateRequest("子代理验证", null, null, scope), "owner").id();
+        conversations.send(agent, chat, new AgentMessageSendRequest(nestedQuestion, "subagent"), "owner");
+        var run = store.claim();
+        assertEquals(chat, run.conversationId());
+        requests.clear();
+        tools = null;
+        nested = true;
+        try {
+            cli.execute(run.id(), run.ownerToken());
+        } finally {
+            nested = false;
+        }
+        var completed = store.get(run.id());
+        assertEquals("COMPLETED", completed.status(), completed::errorMessage);
+        assertEquals("收到子代理合成回执", completed.resultText().strip());
+        assertTrue(requests.getFirst().contains(nestedQuestion));
+        assertFalse(requests.getFirst().contains(childPrompt) || requests.getFirst().contains(childReply));
+        assertTrue(requests.stream().anyMatch(r -> r.contains(childPrompt) && !r.contains(nestedQuestion)
+                && !r.contains(childReply)), "独立子代理收到委派指令");
+        assertTrue(requests.stream().anyMatch(r -> r.contains(nestedQuestion) && r.contains(toolCall)
+                && r.contains(childReply)), "主会话收到同一次工具调用的子代理结果");
+        assertTrue(requests.stream().noneMatch(r -> r.contains(OTHER) || r.contains(PROD) || r.contains(PEER)
+                || r.contains(LocalMemoryMcp.KEY) || r.contains(AgentMcpAuthentication.PREFIX)
+                || r.contains(run.toolToken()) || r.contains("fixture-only")));
+        assertTrue(store.events(run.id()).stream().anyMatch(e -> "CHAT_ACTIVITY".equals(e.kind())
+                && "Agent".equals(json.readTree(e.payloadJson()).path("label").asText())));
+        trace(run.id(), agent, chat, "subagent", "ZCODE", childReply);
+    }
+
+    private String nestedReply(JsonNode body) {
+        boolean parent = false;
+        boolean hasCall = false;
+        for (var message : body.path("messages")) {
+            String role = message.path("role").asText();
+            String text = message.path("content").toString();
+            if ("user".equals(role) && text.contains(nestedQuestion)) parent = true;
+            if (parent && "tool".equals(role) && toolCall.equals(message.path("tool_call_id").asText())) hasCall = true;
+            // 当前 ZCode 先给工具启动回执，子代理结果作为 user 通知触发主会话续接。
+            if (hasCall && "user".equals(role) && text.contains(childReply)) return "收到子代理合成回执";
+            if (!parent && "user".equals(role) && text.contains(childPrompt)) {
+                try {
+                    return parentTurnCompleted.await(15, TimeUnit.SECONDS) ? childReply : "父会话首轮未完成";
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return "子代理等待中断";
+                }
+            }
+        }
+        return hasCall ? "等待子代理" : "缺少预期的合成调用";
     }
 
     private void verifyReport(AgentChatExecutionService cli, String agent, AgentScope scope) {
@@ -319,7 +397,15 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         List<?> chunks;
         boolean report = tools != null && "submit_report".equals(tools.tool);
         String arguments = report ? "{\"path\":\"work/probe.json\"}" : CALL;
-        if (requests.size() == 1 && report) {
+        if (nested) {
+            if (requests.size() == 1 && input.contains(nestedQuestion)) {
+                for (var entry : body.path("tools")) {
+                    if ("Agent".equals(entry.at("/function/name").asText())) tool = "Agent";
+                }
+                arguments = json.writeValueAsString(Map.of("description", "回传合成标记", "prompt", childPrompt,
+                        "subagent_type", "general-purpose"));
+            }
+        } else if (requests.size() == 1 && report) {
             tool = "Write";
             // 普通定时未挂载记忆索引，直接在本轮工作目录写入相对路径。
             Path path = input.contains(scheduledInstruction) ? Path.of("probe.json") : projectedRoot(body).resolve("work/probe.json");
@@ -331,11 +417,11 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         }
         if (tool != null) {
             var function = Map.of("name", tool, "arguments", arguments);
-            var call = Map.of("index", 0, "type", "function", "id", "call_" + AgentMemoryFiles.id(), "function", function);
+            var call = Map.of("index", 0, "type", "function", "id", nested ? toolCall : "call_" + AgentMemoryFiles.id(), "function", function);
             chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "tool_calls", List.of(call))),
                     Map.of("index", 0, "delta", Map.of(), "finish_reason", "tool_calls"));
         } else {
-            String output = report && tools.reportAccepted ? "本轮合成报告已存档" : answer(input);
+            String output = nested ? nestedReply(body) : report && tools.reportAccepted ? "本轮合成报告已存档" : answer(input);
             chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "content", output)),
                     Map.of("index", 0, "delta", Map.of(), "finish_reason", "stop"));
         }
