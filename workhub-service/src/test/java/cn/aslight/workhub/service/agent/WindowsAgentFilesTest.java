@@ -86,6 +86,29 @@ class WindowsAgentFilesTest {
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)
+    void projectsOnlyVerifiedRuntimeFilesAndNeverReplacesTargets() throws Exception {
+        Path from = Files.createDirectory(root.resolve("from"));
+        Path nested = Files.createDirectories(from.resolve("包/assets"));
+        Path file = nested.resolve("asset.bin");
+        byte[] sample = new byte[65536 * 2 + 17];
+        new java.util.Random(2).nextBytes(sample);
+        Files.write(file, sample);
+        Files.createFile(from.resolve("empty"));
+        Path to = root.resolve("to");
+        WindowsAgentFiles.project(from, to, true);
+        assertArrayEquals(sample, Files.readAllBytes(to.resolve(from.relativize(file))));
+        assertEquals(0, Files.size(to.resolve("empty")));
+        assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.project(from, to, true));
+        assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.project(file, to.resolve("empty"), false));
+        assertEquals(0, Files.size(to.resolve("empty")));
+        try (var writer = FileChannel.open(file, WRITE)) {
+            assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.project(file, root.resolve("copy"), false));
+        }
+        Files.createLink(from.resolve("alias"), file);
+        assertThrows(AgentMemoryException.class, () -> WindowsAgentFiles.project(from, root.resolve("bad"), true));
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
     void securityWalkUsesPinnedHandlesInPostOrderAndReleasesEachAfterUse() throws Exception {
         Path tree = Files.createDirectory(root.resolve("projection"));
         Path packages = Files.createDirectories(tree.resolve("runtime/glm/packages"));

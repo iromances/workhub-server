@@ -37,15 +37,13 @@ final class WindowsProcessContainer implements AutoCloseable {
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("缺少工位目录");
     }
 
-    void create(Arena arena, boolean probeSystemRead) throws IOException {
+    void create(Arena arena) throws IOException {
         validateRoot(root);
         var profile = wide(arena, name);
         var result = arena.allocate(ADDRESS);
-        if (probeSystemRead) {
-            systemRead = WindowsRuntimeCapability.registryRead(arena);
-            entry = WindowsRuntimeCapability.entry(arena, systemRead);
-        }
-        int status = CREATE_PROFILE.number(profile, profile, profile, entry == null ? NULL : entry, entry == null ? 0 : 1, result);
+        systemRead = WindowsRuntimeCapability.registryRead(arena);
+        entry = WindowsRuntimeCapability.entry(arena, systemRead);
+        int status = CREATE_PROFILE.number(profile, profile, profile, entry, 1, result);
         if (status != 0) throw new IOException("CreateAppContainerProfile HRESULT=" + status);
         created = true;
         sid = result.get(ADDRESS, 0);
@@ -70,10 +68,8 @@ final class WindowsProcessContainer implements AutoCloseable {
     MemorySegment capabilities(Arena arena) {
         var security = arena.allocate(24, 8);
         security.set(ADDRESS, 0, sid);
-        if (entry != null) {
-            security.set(ADDRESS, 8, entry);
-            security.set(JAVA_INT, 16, 1);
-        }
+        security.set(ADDRESS, 8, entry);
+        security.set(JAVA_INT, 16, 1);
         return security;
     }
 

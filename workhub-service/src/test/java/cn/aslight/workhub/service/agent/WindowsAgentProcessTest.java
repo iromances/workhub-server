@@ -46,7 +46,38 @@ class WindowsAgentProcessTest {
         Path node = Files.copy(Path.of(HostTools.executable("node")), root.resolve("runtime/node.exe"));
         var builder = new ProcessBuilder(node.toString()).directory(root.resolve("work").toFile());
         WindowsZCodeSandbox.configureEnvironment(builder, root);
-        WindowsAgentProcess.verify(builder, root, true);
+        WindowsAgentProcess.verify(builder, root);
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void isolatedCommandStreams(@TempDir Path temp) throws Exception {
+        Path root = temp.toRealPath().resolve(".agent-turns/employee").resolve(UUID.randomUUID().toString());
+        for (String folder : List.of("work", "runtime", "tmp", "home", "storage", "turn/logs")) {
+            Files.createDirectories(root.resolve(folder));
+        }
+        Path node = Files.copy(Path.of(HostTools.executable("node")), root.resolve("runtime/node.exe"));
+        WindowsZCodeSandbox.projectStdio(root);
+        Path script = root.resolve("runtime/wh-windows-stdio-test.cjs");
+        try (var stream = getClass().getResourceAsStream("/agent/wh-windows-stdio-test.cjs")) {
+            Files.copy(java.util.Objects.requireNonNull(stream), script);
+        }
+        var builder = new ProcessBuilder(node.toString(), script.toString()).directory(root.resolve("work").toFile());
+        WindowsZCodeSandbox.configureEnvironment(builder, root);
+        WindowsAgentProcess.verify(builder, root);
+        var process = WindowsAgentProcess.start(builder, root);
+        try {
+            assertTrue(process.waitFor(45, TimeUnit.SECONDS), "标准流验证超时");
+            assertTrue(process.confirmedStopped());
+            String result;
+            try (var output = process.getInputStream()) {
+                result = new String(output.readNBytes(512), StandardCharsets.US_ASCII);
+            }
+            assertEquals(0, process.exitValue(), () -> result.lines().filter(line ->
+                    line.matches("(FAIL|TIMEOUT) [a-zA-Z_0-9 .:-]{1,125}")).findFirst().orElse("未完成"));
+            assertTrue(result.contains("PASS Windows LOCAL"));
+        } finally {
+            assertTrue(AgentCliProcessProbe.stopTree(process, new java.util.LinkedHashMap<>()));
+        }
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)
@@ -57,7 +88,8 @@ class WindowsAgentProcessTest {
         }
         Path node = root.resolve("runtime/node.exe");
         Files.copy(Path.of(HostTools.executable("node")), node);
-        var builder = new ProcessBuilder(node.toString(), "-e", """
+        var stdio = WindowsZCodeSandbox.projectStdio(root);
+        var builder = new ProcessBuilder(node.toString(), "--require", stdio.toString(), "-e", """
                 const shell = require('node:child_process').spawnSync(process.env.ComSpec, ['/d','/c','echo WH-NATIVE'],
                                                                      { encoding:'utf8', timeout:5000 });
                 if (shell.status !== 0 || shell.stdout.trim() !== 'WH-NATIVE') process.exit(21);

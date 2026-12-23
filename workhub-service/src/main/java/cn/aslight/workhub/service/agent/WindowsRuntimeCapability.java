@@ -36,7 +36,6 @@ final class WindowsRuntimeCapability {
 
     static boolean matches(MemorySegment tokenGroups, MemorySegment expected) throws IOException {
         // TOKEN_GROUPS x64，DWORD 后补齐到 8 字节边界。
-        if (expected == null) return tokenGroups.get(JAVA_INT, 0) == 0;
         return tokenGroups.get(JAVA_INT, 0) == 1
                 && (tokenGroups.get(JAVA_INT, 16) & SE_GROUP_ENABLED) != 0
                 && EQUAL_SID.number(expected, tokenGroups.get(ADDRESS, 8)) != 0;

@@ -3,7 +3,10 @@ package cn.aslight.workhub.service.agent;
 import java.io.IOException;
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
+import java.nio.channels.FileChannel;
 import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -62,6 +65,17 @@ final class WindowsAgentFiles {
             handles.security(info, null, Path.of(""), limit, verified, null);
             handles.security(info, null, Path.of(""), limit, verified, operation);
             if (!verified.isEmpty()) throw denied();
+            return null;
+        });
+    }
+
+    /** 只投影本轮需要的已安装程序。用同一源句柄完成校验与复制，无需为每个包文件重开祖先目录。 */
+    static void project(Path source, Path target, boolean directory) {
+        if (target.toAbsolutePath().normalize().startsWith(source.toAbsolutePath().normalize())) throw denied();
+        visit(source, false, READ_DATA, (handles, info) -> {
+            if (info.directory() != directory) throw denied();
+            var buffer = handles.arena.allocate(65536);
+            handles.project(info, target, Math.min(32, 256 - source.toAbsolutePath().getNameCount()), buffer);
             return null;
         });
     }
@@ -210,6 +224,29 @@ final class WindowsAgentFiles {
                     visitor.visit(name, sub, node);
                 }
             }
+        }
+
+        void project(Info file, Path target, int remaining, MemorySegment data) throws Throwable {
+            if (remaining < 0 || Thread.currentThread().isInterrupted()) throw denied();
+            var handle = open.getLast();
+            if (file.directory()) {
+                Files.createDirectory(target);
+                children(file, READ_DATA, (name, sub, node) ->
+                        sub.project(node, target.resolve(name), remaining - 1, data));
+            } else {
+                var count = arena.allocate(JAVA_INT);
+                try (var out = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                    for (long left = file.size(); left > 0;) {
+                        int n = (int) Math.min(left, data.byteSize());
+                        if ((int) Win.READ.invokeExact(handle, data, n, count, NULL) == 0
+                                || count.get(JAVA_INT, 0) != n) throw unavailable();
+                        var bytes = data.asSlice(0, n).asByteBuffer();
+                        while (bytes.hasRemaining()) if (out.write(bytes) <= 0) throw unavailable();
+                        left -= n;
+                    }
+                }
+            }
+            if (!file.equals(info(handle))) throw denied();
         }
 
         void security(Info file, Id parent, Path relative, int remaining, Map<Id, Node> verified,

@@ -37,18 +37,7 @@ final class WindowsZCodeSandbox {
         copy(script, glm.resolve("zcode.cjs"));
         Path packages = script.resolveSibling("packages");
         if (Files.isDirectory(packages, NOFOLLOW_LINKS)) {
-            WindowsAgentFiles.check(packages);
-            try (var paths = Files.walk(packages, 32)) {
-                var it = paths.iterator();
-                while (it.hasNext()) {
-                    Path file = it.next();
-                    var dest = glm.resolve("packages").resolve(packages.relativize(file));
-                    if (Files.isDirectory(file, NOFOLLOW_LINKS)) {
-                        WindowsAgentFiles.check(file);
-                        Files.createDirectory(dest);
-                    } else copy(file, dest);
-                }
-            }
+            WindowsAgentFiles.project(packages, glm.resolve("packages"), true);
         }
         Path defaults = script.getParent().getParent().resolve("config/default.json");
         if (Files.isRegularFile(defaults, NOFOLLOW_LINKS)) {
@@ -57,8 +46,17 @@ final class WindowsZCodeSandbox {
         Path bridge = runtime.resolve("bridge.cjs");
         write(root, bridge, WindowsAgentBridge.module(port));
         args.set(1, glm.resolve("zcode.cjs").toString());
-        args.addAll(1, List.of("--require", bridge.toString()));
+        args.addAll(1, List.of("--require", projectStdio(root).toString(), "--require", bridge.toString()));
         return builder.command(args);
+    }
+
+    static Path projectStdio(Path root) throws IOException {
+        var file = root.resolve("runtime/wh-windows-stdio.cjs");
+        try (var module = WindowsZCodeSandbox.class.getResourceAsStream("/agent/wh-windows-stdio.cjs")) {
+            if (module == null) throw new IOException("缺少 Windows 子进程通信模块");
+            write(root, file, module.readAllBytes());
+        }
+        return file;
     }
 
     /** 正式进程与各项探针共享同一份清单，所有用户目录都指向本轮工位。 */
@@ -89,13 +87,15 @@ final class WindowsZCodeSandbox {
         if (!Files.isRegularFile(file, NOFOLLOW_LINKS) || file.startsWith(root.getParent().getParent().getParent())) {
             throw isolation();
         }
-        WindowsAgentFiles.check(file);
-        Files.copy(file, dest, NOFOLLOW_LINKS);
+        WindowsAgentFiles.project(file, dest, false);
     }
 
     void checkHelp(ProcessBuilder builder) throws IOException, InterruptedException {
         var args = builder.command();
-        var probe = new ProcessBuilder(args.getFirst(), args.get(3), "--help").directory(builder.directory());
+        // 与正式 CLI 相同的子进程适配，帮助检查没有模型或 MCP 出口。
+        int position = args.indexOf("app-server");
+        var probe = new ProcessBuilder(args.getFirst(), "--require", args.get(2), args.get(position - 1), "--help")
+                .directory(builder.directory());
         probe.environment().clear();
         probe.environment().putAll(builder.environment());
         Process process = WindowsAgentProcess.start(probe, root);

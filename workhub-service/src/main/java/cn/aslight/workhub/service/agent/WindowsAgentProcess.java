@@ -45,10 +45,10 @@ final class WindowsAgentProcess extends Process {
     }
 
     static WindowsAgentProcess start(ProcessBuilder builder, Path root) throws IOException {
-        return start(builder, root, false, false);
+        return start(builder, root, false);
     }
 
-    private static WindowsAgentProcess start(ProcessBuilder builder, Path root, boolean synthetic, boolean probeSystemRead) throws IOException {
+    private static WindowsAgentProcess start(ProcessBuilder builder, Path root, boolean synthetic) throws IOException {
         if (File.separatorChar != '\\' || ADDRESS.byteSize() != 8
                 || !Set.of("amd64", "x86_64").contains(System.getProperty("os.arch").toLowerCase(Locale.ROOT))) {
             throw isolation();
@@ -71,7 +71,7 @@ final class WindowsAgentProcess extends Process {
         var child = new WindowsAgentProcess(root);
         boolean launched = false;
         try (var arena = Arena.ofConfined()) {
-            child.container.create(arena, synthetic && probeSystemRead);
+            child.container.create(arena);
             child.createJob(arena);
             child.launch(arena, args.getFirst(), command, env, builder.directory().toString(), synthetic);
             Thread.ofPlatform().daemon().name("workhub-agent-job").start(child::reap);
@@ -257,11 +257,6 @@ final class WindowsAgentProcess extends Process {
 
     /** 同一隔离路径验证读写、只读程序、相邻私有数据和回环网络。仅检查合成文件，不能把启动崩溃当成拒绝成功。 */
     static void verify(ProcessBuilder builder, Path root) throws IOException, InterruptedException {
-        verify(builder, root, false);
-    }
-
-    // 仅允许没有 CLI、没有用户输入的固定脚本做 Windows 系统组件初始化对照。
-    static void verify(ProcessBuilder builder, Path root, boolean probeSystemRead) throws IOException, InterruptedException {
         WindowsProcessContainer.validateRoot(root);
         String marker = UUID.randomUUID().toString();
         Path outside = root.resolveSibling(".probe-" + marker);
@@ -273,7 +268,7 @@ final class WindowsAgentProcess extends Process {
                     outside.toString(), marker, Integer.toString(server.getLocalPort())).directory(builder.directory());
             probe.environment().clear();
             probe.environment().putAll(builder.environment());
-            var child = start(probe, root, true, probeSystemRead);
+            var child = start(probe, root, true);
             try (var output = child.getInputStream()) {
                 try {
                     if (!child.waitFor(15, TimeUnit.SECONDS)) throw isolation();
