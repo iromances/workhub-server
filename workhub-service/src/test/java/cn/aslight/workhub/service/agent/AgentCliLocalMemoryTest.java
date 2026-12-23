@@ -31,7 +31,8 @@ import static org.mockito.Mockito.*;
 @EnabledIfSystemProperty(named = "workhub.test.isolated", matches = "true")
 @Timeout(300)
 class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
-    private static final String MODEL = "fixture-model";
+    private String modelId = "fixture-model";
+    private boolean messagesApi;
     private static final String SENTINEL = marker();
     private static final String OTHER = marker();
     private static final String PROD = marker();
@@ -66,23 +67,46 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
     @Test @EnabledOnOs(OS.MAC)
     void codexWithSyntheticLoopbackModel() throws Exception { verifyChannel(false); }
 
+    /** 使用正式构造器，不注入监测脚本。供应商配置和上游均为本机合成夹具。 */
+    @Test @Timeout(900)
+    void zcodeNativeLaunch() throws Exception {
+        modelId = "glm-5.4";
+        verifyChannel(true);
+    }
+
+    @Test @Timeout(600)
+    void zcodeMessagesLaunch() throws Exception {
+        messagesApi = true;
+        modelId = "glm-5.4";
+        verifyChannel(true);
+    }
+
     private void verifyChannel(boolean zcode) throws Exception {
+        boolean nativeLaunch = modelId.equals("glm-5.4");
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 10);
         server.setExecutor(Thread::startVirtualThread);
         server.createContext("/mcp", exchange -> tools.handle(exchange));
         server.createContext("/", exchange -> {
             try (exchange) {
                 var body = json.readTree(exchange.getRequestBody().readNBytes(2_000_000));
-                if (!("Bearer fixture-only").equals(exchange.getRequestHeaders().getFirst("Authorization"))
-                        || !MODEL.equals(body.path("model").asText())) {
+                var headers = exchange.getRequestHeaders();
+                boolean authenticated = messagesApi ? "fixture-only".equals(headers.getFirst("x-api-key"))
+                        : "Bearer fixture-only".equals(headers.getFirst("Authorization"));
+                if (!authenticated || !modelId.equals(body.path("model").asText())) {
                     exchange.sendResponseHeaders(403, -1);
                     return;
                 }
                 requests.add(body.toString());
+                if (messagesApi && (!"/v1/messages".equals(exchange.getRequestURI().toString())
+                        || !"Bearer fixture-only".equals(headers.getFirst("Authorization")))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
                 String toolName = null;
-                if (tools != null && requests.size() == ("submit_report".equals(tools.tool) ? 2 : 1)) {
+                if (tools != null && (!nativeLaunch || "submit_report".equals(tools.tool))
+                        && requests.size() == ("submit_report".equals(tools.tool) ? 2 : 1)) {
                     for (var function : body.path("tools")) {
-                        var name = (zcode ? function.path("function") : function).path("name").asText();
+                        var name = (zcode && !messagesApi ? function.path("function") : function).path("name").asText();
                         if ("mcp__workhub_task".equals(name) && function.toString().contains(tools.tool)) toolName = tools.tool;
                         if (name.endsWith(tools.tool)) toolName = name;
                     }
@@ -98,13 +122,15 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         var provider = providers.getEnabledById(1L);
         provider.setChannelType("CLI");
         provider.setCliType(zcode ? "ZCODE" : "CODEX");
-        provider.setDefaultModel(zcode ? "fixture/" + MODEL : MODEL);
-        provider.setDefaultReasoningLevel(zcode ? "disabled" : "low");
+        String providerId = nativeLaunch ? "new-provider" : "fixture";
+        provider.setDefaultModel(zcode ? providerId + "/" + modelId : modelId);
+        provider.setDefaultReasoningLevel(nativeLaunch ? "max" : zcode ? "disabled" : "low");
         if (zcode) {
             var personal = workspaceRoot.resolve("fixture-provider.json");
-            var rule = Map.of("providerId", "fixture", "providerName", "Local", "config",
+            var rule = Map.of("providerId", providerId, "providerName", "Local", "config",
                     Map.of("group", "standard-personal", "access", Map.of("type", "api-key", "apiKey", "fixture-only"),
-                    "api", Map.of("type", "openai-chat-completions", "baseUrl", base), "personalModelIds", List.of(MODEL)));
+                    "api", Map.of("type", messagesApi ? "anthropic-messages" : "openai-chat-completions",
+                            "baseUrl", base), "personalModelIds", List.of(modelId)));
             PrivateFiles.writeNew(personal, json.writeValueAsBytes(Map.of("schemaVersion", 1, "config",
                     Map.of("providerConfigRules", Map.of("providerRules", List.of(rule))))));
             provider.setCliPersonalConfigPath(personal.toString());
@@ -131,6 +157,22 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         var created = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("隔离测试",
                 "仅回答问题", 1L, provider.getDefaultModel(), List.of(scope, prod, peer), null)), "owner");
         var agent = workbench.setEnabled(created.id(), created.version(), true, "owner");
+        if (nativeLaunch) {
+            var runtime = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
+                    List.of(protocol), broadcaster, json, new McpProperties(), LocalMemoryMcp.KEY, "8080", base.replace("/v1", "/mcp"));
+            String chat = conversations.create(agent.id(), new AgentConversationCreateRequest(
+                    "合成会话", null, null, null), "owner").id();
+            conversations.send(agent.id(), chat, new AgentMessageSendRequest("请只回答 " + SENTINEL, "native"), "owner");
+            var run = store.claim();
+            tools = new LocalMemoryMcp(memory, new AgentMcpAuthentication(mapper, json, clock), run.toolToken());
+            runtime.execute(run.id(), run.ownerToken());
+            var result = store.get(run.id());
+            assertEquals("COMPLETED", result.status(), result::errorMessage);
+            assertEquals(SENTINEL, result.resultText().strip());
+            trace(run.id(), agent.id(), chat, messagesApi ? "messages" : "native", "ZCODE", SENTINEL);
+            verifyScheduledReport(runtime, agent.id());
+            return;
+        }
         memory.create(agent.id(), new AgentMemoryEntryResponse.CreateRequest("unrelated", "通用项", "fact", OTHER), "owner");
         importFromOldRoot(agent.id(), scope, SENTINEL);
         memory.create(agent.id(), new AgentMemoryEntryResponse.CreateRequest("approved", "巡检标记", "fact", PROD),
@@ -357,7 +399,8 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         int chars = selection.map(e -> json.readTree(e.payloadJson()).path("characters").asInt()).orElse(-1);
         System.out.printf(Locale.ROOT, "MEMORY_CLI %s %s agent=%s chat=%s run=%s evidence=%s generation=%d "
                         + "version=%s calls=%d jsonChars=%d selectedChars=%d micros=%d%n",
-                channel, probe, tag(agent), tag(chat), tag(run), tag(evidence), head.generation(), tag(head.currentVersionId()),
+                channel, probe, tag(agent), tag(chat), tag(run), tag(evidence), head.generation(),
+                head.currentVersionId() == null ? "empty" : tag(head.currentVersionId()),
                 requests.size(), requests.stream().mapToInt(String::length).sum(), chars, micros);
     }
 
@@ -417,6 +460,10 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
             Path path = AgentMemoryFiles.nativeDirectory(projectedRoot(body)).resolve("approved.md");
             arguments = json.writeValueAsString(Map.of("file_path", path.toString()));
         }
+        if (messagesApi) {
+            String output = report && tools.reportAccepted ? "本轮合成报告已存档" : answer(input);
+            return messageEvents(output, tool, arguments);
+        }
         if (tool != null) {
             var function = Map.of("name", tool, "arguments", arguments);
             var call = Map.of("index", 0, "type", "function", "id", nested ? toolCall : "call_" + AgentMemoryFiles.id(), "function", function);
@@ -430,9 +477,31 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         var s = new StringBuilder();
         for (var chunk : chunks) {
             s.append("data: ").append(json.writeValueAsString(Map.of("id", "chatcmpl-fixture", "object",
-                    "chat.completion.chunk", "model", MODEL, "created", 1, "choices", List.of(chunk)))).append("\n\n");
+                    "chat.completion.chunk", "model", modelId, "created", 1, "choices", List.of(chunk)))).append("\n\n");
         }
         return s + "data: [DONE]\n\n";
+    }
+
+    private String messageEvents(String reply, String tool, String arguments) {
+        var output = new StringBuilder();
+        var block = tool == null ? Map.of("type", "text", "text", "")
+                : Map.of("type", "tool_use", "name", tool, "input", Map.of(), "id", "toolu_" + AgentMemoryFiles.id());
+        var delta = tool == null ? Map.of("type", "text_delta", "text", reply)
+                : Map.of("type", "input_json_delta", "partial_json", arguments);
+        for (var event : List.of(
+                Map.of("type", "message_start", "message", Map.of("id", "msg_fixture", "type", "message",
+                        "role", "assistant", "model", modelId, "content", List.of(),
+                        "usage", Map.of("input_tokens", 10, "output_tokens", 1))),
+                Map.of("type", "content_block_start", "index", 0, "content_block", block),
+                Map.of("type", "content_block_delta", "index", 0, "delta", delta),
+                Map.of("type", "content_block_stop", "index", 0),
+                Map.of("type", "message_delta", "delta", Map.of("stop_reason", tool == null ? "end_turn" : "tool_use"),
+                        "usage", Map.of("output_tokens", 5)),
+                Map.of("type", "message_stop"))) {
+            output.append("event: ").append(event.get("type")).append("\ndata: ")
+                    .append(json.writeValueAsString(event)).append("\n\n");
+        }
+        return output.toString();
     }
 
     private String responses(String tool, String answer) {

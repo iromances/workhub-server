@@ -12,6 +12,7 @@ import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.ChatConversation;
 import cn.aslight.workhub.service.ai.CliTaskLaunch;
 import cn.aslight.workhub.service.ai.ZCodeCliClient;
+import cn.aslight.workhub.service.ai.ZCodeChatConversation;
 import cn.aslight.workhub.service.collaboration.PatrolExecution;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -272,6 +273,12 @@ public class AgentChatExecutionService {
 
     private enum Outcome { DONE, RESUME_FALLBACK }
 
+    private static void logCliFailure(ChatConversation chat, String cause, long started, Integer exit) {
+        String phase = chat instanceof ZCodeChatConversation zcode ? zcode.protocolPhase() : "OTHER";
+        log.warn("Agent CLI failure cause={} phase={} exit={} elapsedMs={}", cause, phase, exit,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+    }
+
     /** 单次 CLI 轮次生命周期：beginNative→启动→读写循环→endNative→finishChat；resume 失败返回兜底信号。 */
     private Outcome launchCliTurn(AgentToolContext context, String owner, AgentCliProtocol protocol, AiProviderConfigEntity provider,
                                   String resumeSessionId, String message, AgentMemoryRuntime.Turn turn) {
@@ -312,6 +319,7 @@ public class AgentChatExecutionService {
             turn.started(attempt);
             var readerFailure = new AtomicReference<Exception>();
             Process observed = process;
+            long started = System.nanoTime();
             Thread writer = Thread.ofVirtual().start(() -> {
                 try { launch.conversation().start(observed.getOutputStream()); }
                 catch (Exception ex) { readerFailure.compareAndSet(null, ex); }
@@ -326,6 +334,7 @@ public class AgentChatExecutionService {
                 process.descendants().forEach(child -> descendants.put(child.pid(), child));
                 turn.progress();
                 if (readerFailure.get() != null) {
+                    logCliFailure(conversation, "PROTOCOL", started, null);
                     if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
                     throw new IllegalStateException("CLI 协议执行失败");
                 }
@@ -336,10 +345,14 @@ public class AgentChatExecutionService {
             writer.join(1000);
             if (!processConfirmedStopped || reader.isAlive() || writer.isAlive()) throw new IllegalStateException("CLI 的停止结果尚未确认");
             if (readerFailure.get() != null) {
+                logCliFailure(conversation, "PROTOCOL", started, process.exitValue());
                 if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
                 throw new IllegalStateException("CLI 未返回有效协议结果");
             }
-            if (process.exitValue() != 0) throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue());
+            if (process.exitValue() != 0) {
+                logCliFailure(conversation, "EXIT", started, process.exitValue());
+                throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue());
+            }
             String text = conversation.resultText();
             turn.stopped(true);
             prepared.close();

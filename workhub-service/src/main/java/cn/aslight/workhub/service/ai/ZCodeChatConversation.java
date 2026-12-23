@@ -56,7 +56,10 @@ public final class ZCodeChatConversation implements ChatConversation {
     private OutputStream input;
     private String sessionId;
     private String turnId;
-    private String phase = "NEW";
+    private volatile String phase = "NEW";
+
+    /** 只返回本地状态机的阶段，不能在诊断里拼入客户端事件文本、参数或会话标识。 */
+    public String protocolPhase() { return phase; }
     private long lastSequence;
     private final StringBuilder streamedText = new StringBuilder();
     private String finalText;
@@ -499,6 +502,8 @@ public final class ZCodeChatConversation implements ChatConversation {
             default -> "unknown";
         };
         JsonNode error = message.path("error");
+        log.warn("ZCode protocol rejected phase={} method={} rpcCode={}", phase, method,
+                error.path("code").isInt() ? error.path("code").asInt() : 0);
         String detail = error.path("message").asText("");
         if (token != null && !token.isBlank()) detail = detail.replace(token, "[REDACTED]");
         detail = new ServerFileContentMasker().mask(detail).replaceAll("\\s+", " ").trim();
