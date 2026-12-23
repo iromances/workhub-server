@@ -80,16 +80,21 @@ class WindowsAgentBridgeTest {
                     };
                     input.once('line', async line => {
                       const req = JSON.parse(line);
-                      const url = req.url;
-                      const run = async path => {
-                        const response = await fetch(url+path, {method:'POST',
+                      const run = async (req, path) => {
+                        const response = await fetch(req.url+path, {method:'POST',
                              headers:{Authorization:'Bearer '+req.key}, body:JSON.stringify(req.body)});
                         const text = await response.text();
                         if(response.status !== 200 || text !== path+'答'.repeat(30000)) throw Error('unexpected');
                       };
                       try {
                         await ipc();
-                        await Promise.all([run('/chat/completions'), run('/mcp')]);
+                        const worker = new (require('node:worker_threads').Worker)(
+                            `(${run})(require('node:worker_threads').workerData, '/mcp')`,
+                            {eval:true, workerData:req});
+                        const [status] = await Promise.all([
+                            require('node:events').once(worker, 'exit'), run(req, '/chat/completions')
+                        ]);
+                        if (status[0] !== 0) throw Error('unexpected');
                       } catch (error) {
                         const tag = ['IPC_REPLY','IPC_NAMESPACE','unexpected'].includes(error.message)
                             ? error.message : ['EPIPE','EADDRINUSE','ENOENT','EACCES','EINVAL','ECONNRESET',

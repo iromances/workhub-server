@@ -47,7 +47,8 @@ final class WindowsAgentBridge extends Process {
         try (var resource = WindowsAgentBridge.class.getResourceAsStream("/agent/windows-relay.cjs")) {
             if (resource == null) throw new IOException("缺少轮次通信模块");
             return new String(resource.readAllBytes(), StandardCharsets.UTF_8)
-                    .replace("__WORKHUB_PORT__", Integer.toString(port)).getBytes(StandardCharsets.UTF_8);
+                    .replace("__WORKHUB_PORT__", Integer.toString(port))
+                    .replace("__WORKHUB_PIPE__", UUID.randomUUID().toString()).getBytes(StandardCharsets.UTF_8);
         }
     }
 

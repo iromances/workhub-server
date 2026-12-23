@@ -3,38 +3,13 @@
 // 将本轮模型和 MCP 的 HTTP 字节流转成标准输入输出帧，保留 CLI 原来的 JSON 行协议。
 const net = require('node:net');
 const { PassThrough } = require('node:stream');
-const { randomUUID, createHash } = require('node:crypto');
+const { createHash } = require('node:crypto');
 const { join } = require('node:path');
 const port = Number('__WORKHUB_PORT__');
+const turnId = '__WORKHUB_PIPE__';
 const pipe = process.platform === 'win32'
-    ? '\\\\.\\pipe\\LOCAL\\wh-' + randomUUID()
-    : join('.', 'wh-' + randomUUID());
-const input = process.stdin;
-const cli = new PassThrough();
-const connections = new Map();
-const output = process.stdout;
-const send = (id, data) => output.write('!' + id + ':' + data + '\n');
-let sequence = 0;
-const server = net.createServer(socket => {
-    if (connections.size >= 12) return socket.destroy();
-    const id = String(++sequence);
-    connections.set(id, socket);
-    send(id, 'O');
-    socket.on('data', chunk => {
-        for (let offset = 0; offset < chunk.length; offset += 16384) {
-            if (!send(id, 'D' + chunk.subarray(offset, offset + 16384).toString('base64'))) {
-                socket.pause();
-                output.once('drain', () => socket.resume());
-            }
-        }
-    });
-    socket.on('error', () => socket.destroy());
-    socket.on('close', () => {
-        if (connections.delete(id)) send(id, 'C');
-    });
-});
-server.listen(pipe);
-server.unref();
+    ? '\\\\.\\pipe\\LOCAL\\wh-' + turnId
+    : join('.', 'wh-' + turnId);
 // Windows 的应用容器只能创建 LOCAL 管道。ZCode 另有自己的本地 IPC，
 // 监听和连接必须使用同一私有名称，不能连到宿主或另一个工位的同名管道。
 function privatePipe(value) {
@@ -70,6 +45,35 @@ net.Socket.prototype.connect = function (...args) {
     }
     return connect.apply(this, args);
 };
+// Node 会把 --require 传给 Worker。Worker 与主线程共享本轮管道名，
+// 只由主线程监听和处理标准流，避免 Worker 争用或替换自身的标准输入输出。
+if (!require('node:worker_threads').isMainThread) return;
+const input = process.stdin;
+const cli = new PassThrough();
+const connections = new Map();
+const output = process.stdout;
+const send = (id, data) => output.write('!' + id + ':' + data + '\n');
+let sequence = 0;
+const server = net.createServer(socket => {
+    if (connections.size >= 12) return socket.destroy();
+    const id = String(++sequence);
+    connections.set(id, socket);
+    send(id, 'O');
+    socket.on('data', chunk => {
+        for (let offset = 0; offset < chunk.length; offset += 16384) {
+            if (!send(id, 'D' + chunk.subarray(offset, offset + 16384).toString('base64'))) {
+                socket.pause();
+                output.once('drain', () => socket.resume());
+            }
+        }
+    });
+    socket.on('error', () => socket.destroy());
+    socket.on('close', () => {
+        if (connections.delete(id)) send(id, 'C');
+    });
+});
+server.listen(pipe);
+server.unref();
 cli.ref = () => input.ref?.();
 cli.unref = () => input.unref?.();
 Object.defineProperty(process, 'stdin', { value: cli });

@@ -50,6 +50,24 @@ final class WindowsSyntheticTrace {
             catch (IOException | RuntimeException e) { trace("start", e); throw e; }
         }
         public String accept(tools.jackson.databind.JsonNode event) throws IOException {
+            if (event.has("error")) {
+                String method = event.path("id").asText("");
+                if (!List.of("wh-create", "wh-resume", "wh-mcp", "wh-subscribe", "wh-send").contains(method)) {
+                    method = "other";
+                }
+                var code = event.path("error").path("code");
+                String message = event.path("error").toString().toUpperCase(java.util.Locale.ROOT);
+                var labels = List.of("EACCES", "EPERM", "UNKNOWN", "EADDRINUSE", "ENOENT", "EINVAL", "ENOTSUP",
+                        "TIMEOUT", "TIMED OUT", "SOCKET", "PIPE", "WORKER", "THREAD", "TERMINATED", "EXIT",
+                        "INITIALIZE", "WORKSPACE", "SESSION", "PROJECT", "APPDATA", "DIRECTORY", "LSTAT", "REALPATH",
+                        "MKDIR", "FS.", "PATH", "SQLITE", "DATABASE", "CREATE", "MODEL", "PROVIDER", "PERMISSION",
+                        "ACCESS", "OPEN", "AUTH", "DENIED", "CANNOT FIND", "MISSING", "NOT FOUND", "CONFIG",
+                        "STORAGE", "FILE", "MEMORY", "BUSY", "LOCK", "UNAVAILABLE", "READ", "WRITE", "MODULE",
+                        "BIND", "MCP", "UNDEFINED", "FUNCTION", "NATIVE", "LISTEN", "REQUEST", "UNSUPPORTED");
+                System.out.println("SYNTHETIC_PROTOCOL method=" + method + " code="
+                        + (code.isIntegralNumber() ? code.asInt() : "other")
+                        + " tags=" + labels.stream().filter(message::contains).toList());
+            }
             try { return source.accept(event); }
             catch (IOException | RuntimeException e) { trace("accept", e); throw e; }
         }
