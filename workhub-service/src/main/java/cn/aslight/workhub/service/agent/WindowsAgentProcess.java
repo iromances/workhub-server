@@ -45,6 +45,10 @@ final class WindowsAgentProcess extends Process {
     }
 
     static WindowsAgentProcess start(ProcessBuilder builder, Path root) throws IOException {
+        return start(builder, root, false);
+    }
+
+    private static WindowsAgentProcess start(ProcessBuilder builder, Path root, boolean synthetic) throws IOException {
         if (File.separatorChar != '\\' || ADDRESS.byteSize() != 8
                 || !Set.of("amd64", "x86_64").contains(System.getProperty("os.arch").toLowerCase(Locale.ROOT))) {
             throw isolation();
@@ -69,7 +73,7 @@ final class WindowsAgentProcess extends Process {
         try (var arena = Arena.ofConfined()) {
             child.container.create(arena);
             child.createJob(arena);
-            child.launch(arena, args.getFirst(), command, env, builder.directory().toString());
+            child.launch(arena, args.getFirst(), command, env, builder.directory().toString(), synthetic);
             Thread.ofPlatform().daemon().name("workhub-agent-job").start(child::reap);
             launched = true;
             return child;
@@ -125,7 +129,7 @@ final class WindowsAgentProcess extends Process {
         UPDATE_ATTR.require(list, 0, key, data, data.byteSize(), NULL, NULL);
     }
 
-    private void launch(Arena arena, String exe, String command, String env, String cwd) throws IOException {
+    private void launch(Arena arena, String exe, String command, String env, String cwd, boolean synthetic) throws IOException {
         var size = arena.allocate(JAVA_LONG);
         if (INIT_ATTR.error(NULL, 4, 0, size) != 122) throw isolation(); // ERROR_INSUFFICIENT_BUFFER
         var attrs = arena.allocate(size.get(JAVA_LONG, 0), 8);
@@ -153,7 +157,7 @@ final class WindowsAgentProcess extends Process {
             handle = ProcessHandle.of(Integer.toUnsignedLong(created.get(JAVA_INT, 16))).orElseThrow(AgentMemoryException::isolation);
             info = handle.info();
             if (info.startInstant().isEmpty()) throw isolation();
-            pipes.drainError();
+            pipes.drainError(synthetic);
             if (RESUME.number(thread) != 1) throw isolation();
         } finally {
             WindowsProcessApi.close(thread);
@@ -215,7 +219,13 @@ final class WindowsAgentProcess extends Process {
     private static void diagnostic(String stage, Throwable ex) {
         String reason = ex instanceof IOException && ex.getMessage() != null
                 && ex.getMessage().matches("[a-zA-Z]+ (Win32|HRESULT)=-?[0-9]+") ? ex.getMessage() : ex.getClass().getSimpleName();
-        LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离" + stage + "，原因=" + reason);
+        // 不记录用户路径、参数、环境或任意异常正文，仅保留实现内部的位置。
+        String location = Arrays.stream(ex.getStackTrace())
+                .filter(frame -> frame.getClassName().startsWith(WindowsAgentProcess.class.getPackageName() + ".Windows"))
+                .filter(frame -> !frame.getClassName().startsWith(WindowsProcessApi.class.getName()))
+                .findFirst().map(frame -> frame.getFileName() + "." + frame.getMethodName() + ":" + frame.getLineNumber())
+                .orElse("unknown");
+        LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离" + stage + "，原因=" + reason + "，位置=" + location);
     }
 
     boolean confirmedStopped() { return stopped; }
@@ -258,7 +268,7 @@ final class WindowsAgentProcess extends Process {
                     outside.toString(), marker, Integer.toString(server.getLocalPort())).directory(builder.directory());
             probe.environment().clear();
             probe.environment().putAll(builder.environment());
-            var child = start(probe, root);
+            var child = start(probe, root, true);
             try (var output = child.getInputStream()) {
                 try {
                     if (!child.waitFor(15, TimeUnit.SECONDS)) throw isolation();
@@ -272,7 +282,8 @@ final class WindowsAgentProcess extends Process {
                         || !Arrays.equals(output.readNBytes(64), expected)
                         || !Arrays.equals(WindowsAgentFiles.read(inside, 64), expected)
                         || !Arrays.equals(WindowsAgentFiles.read(outside, 64), expected)) {
-                    LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离探针未通过，退出码=" + child.exitValue());
+                    LOG.log(System.Logger.Level.ERROR, "Windows 员工隔离探针未通过，退出码=" + child.exitValue()
+                            + " probe=" + child.pipes.probeStage());
                     throw isolation();
                 }
             }
@@ -284,6 +295,7 @@ final class WindowsAgentProcess extends Process {
 
     private static final String PROBE = """
             const fs = require('node:fs'), net = require('node:net');
+            fs.writeSync(2,'WH_PROBE_RUNTIME\\n');
             const [inside, outside, marker, port] = process.argv.slice(1);
             function denied(call, code) {
               try { call(); } catch (err) {
@@ -294,10 +306,12 @@ final class WindowsAgentProcess extends Process {
             }
             fs.writeFileSync(inside, marker, {flag: 'wx'});
             if (fs.readFileSync(inside, 'utf8') !== marker) process.exit(11);
+            fs.writeSync(2,'WH_PROBE_WRITE\\n');
             denied(() => fs.readFileSync(outside), 12);
             denied(() => fs.openSync(outside, 'r+'), 14);
             denied(() => fs.writeFileSync(require('node:path').join(require('node:path').dirname(process.execPath), marker),
                                           marker, {flag:'wx'}), 16);
+            fs.writeSync(2,'WH_PROBE_BOUNDARY\\n');
             const socket = net.connect(Number(port), '127.0.0.1');
             socket.on('connect', () => process.exit(18));
             socket.on('error', err => {

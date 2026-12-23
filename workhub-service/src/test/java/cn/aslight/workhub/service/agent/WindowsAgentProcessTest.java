@@ -59,12 +59,11 @@ class WindowsAgentProcessTest {
                   });
                 });
                 """).directory(root.resolve("work").toFile());
-        var env = builder.environment();
-        env.clear();
-        env.put("SystemRoot", System.getenv("SystemRoot"));
-        env.put("ComSpec", Path.of(System.getenv("SystemRoot"), "System32", "cmd.exe").toString());
-        env.put("USERPROFILE", root.resolve("home").toString());
-        env.put("TEMP", root.resolve("tmp").toString());
+        WindowsZCodeSandbox.configureEnvironment(builder, root);
+        for (String key : List.of("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME", "TEMP", "TMP")) {
+            assertTrue(Path.of(builder.environment().get(key)).startsWith(root), key);
+        }
+        assertNull(builder.environment().get("NODE_OPTIONS"));
         WindowsAgentProcess.verify(builder, root);
         // 同一个工位切换 profile，模型入口不继承探针的身份。验证正常退出与主动取消两种收尾。
         for (boolean cancel : List.of(false, true)) {

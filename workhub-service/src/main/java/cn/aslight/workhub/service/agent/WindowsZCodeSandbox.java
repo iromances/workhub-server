@@ -54,6 +54,13 @@ final class WindowsZCodeSandbox {
         args.set(0, runtime.resolve("node.exe").toString());
         args.set(1, glm.resolve("zcode.cjs").toString());
         args.addAll(1, List.of("--require", bridge.toString()));
+        configureEnvironment(builder, root);
+        return builder.command(args).directory(root.resolve("work").toFile());
+    }
+
+    /** 正式进程与各项探针共享同一份清单，所有用户目录都指向本轮工位。 */
+    static void configureEnvironment(ProcessBuilder builder, Path root) throws IOException {
+        var runtime = root.resolve("runtime");
         var env = builder.environment();
         Path system = Path.of(Objects.requireNonNull(System.getenv("SystemRoot"))).toRealPath();
         if (!system.isAbsolute()) throw isolation();
@@ -73,7 +80,6 @@ final class WindowsZCodeSandbox {
         env.put("ZCODE_LOG_DIR", root.resolve("turn/logs").toString());
         env.put("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", root.resolve("turn/builtin.json").toString());
         env.put("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", root.resolve("turn/provider.json").toString());
-        return builder.command(args).directory(root.resolve("work").toFile());
     }
 
     private void copy(Path file, Path dest) throws IOException {

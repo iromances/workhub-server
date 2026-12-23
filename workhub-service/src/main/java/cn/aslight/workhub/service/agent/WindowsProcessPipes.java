@@ -45,10 +45,26 @@ final class WindowsProcessPipes implements AutoCloseable {
         in = out = err = null;
     }
 
-    void drainError() {
+    private volatile String stage = "none";
+
+    String probeStage() { return stage; }
+
+    void drainError(boolean synthetic) {
         // CLI 错误输出可能含用户配置。永不保留、转发、记录，也不让管道写满后阻塞整个轮次。
         Thread.ofPlatform().daemon().name("workhub-agent-stderr").start(() -> {
             try (error) {
+                if (synthetic) {
+                    // 仅处理写死的独立 Node 探针，不解析 CLI 错误输出。只保留已知标记名。
+                    String diagnostic = new String(error.readNBytes(16384), java.nio.charset.StandardCharsets.US_ASCII);
+                    StringBuilder tags = new StringBuilder();
+                    for (var tag : java.util.List.of("WH_PROBE_RUNTIME", "WH_PROBE_WRITE", "WH_PROBE_BOUNDARY",
+                            "FATAL ERROR", "Fatal error", "Assertion", "Check failed", "node::", "v8::", "uv_",
+                            "crypto", "openssl", "ICU", "Initialize", "EACCES", "EPERM", "ENOENT", "ERR_",
+                            "socket", "permission denied", "access is denied", "Access is denied", "allocation")) {
+                        if (diagnostic.contains(tag)) tags.append(tag).append(',');
+                    }
+                    stage = tags.isEmpty() ? diagnostic.isEmpty() ? "empty" : "other" : tags.toString();
+                }
                 error.transferTo(OutputStream.nullOutputStream());
             } catch (IOException ignored) { /* 进程退出 */ }
         });

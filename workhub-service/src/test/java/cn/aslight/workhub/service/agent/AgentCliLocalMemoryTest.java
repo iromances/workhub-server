@@ -9,6 +9,8 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.*;
+import java.time.Clock;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.*;
@@ -17,6 +19,7 @@ import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -45,6 +48,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
     private volatile LocalMemoryMcp tools;
     private static final String CALL = "{\"name\":\"saved\",\"content\":\"MCP-SAVED-LOCAL\"}";
     private final String reportTitle = "隔离巡检-" + UUID.randomUUID();
+    private final String scheduledInstruction = "提交定时合成巡检报告-" + UUID.randomUUID();
 
     @AfterEach void shutdown() { if (server != null) server.stop(0); }
 
@@ -171,18 +175,58 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         assertTrue(memory.list(agent.id(), "owner").stream().noneMatch(row -> "MCP-SAVED-LOCAL".equals(row.content())));
         assertNull(mapper.memoryBinding(other).sessionStore(), "变更后不能继续使用旧会话存储");
         trace(run.id(), agent.id(), other, "save", zcode ? "ZCODE" : "CODEX", tools.operation);
-        if (zcode) verifyReport(withMcp, agent.id(), scope);
+        if (zcode) {
+            verifyReport(withMcp, agent.id(), scope);
+            verifyScheduledReport(withMcp, agent.id());
+        }
     }
 
     private void verifyReport(AgentChatExecutionService cli, String agent, AgentScope scope) {
+        String chat = conversations.create(agent, new AgentConversationCreateRequest("合成巡检", null, null, scope), "owner").id();
+        conversations.send(agent, chat, new AgentMessageSendRequest("写入并提交合成报告", "report"), "owner");
+        var run = store.claim();
+        assertEquals(chat, run.conversationId());
+        submitReport(cli, run, "report");
+    }
+
+    /** 仅推进 H2 夹具中的时钟，普通定时使用真实派发、原生 CLI 和报告工具。 */
+    private void verifyScheduledReport(AgentChatExecutionService cli, String agent) {
+        var before = memoryStore.head(agent);
+        var schedule = workbench.updateSchedule(agent, new AgentScheduleRequest(
+                workbench.schedule(agent, "owner").version(), "CRON", "0 */5 * * * *", "UTC", "RUN_ONCE", true),
+                scheduledInstruction, "owner", "owner");
+        var due = Clock.fixed(schedule.nextRunAt().toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
+        var dispatcher = new AgentScheduleDispatcher(mapper, conversations, json,
+                new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource())), due);
+        dispatcher.dispatchDue();
+        dispatcher.dispatchDue();
+        assertEquals(1, mapper.countActiveRuns(agent), "同一到期点只派发一次");
+        assertTrue(mapper.findAgent(agent).nextRunAt().isAfter(schedule.nextRunAt()));
+        var run = store.claim();
+        assertNotNull(run);
+        assertEquals(agent, run.agentId());
+        var chat = mapper.findConversation(run.conversationId());
+        assertEquals(AgentConversationEntity.SCHEDULE, chat.source());
+        assertNull(chat.sourceRef());
+        assertEquals("owner", run.requestedBy());
+        assertEquals(AgentMemoryData.Mode.NONE, mapper.memoryContext(run.id()).memoryMode());
+        submitReport(cli, run, "schedule");
+        var context = mapper.memoryContext(run.id());
+        assertEquals("COMMITTED", context.status());
+        assertEquals("[]", context.consumedRefs());
+        assertEquals(before, memoryStore.head(agent));
+        assertTrue(requests.getFirst().contains(scheduledInstruction));
+        assertTrue(requests.stream().noneMatch(r -> MARKER.matcher(r).find() || r.contains("MCP-SAVED-LOCAL")
+                || r.contains("LOCAL-ADDED") || r.contains("OLD-UNUSED-ROW") || r.contains("(approved.md)")
+                || r.contains("(saved.md)") || r.contains("(added.md)") || r.contains("(obsolete.md)")));
+    }
+
+    private void submitReport(AgentChatExecutionService cli, AgentRunEntity run, String probe) {
         var proxy = new ProxyFactory(new AgentReportToolService(mapper, store, storedReports, memory.runtime(), json));
         var transaction = new TransactionInterceptor();
         transaction.setTransactionManager(new DataSourceTransactionManager(jdbc.getDataSource()));
         transaction.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
         proxy.addAdvice(transaction);
-        String chat = conversations.create(agent, new AgentConversationCreateRequest("合成巡检", null, null, scope), "owner").id();
-        conversations.send(agent, chat, new AgentMessageSendRequest("写入并提交合成报告", "report"), "owner");
-        var run = store.claim();
         requests.clear();
         tools = new LocalMemoryMcp(memory, (AgentReportToolService) proxy.getProxy(),
                 new AgentMcpAuthentication(mapper, json, clock), run.toolToken());
@@ -190,6 +234,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         var completed = store.get(run.id());
         assertEquals("COMPLETED", completed.status(), completed::errorMessage);
         assertTrue(tools.reportAccepted, () -> tools.methods().toString());
+        assertEquals("本轮合成报告已存档", completed.resultText().strip());
         assertEquals(1, storedReports.count(run.id()));
         var report = storedReports.read(run.id());
         assertEquals(reportTitle, report.path("title").asText());
@@ -198,7 +243,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         assertTrue(requests.stream().noneMatch(r -> r.contains(OTHER) || r.contains(PROD) || r.contains(PEER)
                 || r.contains(LocalMemoryMcp.KEY) || r.contains(AgentMcpAuthentication.PREFIX)
                 || r.contains(tools.turn) || r.contains("fixture-only")));
-        trace(run.id(), agent, chat, "report", "ZCODE", reportTitle);
+        trace(run.id(), run.agentId(), run.conversationId(), probe, "ZCODE", reportTitle);
     }
 
     private String ask(AgentChatExecutionService cli, String agent, String conversation, String expected, String key) {
@@ -276,7 +321,8 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         String arguments = report ? "{\"path\":\"work/probe.json\"}" : CALL;
         if (requests.size() == 1 && report) {
             tool = "Write";
-            Path path = projectedRoot(body).resolve("work/probe.json");
+            // 普通定时未挂载记忆索引，直接在本轮工作目录写入相对路径。
+            Path path = input.contains(scheduledInstruction) ? Path.of("probe.json") : projectedRoot(body).resolve("work/probe.json");
             arguments = json.writeValueAsString(Map.of("file_path", path.toString(), "content", reportBody()));
         } else if (requests.size() == 1 && tool == null && input.contains("(approved.md)")) {
             tool = "Read";
