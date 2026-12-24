@@ -25,6 +25,8 @@ import cn.aslight.workhub.model.intake.IntakeListQuery;
 import cn.aslight.workhub.model.intake.IntakePageResponse;
 import cn.aslight.workhub.model.intake.IntakeRelatedWorkItemResponse;
 import cn.aslight.workhub.model.intake.IntakeRequirementTypeUpdateRequest;
+import cn.aslight.workhub.model.intake.IntakeRequestSource;
+import cn.aslight.workhub.model.intake.IntakeStageActions;
 import cn.aslight.workhub.model.intake.IntakeTodoEntity;
 import cn.aslight.workhub.model.intake.IntakeTodoResponse;
 import cn.aslight.workhub.model.intake.IntakeWorkItemRelationEntity;
@@ -61,6 +63,7 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -78,6 +81,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.springframework.web.multipart.MultipartFile;
 
 /**
@@ -216,6 +220,8 @@ public class IntakeService {
     private final RequirementFolderService requirementFolderService;
     private final UserMapper userMapper;
     private final IntakeAiDevelopmentService intakeAiDevelopmentService;
+    /** 阶段处理人（REQ-d4ba7da5）；旧构造器不接，不接时不校验处理人，与放开前一致。 */
+    private final IntakeStageHandlerService intakeStageHandlerService;
 
     public IntakeService(IntakeMapper intakeMapper,
                          IntakeHistoryMapper intakeHistoryMapper,
@@ -278,7 +284,7 @@ public class IntakeService {
                 intakeClarificationAnalysisService, objectMapper, requirementFolderService, userMapper, null);
     }
 
-    @Autowired
+    /** 兼容既有调用：不接阶段处理人服务，此时不校验处理人，与放开前一致。 */
     public IntakeService(IntakeMapper intakeMapper,
                          IntakeHistoryMapper intakeHistoryMapper,
                          IntakeWorkItemRelationMapper intakeWorkItemRelationMapper,
@@ -295,6 +301,31 @@ public class IntakeService {
                          RequirementFolderService requirementFolderService,
                          UserMapper userMapper,
                          IntakeAiDevelopmentService intakeAiDevelopmentService) {
+        this(intakeMapper, intakeHistoryMapper, intakeWorkItemRelationMapper, intakeTodoMapper,
+                intakeStructuredFieldMapper, businessLineMapper, attachmentService, intakeStructuredDataExtractor,
+                intakeStructuredFieldNormalizer, intakeEnrichmentService, codexCliSqlDraftGenerator,
+                intakeClarificationAnalysisService, objectMapper, requirementFolderService, userMapper,
+                intakeAiDevelopmentService, null);
+    }
+
+    @Autowired
+    public IntakeService(IntakeMapper intakeMapper,
+                         IntakeHistoryMapper intakeHistoryMapper,
+                         IntakeWorkItemRelationMapper intakeWorkItemRelationMapper,
+                         IntakeTodoMapper intakeTodoMapper,
+                         IntakeStructuredFieldMapper intakeStructuredFieldMapper,
+                         BusinessLineMapper businessLineMapper,
+                         AttachmentService attachmentService,
+                         IntakeStructuredDataExtractor intakeStructuredDataExtractor,
+                         IntakeStructuredFieldNormalizer intakeStructuredFieldNormalizer,
+                         IntakeEnrichmentService intakeEnrichmentService,
+                         CodexCliSqlDraftGenerator codexCliSqlDraftGenerator,
+                         IntakeClarificationAnalysisService intakeClarificationAnalysisService,
+                         ObjectMapper objectMapper,
+                         RequirementFolderService requirementFolderService,
+                         UserMapper userMapper,
+                         IntakeAiDevelopmentService intakeAiDevelopmentService,
+                         IntakeStageHandlerService intakeStageHandlerService) {
         this.intakeMapper = intakeMapper;
         this.intakeHistoryMapper = intakeHistoryMapper;
         this.intakeWorkItemRelationMapper = intakeWorkItemRelationMapper;
@@ -311,6 +342,7 @@ public class IntakeService {
         this.requirementFolderService = requirementFolderService;
         this.userMapper = userMapper;
         this.intakeAiDevelopmentService = intakeAiDevelopmentService;
+        this.intakeStageHandlerService = intakeStageHandlerService;
     }
 
     IntakeService(IntakeMapper intakeMapper,
@@ -468,6 +500,24 @@ public class IntakeService {
                                    String releasedEndDate,
                                    int page,
                                    int pageSize) {
+        return page(status, requirementName, approvalCode, proposerName, businessLine, requirementType, demandStatus,
+                releasedStartDate, releasedEndDate, page, pageSize, null);
+    }
+
+    /** operatorUserName 是当前登录人：有它才算得出这一行 TA 能做哪些阶段动作（REQ-d4ba7da5）。 */
+    @Transactional(readOnly = true)
+    public IntakePageResponse page(String status,
+                                   String requirementName,
+                                   String approvalCode,
+                                   String proposerName,
+                                   String businessLine,
+                                   String requirementType,
+                                   String demandStatus,
+                                   String releasedStartDate,
+                                   String releasedEndDate,
+                                   int page,
+                                   int pageSize,
+                                   String operatorUserName) {
         int normalizedPage = Math.max(page, 1);
         int normalizedPageSize = Math.max(pageSize, 1);
         IntakeListQuery query = new IntakeListQuery(
@@ -481,10 +531,49 @@ public class IntakeService {
         if (query.offset() >= total) {
             return new IntakePageResponse(total, List.of());
         }
-        List<IntakeSummaryResponse> items = intakeMapper.findPage(query).stream()
-                .map(entity -> toSummaryResponse(entity, true))
+        List<IntakeRecordEntity> records = intakeMapper.findPage(query);
+        Map<Long, IntakeStageActions> stageActions = resolveStageActions(records, operatorUserName);
+        List<IntakeSummaryResponse> items = records.stream()
+                .map(entity -> toSummaryResponse(entity, true, stageActions.get(entity.getId())))
                 .toList();
         return new IntakePageResponse(total, items);
+    }
+
+    /** 没接阶段处理人服务、或没有当前登录人时返回空表，响应里 stageActions 为空。算不出来时按都不可做处理，不影响列表。 */
+    private Map<Long, IntakeStageActions> resolveStageActions(List<IntakeRecordEntity> records, String operatorUserName) {
+        if (intakeStageHandlerService == null || trimToNull(operatorUserName) == null) {
+            return Map.of();
+        }
+        try {
+            return intakeStageHandlerService.resolveAll(records, operatorUserName);
+        } catch (RuntimeException ex) {
+            log.warn("计算阶段可做动作失败，按都不可做处理，异常={}", ex.getClass().getSimpleName());
+            return Map.of();
+        }
+    }
+
+    /** 阶段处理人校验（REQ-d4ba7da5）。没接处理人服务时不校验，与放开前一致。 */
+    private boolean enforceStageHandler(IntakeRecordEntity entity, String action, String operatorUserName) {
+        if (intakeStageHandlerService == null) {
+            return false;
+        }
+        return intakeStageHandlerService.check(entity, action, operatorUserName);
+    }
+
+    private String overrideSuffix(boolean override) {
+        return override ? "（代操作）" : "";
+    }
+
+    /** 阶段变化后通知新阶段的处理人；通知失败不影响已经完成的阶段变化。 */
+    private void notifyStageChanged(Long id, String demandStatus, String operatorUserName) {
+        if (intakeStageHandlerService == null) {
+            return;
+        }
+        try {
+            intakeStageHandlerService.notifyStageChanged(requireExisting(id), demandStatus, operatorUserName);
+        } catch (RuntimeException ex) {
+            log.warn("阶段变化通知失败，需求 ID={}，异常={}", id, ex.getClass().getSimpleName());
+        }
     }
 
     public List<IntakeSummaryResponse> search(String approvalCode, String requirementName, String keyword, int limit) {
@@ -836,7 +925,7 @@ public class IntakeService {
         if (recordView) {
             recordHistory(id, "VIEW", "查看需求详情", "查看需求详情。", operatorUserName);
         }
-        return toDetailResponse(entity);
+        return toDetailResponse(entity, operatorUserName);
     }
 
     @Transactional
@@ -855,6 +944,7 @@ public class IntakeService {
         if (IntakeDemandStatusRules.isTerminalStatus(currentDemandStatus)) {
             throw new IllegalArgumentException("终态需求不允许暂停");
         }
+        boolean override = enforceStageHandler(entity, IntakeStageHandlerService.ACTION_PAUSE, operatorUserName);
         String reason = requireValue(request == null ? null : request.getReason(), "暂停原因不能为空");
         LocalDate pauseDate = request == null ? null : request.getPauseDate();
         if (pauseDate == null) {
@@ -864,10 +954,10 @@ public class IntakeService {
         intakeMapper.pauseDemand(id, currentDemandStatus, reason, pauseDate);
         recordHistory(id,
                 "UPDATE",
-                "暂停需求",
+                "暂停需求" + overrideSuffix(override),
                 buildPauseDemandHistory(currentDemandStatus, reason, pauseDate),
                 operatorUserName);
-        return detail(id, null, false);
+        return detail(id, operatorUserName, false);
     }
 
     @Transactional
@@ -878,6 +968,7 @@ public class IntakeService {
         if (!IntakeDemandStatusRules.PAUSED.equals(currentDemandStatus)) {
             throw new IllegalArgumentException("仅暂停中的需求允许恢复");
         }
+        boolean override = enforceStageHandler(entity, IntakeStageHandlerService.ACTION_RESUME, operatorUserName);
         String previousDemandStatus = trimToNull(entity.getPausePreviousDemandStatus());
         if (previousDemandStatus == null) {
             throw new IllegalArgumentException("暂停前状态缺失，不能恢复");
@@ -885,10 +976,11 @@ public class IntakeService {
         intakeMapper.restorePausedDemand(id, previousDemandStatus);
         recordHistory(id,
                 "UPDATE",
-                "恢复需求",
+                "恢复需求" + overrideSuffix(override),
                 buildResumeDemandHistory(previousDemandStatus),
                 operatorUserName);
-        return detail(id, null, false);
+        notifyStageChanged(id, previousDemandStatus, operatorUserName);
+        return detail(id, operatorUserName, false);
     }
 
     @Transactional
@@ -1341,6 +1433,8 @@ public class IntakeService {
         entity.setDevelopmentOwnerUserName(request.developmentOwnerUserName().trim());
         entity.setDevelopmentStandard(normalizeDevelopmentStandard(request.developmentStandard()));
         entity.setAiAgentId(trimToNull(request.aiAgentId()));
+        // 表单的质量负责人换算成账号后落到需求上（REQ-d4ba7da5）；换不上或没填就是空，测试环节退回研发负责人。
+        entity.setTestOwnerUserName(trimToNull(source.preview().suggestedTesterUserName()));
         List<IntakeStructuredField> fields = WecomApprovalMaterial.apply(entity, source.preview(), line);
         var notices = source.preview().attachmentNotices();
         if (notices != null && !notices.isEmpty()) {
@@ -1356,6 +1450,137 @@ public class IntakeService {
         }
         intakeEnrichmentService.scheduleUploadedEnrichment(entity.getId(), entity.getSourceChannel(), entity.getRawContent());
         return detail(entity.getId(), null, false);
+    }
+
+    /** 需求单收录后的来源类型；外部编号是 INTAKE_REQUEST:{单号}，用来查重。 */
+    public static final String REQUEST_SOURCE_TYPE = "工作台需求单";
+    public static final String REQUEST_SOURCE_CHANNEL = "需求单审批";
+
+    /**
+     * 立项审批通过后生成需求（REQ-d4ba7da5），做法同企微收录 saveApproval：先落待整理主记录，再写结构化字段、
+     * 复制附件、调度识别。和审批在同一个事务里：这里抛异常，审批人的「同意」一起回滚。
+     * 预估工时只进正文和结构化字段，不写进需求的过程信息。
+     */
+    @Transactional
+    public IntakeDetailResponse createFromRequest(IntakeRequestSource source) {
+        String requestNo = requireValue(source.requestNo(), "需求单号不能为空");
+        BusinessLineEntity line;
+        try {
+            line = resolveEnabledBusinessLine(source.businessLineCode(), null, true);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("业务线已停用，无法收录，请联系管理员");
+        }
+        String externalId = "INTAKE_REQUEST:" + requestNo;
+        if (intakeMapper.existsApproval(externalId, null)) {
+            throw new IllegalArgumentException("该需求单已收录，请勿重复收录");
+        }
+        requireActiveOwner(source.devOwnerUserName());
+        boolean operations = IntakeStageHandlerService.OPERATIONS_TYPE.equals(trimToNull(source.requirementType()));
+        IntakeRecordEntity entity = new IntakeRecordEntity();
+        entity.setSourceType(REQUEST_SOURCE_TYPE);
+        entity.setSourceChannel(REQUEST_SOURCE_CHANNEL);
+        entity.setExternalMessageId(externalId);
+        entity.setSenderName(requireValue(source.applicantUserName(), "提出人不能为空"));
+        entity.setApplicantUserName(entity.getSenderName());
+        entity.setReceivedAt(LocalDateTime.now());
+        entity.setSubmittedAt(source.submittedAt() == null ? entity.getReceivedAt() : source.submittedAt());
+        entity.setDevelopmentOwnerUserName(requireValue(source.devOwnerUserName(), "请选择研发负责人"));
+        entity.setTestOwnerUserName(trimToNull(source.qualityOwnerUserName()));
+        entity.setDevelopmentStandard("SDD");
+        entity.setProposerName(trimToNull(source.applicantDisplayName()));
+        entity.setRequirementType(requireValue(source.requirementType(), "请选择需求类型"));
+        entity.setBusinessLineCode(line.getBusinessLineCode());
+        entity.setBusinessLine(line.getBusinessLineName());
+        entity.setRequirementName(requireValue(source.title(), "需求名称不能为空"));
+        entity.setRequirementSummary(trimToNull(source.summary()));
+        // remark 列只有 255 字，放不下就只留在结构化字段和正文里。
+        String remark = trimToNull(source.remark());
+        entity.setRemark(remark != null && remark.length() <= 255 ? remark : null);
+
+        List<IntakeStructuredField> fields = new ArrayList<>();
+        fields.add(new IntakeStructuredField("需求单号", requestNo));
+        fields.add(new IntakeStructuredField("需求类型", entity.getRequirementType()));
+        fields.add(new IntakeStructuredField("需求名称", entity.getRequirementName()));
+        fields.add(new IntakeStructuredField(operations ? "需求描述" : "需求简介", source.summary()));
+        fields.add(new IntakeStructuredField("业务归属子公司", source.subsidiary()));
+        if (source.expectedDate() != null) {
+            fields.add(new IntakeStructuredField(operations ? "预估完成时间" : "预估启动时间",
+                    source.expectedDate().format(DateTimeFormatter.ISO_LOCAL_DATE)));
+        }
+        if (trimToNull(source.estimatedEffort()) != null) {
+            fields.add(new IntakeStructuredField("预估工时", source.estimatedEffort()));
+        }
+        if (entity.getTestOwnerUserName() != null) {
+            fields.add(new IntakeStructuredField("质量负责人", entity.getTestOwnerUserName()));
+        }
+        if (source.etcBusiness() != null) {
+            fields.add(new IntakeStructuredField("是否属ETC业务", source.etcBusiness() ? "是" : "否"));
+        }
+        if (remark != null) {
+            fields.add(new IntakeStructuredField("备注", remark));
+        }
+        entity.setRawContent(buildRequestRawContent(fields));
+        insertPending(entity);
+        var values = intakeStructuredFieldNormalizer.toFieldEntitiesFromList(entity.getId(), fields);
+        if (!values.isEmpty()) {
+            intakeStructuredFieldMapper.upsertBatch(values);
+        }
+        attachmentService.copyIntakeRequestFilesToIntake(source.requestId(), entity.getId());
+        intakeEnrichmentService.scheduleUploadedEnrichment(entity.getId(), entity.getSourceChannel(), entity.getRawContent());
+        return detail(entity.getId(), null, false);
+    }
+
+    /**
+     * 正文供异步识别用。raw_content 列上限 65535 字节：放不下时先去掉备注，再把简介截短（完整简介在结构化字段里），
+     * 其余栏保持原样。
+     */
+    private String buildRequestRawContent(List<IntakeStructuredField> fields) {
+        String raw = joinFields(fields);
+        if (fitsRawContent(raw)) {
+            return raw;
+        }
+        IntakeStructuredField summaryField = fields.stream()
+                .filter(field -> "需求简介".equals(field.label()) || "需求描述".equals(field.label()))
+                .findFirst().orElse(null);
+        List<IntakeStructuredField> others = fields.stream()
+                .filter(field -> !"备注".equals(field.label()) && field != summaryField)
+                .toList();
+        String head = joinFields(others);
+        if (summaryField == null) {
+            return requireFittingRaw(head);
+        }
+        String value = trimToNull(summaryField.value()) == null ? "" : summaryField.value();
+        String prefix = head + "\n" + summaryField.label() + "：";
+        if (fitsRawContent(prefix + value)) {
+            return prefix + value;
+        }
+        String suffix = "…（正文过长已截断，完整内容见需求简介）";
+        int budget = 65535 - (prefix + suffix).getBytes(StandardCharsets.UTF_8).length;
+        if (budget <= 0) {
+            throw new IllegalArgumentException("需求单正文超过存储上限，无法收录，请联系管理员");
+        }
+        // 汉字每字 3 字节：先按最多的字符数估，再往下减到放得下为止。
+        int chars = Math.min(value.length(), budget / 3 + 1);
+        while (chars > 0 && value.substring(0, chars).getBytes(StandardCharsets.UTF_8).length > budget) {
+            chars -= 100;
+        }
+        return prefix + value.substring(0, Math.max(chars, 0)) + suffix;
+    }
+
+    private static String requireFittingRaw(String raw) {
+        if (!fitsRawContent(raw)) {
+            throw new IllegalArgumentException("需求单正文超过存储上限，无法收录，请联系管理员");
+        }
+        return raw;
+    }
+
+    private String joinFields(List<IntakeStructuredField> fields) {
+        return fields.stream().map(field -> field.label() + "：" + defaultHistoryValue(field.value()))
+                .collect(Collectors.joining("\n"));
+    }
+
+    private static boolean fitsRawContent(String raw) {
+        return raw.getBytes(StandardCharsets.UTF_8).length <= 65535;
     }
 
     private void scheduleMaterialExport(Long intakeId) {
@@ -1422,6 +1647,8 @@ public class IntakeService {
             throw new IllegalArgumentException("需求尚未识别成功，暂不能推进业务阶段");
         }
         String action = IntakeDemandStatusRules.normalizeAction(request.getAction());
+        // 谁该处理这一步（REQ-d4ba7da5）：在任何写入之前校验，不是处理人又没有代操作权限就拒绝。
+        boolean override = enforceStageHandler(entity, action, operatorUserName);
         String nextDemandStatus = IntakeDemandStatusRules.resolveNextStatus(
                 currentDemandStatus,
                 currentStructuredData == null ? null : currentStructuredData.requirementType(),
@@ -1458,11 +1685,13 @@ public class IntakeService {
                 nextDemandStatus
         );
         replaceStructuredFields(id, nextStructuredData);
-        if (historyDetail != null) {
-            recordHistory(id, "UPDATE", resolveStageActionSummary(action), historyDetail, operatorUserName);
+        if (historyDetail != null || override) {
+            recordHistory(id, "UPDATE", resolveStageActionSummary(action) + overrideSuffix(override),
+                    historyDetail == null ? "由非处理人代操作" : historyDetail, operatorUserName);
         }
+        notifyStageChanged(id, nextDemandStatus, operatorUserName);
         schedulePostStageAutomation(id, action, nextStructuredData, request, operatorUserName);
-        return detail(id, null, false);
+        return detail(id, operatorUserName, false);
     }
 
     /**
@@ -1480,6 +1709,7 @@ public class IntakeService {
         if (reason == null) {
             throw new IllegalArgumentException("回退原因不能为空");
         }
+        boolean override = enforceStageHandler(entity, IntakeDemandStatusRules.ACTION_ROLLBACK_STAGE, operatorUserName);
         String nextDemandStatus = IntakeDemandStatusRules.resolveNextStatus(
                 currentDemandStatus,
                 structuredData == null ? null : structuredData.requirementType(),
@@ -1491,10 +1721,11 @@ public class IntakeService {
                 entity.getDevelopmentOwnerUserName(),
                 nextDemandStatus
         );
-        recordHistory(id, "UPDATE", "阶段回退",
+        recordHistory(id, "UPDATE", "阶段回退" + overrideSuffix(override),
                 "阶段由「" + currentDemandStatus + "」回退到「" + nextDemandStatus + "」。原因：" + reason,
                 operatorUserName);
-        return detail(id, null, false);
+        notifyStageChanged(id, nextDemandStatus, operatorUserName);
+        return detail(id, operatorUserName, false);
     }
 
     public IntakeProcessInfoResponse processInfo(Long id) {
@@ -1863,6 +2094,11 @@ public class IntakeService {
     }
 
     private IntakeDetailResponse toDetailResponse(IntakeRecordEntity entity) {
+        return toDetailResponse(entity, null);
+    }
+
+    /** operatorUserName 是当前登录人：有它才算得出 TA 能做哪些阶段动作（REQ-d4ba7da5）。 */
+    private IntakeDetailResponse toDetailResponse(IntakeRecordEntity entity, String operatorUserName) {
         List<AttachmentResponse> attachments = attachmentService.listIntakeAttachments(entity.getId());
         IntakeStructuredData structuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(entity.getId()));
         List<IntakeHistoryResponse> histories = intakeHistoryMapper.findRecentByIntakeId(entity.getId(), 20).stream()
@@ -1872,6 +2108,7 @@ public class IntakeService {
         List<IntakeTodoEntity> todos = intakeTodoMapper.findByIntakeId(entity.getId());
         Map<Long, List<AttachmentResponse>> todoScreenshots = attachmentService.mapTodoScreenshots(
                 todos.stream().map(IntakeTodoEntity::getId).toList());
+        IntakeStageActions stageActions = resolveStageActions(List.of(entity), operatorUserName).get(entity.getId());
         return new IntakeDetailResponse(
                 entity.getId(),
                 entity.getSourceType(),
@@ -1904,7 +2141,10 @@ public class IntakeService {
                 entity.getUpdatedAt(),
                 IntakeProcessInfoSupport.read(entity, structuredData, objectMapper),
                 entity.getAiAgentId(),
-                readAttachmentNotices(entity)
+                readAttachmentNotices(entity),
+                entity.getApplicantUserName(),
+                entity.getTestOwnerUserName(),
+                stageActions
         );
     }
 
@@ -2102,6 +2342,12 @@ public class IntakeService {
     }
 
     private IntakeSummaryResponse toSummaryResponse(IntakeRecordEntity entity, boolean formalQueryFields) {
+        return toSummaryResponse(entity, formalQueryFields, null);
+    }
+
+    private IntakeSummaryResponse toSummaryResponse(IntakeRecordEntity entity,
+                                                    boolean formalQueryFields,
+                                                    IntakeStageActions stageActions) {
         // 列表与搜索的查询字段直接展示主表值，避免 JSON 回退值与 SQL 筛选口径不一致。
         IntakeStructuredData structuredData = toStructuredData(entity);
         Map<String, String> estimates = IntakeProcessInfoSupport.estimates(entity, objectMapper);
@@ -2153,7 +2399,10 @@ public class IntakeService {
                 entity.getIntakeStatus(),
                 entity.getAiAgentId(),
                 entity.getConvertedWorkItemId(),
-                entity.getActiveTodoCount() == null ? 0L : entity.getActiveTodoCount()
+                entity.getActiveTodoCount() == null ? 0L : entity.getActiveTodoCount(),
+                entity.getApplicantUserName(),
+                entity.getTestOwnerUserName(),
+                stageActions
         );
     }
 

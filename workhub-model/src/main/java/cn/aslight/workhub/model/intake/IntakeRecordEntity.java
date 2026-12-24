@@ -42,6 +42,10 @@ public class IntakeRecordEntity {
      * 研发负责人用户名。
      */
     private String developmentOwnerUserName;
+    /** 需求提出人的用户名；需求单收录的需求一定有值，其余来源为空。 */
+    private String applicantUserName;
+    /** 质量负责人的用户名；提测确认时写入，为空时测试环节默认由研发负责人处理。 */
+    private String testOwnerUserName;
     /**
      * 研发规范：SDD 或 STANDARD，NULL 视为常规模式。
      */
@@ -341,6 +345,22 @@ public class IntakeRecordEntity {
 
     public void setDevelopmentOwnerUserName(String developmentOwnerUserName) {
         this.developmentOwnerUserName = developmentOwnerUserName;
+    }
+
+    public String getApplicantUserName() {
+        return applicantUserName;
+    }
+
+    public void setApplicantUserName(String applicantUserName) {
+        this.applicantUserName = applicantUserName;
+    }
+
+    public String getTestOwnerUserName() {
+        return testOwnerUserName;
+    }
+
+    public void setTestOwnerUserName(String testOwnerUserName) {
+        this.testOwnerUserName = testOwnerUserName;
     }
 
     public String getAiAgentId() {

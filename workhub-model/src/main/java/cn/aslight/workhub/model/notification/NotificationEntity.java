@@ -12,6 +12,8 @@ public class NotificationEntity {
     private String businessLineCode;
     private String environmentCode;
     private String dedupeKey;
+    /** 点击后跳转的前端路由路径（REQ-d4ba7da5），可为空。 */
+    private String targetPath;
     private Boolean readFlag;
     private LocalDateTime readAt;
     private LocalDateTime createdAt;
@@ -70,6 +72,14 @@ public class NotificationEntity {
 
     public void setEnvironmentCode(String environmentCode) {
         this.environmentCode = environmentCode;
+    }
+
+    public String getTargetPath() {
+        return targetPath;
+    }
+
+    public void setTargetPath(String targetPath) {
+        this.targetPath = targetPath;
     }
 
     public String getDedupeKey() {

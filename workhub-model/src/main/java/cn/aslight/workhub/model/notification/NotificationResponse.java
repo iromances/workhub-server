@@ -12,5 +12,6 @@ public record NotificationResponse(Long id,
                                    Boolean readFlag,
                                    LocalDateTime readAt,
                                    LocalDateTime createdAt,
-                                   String businessLineName) {
+                                   String businessLineName,
+                                   String targetPath) {
 }

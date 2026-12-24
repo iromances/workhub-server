@@ -31,6 +31,42 @@ public interface UserMapper {
     List<UserOptionResponse> findActiveUsers();
 
     /**
+     * 显示名完全相同的启用账号（REQ-d4ba7da5：企微审批表单里填的是姓名）。
+     * 返回列表由调用方判断：恰好一个才算对上，没有或重名都换不成账号。
+     */
+    @Select("""
+            SELECT user_name AS userName,
+                   display_name AS displayName,
+                   NULL AS businessLine
+            FROM sys_user
+            WHERE status = 'ACTIVE'
+              AND deleted = 0
+              AND display_name = #{displayName}
+            ORDER BY user_name ASC
+            """)
+    List<UserOptionResponse> findActiveByDisplayName(@Param("displayName") String displayName);
+
+    /**
+     * 有某个权限码的启用账号（REQ-d4ba7da5：需求单的开发负责人、质量负责人候选）。
+     * 只算启用角色直接授出的权限，不展开停用目录的下级。
+     */
+    @Select("""
+            SELECT DISTINCT u.user_name AS userName,
+                   u.display_name AS displayName,
+                   NULL AS businessLine
+            FROM sys_user u
+            JOIN sys_user_role ur ON ur.user_id = u.id
+            JOIN sys_role r ON r.id = ur.role_id AND r.enabled = 1
+            JOIN sys_role_permission rp ON rp.role_id = r.id
+            JOIN sys_permission p ON p.permission_code = rp.permission_code AND p.enabled = 1
+            WHERE u.status = 'ACTIVE'
+              AND u.deleted = 0
+              AND p.permission_code = #{permissionCode}
+            ORDER BY u.user_name ASC
+            """)
+    List<UserOptionResponse> findActiveByPermission(@Param("permissionCode") String permissionCode);
+
+    /**
      * 活跃登录账号的身份三元组（账号名、显示名、邮箱），用于把 git 提交作者对到 WorkHub 账号。
      */
     @Select("""

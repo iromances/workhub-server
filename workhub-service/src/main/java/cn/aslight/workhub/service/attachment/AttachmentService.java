@@ -271,6 +271,46 @@ public class AttachmentService {
         }
     }
 
+    /** 需求单附件（REQ-d4ba7da5）：业务 ID 指向 pm_intake_request 的主键。 */
+    public static final String INTAKE_REQUEST_ATTACHMENT = "INTAKE_REQUEST_ATTACHMENT";
+
+    /** 保存需求单的附件，内容只存数据库；个数与大小由需求单服务校验。 */
+    @Transactional
+    public void saveIntakeRequestFiles(Long requestId, List<MultipartFile> files) {
+        storeFiles(requestId, files, INTAKE_REQUEST_ATTACHMENT);
+    }
+
+    /** 需求单的附件清单（元数据，不含内容），按入库顺序。 */
+    public List<AttachmentEntity> listIntakeRequestFiles(Long requestId) {
+        return attachmentMapper.findByBiz(requestId, List.of(INTAKE_REQUEST_ATTACHMENT));
+    }
+
+    /** 删除需求单的全部附件（修改后重新提交时先删再存）。 */
+    @Transactional
+    public void deleteIntakeRequestFiles(Long requestId) {
+        attachmentMapper.deleteByBiz(INTAKE_REQUEST_ATTACHMENT, requestId);
+    }
+
+    /** 读需求单的一个附件；不是这张需求单的附件按不存在处理，不让人拿别的需求单的附件。 */
+    public AttachmentResource loadIntakeRequestFile(Long requestId, Long attachmentId) {
+        AttachmentEntity entity = attachmentMapper.findById(attachmentId);
+        if (entity == null || !INTAKE_REQUEST_ATTACHMENT.equals(entity.getBizType())
+                || !requestId.equals(entity.getBizId())) {
+            throw new IllegalArgumentException("需求单附件不存在");
+        }
+        return loadAsResource(attachmentId);
+    }
+
+    /** 把需求单的附件逐个复制成需求的附件（立项审批通过、自动收录时用）。 */
+    @Transactional
+    public void copyIntakeRequestFilesToIntake(Long requestId, Long intakeId) {
+        for (AttachmentEntity entity : attachmentMapper.findByBizWithContent(requestId,
+                List.of(INTAKE_REQUEST_ATTACHMENT))) {
+            persistFile(intakeId, new StoredFile(entity.getFileName(), entity.getContentType(),
+                    entity.getFileContent(), entity.getFileSize(), entity.getFileSha256()), INTAKE_ATTACHMENT);
+        }
+    }
+
     private Long persistFile(Long bizId, StoredFile storedFile, String bizType) {
         AttachmentEntity entity = new AttachmentEntity();
         entity.setBizType(bizType);

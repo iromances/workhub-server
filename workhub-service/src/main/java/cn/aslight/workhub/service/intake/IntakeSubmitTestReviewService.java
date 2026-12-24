@@ -241,6 +241,9 @@ public class IntakeSubmitTestReviewService {
         entity.setUpdatedBy(operatorUserName);
         reviewMapper.updateByIntakeId(entity);
 
+        // 测试负责人落到需求上（REQ-d4ba7da5）：之后「测试通过」由这个人处理。
+        intakeMapper.updateTestOwner(intakeId, testOwnerUserName);
+
         IntakeStageActionRequest stageAction = new IntakeStageActionRequest();
         stageAction.setAction("SUBMIT_TESTING");
         stageAction.setActualEffort(trimToNull(request.getActualEffort()));

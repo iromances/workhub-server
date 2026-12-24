@@ -49,6 +49,22 @@ public class NotificationService {
                                          String businessLineCode,
                                          String environmentCode,
                                          String dedupeKey) {
+        createSystemNotification(recipientUserName, notificationType, title, content, businessLineCode, environmentCode,
+                dedupeKey, null);
+    }
+
+    /**
+     * 带跳转目标的站内信（REQ-d4ba7da5）。targetPath 是前端路由路径，点条目时跳过去；为空时与不带跳转的完全一样。
+     * 路径最长 255。
+     */
+    public void createSystemNotification(String recipientUserName,
+                                         String notificationType,
+                                         String title,
+                                         String content,
+                                         String businessLineCode,
+                                         String environmentCode,
+                                         String dedupeKey,
+                                         String targetPath) {
         schemaInitializer.ensureInitialized();
         NotificationEntity entity = new NotificationEntity();
         entity.setRecipientUserName(requireUser(recipientUserName));
@@ -58,6 +74,11 @@ public class NotificationService {
         entity.setBusinessLineCode(trimToNull(businessLineCode));
         entity.setEnvironmentCode(upperToNull(environmentCode));
         entity.setDedupeKey(requireText(dedupeKey, "通知去重 key 不能为空"));
+        String path = trimToNull(targetPath);
+        if (path != null && path.length() > 255) {
+            throw new IllegalArgumentException("通知跳转路径不能超过 255 个字符");
+        }
+        entity.setTargetPath(path);
         notificationMapper.insertIgnore(entity);
     }
 
@@ -83,7 +104,8 @@ public class NotificationService {
                 entity.getReadFlag(),
                 entity.getReadAt(),
                 entity.getCreatedAt(),
-                businessLineNames.nameOf(entity.getBusinessLineCode())
+                businessLineNames.nameOf(entity.getBusinessLineCode()),
+                entity.getTargetPath()
         );
     }
 

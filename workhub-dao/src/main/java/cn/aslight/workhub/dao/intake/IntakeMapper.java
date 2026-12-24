@@ -29,6 +29,8 @@ public interface IntakeMapper {
             raw_content,
             wecom_attachment_notices_json,
             development_owner_user_name,
+            applicant_user_name,
+            test_owner_user_name,
             development_standard,
             ai_agent_id,
             CASE WHEN JSON_VALID(structured_data_json) THEN JSON_SET(JSON_REMOVE(structured_data_json, '$.businessLine'), '$.businessLineCode', business_line_code, '$.businessLine', (SELECT bl.business_line_name FROM pm_business_line bl WHERE CAST(bl.business_line_code AS BINARY) = CAST(pm_intake_record.business_line_code AS BINARY) LIMIT 1)) ELSE structured_data_json END AS structured_data_json,
@@ -188,6 +190,8 @@ public interface IntakeMapper {
                    raw_content,
                    wecom_attachment_notices_json,
                    development_owner_user_name,
+                   applicant_user_name,
+                   test_owner_user_name,
                    development_standard,
                    ai_agent_id,
                    CASE WHEN JSON_VALID(structured_data_json) THEN JSON_SET(JSON_REMOVE(structured_data_json, '$.businessLine'), '$.businessLineCode', business_line_code, '$.businessLine', (SELECT bl.business_line_name FROM pm_business_line bl WHERE CAST(bl.business_line_code AS BINARY) = CAST(pm_intake_record.business_line_code AS BINARY) LIMIT 1)) ELSE structured_data_json END AS structured_data_json,
@@ -285,6 +289,8 @@ public interface IntakeMapper {
                    raw_content,
                    wecom_attachment_notices_json,
                    development_owner_user_name,
+                   applicant_user_name,
+                   test_owner_user_name,
                    development_standard,
                    ai_agent_id,
                    CASE WHEN JSON_VALID(structured_data_json) THEN JSON_SET(JSON_REMOVE(structured_data_json, '$.businessLine'), '$.businessLineCode', business_line_code, '$.businessLine', (SELECT bl.business_line_name FROM pm_business_line bl WHERE CAST(bl.business_line_code AS BINARY) = CAST(pm_intake_record.business_line_code AS BINARY) LIMIT 1)) ELSE structured_data_json END AS structured_data_json,
@@ -428,6 +434,8 @@ public interface IntakeMapper {
                 raw_content,
                 wecom_attachment_notices_json,
                 development_owner_user_name,
+                applicant_user_name,
+                test_owner_user_name,
                 development_standard,
                 ai_agent_id,
                 structured_data_json,
@@ -484,6 +492,8 @@ public interface IntakeMapper {
                 #{rawContent},
                 #{wecomAttachmentNoticesJson},
                 #{developmentOwnerUserName},
+                #{applicantUserName},
+                #{testOwnerUserName},
                 #{developmentStandard},
                 #{aiAgentId},
                 CASE WHEN JSON_VALID(#{structuredDataJson}) THEN JSON_REMOVE(#{structuredDataJson}, '$.businessLine') ELSE #{structuredDataJson} END,
@@ -657,6 +667,15 @@ public interface IntakeMapper {
     int updateManagementState(@Param("id") Long id,
                               @Param("developmentOwnerUserName") String developmentOwnerUserName,
                               @Param("demandStatus") String demandStatus);
+
+    /** 提测确认时记下质量负责人（REQ-d4ba7da5）。 */
+    @Update("""
+            UPDATE pm_intake_record
+            SET test_owner_user_name = #{testOwnerUserName},
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = #{id} AND deleted = 0
+            """)
+    int updateTestOwner(@Param("id") Long id, @Param("testOwnerUserName") String testOwnerUserName);
 
     @Update("""
             UPDATE pm_intake_record
