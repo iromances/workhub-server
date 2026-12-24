@@ -8,7 +8,7 @@ public record ToolAnnotations(boolean readOnlyHint,
                               boolean idempotentHint,
                               boolean openWorldHint) {
 
-    /** 只读工具，不改变任何外部状态。openWorld 为 true 表示会访问数据库、服务器、ELK、禅道、Jenkins 这类外部系统。 */
+    /** 只读工具，不改变任何外部状态。openWorld 为 true 表示会访问数据库、服务器、日志库（ELK 或华为云 LTS）、禅道、Jenkins 这类外部系统。 */
     public static ToolAnnotations readOnly(boolean openWorld) {
         return new ToolAnnotations(true, false, true, openWorld);
     }

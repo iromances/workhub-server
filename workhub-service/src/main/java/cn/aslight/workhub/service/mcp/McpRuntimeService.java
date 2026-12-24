@@ -108,7 +108,7 @@ public class McpRuntimeService {
     /** 新版 tools/list 的缓存提示（毫秒）。 */
     static final long TOOLS_LIST_TTL_MS = 300_000;
     private static final String SERVER_INSTRUCTIONS = """
-            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支：开始排查先调 get_troubleshooting_context，一次取得业务线、各仓库的读取分支与提交、库和服务器目标、日志范围；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，要看有哪几类错误、各发生多少次时加 view=clustered，并核对响应里的 view 字段是 clustered、countKind 是 EXACT 还是 SAMPLE；服务器日志作为补充，尤其在生产服务器需要堡垒机时；查库前先调 describe_business_schema 取表清单、列和注释，不要用 SHOW、DESC 或查 information_schema 试探；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
+            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支：开始排查先调 get_troubleshooting_context，一次取得业务线、各仓库的读取分支与提交、库和服务器目标、日志范围；生产日志排查首选 search_business_logs 实时查询受控日志范围（来源为 ELK 或华为云 LTS，由该业务线环境的预警范围决定），要看有哪几类错误、各发生多少次时加 view=clustered，并核对响应里的 view 字段是 clustered、countKind 是 EXACT 还是 SAMPLE；服务器日志作为补充，尤其在生产服务器需要堡垒机时；查库前先调 describe_business_schema 取表清单、列和注释，不要用 SHOW、DESC 或查 information_schema 试探；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
             """.strip();
 
     private final McpResourceService mcpResourceService;
@@ -1248,14 +1248,14 @@ public class McpRuntimeService {
                     "Troubleshooting coordinates for one business line in one environment, in a single call: business line, "
                             + "GitLab and knowledge context, access endpoints, database and server targets, each repository's read "
                             + "branch and verified remote commit (a repository that cannot be resolved is marked with error, the others "
-                            + "are still returned), the enabled ELK log scopes with their services, and the requirement context when "
+                            + "are still returned), the enabled log scopes with their log source (sourceType ELK or LTS), read targets and services, and the requirement context when "
                             + "intakeId is given. Start here instead of calling get_business_line_context, list_mcp_targets and "
                             + "get_requirement_test_context one by one. repositories.available is false when the caller may not read "
                             + "repository code, when the line has no readable repository, or when every repository failed for the same "
                             + "reason (then reason states it once and items only list projectPath; outside production pass intakeId or "
                             + "ask for the requirement instead of retrying each repository). commitSha is the remote branch head at checkedAt; compare it with deploymentSha or read "
                             + "matchesDeployment. environmentCode must be an enabled environment of the business line. logScopeNote explains when search_business_logs "
-                            + "would refuse (several or no enabled ELK scopes). requirement is returned only for callers who may call get_requirement_test_context, "
+                            + "would refuse (several or no enabled log scopes). requirement is returned only for callers who may call get_requirement_test_context, "
                             + "and the requirement must belong to the requested business line.",
                     typedSchema().requiredText("businessLine").requiredText("environmentCode").optionalInteger("intakeId", 1, null).build(),
                     ToolAnnotations.readOnly(true),
@@ -1610,10 +1610,10 @@ public class McpRuntimeService {
         if (businessLogSearchService == null) {
             return;
         }
-        registry.register("search_business_logs", "Preferred production log query. Search the controlled live ELK scope for one business line and environment. serviceNames and levels are comma-separated; no raw index or DSL is accepted. "
+        registry.register("search_business_logs", "Preferred production log query. Search the controlled live log scope for one business line and environment; the scope's log source is ELK or Huawei Cloud LTS and the response's sourceType says which (indexPatterns lists the scope's read targets: index patterns for ELK, log group/log stream ids for LTS). serviceNames and levels are comma-separated; no raw index or DSL is accepted. "
                         + "Without view it returns raw lines newest first. Add view=clustered to get counts in one call instead: totalHits, exact counts per service and level, and up to 30 message clusters "
                         + "sorted by count, each with count, first/last time, up to two samples and traceIds. Always check view (must be clustered), countKind (EXACT = the sample covers every hit, so cluster counts are real totals; "
-                        + "SAMPLE = cluster counts are only within the returned sample, see coverage) and note (why a total is missing). errorType filters by exception type and sampleLimit (1-1000, default 300) "
+                        + "SAMPLE = cluster counts are only within the returned sample, see coverage) and note (why a total is missing). On an LTS scope the total is exact only when the scope lists its services and the request needs at most 64 cells (service x level x stream); otherwise note says so. errorType filters by exception type and sampleLimit (1-1000, default 300) "
                         + "sizes the clustered sample; both are rejected unless view=clustered. The clustered view has no query receipt: keep the raw view where a receipt is required.",
                 typedSchema().requiredText("businessLine").requiredText("environmentCode")
                         .optionalText("serviceNames").optionalText("levels").optionalText("from").optionalText("to")

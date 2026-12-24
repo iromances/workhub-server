@@ -28,7 +28,7 @@ final class SystemAlertEventProof {
         if (!stored.occurredAt().equals(sourceTime) && !stored.occurredAt().equals(floor)
                 && !(sourceTime.getNano()>=500_000_000 && stored.occurredAt().equals(floor.plusSeconds(1)))) return false;
         var expected=new SystemAlertStoredEvent(stored.id(),scope.getBusinessLineCode(),scope.getEnvironmentCode(),event.serviceName(),
-                event.level(),category,event.title(),event.message(),event.errorType(),event.stackTrace(),event.traceId(),event.requestId(),stored.occurredAt(),"ELK",event.sourceEventId());
+                event.level(),category,event.title(),event.message(),event.errorType(),event.stackTrace(),event.traceId(),event.requestId(),stored.occurredAt(),scope.getSourceType(),event.sourceEventId());
         return Objects.equals(stored,expected);
     }
 }

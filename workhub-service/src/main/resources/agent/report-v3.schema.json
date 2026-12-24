@@ -672,7 +672,7 @@
                 ]
               },
               "verificationMethod": {
-                "description": "简明写明如何获取与核验该证据（如只读 SQL 查询、平台正式监测批次、受控 ELK 检索）。",
+                "description": "简明写明如何获取与核验该证据（如只读 SQL 查询、平台正式监测批次、受控业务日志检索）。",
                 "type": "string"
               },
               "result": {

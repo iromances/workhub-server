@@ -33,6 +33,7 @@ class SystemAlertVerificationQueryServiceTest {
     private SystemAlertScopeIngestionMapper ingestion; private SystemAlertScopeMapper scopes;
     private SystemAlertCollectionStore store; private SystemAlertVerificationQueryService query;
     private ElkAlertRuntimeConfigService configs; private ElkAlertProperties properties;
+    private LogSourceRouter router; private SystemAlertLogSource lts; private SystemAlertService alerts; private TransactionInterceptor tx;
     @BeforeEach void setup() throws Exception {
         var db=new JdbcDataSource();db.setURL("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=MySQL");connection=db.getConnection();jdbc=new JdbcTemplate(db);
         Path schema=Path.of("../workhub-bootstrap/src/main/resources/db/schema/mysql");
@@ -46,6 +47,9 @@ class SystemAlertVerificationQueryServiceTest {
         jdbc.execute(Files.readString(schema.resolve("V20261104_155928__add_system_alert_collection_progress.sql")));
         jdbc.execute(Files.readString(schema.resolve("V20261112_140809__add_system_alert_collection_failure_escalation.sql")));
         jdbc.execute(Files.readString(schema.resolve("V20261211_001500__system_alert_collection_resume_point.sql")));
+        // REQ-ac608c0d：来源列与日志流表用真实迁移脚本建；信号来源表不在这份夹具里，跳过那条 UPDATE。
+        for(String statement:Files.readString(schema.resolve("V20261225_000500__system_alert_log_source.sql")).split(";"))
+            if(!statement.isBlank()&&!statement.contains("UPDATE ops_signal_source")) jdbc.execute(statement);
         jdbc.update("INSERT INTO ops_system_alert_scope(id,business_line_code,environment_code,watch_mode,enabled) VALUES(1,'BL000012','TEST','ALL',1)");
         jdbc.update("INSERT INTO ops_system_alert_scope_index(scope_id,index_pattern) VALUES(1,'workhub-*')");
         var cfg=new Configuration();cfg.setMapUnderscoreToCamelCase(true);
@@ -55,8 +59,10 @@ class SystemAlertVerificationQueryServiceTest {
         var tx=new TransactionInterceptor();tx.setTransactionManager(new DataSourceTransactionManager(db));tx.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
         store=proxy(new SystemAlertCollectionStore(collections,ingestion,json,clock,ZoneOffset.UTC),tx);
         properties=new ElkAlertProperties();properties.setEnabled(true);properties.setBaseUrl("http://127.0.0.1:1");configs=new ElkAlertRuntimeConfigService(properties);
-        var alerts=new SystemAlertService(sql.getMapper(SystemAlertMapper.class),mock(SystemAuditService.class));
-        query=proxy(new SystemAlertVerificationQueryService(alerts,scopes,ingestion,collections,configs,json,clock,ZoneOffset.UTC),tx);
+        lts=mock(SystemAlertLogSource.class);when(lts.sourceType()).thenReturn("LTS");
+        router=new LogSourceRouter(List.of(new ElasticsearchSystemAlertClient(configs),lts));
+        alerts=new SystemAlertService(sql.getMapper(SystemAlertMapper.class),mock(SystemAuditService.class));this.tx=tx;
+        query=proxy(new SystemAlertVerificationQueryService(alerts,scopes,ingestion,collections,router,json,clock,ZoneOffset.UTC),tx);
     }
     @SuppressWarnings("unchecked") private <T> T proxy(T value,TransactionInterceptor tx) {var proxy=new ProxyFactory(value);proxy.setProxyTargetClass(true);proxy.addAdvice(tx);return (T)proxy.getProxy();}
     @AfterEach void close() throws Exception {connection.close();}
@@ -75,7 +81,7 @@ class SystemAlertVerificationQueryServiceTest {
     @Test void modifiedPayloadOrAdditionalUncollectedRowsAreNotConsistentEvidence() {
         commit(List.of(event("one","a")),true,activities("a"));jdbc.update("UPDATE ops_system_alert_event SET message='changed'");assertProblem(read("a"),"QUERY_CONTENT_DIFFERS_FROM_COLLECTION");
         jdbc.update("UPDATE ops_system_alert_event SET message='fixture'");
-        ingestion.insertElkEvent(scope(),"a",event("extra","a"),now().minusSeconds(1),"SYSTEM_ERROR");assertProblem(read("a"),"QUERY_CONTENT_DIFFERS_FROM_COLLECTION");
+        ingestion.insertLogEvent(scope(),"a",event("extra","a"),now().minusSeconds(1),"SYSTEM_ERROR","ELK");assertProblem(read("a"),"QUERY_CONTENT_DIFFERS_FROM_COLLECTION");
     }
     @Test void changedDuplicateSourceContentIsRetainedButCannotCertify() {
         commit(List.of(event("one","a")),true,activities("a"));clock.advance(1);
@@ -150,9 +156,46 @@ class SystemAlertVerificationQueryServiceTest {
 
     @Test void failedActivityQueryPreservesCollectedErrorsAndPartialState() {
         var claim=store.claim(scope(),rules(),5,30);
-        var execution=new ElasticsearchSystemAlertClient.QueryReceipt(target(),clock.instant(),clock.instant(),"b".repeat(64),List.of(),"SERVICE_ACTIVITY_QUERY_FAILED");
+        var execution=new LogQueryReceipt(target(),clock.instant(),clock.instant(),"b".repeat(64),List.of(),"SERVICE_ACTIVITY_QUERY_FAILED");
         store.commit(claim,new SystemAlertLogSource.ErrorPage(List.of(event("one","a")),null,true,false,execution));
         assertEquals("PARTIAL",ingestion.findSyncState(1L).lastStatus());assertEquals(1,read("a").totalCount());assertProblem(read("a"),"SERVICE_ACTIVITY_QUERY_FAILED");
+    }
+
+    @Test void ltsScopeIsVerifiedAgainstItsOwnSourceAndStoresEventsAsLts() {
+        // 范围改成 LTS 来源并配一条日志流；索引模式留着不删，是「改回去就能回滚」的前提。
+        jdbc.update("UPDATE ops_system_alert_scope SET source_type='LTS'");
+        jdbc.update("INSERT INTO ops_system_alert_scope_stream(scope_id,log_group_id,log_stream_id,sort_order) VALUES(1,'group-1','stream-1',0)");
+        when(lts.runtime(any())).thenReturn(new SystemAlertLogSource.Runtime(true,10,30,"c".repeat(64)));
+        commitLts(List.of(event("one","a")),true,"c".repeat(64));
+        var result=read("a");
+        assertTrue(result.executionEvidence().complete(),result.executionEvidence().problems().toString());
+        assertEquals("c".repeat(64),result.executionEvidence().targetBindingHash());
+        assertEquals("LTS",jdbc.queryForObject("SELECT source_type FROM ops_system_alert_event",String.class));
+        // 现在的来源绑定与采集时不一致，这批证据不能再用。
+        when(lts.runtime(any())).thenReturn(new SystemAlertLogSource.Runtime(true,10,30,"d".repeat(64)));
+        assertProblem(read("a"),"COLLECTION_EXECUTION_INVALID");
+        // 来源被停用：证据不完整，但已经采到的事件照常可见。
+        when(lts.runtime(any())).thenReturn(new SystemAlertLogSource.Runtime(false,10,30,"c".repeat(64)));
+        var disabled=read("a");assertProblem(disabled,"COLLECTOR_DISABLED");assertEquals(1,disabled.totalCount());
+        // 事件不是以这个来源的身份入库的：不能算进这份证据。
+        jdbc.update("UPDATE ops_system_alert_event SET source_type='ELK'");
+        assertProblem(read("a"),"QUERY_CONTENT_NOT_IN_COLLECTION");
+    }
+    @Test void sourceWithoutInstalledImplementationIsReportedNotSilentlyTreatedAsElk() {
+        jdbc.update("UPDATE ops_system_alert_scope SET source_type='LTS'");
+        jdbc.update("INSERT INTO ops_system_alert_scope_stream(scope_id,log_group_id,log_stream_id,sort_order) VALUES(1,'group-1','stream-1',0)");
+        commit(List.of(),true,activities("a"));
+        var onlyElk=proxy(new SystemAlertVerificationQueryService(alerts,scopes,ingestion,collections,
+                new LogSourceRouter(List.of(new ElasticsearchSystemAlertClient(configs))),json,clock,ZoneOffset.UTC),tx);
+        var result=onlyElk.query("BL000012","TEST","a",now().minusMinutes(5),now(),1,30);
+        assertProblem(result,"COLLECTION_RECEIPT_UNREADABLE");assertEquals(0,result.totalCount());
+    }
+
+    private void commitLts(List<ElkSystemAlertLog> events,boolean complete,String binding) {
+        var value=scope();value.setSourceType("LTS");value.setLogStreams(ingestion.findStreams(List.of(1L)));
+        var claim=store.claim(value,rules(),10,30);
+        var execution=new LogQueryReceipt(binding,clock.instant(),clock.instant(),"b".repeat(64),activities("a"));
+        store.commit(claim,new SystemAlertLogSource.ErrorPage(events,complete?null:new SystemAlertLogSource.Position("{\"version\":1,\"sequences\":[]}",binding),complete,false,execution));
     }
 
     @Test void databaseSecondPrecisionAcceptsOnlyRealRoundingAndRejectsOtherTimeChanges() {
@@ -167,14 +210,14 @@ class SystemAlertVerificationQueryServiceTest {
 
     private void assertProblem(SystemAlertDashboardResponse response,String problem) { assertFalse(response.executionEvidence().complete());assertTrue(response.executionEvidence().problems().contains(problem),response.executionEvidence().problems().toString()); }
     private SystemAlertDashboardResponse read(String service) {return query.query("BL000012","TEST",service,now().minusMinutes(5),now(),1,30);}
-    private SystemAlertScopeEntity scope() { var value=scopes.findById(1L);value.setServices(ingestion.findServices(List.of(1L)));value.setIndexPatterns(List.of("workhub-*"));value.setIndexPatternExpression("workhub-*");return value; }
+    private SystemAlertScopeEntity scope() { var value=scopes.findById(1L);value.setServices(ingestion.findServices(List.of(1L)));value.setIndexPatterns(List.of("workhub-*"));value.setIndexPatternExpression("workhub-*");value.setLogStreams(ingestion.findStreams(List.of(1L)));return value; }
     private List<SystemAlertRuleEntity> rules() {var values=ingestion.findEnabledRules();for(var rule:values)rule.setKeywords(ingestion.findRuleKeywords(List.of(rule.getId())).stream().map(SystemAlertRuleKeywordEntity::keyword).toList());return values;}
     private void commit(List<ElkSystemAlertLog> events,boolean complete,List<BusinessLogQueryEvidence.Activity> activities) {
-        var claim=store.claim(scope(),rules(),5,30);var next=complete?null:new SystemAlertLogSource.Position("private-pit","[1,2]",target());
+        var claim=store.claim(scope(),rules(),5,30);var next=complete?null:new SystemAlertLogSource.Position("{\"version\":1,\"sequences\":[]}",target());
         store.commit(claim,new SystemAlertLogSource.ErrorPage(events,next,complete,false,execution(activities)));
     }
     private String target() {return ElasticsearchSystemAlertClient.targetBinding(configs.current(null,"workhub-*"));}
-    private ElasticsearchSystemAlertClient.QueryReceipt execution(List<BusinessLogQueryEvidence.Activity> activities) {return new ElasticsearchSystemAlertClient.QueryReceipt(target(),clock.instant(),clock.instant(),"b".repeat(64),activities);}
+    private LogQueryReceipt execution(List<BusinessLogQueryEvidence.Activity> activities) {return new LogQueryReceipt(target(),clock.instant(),clock.instant(),"b".repeat(64),activities);}
     private List<BusinessLogQueryEvidence.Activity> activities(String...names) {return Arrays.stream(names).map(name->new BusinessLogQueryEvidence.Activity(name,1,clock.instant().minusSeconds(1),"a".repeat(64))).toList();}
     private ElkSystemAlertLog event(String id,String service) {return new ElkSystemAlertLog(id,service,"ERROR","title","fixture",null,null,null,null,clock.instant().minusSeconds(1));}
     private LocalDateTime now(){return LocalDateTime.ofInstant(clock.instant(),ZoneOffset.UTC);}

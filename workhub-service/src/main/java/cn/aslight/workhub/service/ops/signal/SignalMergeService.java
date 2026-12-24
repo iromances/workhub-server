@@ -9,6 +9,7 @@ import cn.aslight.workhub.dao.ops.signal.SignalMergeRuleMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalRowMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.ops.SystemAlertEventCategory;
+import cn.aslight.workhub.model.ops.SystemAlertLogSourceType;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
@@ -198,8 +199,11 @@ public class SignalMergeService {
      */
     static String sourceOf(SignalRowEntity row) {
         String source = row.getSourceType() == null ? "" : row.getSourceType();
-        if (SignalSourceService.ELK.equals(source) && SystemAlertEventCategory.SLOW_SQL.name().equalsIgnoreCase(row.getEventCategory())) {
-            return SignalSourceService.ELK_SLOW_SQL;
+        // 事件行上的来源是读取日志的地方，自 REQ-ac608c0d 起可以是 ELK 或华为云 LTS，两者都归到已登记的信号来源 ELK：
+        // 归并只处理已启用的日志类来源编码，对不上的行会被直接跳过。
+        if (SignalSourceService.ELK.equals(source) || SystemAlertLogSourceType.LTS.name().equals(source)) {
+            return SystemAlertEventCategory.SLOW_SQL.name().equalsIgnoreCase(row.getEventCategory())
+                    ? SignalSourceService.ELK_SLOW_SQL : SignalSourceService.ELK;
         }
         return source;
     }

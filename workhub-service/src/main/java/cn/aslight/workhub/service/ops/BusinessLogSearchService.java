@@ -9,6 +9,7 @@ import cn.aslight.workhub.model.ops.BusinessLogServiceLevelCount;
 import cn.aslight.workhub.model.ops.BusinessLogQueryEvidence;
 import cn.aslight.workhub.model.ops.BusinessLogSearchResponse;
 import cn.aslight.workhub.model.ops.ElkSystemAlertLog;
+import cn.aslight.workhub.model.ops.SystemAlertLogSourceType;
 import cn.aslight.workhub.model.ops.SystemAlertScopeResponse;
 import cn.aslight.workhub.model.ops.SystemAlertWatchMode;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint;
@@ -57,28 +58,45 @@ public class BusinessLogSearchService {
             "(?<!\\d)(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)){3}(?!\\d)");
 
     private final SystemAlertScopeService scopeService;
-    private final ElasticsearchSystemAlertClient elasticsearchClient;
+    /** 各来源的检索实现，按范围的来源类型选（REQ-ac608c0d）。 */
+    private final List<LogSearchPort> ports;
     private final Clock clock;
     private final SensitiveDataMasker sensitiveDataMasker;
     private final McpAuditLogger auditLogger;
 
     @Autowired
-    public BusinessLogSearchService(SystemAlertScopeService scopeService,
-                                    ElasticsearchSystemAlertClient elasticsearchClient) {
-        this(scopeService, elasticsearchClient, Clock.systemUTC(), new SensitiveDataMasker(),
+    public BusinessLogSearchService(SystemAlertScopeService scopeService, List<LogSearchPort> ports) {
+        this(scopeService, ports, Clock.systemUTC(), new SensitiveDataMasker(),
                 McpAuditLogger.defaultLogger(new ObjectMapper()));
     }
 
+    /** 只接 ES 客户端的旧入口：保留给既有的测试和只需要 ELK 的调用方。 */
     BusinessLogSearchService(SystemAlertScopeService scopeService,
                              ElasticsearchSystemAlertClient elasticsearchClient,
                              Clock clock,
                              SensitiveDataMasker sensitiveDataMasker,
                              McpAuditLogger auditLogger) {
+        this(scopeService, List.of(new ElasticsearchLogSearchAdapter(elasticsearchClient)), clock, sensitiveDataMasker, auditLogger);
+    }
+
+    BusinessLogSearchService(SystemAlertScopeService scopeService, List<LogSearchPort> ports, Clock clock,
+                             SensitiveDataMasker sensitiveDataMasker, McpAuditLogger auditLogger) {
         this.scopeService = scopeService;
-        this.elasticsearchClient = elasticsearchClient;
+        this.ports = List.copyOf(ports);
         this.clock = clock;
         this.sensitiveDataMasker = sensitiveDataMasker;
         this.auditLogger = auditLogger;
+    }
+
+    /** 该来源没有实现时抛异常，不回退到别的来源。 */
+    private LogSearchPort port(SystemAlertScopeResponse scope) {
+        String wanted = scope.source().name();
+        for (LogSearchPort port : ports) {
+            if (wanted.equals(port.sourceType())) {
+                return port;
+            }
+        }
+        throw new IllegalStateException("日志来源未安装：" + wanted);
     }
 
     public BusinessLogSearchResponse search(BusinessLogSearchRequest request) {
@@ -87,10 +105,11 @@ public class BusinessLogSearchService {
             throw new IllegalArgumentException("聚类视图请通过 searchClustered 查询");
         }
         long startedAt = System.nanoTime();
-        ElasticsearchSystemAlertClient.LogSearchResult result;
+        LogSearchPort port = port(prepared.scope());
+        LogSearchPort.SearchResult result;
         try {
-            result = elasticsearchClient.searchLogs(
-                    String.join(",", prepared.scope().indexPatterns()), prepared.services(), prepared.environmentCode(),
+            result = port.searchLogs(
+                    prepared.scope().targetExpression(), prepared.services(), prepared.environmentCode(),
                     prepared.levels(), prepared.from(), prepared.to(), prepared.phrase(), prepared.traceId(),
                     prepared.requestId(), prepared.limit());
         } catch (RuntimeException ex) {
@@ -135,7 +154,7 @@ public class BusinessLogSearchService {
         if (result.receipt() != null) {
             var receipt = result.receipt();
             var definition = new BusinessLogQueryEvidence.Definition(prepared.scope().id(), prepared.businessLineCode(),
-                    prepared.environmentCode(), prepared.scope().watchMode(), List.copyOf(prepared.scope().indexPatterns()),
+                    prepared.environmentCode(), prepared.scope().watchMode(), List.copyOf(prepared.scope().targetList()),
                     prepared.services(), prepared.levels(), digest(prepared.phrase()), digest(prepared.traceId()),
                     digest(prepared.requestId()), prepared.limit());
             evidence = new BusinessLogQueryEvidence(1, java.util.UUID.randomUUID().toString(), definition,
@@ -144,9 +163,9 @@ public class BusinessLogSearchService {
                     prepared.from(), prepared.to(), !truncated, receipt.activities());
         }
         return new BusinessLogSearchResponse(
-                prepared.businessLineCode(), prepared.environmentCode(), prepared.scope().indexPatterns(),
+                prepared.businessLineCode(), prepared.environmentCode(), prepared.scope().targetList(),
                 prepared.services(), prepared.levels(), prepared.from(), prepared.to(), prepared.limit(),
-                masked.items().size(), truncated, true, masked.items(), evidence);
+                masked.items().size(), truncated, true, masked.items(), evidence, prepared.scope().sourceType());
     }
 
     /**
@@ -159,8 +178,9 @@ public class BusinessLogSearchService {
             throw new IllegalArgumentException("只有 view=clustered 时返回聚类视图");
         }
         long startedAt = System.nanoTime();
-        String indexPatterns = String.join(",", prepared.scope().indexPatterns());
-        ElasticsearchSystemAlertClient.LogCountSummary summary = null;
+        String targetExpression = prepared.scope().targetExpression();
+        LogSearchPort port = port(prepared.scope());
+        LogSearchPort.CountSummary summary = null;
         String note = null;
         List<ElkSystemAlertLog> samples = List.of();
         List<BusinessLogServiceLevelCount> byServiceLevel = List.of();
@@ -169,10 +189,10 @@ public class BusinessLogSearchService {
         String outcome = "SUCCESS";
         try {
             try {
-                summary = elasticsearchClient.countLogs(indexPatterns, prepared.services(), prepared.environmentCode(),
+                summary = port.countLogs(targetExpression, prepared.services(), prepared.environmentCode(),
                         prepared.levels(), prepared.from(), prepared.to(), prepared.phrase(), prepared.traceId(),
                         prepared.requestId(), prepared.errorType());
-            } catch (ElasticsearchSystemAlertClient.LogCountUnavailableException ex) {
+            } catch (LogSearchPort.CountUnavailableException ex) {
                 note = "日志库拒绝了条数聚合，没有总数；下面的条数只是返回样本内的条数";
             }
             int wanted = prepared.sampleLimit();
@@ -180,7 +200,7 @@ public class BusinessLogSearchService {
                 wanted = (int) Math.min(wanted, summary.totalHits());
             }
             if (wanted > 0) {
-                samples = elasticsearchClient.fetchLogSamples(indexPatterns, prepared.services(), prepared.environmentCode(),
+                samples = port.fetchLogSamples(targetExpression, prepared.services(), prepared.environmentCode(),
                         prepared.levels(), prepared.from(), prepared.to(), prepared.phrase(), prepared.traceId(),
                         prepared.requestId(), prepared.errorType(), wanted).items();
             }
@@ -379,16 +399,20 @@ public class BusinessLogSearchService {
     private SystemAlertScopeResponse resolveScope(String businessLineCode, String environmentCode) {
         List<SystemAlertScopeResponse> scopes = scopeService.list(businessLineCode, environmentCode, true);
         if (scopes.isEmpty()) {
-            throw new IllegalArgumentException("当前业务线环境未配置启用的ELK日志范围："
+            throw new IllegalArgumentException("当前业务线环境未配置启用的日志范围："
                     + businessLineCode + "." + environmentCode);
         }
         if (scopes.size() > 1) {
-            throw new IllegalArgumentException("当前业务线环境存在多个ELK日志范围，无法安全查询");
+            throw new IllegalArgumentException("当前业务线环境存在多个日志范围，无法安全查询");
         }
         SystemAlertScopeResponse scope = scopes.getFirst();
         if (!businessLineCode.equals(scope.businessLineCode()) || !environmentCode.equals(scope.environmentCode()) || !Boolean.TRUE.equals(scope.enabled()))
-            throw new IllegalArgumentException("ELK日志范围已变化或停用，请重新核对授权范围");
-        if (scope.indexPatterns() == null || scope.indexPatterns().isEmpty()) {
+            throw new IllegalArgumentException("日志范围已变化或停用，请重新核对授权范围");
+        // ELK 靠索引模式找日志，LTS 靠日志流；各自缺了读取目标都不能查（REQ-ac608c0d）。
+        if (scope.source() == SystemAlertLogSourceType.LTS && (scope.logStreams() == null || scope.logStreams().isEmpty())) {
+            throw new IllegalArgumentException("当前业务线环境的LTS来源没有配置日志流");
+        }
+        if (scope.source() == SystemAlertLogSourceType.ELK && (scope.indexPatterns() == null || scope.indexPatterns().isEmpty())) {
             throw new IllegalArgumentException("当前业务线环境未配置ELK索引范围");
         }
         return scope;
@@ -411,7 +435,7 @@ public class BusinessLogSearchService {
                 .filter(value -> allowed.stream().noneMatch(item -> item.equalsIgnoreCase(value)))
                 .toList();
         if (!denied.isEmpty()) {
-            throw new IllegalArgumentException("请求的服务不在业务线ELK关注范围：" + String.join(",", denied));
+            throw new IllegalArgumentException("请求的服务不在业务线日志关注范围：" + String.join(",", denied));
         }
         return normalizedRequested;
     }

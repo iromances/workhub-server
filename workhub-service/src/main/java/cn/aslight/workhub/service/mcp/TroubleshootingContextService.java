@@ -124,7 +124,9 @@ public class TroubleshootingContextService {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("id", scope.id());
             item.put("watchMode", scope.watchMode());
+            item.put("sourceType", scope.sourceType());
             item.put("indexPatterns", scope.indexPatterns());
+            item.put("logStreams", scope.logStreams() == null ? List.of() : scope.logStreams());
             item.put("services", (scope.services() == null ? List.<SystemAlertScopeServiceResponse>of() : scope.services())
                     .stream().map(service -> {
                         Map<String, Object> summary = new LinkedHashMap<>();
@@ -137,9 +139,9 @@ public class TroubleshootingContextService {
         }).toList();
         String note = null;
         if (scopes.size() > 1) {
-            note = "当前业务线环境启用了 " + scopes.size() + " 个 ELK 日志范围，search_business_logs 会拒绝查询；请先只保留一个启用的范围。";
+            note = "当前业务线环境启用了 " + scopes.size() + " 个日志范围，search_business_logs 会拒绝查询；请先只保留一个启用的范围。";
         } else if (scopes.isEmpty()) {
-            note = "当前业务线环境没有启用的 ELK 日志范围，search_business_logs 会拒绝查询。";
+            note = "当前业务线环境没有启用的日志范围，search_business_logs 会拒绝查询。";
         }
         return new LogScopes(items, note);
     }

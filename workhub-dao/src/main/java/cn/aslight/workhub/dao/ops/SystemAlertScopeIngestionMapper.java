@@ -6,6 +6,7 @@ import cn.aslight.workhub.model.ops.SystemAlertRuleKeywordEntity;
 import cn.aslight.workhub.model.ops.SystemAlertScopeEntity;
 import cn.aslight.workhub.model.ops.SystemAlertScopeIndexEntity;
 import cn.aslight.workhub.model.ops.SystemAlertScopeServiceEntity;
+import cn.aslight.workhub.model.ops.SystemAlertScopeStreamEntity;
 import cn.aslight.workhub.model.ops.SystemAlertScopeSyncStateEntity;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
@@ -20,7 +21,7 @@ public interface SystemAlertScopeIngestionMapper {
 
     @Select("""
             SELECT id, business_line_code AS businessLineCode, environment_code AS environmentCode,
-                   watch_mode AS watchMode, enabled, remark,
+                   watch_mode AS watchMode, source_type AS sourceType, enabled, remark,
                    created_at AS createdAt, updated_at AS updatedAt
             FROM ops_system_alert_scope WHERE enabled = 1 ORDER BY id
             """)
@@ -45,6 +46,16 @@ public interface SystemAlertScopeIngestionMapper {
             "</script>"
     })
     List<SystemAlertScopeIndexEntity> findIndexPatterns(@Param("scopeIds") List<Long> scopeIds);
+
+    @Select({
+            "<script>",
+            "SELECT id, scope_id AS scopeId, log_group_id AS logGroupId, log_stream_id AS logStreamId,",
+            "sort_order AS sortOrder FROM ops_system_alert_scope_stream WHERE scope_id IN",
+            "<foreach collection='scopeIds' item='scopeId' open='(' separator=',' close=')'>#{scopeId}</foreach>",
+            "ORDER BY scope_id, sort_order, id",
+            "</script>"
+    })
+    List<SystemAlertScopeStreamEntity> findStreams(@Param("scopeIds") List<Long> scopeIds);
 
     @Select("""
             SELECT id, rule_name AS ruleName, action, match_scope AS matchScope,
@@ -79,14 +90,16 @@ public interface SystemAlertScopeIngestionMapper {
             ) VALUES (
                 #{scope.businessLineCode}, #{scope.environmentCode}, #{subsystemName},
                 #{log.serviceName}, #{log.level}, #{eventCategory}, #{log.title}, #{log.message}, #{log.errorType},
-                #{log.stackTrace}, #{log.traceId}, #{log.requestId}, #{occurredAt}, 'ELK', #{log.sourceEventId}
+                #{log.stackTrace}, #{log.traceId}, #{log.requestId}, #{occurredAt}, #{sourceType}, #{log.sourceEventId}
             )
             """)
-    int insertElkEvent(@Param("scope") SystemAlertScopeEntity scope,
+    /** 来源类型取范围自己的（ELK 或 LTS，REQ-ac608c0d）；同一事件指纹在不同来源下不通用，回查时也按来源类型过滤。 */
+    int insertLogEvent(@Param("scope") SystemAlertScopeEntity scope,
                        @Param("subsystemName") String subsystemName,
                        @Param("log") ElkSystemAlertLog log,
                        @Param("occurredAt") LocalDateTime occurredAt,
-                       @Param("eventCategory") String eventCategory);
+                       @Param("eventCategory") String eventCategory,
+                       @Param("sourceType") String sourceType);
 
     @Select("""
             SELECT id, business_line_code AS businessLineCode, environment_code AS environmentCode,
@@ -95,10 +108,11 @@ public interface SystemAlertScopeIngestionMapper {
                    request_id AS requestId, occurred_at AS occurredAt, source_type AS sourceType, source_event_id AS sourceEventId
             FROM ops_system_alert_event
             WHERE business_line_code=#{line} AND environment_code=#{environment} AND service_name=#{service}
-              AND source_type='ELK' AND source_event_id=#{sourceId}
+              AND source_type=#{sourceType} AND source_event_id=#{sourceId}
             """)
     cn.aslight.workhub.model.ops.SystemAlertStoredEvent findStoredEvent(@Param("line") String line,
-            @Param("environment") String environment, @Param("service") String service, @Param("sourceId") String sourceId);
+            @Param("environment") String environment, @Param("service") String service, @Param("sourceId") String sourceId,
+            @Param("sourceType") String sourceType);
 
     @Insert("""
             INSERT INTO ops_system_alert_scope_sync_state (

@@ -9,7 +9,7 @@ public enum McpCapabilityGroup {
     WORKHUB_DOCS("工作台文档", "查询与读取 WorkHub 平台登记文档", false, false),
     DATABASE_READ("数据库只读", "受控只读 SQL 查询与结果脱敏", false, false),
     SERVER_OPS_READ("服务器运维只读", "服务状态、受控日志读取检索与白名单目录/文件读取", false, false),
-    BUSINESS_LOGS_READ("业务日志(ELK)", "受控 ELK 业务日志实时检索", false, false),
+    BUSINESS_LOGS_READ("业务日志", "受控业务日志实时检索（来源为 ELK 或华为云 LTS，按范围配置）", false, false),
     GIT_REPO_READ("代码仓库只读", "读取与检索工作区代码仓库文件", false, false),
     INTAKE_READ("需求管理只读", "检索需求、读取需求详情、附件文本、ZIP 目录及测试上下文", false, false),
     INTAKE_ATTACHMENT_DOWNLOAD("需求附件原件下载", "按块获取需求附件或 ZIP 成员的原始字节，需单独授权", false, false),
