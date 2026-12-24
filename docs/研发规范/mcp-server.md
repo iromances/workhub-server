@@ -20,7 +20,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
   4. **个人访问令牌 PAT**（`wh_pat_` 前缀）默认关闭。员工可在「系统管理 → MCP → 个人访问令牌」创建和吊销自己的令牌，详见[个人访问令牌](#个人访问令牌)。
   后两类统称「外部调用」。未带或带了无效凭据访问 `/api/mcp/runtime` 返回 `401`，客户端从响应头 `WWW-Authenticate` 的 `Bearer` 质询中读取 `resource_metadata`，据此发现 OAuth 入口。资源维护等其余 `/api/mcp/**` 接口走常规登录认证与相应权限。
 - 配置：`workhub.mcp.public-base-url` 为页面展示与 OAuth 对外地址的默认值；页面上配置的「对外访问地址」优先，其次本配置，留空时按请求的协议、主机与端口拼接（兼容内网 `http://IP:端口`，将来换公网 HTTPS 域名只改配置）。`workhub.mcp.oauth.authorize-page-url` 可选，配置后 `/oauth2/authorize` 转到该前端页面，否则由后端直出同源登录授权页。
-- 管理员在 MCP 页「AI 插件与一键接入」查看接入信息。`GET /api/mcp/access` 需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`，返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。内部共享 Token 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人得到 `null`。每次返回明文记操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。
+- 管理员在 MCP 页「AI 插件与一键接入」查看接入信息。`GET /api/mcp/access` 需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`，返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。内部共享 Token 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人得到 `null`。每次返回明文记操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。页签里的「ZCode 接入」卡片按两步给出带令牌的接法（REQ-3fc5ff68）：第一步配置 MCP 地址（即 `mcpEndpoint`），第二步到「个人访问令牌」页签生成令牌并配置为请求头 `Authorization: Bearer <令牌>`；ZCode 不属于免密钥接入。
 - 数字员工 CLI 的工具地址默认为 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖。CLI 只接收本轮签名凭据和带 `turn` 的地址。ZCode 通过 `McpRuntimeService.toolNames()` 取得工具名清单。数据库调用另经轮次、业务线、环境及结果脱敏校验。
 
 下表的 `<地址>` 指 MCP 接入地址。员工应使用个人凭据，勿分发管理页中的内部共享 Token。Claude Code 示例中的 `WORKHUB_AUTH_HEADER` 环境变量保存完整的 `Authorization` 请求头，头部值由 `Bearer`、一个空格和访问令牌组成。
