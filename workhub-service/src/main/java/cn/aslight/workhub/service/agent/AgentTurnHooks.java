@@ -14,7 +14,8 @@ import org.springframework.stereotype.Service;
  * 1. 任意来源——本轮提交过正式报告时按巡检通报策略通报（{@link AgentRunNotifier}），并把巡检报告里已核实、未解决的 P0–P2 监测域问题
  *    自动建成迭代工单（v2.2，{@link IterationTicketService#ingestReport}）；
  * 2. TICKET_DEV——迭代工单开启自动 AI 开发后，按本轮交付核验结果自动回写分支/Commit/MR 并推进至「开发完成」；
- * 3. INTAKE_DEV——仍由需求提测的进度回写任务处理。
+ * 3. INTAKE_DEV——仍由需求提测的进度回写任务处理；
+ * 4. IM_TASK（REQ-f28567e3）——把最终文本交回 IM 群（{@link cn.aslight.workhub.service.im.ImTaskService#settle}）。
  * 钩子在轮次完成事务之外尽力执行，失败只记日志，重试三次；各钩子对同一轮次幂等。
  */
 @Service
@@ -37,6 +38,10 @@ public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private cn.aslight.workhub.service.ticket.TicketRecheckService ticketRecheck;
+    /** REQ-f28567e3：IM 任务的轮次结束后把结果交回 IM 群；延迟注入，未配置时跳过（对账另由 IM 连接器兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.im.ImTaskService imTasks;
     private static final Logger log = LoggerFactory.getLogger(AgentTurnHooks.class);
     private final AgentMapper mapper;
     private final AgentReportService reports;
@@ -77,6 +82,10 @@ public class AgentTurnHooks {
         // 复查结果只回写原工单。测试环境的发现不能给生产建单或发送恢复通知。
         if (recheck && ticketRecheck != null) {
             bestEffort("ticket recheck settlement", runId, ticketRecheck::afterTurn);
+        }
+        // REQ-f28567e3：IM 群里 @ 数字分身的轮次结束后，取最终文本交回 IM；不是 IM 任务的轮次什么都不做
+        if (conversation != null && AgentConversationEntity.IM_TASK.equals(conversation.source()) && imTasks != null) {
+            bestEffort("im task settlement", runId, imTasks::settle);
         }
     }
 

@@ -16,6 +16,7 @@ import cn.aslight.workhub.mcp.tool.McpToolRegistry;
 import cn.aslight.workhub.mcp.tool.ToolAnnotations;
 import cn.aslight.workhub.model.mcp.McpApprovalRequestEntity;
 import cn.aslight.workhub.model.mcp.McpCallerContext;
+import cn.aslight.workhub.model.mcp.McpCapabilityGroup;
 import cn.aslight.workhub.model.mcp.McpCatalogResponse;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -30,6 +31,8 @@ import cn.aslight.workhub.model.ops.BusinessLogSearchRequest;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.collaboration.CollaborationTools;
+import cn.aslight.workhub.service.im.ImOwnerNotifier;
+import cn.aslight.workhub.service.im.ImTurnToolPolicy;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.ops.BusinessLogSearchService;
@@ -129,6 +132,24 @@ public class McpRuntimeService {
     @Autowired
     void setCollaborationTools(ObjectProvider<CollaborationTools> collaboration) {
         this.collaboration = collaboration;
+    }
+
+    private ImTurnToolPolicy imTurnToolPolicy;
+    private ImOwnerNotifier imOwnerNotifier;
+
+    /**
+     * REQ-f28567e3：IM 轮次的有效工具集合（只读白名单 ∩ @ 的人与归属人的角色获授，外加转达归属人）由它判定，
+     * 工具清单与调用校验共用；未装配时不按 IM 轮次限制。
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setImTurnToolPolicy(ImTurnToolPolicy imTurnToolPolicy) {
+        this.imTurnToolPolicy = imTurnToolPolicy;
+    }
+
+    /** REQ-f28567e3：notify_agent_owner 由 IM 接入的通知服务装配；未装配时 tools/list 不出现该工具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setImOwnerNotifier(ImOwnerNotifier imOwnerNotifier) {
+        this.imOwnerNotifier = imOwnerNotifier;
     }
 
     @Autowired
@@ -593,12 +614,29 @@ public class McpRuntimeService {
                 ? servlet.getRequest().getParameter("turn") : null;
     }
 
-    private Optional<Set<String>> restrictedTools(McpCallerContext caller) {
-        if (caller.isExternal() || collaboration == null) return Optional.empty();
+    /**
+     * 按轮次令牌限定的工具范围，工具清单与调用校验共用这一个结果；空表示不按轮次限制。
+     * 受控协作轮次只许用协作白名单；REQ-f28567e3：IM 轮次只许用有效集合里的工具（白名单 ∩ @ 的人与归属人的角色获授，外加转达归属人）。
+     * 协作的判断在前，IM 轮次不关联协作执行，两者互不影响。IM 轮次另外带着两个角色的获授，调用时按 @ 的人的 grant 授权。
+     */
+    private record TurnRestriction(boolean collaboration, Set<String> tools, ImTurnToolPolicy.ImTurnTools imTurn) {
+        boolean contains(String tool) { return tools.contains(tool); }
+    }
+
+    private Optional<TurnRestriction> restrictedTools(McpCallerContext caller) {
+        if (caller.isExternal()) return Optional.empty();
         String token = turnToken();
         if (token == null) return Optional.empty();
-        var tools = collaboration.getIfAvailable();
-        return tools == null ? Optional.empty() : tools.restrictedTools(token);
+        if (collaboration != null) {
+            var tools = collaboration.getIfAvailable();
+            if (tools != null) {
+                var controlled = tools.restrictedTools(token);
+                if (controlled.isPresent()) return controlled.map(allowed -> new TurnRestriction(true, allowed, null));
+            }
+        }
+        var im = imTurnToolPolicy == null ? null : imTurnToolPolicy.restrictedTools(token);
+        return im == null ? Optional.empty()
+                : im.map(scope -> new TurnRestriction(false, scope.tools(), scope));
     }
 
     private ArrayNode visibleToolsForCurrentCaller() {
@@ -609,12 +647,16 @@ public class McpRuntimeService {
         for (JsonNode tool : all) {
             String toolName = tool.path("name").asText();
             if (restricted.isPresent()) {
-                if (CollaborationTools.PERMISSION.containsKey(toolName) && restricted.get().contains(toolName)) {
+                var limit = restricted.get();
+                // 受控协作轮次只列协作白名单里的协作工具；IM 轮次（REQ-f28567e3）只列有效集合里的工具，与调用校验是同一个集合。
+                if (limit.contains(toolName) && (!limit.collaboration() || CollaborationTools.PERMISSION.containsKey(toolName))) {
                     filtered.add(tool);
                 }
                 continue;
             }
             if (CollaborationTools.PERMISSION.containsKey(toolName)) continue;
+            // REQ-f28567e3：notify_agent_owner 只在 IM 轮次里列出（走上面的白名单），其余轮次不出现，调用侧同样拒绝。
+            if (ImTurnToolPolicy.NOTIFY_OWNER_TOOL.equals(toolName)) continue;
             // REQ-2f35ccc2：汇报会话只读，派发与汇报两个工具不列出（调用侧同样拒绝）。
             if (ORG_WRITE_TOOLS.contains(toolName) && agentOrgTasks != null && agentOrgTasks.reportConversation()) continue;
             if (!caller.isExternal() || (mcpAuthorizationService != null && mcpAuthorizationService.isToolVisible(caller, toolName))) {
@@ -629,7 +671,7 @@ public class McpRuntimeService {
         List<String> names = new ArrayList<>();
         registry().listTools().forEach(node -> {
             String name = node.path("name").asText();
-            if (!CollaborationTools.PERMISSION.containsKey(name)) names.add(name);
+            if (!CollaborationTools.PERMISSION.containsKey(name) && !ImTurnToolPolicy.NOTIFY_OWNER_TOOL.equals(name)) names.add(name);
         });
         return List.copyOf(names);
     }
@@ -681,8 +723,14 @@ public class McpRuntimeService {
                     auditFailureDecision = "DENIED";
                     throw new AccessDeniedException("仅限已授权的内部协作轮次");
                 }
-            } else if (restricted.isPresent()) {
-                throw new AccessDeniedException("受控轮次禁止调用此工具");
+            } else if (restricted.isPresent() && (restricted.get().collaboration() || !restricted.get().contains(name))) {
+                // 受控协作轮次只许用协作工具；IM 轮次（REQ-f28567e3）只许用有效集合里的工具，与 tools/list 共用 restrictedTools 的同一个判断。
+                if (restricted.get().collaboration()) throw new AccessDeniedException("受控轮次禁止调用此工具");
+                throw new ImTurnDeniedException(imTurnToolPolicy.denialText(restricted.get().imTurn(), name));
+            }
+            // REQ-f28567e3：IM 轮次每次调用都按 @ 的人的角色过授权与风控，不通过的在执行之前拒绝。
+            if (restricted.isPresent() && !restricted.get().collaboration()) {
+                authorizeImTurnCall(caller, restricted.get().imTurn(), name, arguments);
             }
             if (caller.isExternal()) {
                 if (McpCapabilityCatalog.INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name)) {
@@ -795,7 +843,9 @@ public class McpRuntimeService {
             long finishedAt = System.currentTimeMillis();
             long duration = finishedAt - startedAt;
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
-            if (employeeDatabaseCall(caller, name) && !(ex instanceof AgentQueryException)) {
+            // IM 轮次的授权拒绝发生在执行之前，文案里没有 SQL、连接或单元格内容，数据库工具的调用也原样返回，数字员工好转述。
+            if (employeeDatabaseCall(caller, name) && !(ex instanceof AgentQueryException)
+                    && !(ex instanceof ImTurnDeniedException)) {
                 msg = new AgentQueryException(ex instanceof AccessDeniedException
                         ? AgentQueryException.Reason.AGENT_ACCESS_DENIED : AgentQueryException.Reason.MASKING_FAILED).getMessage();
             }
@@ -811,6 +861,71 @@ public class McpRuntimeService {
         content.add(text);
         result.set("content", content);
         return result;
+    }
+
+    /**
+     * REQ-f28567e3：IM 轮次每次调用工具都按 @ 的人（发起人）的角色授权，再看风控规则；不看「外部 MCP 开放」总开关。
+     * 数据范围只按发起人的 grant 判定。需要人工二次授权的调用在 IM 群聊里没法审批，按拒绝处理，不生成审批单。
+     * 通过时返回本次调用的授权范围；不通过抛 {@link ImTurnDeniedException}，调用不会执行到工具。
+     */
+    private McpAuthorizationService.AuthorizedScope authorizeImTurnCall(McpCallerContext caller,
+                                                                       ImTurnToolPolicy.ImTurnTools im,
+                                                                       String name,
+                                                                       JsonNode arguments) {
+        McpAuthorizationService.AuthorizedScope scope = null;
+        // 转达归属人不读任何数据，登记为内部专用的写工具，不走开放能力的授权；风控规则照看。
+        if (!ImTurnToolPolicy.NOTIFY_OWNER_TOOL.equals(name)) {
+            if (mcpAuthorizationService == null) {
+                throw new ImTurnDeniedException("IM 群聊里暂时不能通过数字分身使用工具：授权服务尚未就绪，没有执行「" + name
+                        + "」。请到 WorkHub 里操作。");
+            }
+            try {
+                scope = mcpAuthorizationService.authorizeImTurnToolCall(im.requesterGrant(), im.ownerGrant(), name,
+                        arguments, currentCatalog());
+            } catch (AccessDeniedException denied) {
+                throw new ImTurnDeniedException("IM 群聊里没有执行「" + name + "」：" + denied.getMessage()
+                        + "。IM 群聊里的查询按 @ 的人所属角色的授权范围判定，需要更大的范围请联系管理员授权，或到 WorkHub 里操作。", denied);
+            }
+        }
+        if (mcpRiskGovernanceService == null) {
+            throw new ImTurnDeniedException("IM 群聊里暂时不能通过数字分身使用工具：风控服务尚未就绪，没有执行「" + name
+                    + "」。请到 WorkHub 里操作。");
+        }
+        McpRiskGovernanceService.RiskEvaluation risk = mcpRiskGovernanceService.evaluateForImTurn(caller, name,
+                scope == null ? McpCapabilityGroup.INTERNAL_AGENT_ONLY.name() : scope.capabilityGroup(),
+                scope == null ? null : scope.businessLineCode(),
+                scope == null ? null : scope.environmentCode(),
+                McpCryptoSupport.canonicalJson(arguments));
+        if (!"ALLOW".equals(risk.action())) {
+            throw new ImTurnDeniedException(imRiskDenial(risk));
+        }
+        return scope;
+    }
+
+    /** IM 轮次被风控挡住时的文案：说明被哪条规则挡住、这类操作要在 WorkHub 里做。原因过长时截断，不回显参数。 */
+    private static String imRiskDenial(McpRiskGovernanceService.RiskEvaluation risk) {
+        String reason = risk.reason() == null || risk.reason().isBlank()
+                ? "" : "原因：" + clipForIm(risk.reason().trim()) + "。";
+        String rule = risk.matchedCode() == null || risk.matchedCode().isBlank() ? "" : "（规则 " + risk.matchedCode() + "）";
+        if ("REQUIRE_APPROVAL".equals(risk.action())) {
+            return "这次操作需要人工二次授权，IM 群聊里不做审批，所以没有执行。" + reason + rule + "请到 WorkHub 里发起并完成授权后再操作。";
+        }
+        return "这次操作被 WorkHub 的风控规则拦下，没有执行。" + reason + rule + "请在 WorkHub 里按规范操作，或联系管理员确认这条规则。";
+    }
+
+    private static String clipForIm(String text) {
+        return text.length() <= 200 ? text : text.substring(0, 200) + "…";
+    }
+
+    /** IM 轮次授权阶段的拒绝：文案是给数字员工转述给群里的人的，不含 SQL、连接或单元格内容，所以数据库工具的调用也原样返回。 */
+    private static final class ImTurnDeniedException extends AccessDeniedException {
+        ImTurnDeniedException(String message) {
+            super(message);
+        }
+
+        ImTurnDeniedException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     private String renderToolResult(McpCallerContext caller, String name, Object outcome) throws IOException {
@@ -1168,6 +1283,7 @@ public class McpRuntimeService {
         registerMemoryTools(registry);
         registerAgentChatBridgeTools(registry);
         registerCollaborationTools(registry);
+        registerImTurnTools(registry);
         registerAgentOrganizationTools(registry);
         registerDeliverableTools(registry);
         registerRepositoryBlameTools(registry);
@@ -1185,6 +1301,28 @@ public class McpRuntimeService {
                     if (currentCaller().isExternal()) throw new AccessDeniedException("仅限内部协作轮次");
                     return tools.call(turnToken(), name, args);
                 }));
+    }
+
+    /**
+     * REQ-f28567e3：notify_agent_owner——IM 群里 @ 数字分身的人问到要归属人本人拿主意的事，把问题转达给归属人（站内信）。
+     * 只认本轮令牌，由通知服务核对是 IM 任务的轮次；未装配时 tools/list 不出现。
+     */
+    private void registerImTurnTools(McpToolRegistry registry) {
+        if (imOwnerNotifier == null) return;
+        registry.register(ImTurnToolPolicy.NOTIFY_OWNER_TOOL,
+                "Forward ONE question to the owner of this digital employee, ONLY when the question needs the owner's own decision "
+                        + "(a commitment, a schedule, a ruling or an approval) and you must not answer on the owner's behalf. "
+                        + "question is what was asked, in one or two sentences; reason is why it needs the owner personally; "
+                        + "groupName is optional. The owner gets one WorkHub notification per IM task: later calls in the same task "
+                        + "do not send another. After calling it, tell the asker the matter needs the owner's confirmation.",
+                typedSchema().requiredText("question").requiredText("reason").optionalText("groupName").build(),
+                ToolAnnotations.additive(true, false),
+                args -> {
+                    // 与协作工具同例：外部身份不得凭 turn 调用；是否是 IM 轮次由通知服务按令牌核对。
+                    if (currentCaller().isExternal()) throw new AccessDeniedException("notify_agent_owner 仅限数字员工的 IM 轮次");
+                    return imOwnerNotifier.notifyForChatTurn(turnToken(), requireText(args, "question"),
+                            optionalText(args, "groupName"), requireText(args, "reason"));
+                });
     }
 
     /**
@@ -1824,9 +1962,19 @@ public class McpRuntimeService {
     }
 
     private McpResourceCatalog visibleCatalog(McpCallerContext caller, McpResourceCatalog catalog) {
-        if (caller.isEmployee()) return agentDatabases.visible(caller, turnToken(), catalog);
-        return caller.isExternal() && mcpAuthorizationService != null
-                ? mcpAuthorizationService.filterCatalogForCaller(caller, catalog) : catalog;
+        McpResourceCatalog visible = catalog;
+        if (caller.isEmployee()) {
+            visible = agentDatabases.visible(caller, turnToken(), catalog);
+        } else if (caller.isExternal() && mcpAuthorizationService != null) {
+            visible = mcpAuthorizationService.filterCatalogForCaller(caller, catalog);
+        }
+        // REQ-f28567e3：IM 轮次再按 @ 的人的角色收窄一次，与外部调用方同一口径——角色看不到的业务线、环境和目标不出现。
+        // 只问 IM 轮次的策略：受控协作轮次用不到目录类工具，不必多查一次协作执行。
+        var im = caller.isExternal() || imTurnToolPolicy == null ? null : imTurnToolPolicy.restrictedTools(turnToken());
+        if (im != null && im.isPresent() && mcpAuthorizationService != null) {
+            visible = mcpAuthorizationService.filterCatalogForGrant(im.get().requesterGrant(), visible);
+        }
+        return visible;
     }
 
     private Map<String, Object> listTargetsForCurrentCaller(McpResourceCatalog catalog) {

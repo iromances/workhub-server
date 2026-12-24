@@ -309,14 +309,17 @@ public class AgentWorkbenchService {
     AgentRunEntity enqueueScoped(String agentId,String conversationId,String assistantMessageId,
                                  String triggerKey,String objective,String requestedBy,AgentScope scope) {
         var actor = access.actor(requestedBy);
-        actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
         var conversation = conversationId == null ? null : mapper.findConversation(conversationId);
+        // REQ-f28567e3：IM 任务的轮次由 IM 里 @ 的人发起，凭任务记录准入，不要求 agent:task:operate。
+        boolean imTurn = conversation != null && AgentConversationEntity.IM_TASK.equals(conversation.source());
+        if (!imTurn) actor.require("agent:task:operate");
         // REQ-2f35ccc2：组织任务的首条轮次按关系准入，不要求发起人是本员工的归属人；之后的追问与重发走原有准入。
         if (orgTasks != null && conversation != null && AgentConversationEntity.orgSource(conversation.source())
                 && mapper.countRunsByConversation(conversationId) == 0) {
             orgTasks.validateDispatch(conversation, agent, scope, requestedBy);
-        } else if (scope==null) access.requireAgent(actor, agent);
+        } else if (imTurn) access.requireImTurn(conversation, agent, requestedBy);
+        else if (scope==null) access.requireAgent(actor, agent);
         else if (platformSource(conversation)) {
             // REQ-8537152e：信号核实与工单复查是平台自己起的受范围轮次，按发起人与员工的归属关系准入，
             // 范围只有事件或工单所在的业务线与环境，必须是员工授权过的范围；不涉及跨业务线读取，不受协作平台受控轮次的限制。

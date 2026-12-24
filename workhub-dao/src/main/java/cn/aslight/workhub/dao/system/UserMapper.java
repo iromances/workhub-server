@@ -80,6 +80,36 @@ public interface UserMapper {
             """)
     List<UserIdentity> findActiveUserIdentities();
 
+    /**
+     * 按邮箱找启用的账号（REQ-f28567e3，IM 发起人解析的第二条规则）。邮箱忽略大小写。
+     * 邮箱列没有唯一约束，可能查出多个，调用方要求数量恰好是一个才算对应上。
+     */
+    @Select("""
+            SELECT user_name AS userName,
+                   display_name AS displayName,
+                   email AS email
+            FROM sys_user
+            WHERE LOWER(email) = LOWER(#{email})
+              AND status = 'ACTIVE'
+              AND deleted = 0
+            ORDER BY user_name ASC
+            """)
+    List<UserIdentity> findActiveByEmail(@Param("email") String email);
+
+    /**
+     * 按用户名找启用的账号（REQ-f28567e3，IM 发起人解析的第三条规则）。用户名在库里唯一，最多一条。
+     */
+    @Select("""
+            SELECT user_name AS userName,
+                   display_name AS displayName,
+                   email AS email
+            FROM sys_user
+            WHERE user_name = #{userName}
+              AND status = 'ACTIVE'
+              AND deleted = 0
+            """)
+    UserIdentity findActiveByUserName(@Param("userName") String userName);
+
     @Select("""
             SELECT m.member_user_name AS userName,
                    u.display_name AS displayName,

@@ -105,10 +105,35 @@ public class McpRiskGovernanceService {
         if (caller == null || !caller.isExternal() || McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(toolName)) {
             return RiskEvaluation.allow();
         }
+        return assess(caller, toolName, capabilityGroup, businessLineCode, environmentCode, argumentsJson);
+    }
 
+    /**
+     * REQ-f28567e3：IM 轮次每次调用工具都评估同一套双层风险，不看调用方是不是外部身份；数字员工轮次里的调用方是数字员工自己的身份。
+     * 审批回查工具在 IM 轮次不可用，不评估。需要人工二次授权（REQUIRE_APPROVAL）的结论由调用方按拒绝处理，IM 群聊里不做审批。
+     */
+    public RiskEvaluation evaluateForImTurn(McpCallerContext caller,
+                                            String toolName,
+                                            String capabilityGroup,
+                                            String businessLineCode,
+                                            String environmentCode,
+                                            String argumentsJson) {
+        if (McpCapabilityCatalog.APPROVAL_RESULT_TOOL.equals(toolName)) {
+            return RiskEvaluation.allow();
+        }
+        return assess(caller, toolName, capabilityGroup, businessLineCode, environmentCode, argumentsJson);
+    }
+
+    /** 双层风险评估：第 1 层硬性规则，第 2 层可配置的独立 AI 风险审查。外部调用方与 IM 轮次共用。 */
+    private RiskEvaluation assess(McpCallerContext caller,
+                                  String toolName,
+                                  String capabilityGroup,
+                                  String businessLineCode,
+                                  String environmentCode,
+                                  String argumentsJson) {
         // 第 1 层：硬性规则匹配（优先级升序，首次命中非 ALLOW 或显式 ALLOW 规则即决断）
         List<McpRiskRuleEntity> rules = riskRuleMapper.findEnabled();
-        String tierName = caller.clientTier() == null ? "INTERNAL_CLIENT" : caller.clientTier().name();
+        String tierName = caller == null || caller.clientTier() == null ? "INTERNAL_CLIENT" : caller.clientTier().name();
         for (McpRiskRuleEntity rule : rules) {
             if (!matchesRule(rule, toolName, capabilityGroup, environmentCode, tierName, argumentsJson)) {
                 continue;
