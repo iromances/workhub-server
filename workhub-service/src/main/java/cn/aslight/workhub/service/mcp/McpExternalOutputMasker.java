@@ -89,6 +89,19 @@ public class McpExternalOutputMasker {
         return maskPlainText(rawText, forceMask, extraPatterns);
     }
 
+    /**
+     * 不看强制脱敏开关的纯文本脱敏（REQ-f28567e3）：凭据片段、手机号、身份证、银行卡、邮箱和管理员配置的额外规则始终生效，
+     * {@code forceMaskExternal} 关闭也一样。只按纯文本处理，不解析 JSON、不按字段名屏蔽，原文的换行与排版保持不变。
+     * 供 IM 交回结果这类无论开关如何都必须脱敏的场合使用。
+     */
+    public String maskTextAlways(String input) {
+        if (input == null || input.isEmpty()) {
+            return input;
+        }
+        List<String> extraPatterns = governanceConfigService == null ? List.of() : governanceConfigService.extraMaskPatterns();
+        return maskPlainText(input, true, extraPatterns);
+    }
+
     /** 附件使用完整字段脱敏后再分页，避免跨页拆开敏感串。原件分块和校验值在此之后填入。 */
     ObjectNode maskAttachmentFields(ObjectNode fields) {
         List<String> patterns = governanceConfigService == null ? List.of() : governanceConfigService.extraMaskPatterns();

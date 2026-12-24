@@ -103,7 +103,43 @@ public class McpAuthorizationService {
         if (grant == null || !grant.authorized() || !grant.allowedTools().contains(toolName)) {
             throw new AccessDeniedException("当前账号所属角色未获授 MCP 工具权限: " + toolName);
         }
+        return authorizeGrantedToolCall(grant, toolName, arguments, catalog, meta);
+    }
 
+    /**
+     * REQ-f28567e3：IM 轮次每次调用工具前的授权，按 @ 的人（发起人）的角色判定，不看「外部 MCP 开放」总开关和外部写操作开关
+     * （IM 渠道有自己的开关，IM 轮次也没有写工具）。写工具和内部专用工具直接拒绝；发起人和归属人的角色都必须获授这个工具
+     * （同事借不到分身主人没有的权限，归属人被收回的权限别人也用不到）；然后按发起人的 grant 走与外部调用相同的一段校验：
+     * 需求附件的归属、代码读取的业务线与环境、业务线与生产环境、数据库与服务器目标。
+     * 归属人的 grant 只用来看这个工具有没有获授，不用来放宽或收紧数据范围。
+     */
+    public AuthorizedScope authorizeImTurnToolCall(McpRolePolicyService.EffectiveRoleGrant requesterGrant,
+                                                   McpRolePolicyService.EffectiveRoleGrant ownerGrant,
+                                                   String toolName,
+                                                   JsonNode arguments,
+                                                   McpResourceCatalog catalog) {
+        McpToolMetadata meta = capabilityCatalog.resolveOrDefault(toolName);
+        if (meta.internalAgentOnly()) {
+            throw new AccessDeniedException("工具 " + toolName + " 仅限 WorkHub 数字员工内部调用");
+        }
+        if (meta.writeOperation()) {
+            throw new AccessDeniedException("IM 轮次仅允许使用只读工具，禁止调用 " + toolName);
+        }
+        if (requesterGrant == null || !requesterGrant.authorized() || !requesterGrant.allowedTools().contains(toolName)) {
+            throw new AccessDeniedException("@ 的人所属角色未获授 MCP 工具权限: " + toolName);
+        }
+        if (ownerGrant == null || !ownerGrant.authorized() || !ownerGrant.allowedTools().contains(toolName)) {
+            throw new AccessDeniedException("数字分身归属人所属角色未获授 MCP 工具权限: " + toolName);
+        }
+        return authorizeGrantedToolCall(requesterGrant, toolName, arguments, catalog, meta);
+    }
+
+    /** 角色获授之后的调用校验：附件归属、代码读取的业务线与环境、其余工具的业务线与环境及目标范围。外部调用方与 IM 轮次共用。 */
+    private AuthorizedScope authorizeGrantedToolCall(McpRolePolicyService.EffectiveRoleGrant grant,
+                                                    String toolName,
+                                                    JsonNode arguments,
+                                                    McpResourceCatalog catalog,
+                                                    McpToolMetadata meta) {
         if (McpCapabilityCatalog.isIntakeAttachmentTool(toolName)) {
             return authorizeIntakeAttachment(grant, meta, arguments);
         }
@@ -210,7 +246,18 @@ public class McpAuthorizationService {
         if (caller == null || !caller.isExternal() || fullCatalog == null) {
             return fullCatalog;
         }
-        McpRolePolicyService.EffectiveRoleGrant grant = grantFor(caller);
+        return filterCatalogForGrant(grantFor(caller), fullCatalog);
+    }
+
+    /**
+     * REQ-f28567e3：按一个角色获授过滤目录，外部调用方与 IM 轮次共用。角色看不到的业务线、环境、数据库与服务器目标不出现；
+     * 未授权的 grant 得到空目录。IM 轮次传的是 @ 的人的 grant。
+     */
+    public McpResourceCatalog filterCatalogForGrant(McpRolePolicyService.EffectiveRoleGrant grant,
+                                                    McpResourceCatalog fullCatalog) {
+        if (fullCatalog == null) {
+            return null;
+        }
         if (grant == null || !grant.authorized()) {
             return new McpResourceCatalog(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of());
         }

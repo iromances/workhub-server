@@ -7,11 +7,13 @@ import cn.aslight.workhub.controller.mcp.McpGovernanceController;
 import cn.aslight.workhub.controller.mcp.McpResourceController;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenContextResponse;
 import cn.aslight.workhub.model.system.SysUserEntity;
+import cn.aslight.workhub.security.ImIntegrationTokenFilter;
 import cn.aslight.workhub.security.JwtAuthenticationFilter;
 import cn.aslight.workhub.security.JwtTokenService;
 import cn.aslight.workhub.security.McpAccessTokenAuthenticationFilter;
 import cn.aslight.workhub.service.auth.PermissionContextService;
 import cn.aslight.workhub.service.mcp.McpPersonalTokenService;
+import cn.aslight.workhub.service.system.SysConfigService;
 import jakarta.servlet.DispatcherType;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -41,7 +43,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -73,6 +78,135 @@ class SecurityConfigTest {
 
         assertFalse(registration.isEnabled());
         assertSame(filter, registration.getFilter());
+    }
+
+    @Test
+    void imIntegrationTokenFilterRegistration_shouldDisableServletRegistration() {
+        ImIntegrationTokenFilter filter = mock(ImIntegrationTokenFilter.class);
+
+        FilterRegistrationBean<ImIntegrationTokenFilter> registration =
+                securityConfig.imIntegrationTokenFilterRegistration(filter);
+
+        assertFalse(registration.isEnabled());
+        assertSame(filter, registration.getFilter());
+    }
+
+    /**
+     * REQ-f28567e3 T-03：/api/im/integration/** 在公开路径清单里，由 ImIntegrationTokenFilter 按约定密钥把关。
+     * 没带、带错、系统里没有配置密钥都是 401；带对了才放行，主体是固定的系统主体；其他入口不受影响。
+     */
+    @Test
+    void securityFilterChain_shouldGuardImIntegrationWithTheSharedSecretAndLeaveOtherEntriesUnchanged() throws Exception {
+        try (AnnotationConfigWebApplicationContext context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.register(TestSecurityConfiguration.class);
+            context.refresh();
+
+            FilterChainProxy filterChain =
+                    context.getBean("springSecurityFilterChain", FilterChainProxy.class);
+            SysConfigService configs = context.getBean(SysConfigService.class);
+
+            // 系统里没有配置密钥（不存在、未启用或不是加密类型）：带着正确的密钥也一律 401
+            when(configs.requireSecretValue("im.integration", "inboundToken"))
+                    .thenThrow(new IllegalArgumentException("密钥配置不存在、未启用或不是加密类型：im.integration.inboundToken"));
+            assertImRejected(filterChain, imRequest(null));
+            assertImRejected(filterChain, imRequest("Bearer im-secret"));
+
+            // 配置了密钥：没带、带错、带的是别的认证方式，都是 401（上一句桩会抛错，这里换一种写法重设）
+            doReturn("im-secret").when(configs).requireSecretValue("im.integration", "inboundToken");
+            assertImRejected(filterChain, imRequest(null));
+            assertImRejected(filterChain, imRequest("Bearer wrong"));
+            assertImRejected(filterChain, imRequest("Basic aW06c2VjcmV0"));
+            // 带登录令牌也不行：IM 入口只认约定密钥，不借用登录态
+            when(context.getBean(JwtTokenService.class).parseUsername("test-session")).thenReturn("dev_li");
+            SysUserEntity dev = new SysUserEntity();
+            dev.setId(2L);
+            dev.setUserName("dev_li");
+            when(context.getBean(PermissionContextService.class).requireActiveUser("dev_li")).thenReturn(dev);
+            assertImRejected(filterChain, imRequest("Bearer test-session"));
+
+            // 带对了进入后面的处理，主体是固定的系统主体
+            MockHttpServletRequest allowed = imRequest("Bearer im-secret");
+            AtomicReference<Authentication> authentication = new AtomicReference<>();
+            MockHttpServletResponse allowedResponse = new MockHttpServletResponse();
+            filterChain.doFilter(allowed, allowedResponse,
+                    (servletRequest, servletResponse) ->
+                            authentication.set(SecurityContextHolder.getContext().getAuthentication()));
+            assertEquals(200, allowedResponse.getStatus());
+            assertEquals(ImIntegrationTokenFilter.SYSTEM_PRINCIPAL, authentication.get().getName());
+            // 路径里带分号参数的写法进不了过滤链：Spring Security 的防火墙直接以 400 拒绝，同样到不了后面的处理
+            // （过滤器自己对这种写法的判断见 ImIntegrationTokenFilterTest）
+            MockHttpServletRequest parameterized = im("/api/im/integration;x=1/agents", null);
+            MockHttpServletResponse parameterizedResponse = new MockHttpServletResponse();
+            AtomicReference<Boolean> parameterizedReached = new AtomicReference<>(false);
+            filterChain.doFilter(parameterized, parameterizedResponse,
+                    (servletRequest, servletResponse) -> parameterizedReached.set(true));
+            assertEquals(400, parameterizedResponse.getStatus());
+            assertFalse(parameterizedReached.get());
+
+            // 该前缀之外不受影响：登录态接口照旧要登录，提示来自登录入口，不是 IM 的错误码
+            clearInvocations(configs);
+            for (String header : new String[]{null, "Bearer im-secret"}) {
+                MockHttpServletRequest anonymous = new MockHttpServletRequest("GET", "/api/agents/agent-1");
+                anonymous.setServletPath("/api/agents/agent-1");
+                if (header != null) {
+                    anonymous.addHeader("Authorization", header);
+                }
+                MockHttpServletResponse anonymousResponse = new MockHttpServletResponse();
+                filterChain.doFilter(anonymous, anonymousResponse,
+                        (servletRequest, servletResponse) -> {
+                            throw new AssertionError("未登录的请求不应到达 Servlet");
+                        });
+                assertEquals(401, anonymousResponse.getStatus());
+                assertTrue(anonymousResponse.getContentAsString().contains("登录已失效"), anonymousResponse.getContentAsString());
+            }
+
+            // MCP 运行时照旧只认 MCP 令牌；公开路径照旧公开
+            MockHttpServletRequest mcp = new MockHttpServletRequest("POST", "/api/mcp/runtime");
+            mcp.setServletPath("/api/mcp/runtime");
+            mcp.addHeader("Authorization", "Bearer test-mcp-token");
+            AtomicReference<Authentication> mcpAuthentication = new AtomicReference<>();
+            MockHttpServletResponse mcpResponse = new MockHttpServletResponse();
+            filterChain.doFilter(mcp, mcpResponse,
+                    (servletRequest, servletResponse) ->
+                            mcpAuthentication.set(SecurityContextHolder.getContext().getAuthentication()));
+            assertEquals(200, mcpResponse.getStatus());
+            assertEquals("workhub-mcp", mcpAuthentication.get().getName());
+
+            MockHttpServletRequest ping = new MockHttpServletRequest("GET", "/api/system/ping");
+            ping.setServletPath("/api/system/ping");
+            MockHttpServletResponse pingResponse = new MockHttpServletResponse();
+            AtomicReference<Boolean> pingPassed = new AtomicReference<>(false);
+            filterChain.doFilter(ping, pingResponse, (servletRequest, servletResponse) -> pingPassed.set(true));
+            assertEquals(200, pingResponse.getStatus());
+            assertTrue(pingPassed.get());
+
+            // 以上前缀之外的请求都没有去读 IM 密钥
+            verify(configs, never()).requireSecretValue(any(), any());
+        }
+    }
+
+    private static MockHttpServletRequest imRequest(String authorization) {
+        return im("/api/im/integration/agents", authorization);
+    }
+
+    private static MockHttpServletRequest im(String path, String authorization) {
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", path);
+        request.setServletPath(path);
+        if (authorization != null) {
+            request.addHeader("Authorization", authorization);
+        }
+        return request;
+    }
+
+    private static void assertImRejected(FilterChainProxy filterChain, MockHttpServletRequest request) throws Exception {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        AtomicReference<Boolean> reached = new AtomicReference<>(false);
+        filterChain.doFilter(request, response, (servletRequest, servletResponse) -> reached.set(true));
+        assertEquals(401, response.getStatus());
+        assertFalse(reached.get(), "没通过密钥校验的 IM 请求不应放行");
+        assertTrue(response.getContentAsString().contains("\"data\":{\"errorCode\":\"IM_UNAUTHORIZED\"}"),
+                response.getContentAsString());
     }
 
     @Test
@@ -277,6 +411,17 @@ class SecurityConfigTest {
         @Bean
         McpAccessTokenAuthenticationFilter mcpAccessTokenAuthenticationFilter(McpProperties mcpProperties) {
             return new McpAccessTokenAuthenticationFilter(mcpProperties, "test-mcp-token");
+        }
+
+        /** 系统配置是替身：默认没有配置 IM 密钥，各用例按需要再给出密钥。 */
+        @Bean
+        SysConfigService sysConfigService() {
+            return mock(SysConfigService.class);
+        }
+
+        @Bean
+        ImIntegrationTokenFilter imIntegrationTokenFilter(SysConfigService sysConfigService) {
+            return new ImIntegrationTokenFilter(sysConfigService, new ObjectMapper());
         }
 
         @Bean

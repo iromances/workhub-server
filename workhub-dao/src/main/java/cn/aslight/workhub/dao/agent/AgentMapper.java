@@ -58,6 +58,20 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Delete("DELETE FROM pm_agent_definition WHERE id=#{id} AND version=#{version}")
     int deleteAgentById(@Param("id") String id, @Param("version") long version);
 
+    // ---- 开放到 IM（REQ-f28567e3） ----
+
+    /** 是否开放到 IM：开放的是公共数字员工，出现在所有人的可用员工清单里。员工不存在时返回 null。 */
+    @Select("SELECT im_shared FROM pm_agent_definition WHERE id=#{agentId}")
+    Boolean findImShared(@Param("agentId") String agentId);
+
+    /** 开放或关闭到 IM。im_shared 不在员工配置实体里，不参与配置保存的乐观锁，所以不递增 version。 */
+    @Update("UPDATE pm_agent_definition SET im_shared=#{shared},updated_at=#{now} WHERE id=#{id}")
+    int updateImShared(@Param("id") String id, @Param("shared") boolean shared, @Param("now") LocalDateTime now);
+
+    /** 已开放到 IM 且启用的公共数字员工编号，建立时间新的在前。 */
+    @Select("SELECT id FROM pm_agent_definition WHERE im_shared=1 AND enabled=1 ORDER BY created_at DESC,id")
+    List<String> listSharedEnabledAgentIds();
+
     // ---- 员工定时 ----
 
     @Select("SELECT id FROM pm_agent_definition WHERE schedule_enabled=1 AND next_run_at<=#{now} AND enabled=1 ORDER BY next_run_at,id LIMIT 100")

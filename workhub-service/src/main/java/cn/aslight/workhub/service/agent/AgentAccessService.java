@@ -18,6 +18,10 @@ import java.util.function.Predicate;
 /** 数字员工的访问口径（REQ-c051a911 统一为对话口径，不再区分任务与对话）。 */
 @Service
 public class AgentAccessService {
+    /** REQ-f28567e3：IM 任务还在等待发起、或轮次已发起尚未收口时的状态。 */
+    private static final Set<String> IM_TURN_STATUSES = Set.of(
+            cn.aslight.workhub.model.im.AgentImTaskEntity.STATUS_ACCEPTED,
+            cn.aslight.workhub.model.im.AgentImTaskEntity.STATUS_QUEUED);
     @org.springframework.beans.factory.annotation.Autowired
     @org.springframework.context.annotation.Lazy
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrol;
@@ -30,6 +34,9 @@ public class AgentAccessService {
     @org.springframework.beans.factory.annotation.Autowired
     @org.springframework.context.annotation.Lazy
     private cn.aslight.workhub.service.ticket.TicketRecheckService rechecks;
+    /** REQ-f28567e3：IM 任务的轮次按任务记录准入（发起人是 IM 里 @ 的人，不是员工归属人）；未装配时按普通轮次处理。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    private cn.aslight.workhub.dao.im.AgentImTaskMapper imTasks;
     private final PermissionContextService permissions;
     private final BusinessLineMapper businessLines;
     private final AgentMapper mapper;
@@ -151,15 +158,19 @@ public class AgentAccessService {
     /**
      * 轮次准入：发起人是员工归属人或持 agent:manage，持 agent:task:operate，员工归属人持 agent:view，员工启用，AI 接入未变更。
      * 受控协作的轮次与组织任务的轮次例外：按协作执行记录或组织关系准入，不要求发起人是员工的归属人，执行中持续复核。
+     * REQ-f28567e3：IM 任务的轮次同理按任务记录准入，并且不要求 agent:task:operate（任何启用的账号都可以 @）。
      * 执行前重新检查账号、员工和所选 AI 接入；快照不能延续被撤销的授权。
      */
     public void requireRunAuthorization(AgentToolContext context) {
         var current = mapper.findAgent(context.agentId());
         var requester = actor(context.requestedBy());
-        boolean delegated = patrol != null && patrol.delegated(context) || orgTasks != null && orgTasks.delegated(context);
+        boolean imTurn = imDelegated(context);
+        boolean delegated = patrol != null && patrol.delegated(context) || orgTasks != null && orgTasks.delegated(context)
+                || imTurn;
         if (current == null) throw new IllegalArgumentException("数字员工不存在");
         if (!delegated) requireAgent(requester, current);
-        requester.require("agent:task:operate");
+        // IM 任务由 @ 的人发起，不设任务执行权限的门槛；归属人仍须持 agent:view，员工须启用。
+        if (!imTurn) requester.require("agent:task:operate");
         // 员工归属人可以是仅持 agent:view 的普通用户，放宽为 agent:view。
         actor(current.ownerName()).require("agent:view");
         if (!current.enabled()) throw new AccessDeniedException("数字员工已停用");
@@ -167,6 +178,34 @@ public class AgentAccessService {
         if (!configuration.providerConfigId().equals(context.configuration().providerConfigId())) {
             throw new AccessDeniedException("数字员工的 AI 接入已修改，请以新配置重新运行；未切换本次轮次的 AI");
         }
+    }
+
+    /**
+     * REQ-f28567e3：已授权的代理发起。来源为 IM_TASK 的会话对应着一条 IM 任务记录，任务号、会话、发起人三项一致，
+     * 且任务仍在已接单或已发起状态时返回真：这一轮是 IM 里 @ 的人发起的，不是员工归属人。
+     * 不是 IM_TASK 来源、没有任务记录或对不上都返回假，由调用方按原有准入处理。
+     */
+    boolean imDelegated(AgentConversationEntity conversation, String requestedBy) {
+        if (imTasks == null || conversation == null || !AgentConversationEntity.IM_TASK.equals(conversation.source())) return false;
+        var task = imTasks.findByImTaskId(conversation.sourceRef());
+        return task != null && conversation.id().equals(task.getConversationId())
+                && requestedBy.equals(task.getRequesterUsername())
+                && task.getStatus() != null && IM_TURN_STATUSES.contains(task.getStatus());
+    }
+
+    /** IM 任务的轮次入队时的准入：来源为 IM_TASK 就必须有对得上的任务记录，对不上一律拒绝；对上了不要求发起人是归属人。 */
+    void requireImTurn(AgentConversationEntity conversation, AgentDefinitionEntity agent, String requestedBy) {
+        if (agent == null || !agent.id().equals(conversation.agentId()) || !imDelegated(conversation, requestedBy)) {
+            throw new AccessDeniedException("IM 任务的会话只能由对应的 IM 任务发起轮次");
+        }
+    }
+
+    /** 执行中的复核：按轮次找到会话再判断。任务被拒绝、收口或放弃后，它的轮次不再继续。 */
+    private boolean imDelegated(AgentToolContext context) {
+        if (imTasks == null) return false;
+        var run = mapper.findRun(context.runId());
+        var conversation = run == null || run.conversationId() == null ? null : mapper.findConversation(run.conversationId());
+        return imDelegated(conversation, context.requestedBy());
     }
 
     void requireMemorySource(AgentToolContext tools, AgentConversationEntity chat, AgentScope scope) {

@@ -186,6 +186,39 @@ class AgentTurnHooksTest {
         verify(ticketRecheck, times(3)).afterTurn("run-1");
     }
 
+    @Test
+    void imTaskTurnsAreHandedToTheImSettlementAndOtherSourcesAreNot() {
+        // REQ-f28567e3：IM 群里 @ 数字分身的轮次结束后把结果交回 IM；成功、失败、被取消的轮次都要收口，其他来源的不调
+        var imTasks = mock(cn.aslight.workhub.service.im.ImTaskService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", imTasks);
+        turn("COMPLETED", AgentConversationEntity.IM_TASK);
+        hooks.afterTurn("run-1");
+        turn("FAILED", AgentConversationEntity.IM_TASK);
+        hooks.afterTurn("run-1");
+        verify(imTasks, times(2)).settle("run-1");
+
+        // 其他来源的轮次不调：这条是 COMPLETED 的定时轮次
+        turn("COMPLETED", AgentConversationEntity.SCHEDULE);
+        hooks.afterTurn("run-1");
+        verify(imTasks, times(2)).settle("run-1");
+    }
+
+    @Test
+    void imSettlementFailureIsRetriedThenSwallowedAndIsOptionalWhenNotWired() {
+        // 交回失败只记日志并重试，不能让派发循环受影响；对账另由 IM 连接器兜底
+        var imTasks = mock(cn.aslight.workhub.service.im.ImTaskService.class);
+        doThrow(new IllegalStateException("数据库不可用")).doNothing().when(imTasks).settle("run-1");
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", imTasks);
+        turn("COMPLETED", AgentConversationEntity.IM_TASK);
+        assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
+        verify(imTasks, times(2)).settle("run-1");
+
+        // 没有装配 IM 服务时（裁剪组装）照常结束
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", null);
+        assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
+        verify(imTasks, times(2)).settle("run-1");
+    }
+
     private void turn(String status, String conversationSource) {
         var spec = new ObjectMapper().writeValueAsString(new AgentRunSpec("巡检", List.of(new AgentScope("BL000001", "PROD"))));
         when(mapper.findRun("run-1")).thenReturn(new AgentRunEntity("run-1", "agent-1", "trigger", "admin", "{}", spec, "{}",

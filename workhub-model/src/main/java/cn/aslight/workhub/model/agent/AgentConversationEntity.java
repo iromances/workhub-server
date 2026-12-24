@@ -32,6 +32,11 @@ public record AgentConversationEntity(String id, String agentId, String title,
      */
     public static final String SIGNAL = "SIGNAL";
     public static final String TICKET_RECHECK = "TICKET_RECHECK";
+    /**
+     * REQ-f28567e3：IM 群里 @ 数字分身发起的任务会话，来源引用是 IM 任务号，每个任务各开一个会话；
+     * 发起人是 @ 的人，不是员工归属人，按任务记录准入。
+     */
+    public static final String IM_TASK = "IM_TASK";
 
     /** 组织任务的会话：首条轮次按组织关系准入，不要求发起人是本员工的归属人。 */
     public static boolean orgSource(String source) { return ORG_TASK.equals(source) || ORG_REPORT.equals(source); }
@@ -57,6 +62,7 @@ public record AgentConversationEntity(String id, String agentId, String title,
         return COLLAB.equals(source) || USER.equals(source) || SCHEDULE.equals(source) || INTAKE_DEV.equals(source)
                 || ISSUE_FIX.equals(source) || TICKET_DEV.equals(source)
                 || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source) || orgSource(source)
-                || SIGNAL.equals(source) || TICKET_RECHECK.equals(source);
+                || SIGNAL.equals(source) || TICKET_RECHECK.equals(source)
+                || IM_TASK.equals(source);
     }
 }
