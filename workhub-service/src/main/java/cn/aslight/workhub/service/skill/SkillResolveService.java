@@ -4,6 +4,7 @@ import cn.aslight.workhub.dao.skill.SkillMapper;
 import cn.aslight.workhub.dao.skill.SkillVersionMapper;
 import cn.aslight.workhub.model.skill.SkillEntity;
 import cn.aslight.workhub.model.skill.SkillModels;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -26,7 +27,11 @@ public class SkillResolveService {
     private final SkillVersionMapper versions;
     private final List<RunSkillSource> runSources;
 
-    public SkillResolveService(SkillMapper skills, SkillVersionMapper versions, List<RunSkillSource> runSources) {
+    /**
+     * runSources 写成延迟解析：各个运行来源（例如测试自动执行）自己要用到本服务，这里若在构造时就把它们全建出来，
+     * 就成了循环依赖，应用起不来（2026-12-25 发布 main 时发现）。真正用到它们都在一轮运行开始之后，那时早已建好。
+     */
+    public SkillResolveService(SkillMapper skills, SkillVersionMapper versions, @Lazy List<RunSkillSource> runSources) {
         this.skills = skills;
         this.versions = versions;
         this.runSources = runSources;
