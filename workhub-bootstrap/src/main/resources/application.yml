@@ -154,9 +154,6 @@ workhub:
     master-key: ""
     codex-cli:
       enabled: true
-    # 个人 AI 密钥（REQ-d3447596）：关闭时已登记的密钥不参与解析，员工按公共密钥或接入配置的密钥运行
-    personal-key:
-      enabled: ${WORKHUB_AI_PERSONAL_KEY_ENABLED:false}
   payment:
     mask-visible-suffix: 4
   mcp:

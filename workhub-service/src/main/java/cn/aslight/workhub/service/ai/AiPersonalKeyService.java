@@ -21,8 +21,6 @@ import java.util.List;
  */
 @Service
 public class AiPersonalKeyService {
-    /** 开关关闭。 */
-    public static final String REASON_FEATURE_DISABLED = "AI_KEY_FEATURE_DISABLED";
     /** 没有可用于验证密钥的接入配置。 */
     public static final String REASON_NOT_CONFIGURED = "AI_KEY_NOT_CONFIGURED";
 
@@ -51,7 +49,7 @@ public class AiPersonalKeyService {
         this.json = json;
     }
 
-    /** 本人密钥的当前状态、功能开关、公共 AI 密钥是否已填写，以及名下私有员工与各自当前使用的密钥来源。 */
+    /** 本人密钥的当前状态、公共 AI 密钥是否已填写，以及名下私有员工与各自当前使用的密钥来源。 */
     public AiPersonalKeyResponse context(String userName) {
         var user = permissions.requireActiveUser(userName);
         var row = store.rowOf(user.getId());
@@ -61,7 +59,7 @@ public class AiPersonalKeyService {
                 .map(agent -> new AiPersonalKeyResponse.PrivateKeyEmployee(agent.id(), agent.name(), agent.enabled(),
                         resolver.resolve(agent.agentType(), agent.ownerName(), channelOf(agent)).source()))
                 .toList();
-        return new AiPersonalKeyResponse(store.enabled(), configured, configured ? row.getSecretMask() : null,
+        return new AiPersonalKeyResponse(configured, configured ? row.getSecretMask() : null,
                 configured ? row.getModifyTime() : null, row == null ? null : row.getLastUsedAt(),
                 row == null || row.getVersion() == null ? 0 : row.getVersion(), publicKeyConfigured, employees);
     }
@@ -69,7 +67,7 @@ public class AiPersonalKeyService {
     /** 登记或替换：同一行复用，版本加一。 */
     @Transactional
     public AiPersonalKeyResponse save(String userName, String apiKey, String ip) {
-        var user = requireEnabled(userName);
+        var user = permissions.requireActiveUser(userName);
         String operator = user.getUserName();
         String plain = normalize(apiKey);
         var existing = store.rowOf(user.getId());
@@ -87,7 +85,7 @@ public class AiPersonalKeyService {
         return context(operator);
     }
 
-    /** 删除：清空密文与掩码，行保留；名下的私有员工下一轮改回公共密钥。开关关闭时也允许删除。 */
+    /** 删除：清空密文与掩码，行保留；名下的私有员工下一轮改回公共密钥。 */
     @Transactional
     public AiPersonalKeyDeleteResponse delete(String userName, String ip) {
         var user = permissions.requireActiveUser(userName);
@@ -103,7 +101,7 @@ public class AiPersonalKeyService {
 
     /** 验证草稿密钥：向 AIServer 发一条最小请求并返回状态码，不保存。 */
     public AiPersonalKeyTestResponse test(String userName, String apiKey, Long providerConfigId, String ip) {
-        String operator = requireEnabled(userName).getUserName();
+        String operator = permissions.requireActiveUser(userName).getUserName();
         String plain = normalize(apiKey);
         String mask = crypto.mask(plain);
         AiKeyVerifier.Verification result;
@@ -119,11 +117,6 @@ public class AiPersonalKeyService {
                 result.ok() ? null : messageOf(result), ip);
         return new AiPersonalKeyTestResponse(result.ok(), result.statusCode(), result.providerName(), result.model(),
                 result.durationMs(), messageOf(result));
-    }
-
-    private cn.aslight.workhub.model.system.SysUserEntity requireEnabled(String userName) {
-        if (!store.enabled()) throw new IllegalArgumentException(REASON_FEATURE_DISABLED + " 个人 AI 密钥功能未启用");
-        return permissions.requireActiveUser(userName);
     }
 
     private static boolean configured(AiPersonalKeyEntity row) {

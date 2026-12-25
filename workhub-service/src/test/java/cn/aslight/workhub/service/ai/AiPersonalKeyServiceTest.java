@@ -64,7 +64,6 @@ class AiPersonalKeyServiceTest {
     @BeforeEach
     void setUp() throws Exception {
         properties.setMasterKey("unit-test-master-key-not-real");
-        properties.getPersonalKey().setEnabled(true);
         when(permissions.requireActiveUser("shihao")).thenReturn(user(USER_ID, "shihao"));
         when(mapper.findByUserId(USER_ID)).thenAnswer(call -> table.get());
         when(mapper.insert(any(AiPersonalKeyEntity.class))).thenAnswer(call -> {
@@ -92,7 +91,7 @@ class AiPersonalKeyServiceTest {
         when(mapper.listPrivateAgents("shihao")).thenReturn(List.of());
         when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenReturn("sk-public-synthetic-P2w9");
 
-        store = new AiPersonalKeyStore(mapper, crypto, properties, permissions);
+        store = new AiPersonalKeyStore(mapper, crypto, permissions);
         resolver = new AiKeyResolver(store, sysConfigs, crypto);
         upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         upstream.createContext("/", exchange -> {
@@ -121,7 +120,7 @@ class AiPersonalKeyServiceTest {
         when(providers.getEnabledById(1L)).thenReturn(provider(1L, "CLI", "ZCODE"));
 
         var registered = service.save("shihao", "  " + PLAIN + "  ", "10.0.0.9");
-        assertTrue(registered.featureEnabled() && registered.configured(), "登记后即为已登记");
+        assertTrue(registered.configured(), "登记后即为已登记");
         assertEquals("**********7Qb9", registered.mask());
         assertEquals(1, registered.version(), "首次登记版本为 1");
         assertEquals(List.of("OWNER", "OWNER"), registered.privateEmployees().stream()
@@ -240,28 +239,6 @@ class AiPersonalKeyServiceTest {
         assertNull(seenAuthorization, "没有发出请求");
         verify(audit).operation(eq("shihao"), eq("system:personal-config:view"), eq("TEST"), eq("AI_PERSONAL_KEY"),
                 isNull(), isNull(), anyString(), eq("FAILURE"), eq("AI_KEY_NOT_CONFIGURED"), eq("10.0.0.9"));
-    }
-
-    /** 开关关闭：解析器不返回 OWNER，登记与验证返回 AI_KEY_FEATURE_DISABLED，删除仍可用来清掉已登记的密钥。 */
-    @Test
-    void featureSwitchOffDisablesWritesAndTheResolverNeverYieldsTheOwnerKey() {
-        service.save("shihao", PLAIN, "10.0.0.9");
-        properties.getPersonalKey().setEnabled(false);
-
-        assertEquals("PUBLIC", resolver.resolve("PRIVATE", "shihao", "ZCODE").source(), "关闭后已登记的密钥不参与解析");
-        assertEquals("PROVIDER", resolver.resolve("PRIVATE", "shihao", "API").source());
-
-        var save = assertThrows(IllegalArgumentException.class, () -> service.save("shihao", REPLACEMENT, "10.0.0.9"));
-        assertTrue(save.getMessage().startsWith("AI_KEY_FEATURE_DISABLED"), save.getMessage());
-        var test = assertThrows(IllegalArgumentException.class, () -> service.test("shihao", DRAFT, null, "10.0.0.9"));
-        assertTrue(test.getMessage().startsWith("AI_KEY_FEATURE_DISABLED"), test.getMessage());
-
-        var context = service.context("shihao");
-        assertFalse(context.featureEnabled());
-        assertTrue(context.configured(), "读取照常，页面据此提示未启用");
-
-        assertEquals(0, service.delete("shihao", "10.0.0.9").fallbackCount());
-        assertNull(table.get().getSecretEncrypted(), "开关关闭时仍能删除");
     }
 
     @Test

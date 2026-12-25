@@ -38,7 +38,7 @@ class AiPersonalKeyControllerTest {
 
     @Test
     void savePassesTheKeyOnlyToTheServiceAndAnswersWithTheMask() throws Exception {
-        AiPersonalKeyResponse saved = new AiPersonalKeyResponse(true, true, "**********AbCd",
+        AiPersonalKeyResponse saved = new AiPersonalKeyResponse(true, "**********AbCd",
                 LocalDateTime.of(2026, 12, 26, 9, 0), null, 1, true,
                 List.of(new AiPersonalKeyResponse.PrivateKeyEmployee("agent-1", "巡检助手", true, "OWNER")));
         when(service.save("shihao", PLAIN, "10.0.0.1")).thenReturn(saved);
@@ -108,16 +108,18 @@ class AiPersonalKeyControllerTest {
         verifyNoInteractions(service);
     }
 
-    /** 服务给出的固定原因码（开关关闭）原样回到提示里，响应仍然不含密钥。 */
+    /** 服务给出的固定原因码（没有可用于验证密钥的接入配置）原样回到提示里，响应仍然不含密钥。 */
     @Test
     void serviceRejectionsKeepTheirFixedReasonCode() throws Exception {
-        when(service.save("shihao", PLAIN, LOCAL)).thenThrow(
-                new IllegalArgumentException("AI_KEY_FEATURE_DISABLED 个人 AI 密钥功能未启用"));
-        mockMvc.perform(put("/api/ai/personal-key")
+        when(service.test("shihao", PLAIN, null, LOCAL)).thenThrow(
+                new IllegalArgumentException("AI_KEY_NOT_CONFIGURED 没有可用于验证密钥的接入配置"));
+        String body = mockMvc.perform(post("/api/ai/personal-key/test")
                         .principal(new UsernamePasswordAuthenticationToken("shihao", ""))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"apiKey\":\"" + PLAIN + "\"}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("AI_KEY_FEATURE_DISABLED 个人 AI 密钥功能未启用"));
+                .andExpect(jsonPath("$.message").value("AI_KEY_NOT_CONFIGURED 没有可用于验证密钥的接入配置"))
+                .andReturn().getResponse().getContentAsString();
+        assertFalse(body.contains(PLAIN), "响应不回显明文");
     }
 }
