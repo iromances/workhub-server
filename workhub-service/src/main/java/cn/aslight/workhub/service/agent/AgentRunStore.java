@@ -245,6 +245,10 @@ public class AgentRunStore {
             mapper.updateAiCredential(id, json.writeValueAsString(AiCredentialSnapshot.of(resolved)));
             append(id, "ai-key:" + UUID.randomUUID(), "AI_KEY_RESOLVED", Map.of("source", resolved.source(),
                     "label", resolved.label(), "version", resolved.version()));
+            // 私有员工在 ZCode 通道必须有归属人的个人密钥：来源 NONE 时让本轮失败，原因写进轮次，供聊天页与定时任务排查
+            if (ResolvedAiKey.NONE.equals(resolved.source())) {
+                throw new IllegalStateException("归属人未登记个人 AI 密钥（AIServer Key），私有数字员工无法执行；归属人在「我的」的 AI 配置里登记后即可使用");
+            }
             return resolved;
         });
     }

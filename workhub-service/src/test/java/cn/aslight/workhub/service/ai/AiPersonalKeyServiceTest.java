@@ -139,15 +139,15 @@ class AiPersonalKeyServiceTest {
         assertNotEquals(stored, table.get().getSecretEncrypted());
 
         AiPersonalKeyDeleteResponse deleted = service.delete("shihao", "10.0.0.9");
-        assertEquals(2, deleted.fallbackCount(), "两个私有员工改回公共密钥");
+        assertEquals(2, deleted.affectedCount(), "名下两个私有员工将无法执行");
         assertNull(table.get().getSecretEncrypted(), "删除后密文清空");
         assertNull(table.get().getSecretMask(), "删除后掩码清空");
         assertEquals(3L, table.get().getId(), "行保留");
         var afterDelete = service.context("shihao");
         assertFalse(afterDelete.configured());
         assertNull(afterDelete.mask());
-        assertEquals(List.of("PUBLIC", "PUBLIC"), afterDelete.privateEmployees().stream()
-                .map(AiPersonalKeyResponse.PrivateKeyEmployee::aiKeySource).toList(), "已登记密钥清掉后，ZCode 通道回落公共 AI 密钥");
+        assertEquals(List.of("NONE", "NONE"), afterDelete.privateEmployees().stream()
+                .map(AiPersonalKeyResponse.PrivateKeyEmployee::aiKeySource).toList(), "已登记密钥清掉后，ZCode 通道无法执行");
 
         var again = service.save("shihao", PLAIN, "10.0.0.9");
         assertEquals(3L, table.get().getId(), "重新登记复用同一行");
@@ -171,9 +171,9 @@ class AiPersonalKeyServiceTest {
         var before = service.context("shihao");
         assertFalse(before.configured());
         assertTrue(before.privateEmployees().isEmpty() == false, "名下的私有员工照常列出");
-        assertEquals(List.of("PUBLIC", "PROVIDER", "PROVIDER"), before.privateEmployees().stream()
+        assertEquals(List.of("NONE", "PROVIDER", "PROVIDER"), before.privateEmployees().stream()
                 .map(AiPersonalKeyResponse.PrivateKeyEmployee::aiKeySource).toList(),
-                "未登记：ZCode 通道用公共 AI 密钥，Codex 与 API 通道用接入配置密钥");
+                "未登记：ZCode 通道无法执行，Codex 与 API 通道用接入配置密钥");
 
         service.save("shihao", PLAIN, "10.0.0.9");
         assertEquals(List.of("OWNER", "OWNER", "OWNER"), service.context("shihao").privateEmployees().stream()
@@ -181,8 +181,8 @@ class AiPersonalKeyServiceTest {
 
         when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenReturn(null);
         table.get().setSecretEncrypted(null);
-        assertEquals(List.of("HOST", "PROVIDER", "PROVIDER"), service.context("shihao").privateEmployees().stream()
-                .map(AiPersonalKeyResponse.PrivateKeyEmployee::aiKeySource).toList(), "公共 AI 密钥未填写：ZCode 通道回到服务器配置密钥");
+        assertEquals(List.of("NONE", "PROVIDER", "PROVIDER"), service.context("shihao").privateEmployees().stream()
+                .map(AiPersonalKeyResponse.PrivateKeyEmployee::aiKeySource).toList(), "删除后：ZCode 通道无法执行，公共密钥填不填都不兜底");
         assertFalse(service.context("shihao").publicKeyConfigured());
 
         verify(mapper, never()).listPrivateAgents(argThat(name -> !"shihao".equals(name)));

@@ -30,7 +30,7 @@ import java.lang.reflect.Type;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class AiPersonalKeyAdvice extends RequestBodyAdviceAdapter {
     private static final int MAX_BODY = 8 * 1024;
-    private static final String INVALID = "API Key 格式不正确，须为 1 到 512 个字符且不含空白";
+    private static final String INVALID = "AIServer Key 格式不正确，须为 1 到 512 个字符且不含空白";
 
     private final ObjectMapper json;
 

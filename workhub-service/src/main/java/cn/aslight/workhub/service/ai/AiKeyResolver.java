@@ -12,9 +12,11 @@ import org.springframework.stereotype.Service;
  * 员工类型       归属人状态                              ZCode 通道                    Codex 通道   API 通道
  * 平台数字员工   不看                                    公共密钥，未填写则服务器配置   接入配置     接入配置
  * 私有员工       归属人已登记可用的个人密钥              归属人的个人密钥               归属人的个人密钥  归属人的个人密钥
- * 私有员工       未登记、已删除，或归属人账号已停用        同平台数字员工                 接入配置     接入配置
+ * 私有员工       未登记、已删除，或归属人账号已停用        不可执行（NONE）              接入配置     接入配置
  * </pre>
  * 公共 AI 密钥只作用于 ZCode 通道（Q-5）：Codex 与 API 通道的默认密钥已经是接入配置里的，由 AI 配置页管理。
+ * 私有员工在 ZCode 通道必须有归属人的个人密钥（2026-12-26 用户结论）：不再回落公共或服务器密钥，没有就返回 NONE，
+ * 由执行开始处把轮次置为失败并说明原因。
  */
 @Service
 public class AiKeyResolver {
@@ -41,7 +43,7 @@ public class AiKeyResolver {
         return resolve(agent == null ? null : agent.agentType(), agent == null ? null : agent.ownerName(), channel);
     }
 
-    /** 执行开始时调用一次。私有员工取到归属人可用的个人密钥时顺带记最近使用时间。 */
+    /** 执行开始时调用一次。私有员工取到归属人可用的个人密钥时顺带记最近使用时间；ZCode 通道没有可用个人密钥时返回 NONE。 */
     public ResolvedAiKey resolve(String agentType, String ownerName, String channel) {
         if (!AgentDefinitionEntity.PLATFORM.equals(agentType)) {
             var owner = personalKeys.usableKeyOf(ownerName);
@@ -49,6 +51,8 @@ public class AiKeyResolver {
                 personalKeys.markUsed(owner);
                 return new ResolvedAiKey(ResolvedAiKey.OWNER, owner.plain(), owner.mask(), owner.version());
             }
+            // 私有员工必须有归属人的个人密钥才能在 ZCode 通道执行；不回落公共或服务器密钥
+            if (CHANNEL_ZCODE.equals(channel)) return new ResolvedAiKey(ResolvedAiKey.NONE, null, null, 0);
         }
         if (CHANNEL_ZCODE.equals(channel)) {
             String publicKey = publicKey();

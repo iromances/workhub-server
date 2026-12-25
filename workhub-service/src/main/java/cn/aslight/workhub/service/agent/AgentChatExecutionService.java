@@ -249,6 +249,8 @@ public class AgentChatExecutionService {
         }
         AgentCliProtocol protocol = matches.getFirst();
         store.requireActive(runId, owner);
+        // REQ-d3447596：私有员工的密钥在执行开始前解析；归属人未登记（NONE）在这里失败，不启动 CLI 进程与中继。
+        store.aiCredential(runId);
         if (mcpToken() == null) {
             // 未配置 workhub.mcp.access-token / WORKHUB_MCP_ACCESS_TOKEN：本轮不接入 workhub_task，模型只能用 CLI 原生能力。
             log.info("Agent chat turn runs without workhub_task MCP: no access token configured. runId={}", runId);

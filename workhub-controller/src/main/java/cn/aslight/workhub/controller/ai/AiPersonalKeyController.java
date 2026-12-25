@@ -50,7 +50,7 @@ public class AiPersonalKeyController {
         ));
     }
 
-    /** 删除。返回改回公共密钥的私有员工数。 */
+    /** 删除。返回归属人为本人的私有员工数，删除后他们在 ZCode 通道无法执行，直到重新登记。 */
     @DeleteMapping
     public ApiResponse<AiPersonalKeyDeleteResponse> delete(Authentication authentication,
                                                             HttpServletRequest httpRequest) {

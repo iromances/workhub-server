@@ -81,31 +81,34 @@ class AiKeyResolverTest {
     }
 
     @Test
-    void fallsBackToThePublicKeyOrTheHostKeyWhenNoOwnerKeyIsUsable() {
+    void privateEmployeeWithoutUsableOwnerKeyCannotRunOnZcode() {
         // 归属人账号已停用
         when(permissions.requireActiveUser("shihao")).thenThrow(new IllegalArgumentException("账号已停用"));
-        assertEquals(ResolvedAiKey.PUBLIC, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
+        var none = resolver.resolve("PRIVATE", "shihao", "ZCODE");
+        assertEquals(ResolvedAiKey.NONE, none.source(), "私有员工没有可用的个人密钥就不能在 ZCode 通道执行");
+        assertFalse(none.overrides());
+        assertEquals("未登记个人 AI 密钥，无法执行", none.label());
         verify(mapper, never()).touchLastUsed(anyLong());
         doReturn(user).when(permissions).requireActiveUser("shihao");
 
         // 未登记、已删除
         when(mapper.findByUserId(7L)).thenReturn(null);
-        assertEquals(ResolvedAiKey.PUBLIC, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
+        assertEquals(ResolvedAiKey.NONE, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
 
-        // 公共 AI 密钥未填写或条目被停用、删除：ZCode 通道回到服务器 ZCode 配置里的密钥
+        // 公共 AI 密钥已填写也不再兜底：私有员工不用公共密钥
+        assertEquals(ResolvedAiKey.NONE, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
+        assertEquals(ResolvedAiKey.PROVIDER, resolver.resolve("PRIVATE", "shihao", "CODEX").source(), "Codex 与 API 通道仍用接入配置密钥");
+        assertEquals(ResolvedAiKey.PROVIDER, resolver.resolve("PRIVATE", "shihao", "API").source());
+
+        // 平台数字员工不受影响：公共密钥未填写时回服务器 ZCode 配置里的密钥
         when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenReturn(null);
-        var host = resolver.resolve("PRIVATE", "shihao", "ZCODE");
+        var host = resolver.resolve("PLATFORM", null, "ZCODE");
         assertEquals(ResolvedAiKey.HOST, host.source());
         assertFalse(host.overrides());
         assertEquals("服务器 ZCode 配置密钥", host.label());
         assertFalse(resolver.publicKeyConfigured());
-        assertEquals(ResolvedAiKey.PROVIDER, resolver.resolve("PRIVATE", "shihao", "CODEX").source(), "Codex 与 API 通道不回落公共密钥");
 
-        // 条目在但解密失败（主密钥换了）：按未填写处理
-        when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenThrow(new IllegalStateException("解密失败"));
-        assertEquals(ResolvedAiKey.HOST, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
-
-        // 登记过的密文损坏：按未登记处理
+        // 登记过的密文损坏：等同未登记
         when(mapper.findByUserId(7L)).thenAnswer(call -> {
             var row = new AiPersonalKeyEntity();
             row.setId(3L);
@@ -113,6 +116,6 @@ class AiKeyResolverTest {
             row.setVersion(1);
             return row;
         });
-        assertEquals(ResolvedAiKey.HOST, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
+        assertEquals(ResolvedAiKey.NONE, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
     }
 }

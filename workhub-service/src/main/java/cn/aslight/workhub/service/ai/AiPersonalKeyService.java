@@ -85,7 +85,7 @@ public class AiPersonalKeyService {
         return context(operator);
     }
 
-    /** 删除：清空密文与掩码，行保留；名下的私有员工下一轮改回公共密钥。 */
+    /** 删除：清空密文与掩码，行保留；名下的私有员工下一轮起在 ZCode 通道无法执行，直到重新登记。 */
     @Transactional
     public AiPersonalKeyDeleteResponse delete(String userName, String ip) {
         var user = permissions.requireActiveUser(userName);
@@ -125,10 +125,10 @@ public class AiPersonalKeyService {
 
     private static String normalize(String apiKey) {
         String plain = apiKey == null ? "" : apiKey.trim();
-        if (plain.isEmpty()) throw new IllegalArgumentException("API Key 不能为空");
-        if (plain.length() > 512) throw new IllegalArgumentException("API Key 超过 512 字符上限");
+        if (plain.isEmpty()) throw new IllegalArgumentException("AIServer Key 不能为空");
+        if (plain.length() > 512) throw new IllegalArgumentException("AIServer Key 超过 512 字符上限");
         if (plain.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))) {
-            throw new IllegalArgumentException("API Key 不能包含空白或控制字符");
+            throw new IllegalArgumentException("AIServer Key 不能包含空白或控制字符");
         }
         return plain;
     }

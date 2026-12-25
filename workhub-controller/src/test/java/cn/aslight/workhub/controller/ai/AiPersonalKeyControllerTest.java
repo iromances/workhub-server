@@ -82,7 +82,7 @@ class AiPersonalKeyControllerTest {
         mockMvc.perform(delete("/api/ai/personal-key")
                         .principal(new UsernamePasswordAuthenticationToken("shihao", "")))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.fallbackCount").value(2));
+                .andExpect(jsonPath("$.data.affectedCount").value(2));
     }
 
     @Test
@@ -94,7 +94,7 @@ class AiPersonalKeyControllerTest {
                             .contentType(MediaType.APPLICATION_JSON)
                             .content(content))
                     .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.message").value("API Key 格式不正确，须为 1 到 512 个字符且不含空白"))
+                    .andExpect(jsonPath("$.message").value("AIServer Key 格式不正确，须为 1 到 512 个字符且不含空白"))
                     .andReturn().getResponse().getContentAsString();
             assertFalse(body.contains(PLAIN), "校验失败的提示里不回显密钥");
         }
