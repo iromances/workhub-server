@@ -106,6 +106,8 @@ public class McpCapabilityCatalog {
                 register(map,name,McpCapabilityGroup.INTERNAL_AGENT_ONLY,"受控协作 "+action,
                         cn.aslight.workhub.service.collaboration.CollaborationTools.writes(name),true,"HIGH"));
         register(map, "submit_report", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工报告", true, true, "HIGH");
+        // REQ-e28a2785：测试轮次自动执行里回写用例结果的工具，只对员工自己的运行开放
+        register(map, "report_test_case_results", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "回写测试用例执行结果", true, true, "HIGH");
         register(map, "run_business_monitor", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "触发数字员工业务监测", true, true, "HIGH");
         register(map, "submit_delivery", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工交付验证", true, true, "HIGH");
         register(map, "memory_save", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "保存数字员工记忆", true, true, "HIGH");

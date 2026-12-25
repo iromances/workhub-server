@@ -65,6 +65,10 @@ public class IntakeStageActionRequest {
      * 需求关闭原因。
      */
     private String closeReason;
+    /**
+     * 测试门禁放行理由（REQ-e28a2785）。仅「测试通过」动作使用：带着未关闭的 P0/P1 测试缺陷通过时必填，至少 5 个字。
+     */
+    private String testWaiverReason;
 
     public String getAction() {
         return action;
@@ -184,5 +188,13 @@ public class IntakeStageActionRequest {
 
     public void setCloseReason(String closeReason) {
         this.closeReason = closeReason;
+    }
+
+    public String getTestWaiverReason() {
+        return testWaiverReason;
+    }
+
+    public void setTestWaiverReason(String testWaiverReason) {
+        this.testWaiverReason = testWaiverReason;
     }
 }

@@ -335,6 +335,9 @@ public class AgentMemoryRuntime {
         Path root() { return workspace.root(); }
         Path socketDirectory() throws java.io.IOException { return workspace.socketDirectory(); }
 
+        /** 技能清单由上层在建本轮目录之前解析好，目录建好之后、启动 CLI 之前写进去。 */
+        void skills(List<AgentMemoryWorkspace.Skill> skills) { if (!skills.isEmpty()) workspace.skills(skills); }
+
         synchronized void started(String attempt) {
             check();
             this.attempt = attempt;

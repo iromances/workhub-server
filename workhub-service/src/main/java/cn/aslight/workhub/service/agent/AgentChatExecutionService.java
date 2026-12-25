@@ -14,6 +14,7 @@ import cn.aslight.workhub.service.ai.CliTaskLaunch;
 import cn.aslight.workhub.service.ai.ZCodeCliClient;
 import cn.aslight.workhub.service.ai.ZCodeChatConversation;
 import cn.aslight.workhub.service.collaboration.PatrolExecution;
+import cn.aslight.workhub.service.skill.SkillResolveService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -69,6 +70,7 @@ public class AgentChatExecutionService {
     private final AgentCliLauncher launcher;
     private PatrolExecution patrol;
     private AgentChatProgress progress;
+    private SkillResolveService skills;
 
     @Autowired
     void setProgress(AgentChatProgress progress) {
@@ -78,6 +80,12 @@ public class AgentChatExecutionService {
     @Autowired
     void setPatrolExecution(PatrolExecution patrol) {
         this.patrol = patrol;
+    }
+
+    /** 技能中心（REQ-e28a2785）。没有接入时这一轮不带技能，和引入技能之前的行为一致。 */
+    @Autowired
+    void setSkillResolver(SkillResolveService skills) {
+        this.skills = skills;
     }
 
     @Autowired
@@ -250,16 +258,32 @@ public class AgentChatExecutionService {
             preflightFailed(runId, owner, ex.getMessage());
             return;
         }
+        // 技能要在建本轮目录之前解析好（Design 3.5 ①）：员工绑定的，加这次运行来源自带的。
+        var skillFiles = resolveSkills(run, conversation);
         String nativeSessionId = conversation.nativeSessionId();
         if (StringUtils.hasText(nativeSessionId) && cliType.equals(conversation.cliType())
                 && turn.canResume() && turn.workspace(cliType, true)) {
+            turn.skills(skillFiles);
             if (launchCliTurn(context, owner, protocol, provider, nativeSessionId,
                     context.spec().objective(), turn) == Outcome.DONE) return;
         }
         turn.workspace(cliType, false);
+        turn.skills(skillFiles);
         String message = prompt(context, turn, agentsMd, !"ZCODE".equals(cliType));
         if (launchCliTurn(context, owner, protocol, provider, null, message, turn) != Outcome.DONE) {
             throw new IllegalStateException("CLI 未能创建对话会话");
+        }
+    }
+
+    /** 技能是锦上添花：解析出错不让整轮运行失败，记一笔后照常运行。 */
+    private List<AgentMemoryWorkspace.Skill> resolveSkills(AgentRunEntity run, AgentConversationEntity conversation) {
+        if (skills == null) return List.of();
+        try {
+            return skills.forRun(run.agentId(), conversation.source(), conversation.sourceRef(), run.requestedBy()).stream()
+                    .map(skill -> new AgentMemoryWorkspace.Skill(skill.skillCode(), SkillResolveService.toFile(skill))).toList();
+        } catch (RuntimeException ex) {
+            log.warn("技能解析失败，本轮不带技能。runId={}, agentId={}, 原因类型={}", run.id(), run.agentId(), ex.getClass().getSimpleName());
+            return List.of();
         }
     }
 

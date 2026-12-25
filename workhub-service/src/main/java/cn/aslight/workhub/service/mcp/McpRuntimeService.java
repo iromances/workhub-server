@@ -273,6 +273,15 @@ public class McpRuntimeService {
         this.agentReportToolService = agentReportToolService;
     }
 
+    private cn.aslight.workhub.service.agent.AgentTestCaseResultToolService agentTestCaseResultToolService;
+
+    /** REQ-e28a2785：测试结果回写工具 report_test_case_results；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentTestCaseResultToolService(
+            cn.aslight.workhub.service.agent.AgentTestCaseResultToolService agentTestCaseResultToolService) {
+        this.agentTestCaseResultToolService = agentTestCaseResultToolService;
+    }
+
     private cn.aslight.workhub.service.agent.AgentMonitorToolService agentMonitorToolService;
 
     /** REQ-c051a911：业务监测正式批次工具 run_business_monitor；未装配时 tools/list 不出现。 */
@@ -1445,6 +1454,36 @@ public class McpRuntimeService {
                             + "P3 improvements are scheduled separately. Supply introducer only when known.",
                     objectSchema(List.of("path")), ToolAnnotations.additive(true, false),
                     args -> agentReportToolService.submitForChatTurn(requireText(args, "path")));
+        }
+        if (agentTestCaseResultToolService != null) {
+            // REQ-e28a2785：入参是一组结果，每个元素是用例编号、结果、理由和可选的截图路径
+            ObjectNode schema = typedSchema().build();
+            ObjectNode list = schema.putObject("properties").putObject("results");
+            list.put("type", "array");
+            list.putArray("minItems").add(1);
+            ObjectNode entry = list.putObject("items");
+            entry.put("type", "object");
+            ObjectNode fields = entry.putObject("properties");
+            fields.putObject("caseId").put("type", "integer");
+            ObjectNode result = fields.putObject("result");
+            result.put("type", "string");
+            ArrayNode outcomes = result.putArray("enum");
+            for (String value : List.of("PASS", "FAIL", "SKIPPED", "ERROR")) outcomes.add(value);
+            fields.putObject("reason").put("type", "string");
+            fields.putObject("evidencePath").put("type", "string");
+            entry.putArray("required").add("caseId").add("result");
+            schema.putArray("required").add("results");
+            registry.register("report_test_case_results",
+                    "Report the execution results of the test cases given to you in this automated test round. "
+                            + "Call it once with every case: results is an array of {caseId (the integer id listed in the task), "
+                            + "result (PASS | FAIL | SKIPPED | ERROR), reason, evidencePath}. "
+                            + "reason is required for FAIL, SKIPPED and ERROR and must say what actually happened. "
+                            + "Use ERROR when you could not execute the case (no suitable tool, missing test data, environment unreachable, "
+                            + "needs a human decision); it is not counted as a failure. Never report a result you did not actually verify. "
+                            + "evidencePath is an optional screenshot path inside the employee workspace. "
+                            + "Each case can be reported only once in this round.",
+                    schema, ToolAnnotations.additive(true, false),
+                    args -> agentTestCaseResultToolService.reportForChatTurn(args.path("results").toString()));
         }
         if (agentMonitorToolService != null) {
             registry.register("run_business_monitor",

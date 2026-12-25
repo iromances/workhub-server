@@ -33,6 +33,8 @@ public class AttachmentService {
     public static final String USER_AVATAR = "USER_AVATAR";
     /** 未收录企微审批的附件（REQ-47e72fa4 v1.3）：业务 ID 指向企微审批同步表 pm_intake_wecom_approval 的主键。 */
     public static final String WECOM_APPROVAL_ATTACHMENT = "WECOM_APPROVAL_ATTACHMENT";
+    /** 测试轮次用例的截图证据（REQ-e28a2785）：业务 ID 指向轮次用例表 pm_test_round_case 的主键。 */
+    public static final String TEST_ROUND_EVIDENCE = "TEST_ROUND_EVIDENCE";
 
     private final AttachmentMapper attachmentMapper;
 
@@ -118,6 +120,47 @@ public class AttachmentService {
     /** 删除待办下的全部截图。 */
     public void deleteAllTodoScreenshots(Long todoId) {
         attachmentMapper.deleteByBiz(INTAKE_TODO_SCREENSHOT, todoId);
+    }
+
+    // REQ-e28a2785：测试轮次用例的截图证据。张数、大小、类型的限制由测试轮次服务校验，这里只管存取。
+
+    /** 给一条轮次用例存一张截图证据，返回这条用例现在的全部证据。 */
+    @Transactional
+    public List<AttachmentResponse> appendTestRoundEvidence(Long roundCaseId, MultipartFile file) {
+        storeFiles(roundCaseId, List.of(file), TEST_ROUND_EVIDENCE);
+        return listTestRoundEvidence(roundCaseId);
+    }
+
+    /** 同上，内容直接给字节数组：数字员工回写结果时从工作目录带出来的截图。 */
+    @Transactional
+    public void appendTestRoundEvidence(Long roundCaseId, String filename, String contentType, byte[] content) {
+        persistFile(roundCaseId, prepareFile(filename, contentType, content), TEST_ROUND_EVIDENCE);
+    }
+
+    /** 一条轮次用例的截图证据，按上传顺序；只读元数据。 */
+    public List<AttachmentResponse> listTestRoundEvidence(Long roundCaseId) {
+        List<AttachmentResponse> items = new ArrayList<>();
+        for (AttachmentEntity entity : attachmentMapper.findByBizIds(TEST_ROUND_EVIDENCE, List.of(roundCaseId))) {
+            items.add(toResponse(entity));
+        }
+        return items;
+    }
+
+    /** 轮次用例的截图证据按轮次用例 ID 分组，轮次详情一次取齐；只读元数据。 */
+    public Map<Long, List<AttachmentResponse>> mapTestRoundEvidence(List<Long> roundCaseIds) {
+        Map<Long, List<AttachmentResponse>> evidence = new LinkedHashMap<>();
+        if (roundCaseIds.isEmpty()) {
+            return evidence;
+        }
+        for (AttachmentEntity entity : attachmentMapper.findByBizIds(TEST_ROUND_EVIDENCE, roundCaseIds)) {
+            evidence.computeIfAbsent(entity.getBizId(), key -> new ArrayList<>()).add(toResponse(entity));
+        }
+        return evidence;
+    }
+
+    /** 删除一条轮次用例的一张截图；ID 指向其他业务的附件时不删。 */
+    public void deleteTestRoundEvidence(Long roundCaseId, Long attachmentId) {
+        attachmentMapper.deleteByBizAndIds(TEST_ROUND_EVIDENCE, roundCaseId, List.of(attachmentId));
     }
 
     public List<AttachmentResponse> listIntakeAttachments(Long intakeId) {

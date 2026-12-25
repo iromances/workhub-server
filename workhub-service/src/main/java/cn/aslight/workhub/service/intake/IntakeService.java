@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.intake;
 import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.model.attachment.AttachmentResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
+import cn.aslight.workhub.service.test.TestRoundGateService;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.intake.DevelopmentAnalysisDraft;
 import cn.aslight.workhub.model.intake.DevelopmentWorkItemDraft;
@@ -222,6 +223,8 @@ public class IntakeService {
     private final IntakeAiDevelopmentService intakeAiDevelopmentService;
     /** 阶段处理人（REQ-d4ba7da5）；旧构造器不接，不接时不校验处理人，与放开前一致。 */
     private final IntakeStageHandlerService intakeStageHandlerService;
+    /** 「测试通过」的测试门禁（REQ-e28a2785）；旧构造器不接，不接时不卡门禁，与放开前一致。 */
+    private final TestRoundGateService testRoundGateService;
 
     public IntakeService(IntakeMapper intakeMapper,
                          IntakeHistoryMapper intakeHistoryMapper,
@@ -308,7 +311,7 @@ public class IntakeService {
                 intakeAiDevelopmentService, null);
     }
 
-    @Autowired
+    /** 兼容既有调用：不接测试门禁，此时「测试通过」不卡，与放开前一致。 */
     public IntakeService(IntakeMapper intakeMapper,
                          IntakeHistoryMapper intakeHistoryMapper,
                          IntakeWorkItemRelationMapper intakeWorkItemRelationMapper,
@@ -326,6 +329,32 @@ public class IntakeService {
                          UserMapper userMapper,
                          IntakeAiDevelopmentService intakeAiDevelopmentService,
                          IntakeStageHandlerService intakeStageHandlerService) {
+        this(intakeMapper, intakeHistoryMapper, intakeWorkItemRelationMapper, intakeTodoMapper,
+                intakeStructuredFieldMapper, businessLineMapper, attachmentService, intakeStructuredDataExtractor,
+                intakeStructuredFieldNormalizer, intakeEnrichmentService, codexCliSqlDraftGenerator,
+                intakeClarificationAnalysisService, objectMapper, requirementFolderService, userMapper,
+                intakeAiDevelopmentService, intakeStageHandlerService, null);
+    }
+
+    @Autowired
+    public IntakeService(IntakeMapper intakeMapper,
+                         IntakeHistoryMapper intakeHistoryMapper,
+                         IntakeWorkItemRelationMapper intakeWorkItemRelationMapper,
+                         IntakeTodoMapper intakeTodoMapper,
+                         IntakeStructuredFieldMapper intakeStructuredFieldMapper,
+                         BusinessLineMapper businessLineMapper,
+                         AttachmentService attachmentService,
+                         IntakeStructuredDataExtractor intakeStructuredDataExtractor,
+                         IntakeStructuredFieldNormalizer intakeStructuredFieldNormalizer,
+                         IntakeEnrichmentService intakeEnrichmentService,
+                         CodexCliSqlDraftGenerator codexCliSqlDraftGenerator,
+                         IntakeClarificationAnalysisService intakeClarificationAnalysisService,
+                         ObjectMapper objectMapper,
+                         RequirementFolderService requirementFolderService,
+                         UserMapper userMapper,
+                         IntakeAiDevelopmentService intakeAiDevelopmentService,
+                         IntakeStageHandlerService intakeStageHandlerService,
+                         TestRoundGateService testRoundGateService) {
         this.intakeMapper = intakeMapper;
         this.intakeHistoryMapper = intakeHistoryMapper;
         this.intakeWorkItemRelationMapper = intakeWorkItemRelationMapper;
@@ -343,6 +372,7 @@ public class IntakeService {
         this.userMapper = userMapper;
         this.intakeAiDevelopmentService = intakeAiDevelopmentService;
         this.intakeStageHandlerService = intakeStageHandlerService;
+        this.testRoundGateService = testRoundGateService;
     }
 
     IntakeService(IntakeMapper intakeMapper,
@@ -1660,6 +1690,11 @@ public class IntakeService {
             intakeAiDevelopmentService.validateBeforeDesignConfirmed(id, operatorUserName);
         }
         IntakeStructuredData nextStructuredData = applyStageAction(currentStructuredData, request, action);
+        // REQ-e28a2785：「测试通过」再过测试门禁（最近一轮已关闭、P0/P1 测试缺陷已关闭或填了理由）。
+        // 放在必填项校验之后——先让处理人把表单补齐；放在任何写入之前——被拦时需求字段和附件都没有变化。
+        if (IntakeDemandStatusRules.ACTION_PASS_TESTING.equals(action) && testRoundGateService != null) {
+            testRoundGateService.requirePassable(id, request.getTestWaiverReason(), operatorUserName);
+        }
 
         List<String> uploadedFileNames = saveStageActionFiles(id, action, dataFiles);
         String historyDetail = buildStageActionHistory(
