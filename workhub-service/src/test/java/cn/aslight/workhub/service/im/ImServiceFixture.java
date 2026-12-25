@@ -336,7 +336,7 @@ final class ImServiceFixture implements AutoCloseable {
 
     private static AgentDefinitionResponse response(AgentDefinitionEntity entity) {
         return new AgentDefinitionResponse(entity.id(), JSON.readValue(entity.configurationJson(), AgentConfiguration.class),
-                entity.enabled(), entity.ownerName(), entity.version(), entity.createdAt(), entity.updatedAt());
+                entity.enabled(), entity.ownerName(), entity.agentType(), entity.scheduleEnabled(), entity.version(), entity.createdAt(), entity.updatedAt());
     }
 
     /** 便捷：以 TOKEN 访问假平台的 access。 */

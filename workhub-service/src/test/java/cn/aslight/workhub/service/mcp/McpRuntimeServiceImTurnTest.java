@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.mcp;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.dao.attachment.AttachmentMapper;
 import cn.aslight.workhub.dao.im.AgentImTaskMapper;
 import cn.aslight.workhub.dao.intake.IntakeMapper;
@@ -21,7 +22,9 @@ import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.agent.AgentChatBridgeService;
 import cn.aslight.workhub.service.agent.AgentMemoryService;
 import cn.aslight.workhub.service.agent.AgentOrganizationService;
+import cn.aslight.workhub.service.agent.AgentAccessService;
 import cn.aslight.workhub.service.agent.AgentOrgTasks;
+import cn.aslight.workhub.service.agent.PlatformAgentToolPolicy;
 import cn.aslight.workhub.service.auth.PermissionContextService;
 import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.im.ImOwnerNotifier;
@@ -72,6 +75,8 @@ import static org.mockito.Mockito.when;
  * （白名单 ∩ @ 的人与归属人的角色获授，外加 notify_agent_owner），每次调用再按 @ 的人的角色过授权与风控；
  * 以及对原有规则（普通轮次、受控协作轮次、外部调用方）的回归。
  * 工具集合、授权、风控都用真实的实现（按能力目录算）；轮次、任务记录、账号、角色策略、风控规则用替身。
+ * REQ-d3447596：平台数字员工上其他使用者的普通轮次按同一套机制收窄为只读与查询类工具，见
+ * {@link #platformEmployeeTurnsOfOtherUsersAreReadOnly()}。
  */
 class McpRuntimeServiceImTurnTest {
     private static final LocalDateTime AT = LocalDateTime.of(2026, 12, 24, 9, 0);
@@ -147,6 +152,9 @@ class McpRuntimeServiceImTurnTest {
         target.setAgentOrgTasks(orgTasks);
         target.setAgentMemoryService(memory);
         target.setImTurnToolPolicy(new ImTurnToolPolicy(agents, capabilityCatalog, roles, permissions));
+        target.setPlatformAgentToolPolicy(new PlatformAgentToolPolicy(agents,
+                new AgentAccessService(permissions, mock(BusinessLineMapper.class), agents, new tools.jackson.databind.ObjectMapper()),
+                capabilityCatalog));
         target.setImOwnerNotifier(new ImOwnerNotifier(agents, tasks, notifications));
         target.setMcpAuthorizationService(new McpAuthorizationService(governance, roles, capabilityCatalog,
                 mock(AttachmentMapper.class), mock(IntakeMapper.class)));
@@ -470,6 +478,58 @@ class McpRuntimeServiceImTurnTest {
         verifyNoInteractions(notifications);
         verify(permissions, never()).requireActiveUser(any());
         verify(roles, never()).evaluateForUser(any(), any(), any());
+    }
+
+    /**
+     * REQ-d3447596：平台数字员工上非归属人发起的普通轮次，工具清单只有只读与查询类工具（不含组织关系三个只读工具与受控协作工具）；
+     * 直接调用未开放的工具在执行之前被拒，文案固定且不回显参数；归属人与管理员发起的轮次清单不变。
+     */
+    @Test
+    void platformEmployeeTurnsOfOtherUsersAreReadOnly() throws Exception {
+        when(agents.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "石浩分身", "{}", true, "owner", 0, AT, AT)
+                .withAgentType(AgentDefinitionEntity.PLATFORM));
+        when(agents.findActiveRunByToolToken("member-turn")).thenReturn(run("r-member", "c-member", "member"));
+        when(agents.findConversation("c-member")).thenReturn(conversation("c-member", AgentConversationEntity.USER, null));
+        when(agents.findActiveRunByToolToken("manager-turn")).thenReturn(run("r-manager", "c-manager", "admin"));
+        when(agents.findConversation("c-manager")).thenReturn(conversation("c-manager", AgentConversationEntity.USER, null));
+        when(permissions.requireActiveUser("admin")).thenReturn(user(13L, "admin"));
+        when(permissions.permissionCodes(13L)).thenReturn(List.of("agent:view", "agent:manage"));
+
+        var ordinary = listedIn("user-turn");
+        assertEquals(ordinary, listedIn("manager-turn"), "管理员发起的轮次清单不变");
+
+        var readOnly = listedIn("member-turn");
+        var catalog = new McpCapabilityCatalog();
+        var ownerOnlyReads = Set.of("get_agent_organization", "list_subordinate_reports", "list_org_tasks");
+        for (String name : ordinary) {
+            boolean expected = catalog.find(name).map(tool -> !tool.writeOperation()).orElse(false) && !ownerOnlyReads.contains(name);
+            assertEquals(expected, readOnly.contains(name), name);
+        }
+        assertTrue(readOnly.containsAll(List.of("list_mcp_targets", "run_readonly_query", "get_intake_detail", "search_intakes",
+                "get_knowledge_context", "read_workhub_guide", "list_issues")), "只读与查询类工具照常可用");
+        for (String blocked : List.of("update_schedule", "memory_save", "memory_delete", "create_issue",
+                "get_agent_organization", "assign_subordinate_task", "list_org_tasks", INBOX)) {
+            assertFalse(readOnly.contains(blocked), blocked + " 不应出现在平台数字员工其他使用者的清单里");
+        }
+
+        try (var ignored = turn("member-turn")) {
+            String text = errorTextOf(call(runtime, "update_schedule", "{\"cron\":\"0 0 9 * * *\",\"instruction\":\"巡检\"}"));
+            assertTrue(text.contains("无权操作") && text.contains("update_schedule") && text.contains("只读与查询类"), text);
+            assertFalse(text.contains("巡检"), "拒绝文案不回显参数");
+            assertTrue(errorTextOf(call(runtime, "create_issue", "{\"title\":\"建单\"}")).contains("无权操作"));
+            assertTrue(errorTextOf(call(runtime, "memory_save", "{}")).contains("无权操作"));
+            verifyNoInteractions(bridge, memory);
+            // 只读工具照常执行（需求检索进到了需求服务）
+            var searched = call(runtime, "search_intakes", "{\"keyword\":\"对账\"}");
+            assertFalse(searched.at("/result/isError").asBoolean(), searched.at("/result/content/0/text").asText());
+            assertEquals("对账", intake.searchKeyword);
+        }
+        // 新版协议的清单是同一份
+        try (var ignored = turn("member-turn")) {
+            var modern = objectMapper.readTree(runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{"
+                    + MODERN_META + "}}", "2026-07-28", "tools/list", null).body()).at("/result");
+            assertEquals(readOnly, names(modern.path("tools")));
+        }
     }
 
     /** 回归：受控协作轮次照旧只能用专用工具；协作的判断在前，不会落到接入平台分支。 */

@@ -146,6 +146,17 @@ public class McpRuntimeService {
         this.imTurnToolPolicy = imTurnToolPolicy;
     }
 
+    private cn.aslight.workhub.service.agent.PlatformAgentToolPolicy platformAgentToolPolicy;
+
+    /**
+     * REQ-d3447596：平台数字员工上非归属人发起的轮次只开放只读与查询类工具，有效集合由它判定，
+     * 工具清单与调用校验共用；未装配时不按这条规则限制。
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setPlatformAgentToolPolicy(cn.aslight.workhub.service.agent.PlatformAgentToolPolicy policy) {
+        this.platformAgentToolPolicy = policy;
+    }
+
     /** REQ-f28567e3：notify_agent_owner 由 Agent 接入的通知服务装配；未装配时 tools/list 不出现该工具。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setImOwnerNotifier(ImOwnerNotifier imOwnerNotifier) {
@@ -627,8 +638,10 @@ public class McpRuntimeService {
      * 按轮次令牌限定的工具范围，工具清单与调用校验共用这一个结果；空表示不按轮次限制。
      * 受控协作轮次只许用协作白名单；REQ-f28567e3：平台任务轮次只许用有效集合里的工具（白名单 ∩ @ 的人与归属人的角色获授，外加转达归属人）。
      * 协作的判断在前，平台任务轮次不关联协作执行，两者互不影响。平台任务轮次另外带着两个角色的获授，调用时按 @ 的人的 grant 授权。
+     * REQ-d3447596：平台数字员工上非归属人发起的普通轮次只许用只读与查询类工具（{@code readOnlyUse} 为真），排在上面两种之后。
      */
-    private record TurnRestriction(boolean collaboration, Set<String> tools, ImTurnToolPolicy.ImTurnTools imTurn) {
+    private record TurnRestriction(boolean collaboration, Set<String> tools, ImTurnToolPolicy.ImTurnTools imTurn,
+                                   boolean readOnlyUse) {
         boolean contains(String tool) { return tools.contains(tool); }
     }
 
@@ -640,12 +653,13 @@ public class McpRuntimeService {
             var tools = collaboration.getIfAvailable();
             if (tools != null) {
                 var controlled = tools.restrictedTools(token);
-                if (controlled.isPresent()) return controlled.map(allowed -> new TurnRestriction(true, allowed, null));
+                if (controlled.isPresent()) return controlled.map(allowed -> new TurnRestriction(true, allowed, null, false));
             }
         }
-        var im = imTurnToolPolicy == null ? null : imTurnToolPolicy.restrictedTools(token);
-        return im == null ? Optional.empty()
-                : im.map(scope -> new TurnRestriction(false, scope.tools(), scope));
+        var im = imTurnToolPolicy == null ? Optional.<ImTurnToolPolicy.ImTurnTools>empty() : imTurnToolPolicy.restrictedTools(token);
+        if (im.isPresent()) return im.map(scope -> new TurnRestriction(false, scope.tools(), scope, false));
+        var readOnlyUse = platformAgentToolPolicy == null ? Optional.<Set<String>>empty() : platformAgentToolPolicy.restrictedTools(token);
+        return readOnlyUse.map(tools -> new TurnRestriction(false, tools, null, true));
     }
 
     private ArrayNode visibleToolsForCurrentCaller() {
@@ -657,7 +671,8 @@ public class McpRuntimeService {
             String toolName = tool.path("name").asText();
             if (restricted.isPresent()) {
                 var limit = restricted.get();
-                // 受控协作轮次只列协作白名单里的协作工具；平台任务轮次（REQ-f28567e3）只列有效集合里的工具，与调用校验是同一个集合。
+                // 受控协作轮次只列协作白名单里的协作工具；平台任务轮次（REQ-f28567e3）与平台数字员工的其他使用者（REQ-d3447596）
+                // 只列有效集合里的工具，与调用校验是同一个集合。
                 if (limit.contains(toolName) && (!limit.collaboration() || CollaborationTools.PERMISSION.containsKey(toolName))) {
                     filtered.add(tool);
                 }
@@ -732,13 +747,19 @@ public class McpRuntimeService {
                     auditFailureDecision = "DENIED";
                     throw new AccessDeniedException("仅限已授权的内部协作轮次");
                 }
+            } else if (restricted.isPresent() && restricted.get().readOnlyUse() && !restricted.get().contains(name)) {
+                // REQ-d3447596：平台数字员工的其他使用者只能用只读与查询类工具；固定文案，数字员工照常回复，不中断轮次。
+                auditRiskLevel = "HIGH";
+                auditFailureDecision = "DENIED";
+                throw new AccessDeniedException(platformAgentToolPolicy.denialText(name));
             } else if (restricted.isPresent() && (restricted.get().collaboration() || !restricted.get().contains(name))) {
                 // 受控协作轮次只许用协作工具；平台任务轮次（REQ-f28567e3）只许用有效集合里的工具，与 tools/list 共用 restrictedTools 的同一个判断。
                 if (restricted.get().collaboration()) throw new AccessDeniedException("受控轮次禁止调用此工具");
                 throw new ImTurnDeniedException(imTurnToolPolicy.denialText(restricted.get().imTurn(), name));
             }
             // REQ-f28567e3：平台任务轮次每次调用都按 @ 的人的角色过授权与风控，不通过的在执行之前拒绝。
-            if (restricted.isPresent() && !restricted.get().collaboration()) {
+            // REQ-d3447596：平台数字员工的其他使用者只按上面的集合裁剪，不走平台任务的授权与风控。
+            if (restricted.isPresent() && restricted.get().imTurn() != null) {
                 authorizeImTurnCall(caller, restricted.get().imTurn(), name, arguments);
             }
             if (caller.isExternal()) {
@@ -1734,7 +1755,9 @@ public class McpRuntimeService {
                     ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, true));
         }
         registry.register("search_intakes",
-                "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary. "
+                "Search requirement-management intakes by approvalCode, requirementName and/or keyword. keyword is a case-insensitive "
+                        + "substring match across approval code, requirement name/digest/summary, remark, proposer and development owner "
+                        + "(account or display name). "
                         + "When nothing matches and approvalCode is a WeCom approval number, returns that approval from "
                         + "the synced WeCom approval records instead (summary, plus form content and attachments when synced), "
                         + "marked source=WECOM_APPROVAL.",
@@ -1743,7 +1766,8 @@ public class McpRuntimeService {
                 ToolAnnotations.readOnly(false),
                 this::searchIntakes);
         registry.register("get_requirement_test_context",
-                "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, "
+                "Resolve a requirement by intakeId, approvalCode, requirementName or keyword (name/digest/summary/remark/proposer/development owner), "
+                        + "then return business-line, branch, "
                         + "access endpoints, SERVER/DB and GitLab/knowledge context for testing. "
                         + "When no intake matches an approvalCode that is a WeCom approval number, returns that approval from "
                         + "the synced WeCom approval records with resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext "

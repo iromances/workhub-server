@@ -532,10 +532,14 @@ public class IntakeService {
                                    int page,
                                    int pageSize) {
         return page(status, requirementName, approvalCode, proposerName, developmentOwnerUserName, businessLine,
-                requirementType, demandStatus, releasedStartDate, releasedEndDate, page, pageSize, null);
+                requirementType, demandStatus, releasedStartDate, releasedEndDate, page, pageSize, null, null);
     }
 
-    /** operatorUserName 是当前登录人：有它才算得出这一行 TA 能做哪些阶段动作（REQ-d4ba7da5）。 */
+    /**
+     * operatorUserName 是当前登录人：有它才算得出这一行 TA 能做哪些阶段动作（REQ-d4ba7da5）。
+     * keyword 是页面的关键词框：一个词命中编号、名称、摘要、备注、提出人、研发负责人（账号或显示名）任一字段，
+     * 不区分大小写；和其余条件是「并且」关系。
+     */
     @Transactional(readOnly = true)
     public IntakePageResponse page(String status,
                                    String requirementName,
@@ -549,7 +553,8 @@ public class IntakeService {
                                    String releasedEndDate,
                                    int page,
                                    int pageSize,
-                                   String operatorUserName) {
+                                   String operatorUserName,
+                                   String keyword) {
         int normalizedPage = Math.max(page, 1);
         int normalizedPageSize = Math.max(pageSize, 1);
         IntakeListQuery query = new IntakeListQuery(
@@ -559,7 +564,7 @@ public class IntakeService {
                 trimToNull(demandStatus),
                 parseFilterDate(releasedStartDate, "上线开始日期"),
                 parseFilterDate(releasedEndDate, "上线结束日期"),
-                (long) (normalizedPage - 1) * normalizedPageSize, normalizedPageSize, null);
+                (long) (normalizedPage - 1) * normalizedPageSize, normalizedPageSize, trimToNull(keyword));
         long total = intakeMapper.count(query);
         if (query.offset() >= total) {
             return new IntakePageResponse(total, List.of());

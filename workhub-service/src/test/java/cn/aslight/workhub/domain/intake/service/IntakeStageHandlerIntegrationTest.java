@@ -156,7 +156,7 @@ class IntakeStageHandlerIntegrationTest {
         when(intakeMapper.findPage(any())).thenReturn(List.of(row));
         when(intakeMapper.findById(305L)).thenReturn(row);
 
-        var forDevOwner = service.page(null, null, null, null, null, null, null, null, null, null, 1, 10, "shihao")
+        var forDevOwner = service.page(null, null, null, null, null, null, null, null, null, null, 1, 10, "shihao", null)
                 .items().getFirst();
         assertEquals("CONFIRM_ACCEPTANCE", forDevOwner.stageActions().nextAction());
         // 待验收：验收通过归需求提出人，老需求没有提出人账号，退回研发负责人；回退、暂停、关闭也归研发负责人。
@@ -200,7 +200,7 @@ class IntakeStageHandlerIntegrationTest {
         when(intakeMapper.count(any())).thenReturn(1L);
         when(intakeMapper.findPage(any())).thenReturn(List.of(record(307L, "已收录")));
         assertEquals(List.of("START_CLARIFICATION", "PAUSE", "CLOSE_REQUIREMENT"),
-                service.page(null, null, null, null, null, null, null, null, null, null, 1, 10, "wangwenlong")
+                service.page(null, null, null, null, null, null, null, null, null, null, 1, 10, "wangwenlong", null)
                         .items().getFirst().stageActions().allowedActions(),
                 "开关关掉后：有阶段操作权限就能做，与放开前一致");
         verifyNoInteractions(notifications);

@@ -3,8 +3,12 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
+import cn.aslight.workhub.service.ai.AiCredentialSnapshot;
+import cn.aslight.workhub.service.ai.AiKeyResolver;
 import cn.aslight.workhub.service.ai.AiProviderConfigService;
+import cn.aslight.workhub.service.ai.ResolvedAiKey;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -22,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 对话轮次的短事务持久化（REQ-c051a911）：领取、租约、心跳、外部句柄与收尾。数据库锁从不跨越 AI、CLI 或企业工具调用。
@@ -43,6 +48,9 @@ public class AgentRunStore {
     private final AiProviderConfigService providers;
     private final AgentCliProcessProbe probe;
     private final Clock clock;
+    private AiKeyResolver aiKeyResolver;
+    /** REQ-d3447596：进程内的本轮密钥，解析一次后这一轮内不再变，轮次收尾或回到排队时移除。库里只存来源与版本快照。 */
+    private final Map<String, ResolvedAiKey> credentials = new ConcurrentHashMap<>();
 
     @Autowired
     public AgentRunStore(AgentMapper mapper, ObjectMapper json, AgentAccessService access, AgentToolData data,
@@ -61,12 +69,25 @@ public class AgentRunStore {
         this.clock = clock;
     }
 
-    /** 领取一个排队轮次；同一员工串行由查询保证（员工已有执行中轮次时其排队轮次不被领取）。 */
+    /** REQ-d3447596：按需装配；未装配（测试与裁剪组装）时三处注入都不生效，行为与本需求之前一致。 */
+    @Autowired(required = false)
+    public void setAiKeyResolver(AiKeyResolver aiKeyResolver) {
+        this.aiKeyResolver = aiKeyResolver;
+    }
+
+    /**
+     * 同一员工最多同时执行的轮次数，配置 workhub.agent.concurrent-runs-per-employee，默认 5（REQ-d3447596：超过 5 个再排队）。
+     * 同一会话、带记忆的轮次与定时任务各自仍然串行，见 AgentMapper#findQueuedRunIds。
+     */
+    @Value("${workhub.agent.concurrent-runs-per-employee:5}")
+    int concurrentRunsPerEmployee = 5;
+
+    /** 领取一个排队轮次；每个员工的并发上限与三处串行规则由查询保证。 */
     @Transactional
     public AgentRunEntity claim() {
         mapper.lockDispatcher();
         var now = now();
-        for (String id : mapper.findQueuedRunIds()) {
+        for (String id : mapper.findQueuedRunIds(Math.max(1, concurrentRunsPerEmployee))) {
             var initial = mapper.findRun(id);
             var agent = mapper.lockAgent(initial.agentId());
             var run = mapper.lockRun(id);
@@ -193,11 +214,39 @@ public class AgentRunStore {
         requireProvider(run);
     }
 
-    /** 仅交给本轮受控出口，不对 CLI 或会话返回接入凭据。 */
+    /** 仅交给本轮受控出口，不对 CLI 或会话返回接入凭据。REQ-d3447596：本轮解析出个人密钥时用它，其余照旧取接入配置的密钥。 */
     String cliApiKey(String runId) {
-        var provider = requireProvider(get(runId));
+        var run = get(runId);
+        var credential = aiCredential(runId);
+        if (credential != null && credential.overrides()) return credential.key();
+        var provider = requireProvider(run);
         if (!"CLI".equals(provider.getChannelType()) || provider.getApiKey() == null) throw AgentMemoryException.isolation();
         return providers.resolveApiKey(provider.getId());
+    }
+
+    /**
+     * REQ-d3447596：本轮实际使用的密钥来源。第一次要调模型时解析一次（只看员工的类型与归属人，与发起人是谁无关），
+     * 把来源、掩码与版本写入 pm_agent_run.ai_credential_json 并记一条事件，这一轮内复用同一把。
+     * 失联后回到排队的轮次再次执行时重新解析。未装配解析器时返回空，三处注入都不生效。
+     * 返回值里的密钥只在服务端内存与中继进程里使用：不进日志、事件、审计与响应。
+     */
+    ResolvedAiKey aiCredential(String runId) {
+        if (aiKeyResolver == null) return null;
+        if (credentials.size() > 512) credentials.clear();
+        return credentials.computeIfAbsent(runId, id -> {
+            var run = mapper.findRun(id);
+            var agent = run == null ? null : mapper.findAgent(run.agentId());
+            if (run == null || agent == null) return null;
+            var binding = json.readValue(run.providerBindingJson(), AgentProviderBinding.class);
+            var provider = providers.getEnabledById(binding.providerConfigId());
+            String channel = !"CLI".equalsIgnoreCase(provider.getChannelType()) ? AiKeyResolver.CHANNEL_API
+                    : cn.aslight.workhub.service.ai.AiCliType.is(provider, "ZCODE") ? AiKeyResolver.CHANNEL_ZCODE : AiKeyResolver.CHANNEL_CODEX;
+            var resolved = aiKeyResolver.resolve(agent, channel);
+            mapper.updateAiCredential(id, json.writeValueAsString(AiCredentialSnapshot.of(resolved)));
+            append(id, "ai-key:" + UUID.randomUUID(), "AI_KEY_RESOLVED", Map.of("source", resolved.source(),
+                    "label", resolved.label(), "version", resolved.version()));
+            return resolved;
+        });
     }
 
     public AiProviderConfigEntity requireProvider(AgentRunEntity run) {
@@ -288,6 +337,7 @@ public class AgentRunStore {
         if (run.stepCount() > 0) append(runId, "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", actual));
         append(runId, "finish:" + owner, actual, Map.of("result", safeResult == null ? "" : safeResult, "reason", safeError == null ? "" : safeError));
         changed(mapper.finishRun(runId, owner, actual, safeResult, safeError, elapsed, now()));
+        credentials.remove(runId);
     }
 
     /**
@@ -319,6 +369,7 @@ public class AgentRunStore {
         // 回复保存在受控的消息和运行结果中，避免将可能引用的记忆正文复制到过程事件。
         append(runId, "finish:" + owner, "COMPLETED", Map.of("resultCharacters", safeText.length(), "reason", ""));
         changed(mapper.finishRun(runId, owner, "COMPLETED", safeText, null, elapsed, now()));
+        credentials.remove(runId);
     }
 
     /** 会话绑定幂等：同值不重写；(agent_id, native_session_id) 唯一键冲突且为同值时忽略（另一会话已绑定同一原生会话）。 */
@@ -361,6 +412,7 @@ public class AgentRunStore {
         changed(mapper.recoverRun(runId, run.version(), status, unresolved ? run.ownerToken() : null,
                 unresolved ? run.leaseUntil() : null, unresolved ? run.toolToken() : null, remainingHandle, error, run.elapsedMillis(), now()));
         append(runId, "recovery:" + run.ownerToken() + ":" + run.version(), "RECOVERY", Map.of("status", status, "unresolvedExternalCall", unresolved));
+        credentials.remove(runId);
     }
 
     /** @return true=已按终态收尾。收尾后令牌与句柄一并清空，失联进程迟到的工具调用会被拒绝。 */
@@ -409,6 +461,7 @@ public class AgentRunStore {
         if (run.stepCount() > 0) append(run.id(), "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", status));
         append(run.id(), "finish:" + run.ownerToken(), status, Map.of("result", "", "reason", reason));
         changed(mapper.recoverRun(run.id(), run.version(), status, null, null, null, null, reason, elapsed, now()));
+        credentials.remove(run.id());
     }
 
     /** 仍有未确认结束的外部调用时返回其句柄（原样或剔除已回执的部分），否则 null。 */

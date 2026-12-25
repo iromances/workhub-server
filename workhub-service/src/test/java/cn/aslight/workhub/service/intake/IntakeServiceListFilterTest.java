@@ -105,6 +105,21 @@ class IntakeServiceListFilterTest {
     }
 
     @Test
+    void page_shouldPassTrimmedKeywordToQueryAndTreatBlankAsAbsent() {
+        IntakeMapper mapper = mock(IntakeMapper.class);
+        when(mapper.count(any())).thenReturn(0L);
+        IntakeService service = service(mapper);
+
+        service.page(null, null, null, null, null, null, null, null, null, null, 1, 10, null, " 张三 ");
+        var captor = ArgumentCaptor.forClass(IntakeListQuery.class);
+        verify(mapper).count(captor.capture());
+        assertEquals("张三", captor.getValue().keyword());
+
+        service.page(null, null, null, null, null, null, null, null, null, null, 1, 10, null, "  ");
+        verify(mapper).count(new IntakeListQuery(null, null, null, null, null, null, null, null, null, 0, 10));
+    }
+
+    @Test
     void search_shouldPassKeywordAndLimitToDatabase() {
         IntakeMapper mapper = mock(IntakeMapper.class);
         when(mapper.findPage(any())).thenReturn(List.of());

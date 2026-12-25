@@ -205,9 +205,11 @@ public class AgentChatExecutionService {
                 throw denied;
             }
         }
+        // REQ-d3447596：执行开始时解析一次本轮的密钥；来源是公共或个人密钥时覆盖接入配置的密钥，与发起人是谁无关。
+        var credential = store.aiCredential(runId);
         var answer = gateway.executeAgentApi(new AiAgentApiRequest(context.configuration().providerConfigId(),
                 context.configuration().model(), prompt, timeout, binding.configurationVersion(), binding.apiProtocol(),
-                context.spec().reasoningLevel()));
+                context.spec().reasoningLevel(), credential != null && credential.overrides() ? credential.key() : null));
         Map<String, Object> receipt = new LinkedHashMap<>();
         receipt.put("succeeded", answer.succeeded());
         receipt.put("model", answer.model());

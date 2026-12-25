@@ -98,7 +98,7 @@ public class AgentMemoryStore implements AutoCloseable {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentManage(actor, agent);
         access.requireMemoryScope(agent, scope);
         return agent;
     }

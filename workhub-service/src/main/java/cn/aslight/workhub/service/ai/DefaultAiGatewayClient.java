@@ -176,8 +176,11 @@ public class DefaultAiGatewayClient implements AiGatewayClient {
                 throw new IllegalArgumentException("此执行器仅处理 API；CLI 必须使用其任务执行适配器");
             }
             model = requireText(request.model(), "Agent 运行快照未记录模型");
+            // REQ-d3447596：来源为归属人的个人 AI 密钥时覆盖本次调用的密钥，其余照旧取接入配置的密钥。
+            String apiKey = request.apiKeyOverride() == null || request.apiKeyOverride().isBlank()
+                    ? aiProviderConfigService.resolveApiKey(provider.getId()) : request.apiKeyOverride();
             String output = executeApi(new AiApiInvocation("agent.task.step", provider,
-                    aiProviderConfigService.resolveApiKey(provider.getId()), model,
+                    apiKey, model,
                     firstText(request.reasoningLevel(), provider.getDefaultReasoningLevel()),
                     provider.getDefaultSpeedMode(), request.timeoutSeconds(),
                     requireText(request.prompt(), "Agent 任务上下文为空"), List.of(), null));

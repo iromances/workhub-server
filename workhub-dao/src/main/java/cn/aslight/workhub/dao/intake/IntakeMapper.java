@@ -117,6 +117,9 @@ public interface IntakeMapper {
             """;
 
     // 总数与分页共用条件；所有输入都使用参数绑定，关键词按字面子串匹配。
+    // keyword 是页面的关键词框：一个词命中编号、名称、摘要、备注、提出人、研发负责人（账号或显示名）任一字段。
+    // 需求表的账号列与 sys_user.user_name 的排序规则不同（utf8mb4_unicode_ci 对 utf8mb4_0900_ai_ci），直接关联会报
+    // Illegal mix of collations，所以两边都转成二进制再比；子查询不关联外层，只执行一次。
     String LIST_WHERE = """
             <where>
                 deleted = 0
@@ -141,7 +144,12 @@ public interface IntakeMapper {
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_name) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_digest) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_summary) AS BINARY)) &gt; 0
-                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(remark) AS BINARY)) &gt; 0)
+                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(remark) AS BINARY)) &gt; 0
+                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(proposer_name) AS BINARY)) &gt; 0
+                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(development_owner_user_name) AS BINARY)) &gt; 0
+                         OR CAST(development_owner_user_name AS BINARY) IN (
+                             SELECT CAST(su.user_name AS BINARY) FROM sys_user su
+                             WHERE LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(su.display_name) AS BINARY)) &gt; 0))
                 </if>
                 <if test="query.businessLine != null">
                     AND (CAST(business_line_code AS BINARY) = CAST(#{query.businessLine} AS BINARY)
