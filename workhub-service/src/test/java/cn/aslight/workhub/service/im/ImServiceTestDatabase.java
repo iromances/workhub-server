@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.im;
 import cn.aslight.workhub.dao.im.AgentImBindingMapper;
 import cn.aslight.workhub.dao.im.AgentImGroupSettingMapper;
 import cn.aslight.workhub.dao.im.AgentImTaskMapper;
+import cn.aslight.workhub.dao.im.AgentIntegrationLinkMapper;
 import cn.aslight.workhub.dao.im.ImAgentIntegrationSchema;
 import cn.aslight.workhub.dao.im.ImIdentityMapper;
 import cn.aslight.workhub.dao.im.ImPermissionUserMapper;
@@ -19,7 +20,7 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * REQ-f28567e3 T-05、T-08 服务层测试的 H2（MODE=MySQL）底座：用真实迁移建表，灌几个账号；
+ * REQ-f28567e3 T-05、T-08 服务层测试的 H2（MODE=MySQL）底座：用真实迁移建表（一期、改名、关联三份迁移，含关联表和待送达表），灌几个账号；
  * Mapper 走 MyBatis-Spring 的 SqlSessionTemplate，服务里的 TransactionTemplate 才管得住它们。
  */
 final class ImServiceTestDatabase implements AutoCloseable {
@@ -48,7 +49,7 @@ final class ImServiceTestDatabase implements AutoCloseable {
         var configuration = new org.apache.ibatis.session.Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         for (Class<?> mapper : List.of(AgentImBindingMapper.class, AgentImTaskMapper.class, AgentImGroupSettingMapper.class,
-                ImIdentityMapper.class, UserMapper.class, ImPermissionUserMapper.class)) {
+                AgentIntegrationLinkMapper.class, ImIdentityMapper.class, UserMapper.class, ImPermissionUserMapper.class)) {
             configuration.addMapper(mapper);
         }
         var factory = new SqlSessionFactoryBean();

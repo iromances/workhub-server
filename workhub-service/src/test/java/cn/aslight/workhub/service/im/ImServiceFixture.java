@@ -4,6 +4,7 @@ import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.im.AgentImBindingMapper;
 import cn.aslight.workhub.dao.im.AgentImTaskMapper;
+import cn.aslight.workhub.dao.im.AgentIntegrationLinkMapper;
 import cn.aslight.workhub.dao.im.ImIdentityMapper;
 import cn.aslight.workhub.dao.im.ImPermissionUserMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
@@ -48,7 +49,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-05、T-08 服务层测试共用的装配：真实迁移建在 H2 上的绑定表、任务表、账号对应表，
+ * REQ-f28567e3 T-05、T-08 服务层测试共用的装配：真实迁移建在 H2 上的绑定表、任务表、账号对应表、关联表，
  * 一个内存里的数字员工表（AgentMapper 与 AgentWorkbenchService 的替身背后就是它），账号与权限的替身，
  * 本地的假接入平台，以及一个装配好的 {@link ImBindingService}。
  */
@@ -79,6 +80,7 @@ final class ImServiceFixture implements AutoCloseable {
     final ImAgentClient client;
     final AgentImBindingMapper bindings;
     final AgentImTaskMapper tasks;
+    final AgentIntegrationLinkMapper links;
     final UserMapper users;
     final ImIdentityMapper identityMapper;
     final ImBindingService bindingService;
@@ -91,6 +93,7 @@ final class ImServiceFixture implements AutoCloseable {
                 "defaultReasoningLevel", "high", "pollIntervalMs", "2000", "maxConcurrentTasks", "4"));
         bindings = db.mapper(AgentImBindingMapper.class);
         tasks = db.mapper(AgentImTaskMapper.class);
+        links = db.mapper(AgentIntegrationLinkMapper.class);
         users = db.mapper(UserMapper.class);
         identityMapper = db.mapper(ImIdentityMapper.class);
 
@@ -205,6 +208,11 @@ final class ImServiceFixture implements AutoCloseable {
                 new ImAgentSettings(configs()), JSON, clock, "workhub-test-host");
     }
 
+    /** 装配关联服务（T-23a）：关联表用真实迁移建在 H2 上，员工表和审计是替身，账号是真实的 UserMapper。 */
+    AgentIntegrationLinkService linkService() {
+        return new AgentIntegrationLinkService(links, agents, users, identities, crypto, db.transactions, JSON, clock);
+    }
+
     /** 更短超时的出站客户端：连接 3 秒、请求 timeout。 */
     static ImAgentClient clientWithTimeout(Duration timeout) {
         return new ImAgentClient(HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
@@ -268,9 +276,15 @@ final class ImServiceFixture implements AutoCloseable {
 
     /** 密钥不出现在任何审计里。 */
     void assertNoTokenLeak() {
+        assertNoLeak(TOKEN, TOKEN2);
+    }
+
+    /** 这些明文不出现在任何审计里：接入密钥、WorkHub 发出的关联凭据、对方 Agent 给的凭据。 */
+    void assertNoLeak(String... secrets) {
         for (String audit : audits) {
-            org.junit.jupiter.api.Assertions.assertFalse(
-                    audit.contains(TOKEN) || audit.contains(TOKEN2), "审计里不能有明文密钥：" + audit);
+            for (String secret : secrets) {
+                org.junit.jupiter.api.Assertions.assertFalse(audit.contains(secret), "审计里不能有明文密钥：" + audit);
+            }
         }
     }
 
