@@ -258,6 +258,15 @@ public interface IterationTicketMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insert(IterationTicketEntity entity);
 
+    /**
+     * REQ-e28a2785：给测试缺陷工单记下来源（需求、测试轮次、轮次用例）。这四列由 V20261225_010300 加，
+     * 只在提测试缺陷时写；通用的 INSERT 和列清单不动，其他来源的工单不受影响。
+     */
+    @Update("UPDATE pm_iteration_ticket SET intake_id = #{intakeId}, test_round_id = #{testRoundId}, test_case_id = #{testRoundCaseId}"
+            + " WHERE id = #{id}")
+    int linkTestSource(@Param("id") Long id, @Param("intakeId") Long intakeId,
+                       @Param("testRoundId") Long testRoundId, @Param("testRoundCaseId") Long testRoundCaseId);
+
     @Update("""
             UPDATE pm_iteration_ticket SET
               title = #{title}, severity = #{severity}, status = #{status}, environment_code = #{environmentCode},

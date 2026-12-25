@@ -216,6 +216,31 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
         assertEquals("不应读写", Files.readString(flag));
     }
 
+    /** REQ-e28a2785 T-14：技能写进本轮目录的工作目录和用户目录各一份；没有技能时不建 .zcode；目录名不合法不写。 */
+    @Test void skillsAreWrittenUnderWorkAndHomeOnlyWhenThereAreAny() throws Exception {
+        useCliChannel();
+        String agent = enabledAgent("owner", "CLI").id();
+        var run = send(agent, chat(agent, null), "带技能的一轮");
+        try (var turn = memory.runtime().open(run, store.context(run), "ZCODE/CLI_WITH_MCP", "指引")) {
+            assertTrue(turn.workspace("ZCODE", false));
+            turn.skills(List.of());
+            assertFalse(Files.exists(turn.root().resolve("work/.zcode")), "没有技能时不出现 .zcode 目录");
+            assertFalse(Files.exists(turn.root().resolve("home/.zcode")));
+
+            turn.skills(List.of(new AgentMemoryWorkspace.Skill("testing-expert", "---\nname: testing-expert\n---\n\n# 测试专家\n"),
+                    new AgentMemoryWorkspace.Skill("test-case-review", "---\nname: test-case-review\n---\n\n# 评审\n")));
+            for (String base : List.of("work", "home")) {
+                Path dir = turn.root().resolve(base).resolve(".zcode/skills");
+                assertEquals("---\nname: testing-expert\n---\n\n# 测试专家\n", Files.readString(dir.resolve("testing-expert/SKILL.md")));
+                assertEquals("---\nname: test-case-review\n---\n\n# 评审\n", Files.readString(dir.resolve("test-case-review/SKILL.md")));
+            }
+            // 目录名不合法就不写：不能借技能目录名写到本轮目录外面
+            assertThrows(AgentMemoryException.class, () -> turn.skills(List.of(new AgentMemoryWorkspace.Skill("../escape", "x"))));
+            assertThrows(AgentMemoryException.class, () -> turn.skills(List.of(new AgentMemoryWorkspace.Skill(null, "x"))));
+            assertFalse(Files.exists(turn.root().resolve("work/escape")));
+        }
+    }
+
     @Test void movedRootServesTheSameRowsToPageApiAndBothCliProjectionsAfterEveryEdit() throws Exception {
         var id = multi().id();
         String first = UUID.randomUUID().toString(), last = UUID.randomUUID().toString();

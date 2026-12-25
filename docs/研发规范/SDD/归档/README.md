@@ -26,3 +26,4 @@ WorkHub 自身已实施需求的方案副本。需求合入 `main` 时，从工�
 | 企微审批附件下载与收录失败修复（REQ-4f18f847） | [REQ-4f18f847-c2cd-49a9-917d-1b4b6915c24d-企微审批附件下载与收录失败修复](./REQ-4f18f847-c2cd-49a9-917d-1b4b6915c24d-企微审批附件下载与收录失败修复/) |
 | MCP一键接入增加ZCode（REQ-3fc5ff68） | [REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode](./REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode/) |
 | MCP令牌与安装指令（REQ-f9aea9cb） | [REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令](./REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令/) |
+| 需求管理测试团队协作与 TestHub 集成（REQ-e28a2785） | [REQ-e28a2785-a76b-48ce-aa5f-2bae9d5ca980-需求管理测试团队协作与TestHub集成](./REQ-e28a2785-a76b-48ce-aa5f-2bae9d5ca980-需求管理测试团队协作与TestHub集成/) |

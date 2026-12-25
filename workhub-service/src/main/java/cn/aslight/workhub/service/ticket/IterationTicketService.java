@@ -73,6 +73,8 @@ public class IterationTicketService {
     /** 轮次事件键：同一轮次的巡检报告只自动建单一次。 */
     static final String INGEST_EVENT_KEY = PatrolReportAction.EVENT_KEY;
     static final String SOURCE_PATROL = "AGENT_PATROL";
+    /** REQ-e28a2785：测试轮次里一键提的缺陷。 */
+    public static final String SOURCE_TEST_BUG = "TEST_BUG";
 
     private final IterationTicketMapper tickets;
     private final IterationTicketLogMapper logs;
@@ -262,6 +264,22 @@ public class IterationTicketService {
     /** 页面手工新建迭代工单。 */
     @Transactional
     public IterationTicketResponse createManual(IterationTicketCreateRequest request, String operator) {
+        return create(request, operator, "MANUAL", "页面手工创建迭代工单");
+    }
+
+    /**
+     * REQ-e28a2785：测试轮次里一键提的缺陷。来源是 TEST_BUG，并记下来自哪个需求、哪一轮、哪条用例；
+     * 校验和手工建单完全一样。轮次用例上的工单号由调用方自己回写。
+     */
+    @Transactional
+    public IterationTicketResponse createTestDefect(IterationTicketCreateRequest request, Long intakeId, Long testRoundId,
+                                                    Long testRoundCaseId, String operator) {
+        IterationTicketResponse ticket = create(request, operator, SOURCE_TEST_BUG, "测试轮次一键提缺陷");
+        tickets.linkTestSource(ticket.id(), intakeId, testRoundId, testRoundCaseId);
+        return ticket;
+    }
+
+    private IterationTicketResponse create(IterationTicketCreateRequest request, String operator, String sourceType, String logNote) {
         BusinessLineEntity line = requireEnabledBusinessLine(request.businessLineCode());
         String severity = normalizeSeverity(request.severity(), "P1");
         String env = normalizeEnvironment(request.environmentCode(), line);
@@ -275,7 +293,7 @@ public class IterationTicketService {
         entity.setBusinessLineCode(line.getBusinessLineCode());
         entity.setEnvironmentCode(env);
         entity.setSystemName(abbreviate(trimToNull(request.systemName()), 128));
-        entity.setSourceType("MANUAL");
+        entity.setSourceType(sourceType);
         entity.setProblemSummary(trimToNull(request.problemSummary()));
         entity.setEvidenceSummary(trimToNull(request.evidenceSummary()));
         entity.setRootCause(trimToNull(request.rootCause()));
@@ -293,7 +311,7 @@ public class IterationTicketService {
         entity.setUpdatedAt(now);
 
         insertWithGeneratedTicketNo(entity);
-        recordLog(entity.getId(), "CREATE", null, entity.getStatus(), operator, "页面手工创建迭代工单", now);
+        recordLog(entity.getId(), "CREATE", null, entity.getStatus(), operator, logNote, now);
         notifyAssignee(entity.getDevOwner(), operator, entity, "指派研发负责人", "您被指派为该迭代工单的研发负责人，请及时跟进。");
         return detail(entity.getId());
     }

@@ -37,6 +37,11 @@ public record AgentConversationEntity(String id, String agentId, String title,
      * 发起人是 @ 的人，不是员工归属人，按任务记录准入。
      */
     public static final String AGENT_TASK = "AGENT_TASK";
+    /**
+     * REQ-e28a2785：测试轮次的自动执行会话，来源引用是轮次编号；员工在这一轮里执行用例并通过
+     * report_test_case_results 回写结果，发起人是点「启动」的人。
+     */
+    public static final String TEST_EXECUTE = "TEST_EXECUTE";
 
     /** 组织任务的会话：首条轮次按组织关系准入，不要求发起人是本员工的归属人。 */
     public static boolean orgSource(String source) { return ORG_TASK.equals(source) || ORG_REPORT.equals(source); }
@@ -63,6 +68,6 @@ public record AgentConversationEntity(String id, String agentId, String title,
                 || ISSUE_FIX.equals(source) || TICKET_DEV.equals(source)
                 || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source) || orgSource(source)
                 || SIGNAL.equals(source) || TICKET_RECHECK.equals(source)
-                || AGENT_TASK.equals(source);
+                || AGENT_TASK.equals(source) || TEST_EXECUTE.equals(source);
     }
 }

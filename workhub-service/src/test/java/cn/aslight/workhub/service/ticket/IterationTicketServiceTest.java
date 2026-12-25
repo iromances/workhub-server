@@ -169,6 +169,11 @@ class IterationTicketServiceTest {
                   updated_at TIMESTAMP NOT NULL
                 )
                 """);
+        // REQ-e28a2785：迁移 V20261225_010300 给工单表加的四个可空列（需求、轮次、用例、禅道缺陷号）
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN intake_id BIGINT");
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN test_round_id BIGINT");
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN test_case_id BIGINT");
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN zentao_bug_id VARCHAR(64)");
         jdbc.execute("""
                 CREATE TABLE pm_iteration_ticket_log (
                   id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -256,6 +261,22 @@ class IterationTicketServiceTest {
         when(grading.live("BL000000", "PROD")).thenReturn(false);
         assertThrows(IllegalArgumentException.class, () -> service.createManual(request, "admin"));
         assertEquals("P3", service.detail(created.id()).severity());
+    }
+
+    @Test
+    void testDefectsCarryTheTestSourceAndLinkBackToTheRoundCase() {
+        // REQ-e28a2785：测试轮次一键提的缺陷来源是 TEST_BUG，并记下是哪个需求、哪一轮、哪条用例提的
+        var created = service.createTestDefect(new IterationTicketCreateRequest("[测试缺陷] 登录失败", "P0", "BL000000", "TEST",
+                "冒烟测试失败", null, null, null, "dev1", "qa1", null, null, null, null, "workhub-server"),
+                303L, 5L, 77L, "qa1");
+
+        assertEquals("TEST_BUG", created.sourceType());
+        var row = jdbc.queryForMap("SELECT intake_id, test_round_id, test_case_id, test_owner, zentao_bug_id FROM pm_iteration_ticket WHERE id = ?", created.id());
+        assertEquals(303L, ((Number) row.get("INTAKE_ID")).longValue());
+        assertEquals(5L, ((Number) row.get("TEST_ROUND_ID")).longValue());
+        assertEquals(77L, ((Number) row.get("TEST_CASE_ID")).longValue());
+        assertEquals("qa1", row.get("TEST_OWNER"));
+        assertNull(row.get("ZENTAO_BUG_ID"), "还没推禅道时缺陷号为空");
     }
 
     @Test

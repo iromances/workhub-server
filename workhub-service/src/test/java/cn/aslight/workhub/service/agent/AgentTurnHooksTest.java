@@ -219,6 +219,30 @@ class AgentTurnHooksTest {
         verify(imTasks, times(2)).settle("run-1");
     }
 
+    @Test
+    void testExecuteTurnsAreSettledAndNeverIngestPatrolTickets() {
+        // REQ-e28a2785：测试执行的轮次结束后收口轮次（成功、失败都要）；即使员工提交了报告，也不走巡检式的建单和通报
+        var testExecution = mock(cn.aslight.workhub.service.test.TestExecuteSettlement.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "testExecution", testExecution);
+        turn("COMPLETED", AgentConversationEntity.TEST_EXECUTE);
+        when(reports.count("run-1")).thenReturn(1L);
+        hooks.afterTurn("run-1");
+        turn("FAILED", AgentConversationEntity.TEST_EXECUTE);
+        hooks.afterTurn("run-1");
+        verify(testExecution, times(2)).settle("run-1");
+        verifyNoInteractions(notifier, tickets, ticketAutomation);
+
+        // 其他来源的轮次不调
+        turn("COMPLETED", AgentConversationEntity.SCHEDULE);
+        hooks.afterTurn("run-1");
+        verify(testExecution, times(2)).settle("run-1");
+
+        // 没有装配测试收口服务时（裁剪组装）照常结束
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "testExecution", null);
+        turn("COMPLETED", AgentConversationEntity.TEST_EXECUTE);
+        assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
+    }
+
     private void turn(String status, String conversationSource) {
         var spec = new ObjectMapper().writeValueAsString(new AgentRunSpec("巡检", List.of(new AgentScope("BL000001", "PROD"))));
         when(mapper.findRun("run-1")).thenReturn(new AgentRunEntity("run-1", "agent-1", "trigger", "admin", "{}", spec, "{}",
