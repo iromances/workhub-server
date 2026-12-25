@@ -9,6 +9,7 @@ import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -99,6 +100,41 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
                 new WecomApproval.Search("DEVELOPMENT", NOW - 500, NOW, cursor), "tester")).getMessage());
         assertEquals(expired, assertThrows(IllegalArgumentException.class, () -> service.search(
                 new WecomApproval.Search("DEVELOPMENT", NOW - 1100, NOW, "not-a-page"), "tester")).getMessage());
+    }
+
+    /** REQ-84c3c058：开始与结束都缺省表示不限时间（页面清除申请时间），其余时间口径维持现状。基类 NOW 在未来，这里的提单时间按真实时钟造。 */
+    @Test
+    void searchesAllTimeWhenBothBoundsAreAbsent() {
+        long today = Instant.now().getEpochSecond();
+        seedApproval("NEW", "DEVELOPMENT", today - 100, 2, NOW);
+        long old = seedApproval("OLD", "DEVELOPMENT", today - 100 * DAY, 2, NOW);
+        seedApprover(old, "u1");
+        seedUser("intake-user", "石浩", "u1");
+        seedApproval("REJ", "DEVELOPMENT", today - 50, 3, NOW);
+
+        var all = service.search(new WecomApproval.Search(null, null, null, null), "tester");
+        assertEquals(List.of("NEW", "OLD"), codes(all), "不限时间按提单时间倒序返回全部合法状态的单");
+
+        var mine = service.search(new WecomApproval.Search(null, null, null, null, null, null, true), "intake-user");
+        assertEquals(List.of("OLD"), codes(mine), "不限时间与审批人筛选可以叠加");
+        assertEquals("请选择不超过 31 天的有效时间范围", assertThrows(IllegalArgumentException.class, () -> service.search(
+                new WecomApproval.Search(null, NOW - 32 * DAY, NOW, null), "tester")).getMessage(),
+                "显式范围仍受 31 天限制");
+
+        for (int i = 1; i <= 11; i++) {
+            seedApproval(String.format("P%02d", i), "DEVELOPMENT", today - i * DAY, 2, NOW);
+        }
+        var first = service.search(new WecomApproval.Search(null, null, null, null), "tester");
+        assertEquals(10, first.items().size());
+        assertNotNull(first.nextCursor());
+        var second = service.search(new WecomApproval.Search(null, null, null, first.nextCursor()), "tester");
+        assertEquals(List.of("P10", "P11", "OLD"), codes(second), "不限时间的游标可续页");
+
+        String expired = "列表已过期，请重新查询";
+        assertEquals(expired, assertThrows(IllegalArgumentException.class, () -> service.search(
+                new WecomApproval.Search(null, NOW - 350, NOW, first.nextCursor()), "tester")).getMessage(),
+                "显式时间与不限时间的游标不通用");
+        verifyNoInteractions(client);
     }
 
     @Test
