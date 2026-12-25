@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.ai;
 
-import cn.aslight.workhub.config.AiProperties;
 import cn.aslight.workhub.dao.ai.AiPersonalKeyMapper;
 import cn.aslight.workhub.model.ai.AiPersonalKeyEntity;
 import cn.aslight.workhub.service.auth.PermissionContextService;
@@ -22,19 +21,13 @@ public class AiPersonalKeyStore {
 
     private final AiPersonalKeyMapper keys;
     private final AiCredentialCryptoService crypto;
-    private final AiProperties properties;
     private final PermissionContextService permissions;
 
-    public AiPersonalKeyStore(AiPersonalKeyMapper keys, AiCredentialCryptoService crypto, AiProperties properties,
-                              PermissionContextService permissions) {
+    public AiPersonalKeyStore(AiPersonalKeyMapper keys, AiCredentialCryptoService crypto, PermissionContextService permissions) {
         this.keys = keys;
         this.crypto = crypto;
-        this.properties = properties;
         this.permissions = permissions;
     }
-
-    /** 开关 workhub.ai.personal-key.enabled。 */
-    public boolean enabled() { return properties.getPersonalKey().isEnabled(); }
 
     public AiPersonalKeyEntity rowOf(Long userId) { return keys.findByUserId(userId); }
 
@@ -61,11 +54,11 @@ public class AiPersonalKeyStore {
     public int clearSecret(Long rowId, String operator) { return keys.clearSecret(rowId, operator); }
 
     /**
-     * 归属人当前可用的个人密钥：已登记、功能开启、归属人账号启用中、密文可解密，缺一为空，由调用方回落到别的来源。
+     * 归属人当前可用的个人密钥：已登记、归属人账号启用中、密文可解密，缺一为空，由调用方回落到别的来源。
      * 主密钥缺失或密文损坏时按未登记处理并记一条告警日志，不抛出。
      */
     public PersonalKey usableKeyOf(String ownerName) {
-        if (!enabled() || ownerName == null || ownerName.isBlank()) return null;
+        if (ownerName == null || ownerName.isBlank()) return null;
         Long userId;
         try {
             userId = permissions.requireActiveUser(ownerName).getId();

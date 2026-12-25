@@ -32,7 +32,6 @@ class AiKeyResolverTest {
     @BeforeEach
     void setUp() {
         properties.setMasterKey("unit-test-master-key-not-real");
-        properties.getPersonalKey().setEnabled(true);
         user.setId(7L);
         user.setUserName("shihao");
         when(permissions.requireActiveUser("shihao")).thenReturn(user);
@@ -46,7 +45,7 @@ class AiKeyResolverTest {
         });
         when(mapper.touchLastUsed(anyLong())).thenReturn(1);
         when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenReturn(PUBLIC_PLAIN);
-        resolver = new AiKeyResolver(new AiPersonalKeyStore(mapper, crypto, properties, permissions), sysConfigs, crypto);
+        resolver = new AiKeyResolver(new AiPersonalKeyStore(mapper, crypto, permissions), sysConfigs, crypto);
     }
 
     @Test
@@ -115,13 +114,5 @@ class AiKeyResolverTest {
             return row;
         });
         assertEquals(ResolvedAiKey.HOST, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
-    }
-
-    @Test
-    void featureSwitchOffNeverYieldsTheOwnerKey() {
-        properties.getPersonalKey().setEnabled(false);
-        assertEquals(ResolvedAiKey.PUBLIC, resolver.resolve("PRIVATE", "shihao", "ZCODE").source());
-        assertEquals(ResolvedAiKey.PROVIDER, resolver.resolve("PRIVATE", "shihao", "API").source());
-        verify(mapper, never()).findByUserId(anyLong());
     }
 }
