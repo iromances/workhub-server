@@ -67,7 +67,7 @@ class ImAgentMappersTest {
         keepAlive = source.getConnection();
         jdbc = new JdbcTemplate(source);
         ImAgentIntegrationSchema.create(jdbc);
-        ImAgentIntegrationSchema.statements().forEach(jdbc::execute);
+        ImAgentIntegrationSchema.migrate(jdbc);
 
         var config = new Configuration(new Environment("test", new JdbcTransactionFactory(), source));
         config.setMapUnderscoreToCamelCase(true);
@@ -109,7 +109,7 @@ class ImAgentMappersTest {
         assertNull(bindings.findById(99L));
 
         assertDuplicate(() -> bindings.insert(binding("agent-1", "agt-9", RUN_MODE_SERVER, T2)), "agent_id 唯一");
-        assertDuplicate(() -> bindings.insert(binding("agent-9", "agt-1", RUN_MODE_SERVER, T2)), "im_agent_id 唯一");
+        assertDuplicate(() -> bindings.insert(binding("agent-9", "agt-1", RUN_MODE_SERVER, T2)), "platform_agent_id 唯一");
 
         // 乐观锁：版本不对改不到；改对了版本加一
         loaded.setImAgentName("石浩分身");
@@ -162,7 +162,7 @@ class ImAgentMappersTest {
         AgentImTaskEntity task = task(binding.getId(), "tsk-1", T1);
         tasks.insert(task);
         assertNotNull(task.getId());
-        assertDuplicate(() -> tasks.insert(task(binding.getId(), "tsk-1", T2)), "im_task_id 唯一：一个任务只处理一次");
+        assertDuplicate(() -> tasks.insert(task(binding.getId(), "tsk-1", T2)), "platform_task_id 唯一：一个任务只处理一次");
         assertEquals(task.getId(), tasks.findByImTaskId("tsk-1").getId());
         assertEquals("tsk-1", tasks.lockById(task.getId()).getImTaskId());
         assertNull(tasks.findById(99L));
@@ -220,7 +220,7 @@ class ImAgentMappersTest {
         // 发起人没对应上：没接单就拒绝，或先接单再拒绝，都只生效一次；已拒绝的不再接单
         AgentImTaskEntity early = task(binding.getId(), "tsk-2", T2);
         tasks.insert(early);
-        assertEquals(1, tasks.markRejected(early.getId(), "SENDER_UNMAPPED", "你的 IM 账号（lisi）还没有对应 WorkHub 账号", T2));
+        assertEquals(1, tasks.markRejected(early.getId(), "SENDER_UNMAPPED", "你的平台账号（lisi）还没有对应 WorkHub 账号", T2));
         assertEquals(0, tasks.markRejected(early.getId(), "x", "y", T3));
         assertEquals(0, tasks.markAccepted(early.getId(), T4, T3));
         assertNull(tasks.findById(early.getId()).getCompletedAt(), "没有运行过，不写 completed_at");
@@ -286,7 +286,7 @@ class ImAgentMappersTest {
         assertEquals(T1, loaded.getUpdatedAt());
 
         groupSettings.upsert(setting(1L, "grp-1", "new-provider/glm-5.3-flash", null, "shihao", T2));
-        assertEquals(1, count("pm_agent_im_group_setting"), "同一个绑定在同一个群只有一行");
+        assertEquals(1, count("pm_agent_integration_group_setting"), "同一个绑定在同一个群只有一行");
         AgentImGroupSettingEntity switched = groupSettings.findByBindingAndGroup(1L, "grp-1");
         assertEquals(loaded.getId(), switched.getId());
         assertEquals("new-provider/glm-5.3-flash", switched.getModel());
@@ -298,10 +298,10 @@ class ImAgentMappersTest {
         assertNull(groupSettings.findByBindingAndGroup(1L, "grp-none"));
         assertEquals(List.of("grp-2", "grp-1"),
                 groupSettings.listByBinding(1L).stream().map(AgentImGroupSettingEntity::getImGroupId).toList(), "最近改过的在前");
-        assertEquals(3, count("pm_agent_im_group_setting"), "两个绑定、三个群各一行");
+        assertEquals(3, count("pm_agent_integration_group_setting"), "两个绑定、三个群各一行");
         assertEquals(2, groupSettings.deleteByBinding(1L));
         assertEquals(0, groupSettings.deleteByBinding(1L));
-        assertEquals(1, count("pm_agent_im_group_setting"));
+        assertEquals(1, count("pm_agent_integration_group_setting"));
     }
 
     @Test
@@ -309,8 +309,8 @@ class ImAgentMappersTest {
         ImIdentityEntity identity = identity("shihao", "石浩", "zhangsan", ImIdentityEntity.SOURCE_CREATE, "system", T1);
         identities.insert(identity);
         assertNotNull(identity.getId());
-        assertDuplicate(() -> identities.insert(identity("shihao", "石浩", "lisi", "ADMIN", "admin", T2)), "im_user_id 唯一");
-        assertDuplicate(() -> identities.insert(identity("lisi", "李四", "zhangsan", "ADMIN", "admin", T2)), "一个账号只对应一个 IM 用户");
+        assertDuplicate(() -> identities.insert(identity("shihao", "石浩", "lisi", "ADMIN", "admin", T2)), "platform_user_id 唯一");
+        assertDuplicate(() -> identities.insert(identity("lisi", "李四", "zhangsan", "ADMIN", "admin", T2)), "一个账号只对应一个平台用户");
 
         identities.insert(identity("lisi", "李四", "lisi", ImIdentityEntity.SOURCE_ADMIN, "admin", T2));
         assertEquals("zhangsan", identities.findByImUserId("shihao").getUsername());

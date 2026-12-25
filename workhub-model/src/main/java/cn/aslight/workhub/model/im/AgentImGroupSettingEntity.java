@@ -2,12 +2,12 @@ package cn.aslight.workhub.model.im;
 
 import java.time.LocalDateTime;
 
-/** 群内模型设置（REQ-f28567e3）：某个绑定在一个 IM 群里用的模型，由分身主人在群里用「/模型 名称」切换。同一个绑定在一个群里只有一行。 */
+/** 群内模型设置（REQ-f28567e3）：某个绑定在一个会话里用的模型，由分身主人在群里用「/模型 名称」切换。同一个绑定在一个群里只有一行。 */
 public class AgentImGroupSettingEntity {
 
     private Long id;
     private Long bindingId;
-    private String imGroupId;
+    private String platformGroupId;
     private String model;
     private String reasoningLevel;
     private String updatedBy;
@@ -30,11 +30,11 @@ public class AgentImGroupSettingEntity {
     }
 
     public String getImGroupId() {
-        return imGroupId;
+        return platformGroupId;
     }
 
     public void setImGroupId(String imGroupId) {
-        this.imGroupId = imGroupId;
+        this.platformGroupId = imGroupId;
     }
 
     public String getModel() {

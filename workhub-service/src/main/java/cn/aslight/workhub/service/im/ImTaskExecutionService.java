@@ -48,7 +48,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
 /**
- * IM 任务的处理与收口（REQ-f28567e3 T-09，Design 3.6）：接单之后的任务在这里交给数字员工跑一轮，跑完把结果交回 IM 群。
+ * 平台任务的处理与收口（REQ-f28567e3 T-09，Design 3.6）：接单之后的任务在这里交给数字员工跑一轮，跑完把结果交回会话。
  * 连接器（{@link ImTaskService}）通过 {@link ImTaskProcessor} 把任务交过来；轮次结束的钩子（{@code AgentTurnHooks.afterTurn}）
  * 经 {@link ImTaskService#settle(String)} 回到这里收口。
  *
@@ -87,8 +87,8 @@ public class ImTaskExecutionService implements ImTaskProcessor {
     /** 附件下载不了、没下完整或校验值对不上。 */
     static final String FAILURE_ATTACHMENT_FAILED = "ATTACHMENT_FAILED";
     static final String FAILURE_PREFIX = "处理失败：";
-    static final String DEADLINE_PASSED_MESSAGE = FAILURE_PREFIX + "已超过 IM 平台给的处理时限（接单后 24 小时），这一条没有处理完";
-    static final String DEADLINE_NEAR_MESSAGE = FAILURE_PREFIX + "离 IM 平台给的处理时限不到 5 分钟，处理没有完成，已停止";
+    static final String DEADLINE_PASSED_MESSAGE = FAILURE_PREFIX + "已超过接入平台给的处理时限（接单后 24 小时），这一条没有处理完";
+    static final String DEADLINE_NEAR_MESSAGE = FAILURE_PREFIX + "离接入平台给的处理时限不到 5 分钟，处理没有完成，已停止";
     private static final String CANCELLED_MESSAGE = FAILURE_PREFIX + "处理被停止，没有取得答复";
     private static final String EMPTY_REPLY_MESSAGE = FAILURE_PREFIX + "数字员工没有给出答复";
     private static final String RUN_FAILED_MESSAGE = "数字员工运行出错，没有取得答复";
@@ -187,10 +187,10 @@ public class ImTaskExecutionService implements ImTaskProcessor {
             startTask(taskId);
         } catch (IllegalStateException retryLater) {
             // 员工待执行的轮次到了上限、运行状态刚变过：不是这笔任务的错，留在「已接单」等对账再交
-            log.info("IM 任务这次没有发起，对账会补做. taskId={}, errorType={}", taskId, retryLater.getClass().getSimpleName());
+            log.info("平台任务这次没有发起，对账会补做. taskId={}, errorType={}", taskId, retryLater.getClass().getSimpleName());
         } catch (RuntimeException ex) {
             // 包括平台调不通、超时：同样留给对账
-            log.warn("IM 任务发起没有完成，对账会补做. taskId={}, errorType={}", taskId, ex.getClass().getSimpleName());
+            log.warn("平台任务发起没有完成，对账会补做. taskId={}, errorType={}", taskId, ex.getClass().getSimpleName());
         }
     }
 
@@ -223,7 +223,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
         ImAccess access = bindingService.access(binding);
         if (access == null) {
             bindingService.revoke(binding, "绑定的接入密钥解不开（主密钥可能已经更换）");
-            close(task, FAILURE_START_FAILED, "分身在 IM 平台上的接入密钥不可用，暂时无法处理", now);
+            close(task, FAILURE_START_FAILED, "分身在接入平台上的接入密钥不可用，暂时无法处理", now);
             return;
         }
         ImTaskContext context;
@@ -239,11 +239,11 @@ public class ImTaskExecutionService implements ImTaskProcessor {
         } catch (ImAgentClientException platform) {
             if (platform.tokenInvalid()) {
                 bindingService.revoke(binding, platform.getMessage());
-                close(task, FAILURE_START_FAILED, "分身在 IM 平台上的接入密钥已失效，暂时无法处理", now);
+                close(task, FAILURE_START_FAILED, "分身在接入平台上的接入密钥已失效，暂时无法处理", now);
                 return;
             }
             if (platform.category() == Category.BAD_RESPONSE) {
-                close(task, FAILURE_CONTEXT_FAILED, "IM 平台返回的群上下文不对，这一次没法处理", now);
+                close(task, FAILURE_CONTEXT_FAILED, "接入平台返回的群上下文不对，这一次没法处理", now);
                 return;
             }
             // 调不通、超时、平台暂时出错：不收口，留给对账隔一会儿再试
@@ -269,10 +269,10 @@ public class ImTaskExecutionService implements ImTaskProcessor {
             if (atCapacity()) return null;
             return transaction.execute(status -> {
                 SystemTurn turn = conversations.startImTurn(agent.id(), task.getImTaskId(), title(task), prompt, requester, selection);
-                if (turn.run() == null) throw new IllegalStateException("IM 轮次没有建立运行记录");
+                if (turn.run() == null) throw new IllegalStateException("平台任务轮次没有建立运行记录");
                 String modelUsed = modelOf(turn.run());
                 if (tasks.markQueued(task.getId(), turn.conversationId(), turn.run().id(), modelUsed, now) != 1) {
-                    throw new IllegalStateException("IM 任务已不在待发起状态");
+                    throw new IllegalStateException("平台任务已不在待发起状态");
                 }
                 return new Launch(turn, modelUsed);
             });
@@ -291,7 +291,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
         }
         if (launch == null) return;
         Map<String, Object> payload = new java.util.LinkedHashMap<>();
-        payload.put("imTaskId", task.getImTaskId());
+        payload.put("platformTaskId", task.getImTaskId());
         payload.put("conversationId", launch.turn().conversationId());
         payload.put("runId", launch.turn().run().id());
         payload.put("modelUsed", launch.modelUsed());
@@ -301,7 +301,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
             coordinator.drain();
         } catch (RuntimeException ex) {
             // 派发循环每 5 秒也会来领，这里只是让它早一点开跑
-            log.info("IM 任务的轮次已入队，立即派发没有成功，由派发循环领取. taskId={}, errorType={}",
+            log.info("平台任务的轮次已入队，立即派发没有成功，由派发循环领取. taskId={}, errorType={}",
                     task.getId(), ex.getClass().getSimpleName());
         }
     }
@@ -318,7 +318,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
         if (tasks.closeWithoutRun(task.getId(), status, outcome.model(), outcome.code(), outcome.switched() ? null : outcome.text(), now) != 1) {
             return;
         }
-        audit(task, "MODEL_SWITCH", Map.of("imTaskId", task.getImTaskId(), "imGroupId", String.valueOf(task.getImGroupId()),
+        audit(task, "MODEL_SWITCH", Map.of("platformTaskId", task.getImTaskId(), "platformGroupId", String.valueOf(task.getImGroupId()),
                 "switched", outcome.switched(), "model", String.valueOf(outcome.model()), "code", String.valueOf(outcome.code()),
                 "by", String.valueOf(task.getRequesterUsername())), now);
         AgentImTaskEntity closed = tasks.findById(task.getId());
@@ -399,7 +399,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
             reason = CANCELLED_MESSAGE;
         }
         if (tasks.finish(task.getId(), status, now, code, ImBindingService.clip(reason, FAILURE_MESSAGE_LENGTH), now) != 1) return true;
-        audit(task, "FINISH", Map.of("imTaskId", task.getImTaskId(), "status", status, "failureCode", String.valueOf(code)), now);
+        audit(task, "FINISH", Map.of("platformTaskId", task.getImTaskId(), "status", status, "failureCode", String.valueOf(code)), now);
         return true;
     }
 
@@ -412,22 +412,22 @@ public class ImTaskExecutionService implements ImTaskProcessor {
                 if (agents.requestCancel(locked.id(), locked.version(), now) != 1) {
                     throw new IllegalStateException("运行状态已变化，请稍后重试");
                 }
-                agents.insertEvent(new AgentEventEntity(UUID.randomUUID().toString(), locked.id(), "im-deadline:" + locked.version(),
+                agents.insertEvent(new AgentEventEntity(UUID.randomUUID().toString(), locked.id(), "agent-integration-deadline:" + locked.version(),
                         agents.nextEventOrdinal(locked.id()), "CANCEL_REQUESTED",
-                        json.writeValueAsString(Map.of("reason", "IM 平台的完成截止临近", "imTaskId", task.getImTaskId(),
+                        json.writeValueAsString(Map.of("reason", "接入平台的完成截止临近", "platformTaskId", task.getImTaskId(),
                                 "agentId", locked.agentId(), "runId", locked.id())),
                         ImBindingService.CONNECTOR_ACTOR, now));
             });
-            log.warn("IM 任务的轮次临近或超过 IM 平台的完成截止，已请求停止. imTaskId={}, runId={}", task.getImTaskId(), run.id());
+            log.warn("平台任务的轮次临近或超过接入平台的完成截止，已请求停止. platformTaskId={}, runId={}", task.getImTaskId(), run.id());
         } catch (RuntimeException ex) {
             // 这一轮刚好结束或版本变了：对账隔一会儿再看
-            log.info("IM 任务临近截止，请求停止轮次没有成功，对账会再试. imTaskId={}, errorType={}",
+            log.info("平台任务临近截止，请求停止轮次没有成功，对账会再试. platformTaskId={}, errorType={}",
                     task.getImTaskId(), ex.getClass().getSimpleName());
         }
     }
 
     /**
-     * 把已收口的任务交回 IM。成功记 REPORTED；平台说这个任务在它那边已经结束（409）也记 REPORTED，不再重试；
+     * 把已收口的任务交回接入平台。成功记 REPORTED；平台说这个任务在它那边已经结束（409）也记 REPORTED，不再重试；
      * 其余失败记 REPORT_FAILED 等对账按退避重试。失败过一次且距收口已满 24 小时的放弃，记审计。
      * 随分身删除一并收口的、平台接单窗口里没被接单而过期的，本来就不交回。
      */
@@ -442,9 +442,9 @@ public class ImTaskExecutionService implements ImTaskProcessor {
         LocalDateTime completedAt = task.getCompletedAt() == null ? task.getUpdatedAt() : task.getCompletedAt();
         if (attempts >= 1 && completedAt != null && !now.isBefore(completedAt.plus(REPORT_GIVE_UP_AFTER))) {
             if (tasks.abandonReport(task.getId(), now) == 1) {
-                log.warn("IM 任务交回失败已满 24 小时，放弃重试. imTaskId={}, failureCode={}, attempts={}",
+                log.warn("平台任务交回失败已满 24 小时，放弃重试. platformTaskId={}, failureCode={}, attempts={}",
                         task.getImTaskId(), code, attempts);
-                audit(task, "REPORT_ABANDON", Map.of("imTaskId", task.getImTaskId(), "failureCode", String.valueOf(code),
+                audit(task, "REPORT_ABANDON", Map.of("platformTaskId", task.getImTaskId(), "failureCode", String.valueOf(code),
                         "attempts", attempts), now);
                 cleanup(task);
             }
@@ -471,7 +471,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
         boolean delivered = !"UNDELIVERED".equals(outcome) && !"NO_ACCESS".equals(outcome);
         int changed = delivered ? tasks.markReported(task.getId(), now) : tasks.markReportFailed(task.getId(), now);
         if (changed == 1) {
-            audit(task, "REPORT", Map.of("imTaskId", task.getImTaskId(), "outcome", outcome, "failureCode", String.valueOf(code),
+            audit(task, "REPORT", Map.of("platformTaskId", task.getImTaskId(), "outcome", outcome, "failureCode", String.valueOf(code),
                     "attempt", attempts + 1, "category", String.valueOf(category)), now);
         }
         if (delivered) cleanup(task);
@@ -504,7 +504,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
         if (tasks.closeWithoutRun(task.getId(), status, null, code, ImBindingService.clip(masker.mask(message), FAILURE_MESSAGE_LENGTH), now) != 1) {
             return;
         }
-        audit(task, "FINISH", Map.of("imTaskId", task.getImTaskId(), "status", status, "failureCode", String.valueOf(code)), now);
+        audit(task, "FINISH", Map.of("platformTaskId", task.getImTaskId(), "status", status, "failureCode", String.valueOf(code)), now);
         AgentImTaskEntity closed = tasks.findById(task.getId());
         if (closed != null) report(closed);
     }
@@ -561,7 +561,7 @@ public class ImTaskExecutionService implements ImTaskProcessor {
 
     private static String title(AgentImTaskEntity task) {
         String text = task.getTriggerText() == null ? "" : task.getTriggerText().strip();
-        return "IM 群聊：" + ImBindingService.clip(text, TITLE_LENGTH);
+        return "会话：" + ImBindingService.clip(text, TITLE_LENGTH);
     }
 
     private void cleanup(AgentImTaskEntity task) {

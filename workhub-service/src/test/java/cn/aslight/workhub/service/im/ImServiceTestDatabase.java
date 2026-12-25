@@ -36,7 +36,7 @@ final class ImServiceTestDatabase implements AutoCloseable {
         keepAlive = source.getConnection();
         jdbc = new JdbcTemplate(source);
         ImAgentIntegrationSchema.create(jdbc);
-        ImAgentIntegrationSchema.statements().forEach(jdbc::execute);
+        ImAgentIntegrationSchema.migrate(jdbc);
         // 账号：shihao 有邮箱；wangwu、noview、admin 没有；lisi 已停用
         jdbc.update("INSERT INTO sys_user (user_name, display_name, email, status, deleted) VALUES "
                 + "('shihao', '石浩', 'shihao@example.com', 'ACTIVE', 0), "

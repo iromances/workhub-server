@@ -311,8 +311,8 @@ public class AgentWorkbenchService {
         var actor = access.actor(requestedBy);
         var agent = mapper.lockAgent(agentId);
         var conversation = conversationId == null ? null : mapper.findConversation(conversationId);
-        // REQ-f28567e3：IM 任务的轮次由 IM 里 @ 的人发起，凭任务记录准入，不要求 agent:task:operate。
-        boolean imTurn = conversation != null && AgentConversationEntity.IM_TASK.equals(conversation.source());
+        // REQ-f28567e3：平台任务的轮次由接入平台里 @ 的人发起，凭任务记录准入，不要求 agent:task:operate。
+        boolean imTurn = conversation != null && AgentConversationEntity.AGENT_TASK.equals(conversation.source());
         if (!imTurn) actor.require("agent:task:operate");
         // REQ-2f35ccc2：组织任务的首条轮次按关系准入，不要求发起人是本员工的归属人；之后的追问与重发走原有准入。
         if (orgTasks != null && conversation != null && AgentConversationEntity.orgSource(conversation.source())

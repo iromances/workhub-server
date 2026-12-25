@@ -19,7 +19,7 @@ import org.springframework.security.access.AccessDeniedException;
 
 import java.time.LocalDateTime;
 
-import static cn.aslight.workhub.model.agent.AgentConversationEntity.IM_TASK;
+import static cn.aslight.workhub.model.agent.AgentConversationEntity.AGENT_TASK;
 import static cn.aslight.workhub.model.agent.AgentConversationEntity.USER;
 import static cn.aslight.workhub.model.im.AgentImTaskEntity.STATUS_ACCEPTED;
 import static cn.aslight.workhub.model.im.AgentImTaskEntity.STATUS_QUEUED;
@@ -28,7 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-07：notify_agent_owner。IM 任务表和站内信表是真实的（H2，MODE=MySQL，站内信带 (接收人, 去重键) 唯一键），
+ * REQ-f28567e3 T-07：notify_agent_owner。平台任务表和站内信表是真实的（H2，MODE=MySQL，站内信带 (接收人, 去重键) 唯一键），
  * 去重靠的是这条唯一键；员工、会话与轮次用替身。
  */
 class ImOwnerNotifierTest {
@@ -55,9 +55,9 @@ class ImOwnerNotifierTest {
         tasks = db.mapper(AgentImTaskMapper.class);
         agents = mock(AgentMapper.class);
         notifier = new ImOwnerNotifier(agents, tasks, notifications);
-        // 一轮 IM 任务轮次：发起人 member，会话 c-im，员工 agent-1 归 owner
+        // 一轮平台任务轮次：发起人 member，会话 c-im，员工 agent-1 归 owner
         when(agents.findActiveRunByToolToken("t-im")).thenReturn(run("r-1", "c-im", "member", false));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", IM_TASK, "im_n001", "agent-1"));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AGENT_TASK, "im_n001", "agent-1"));
         when(agents.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "石浩分身", "{}", true, "owner", 0, AT, AT));
     }
 
@@ -78,9 +78,9 @@ class ImOwnerNotifierTest {
         assertEquals(1, count());
         assertEquals("owner", text("recipient_user_name"));
         assertEquals(ImBindingService.NOTIFICATION_TYPE, text("notification_type"));
-        assertEquals("im-owner-im_n001", text("dedupe_key"));
+        assertEquals("agent-integration-owner-im_n001", text("dedupe_key"));
         assertEquals("你的数字分身转来一个需要你处理的问题：石浩分身", text("title"));
-        assertEquals("张三 在 IM 群「联调测试群」@ 了你的数字分身「石浩分身」。\n"
+        assertEquals("张三 在会话「联调测试群」@ 了你的数字分身「石浩分身」。\n"
                 + "问题：这个版本几号上线？\n"
                 + "需要你处理的原因：上线时间要主人本人确认\n"
                 + "对话记录：" + PATH, text("content"));
@@ -94,7 +94,7 @@ class ImOwnerNotifierTest {
         assertTrue(text("content").contains("这个版本几号上线？"));
     }
 
-    /** 只对 IM 任务的轮次开放：不在 IM 轮次里、任务对不上、轮次已请求停止，一律拒绝且不发站内信。 */
+    /** 只对平台任务的轮次开放：不在平台任务轮次里、任务对不上、轮次已请求停止，一律拒绝且不发站内信。 */
     @Test
     void refusesOutsideItsOwnImTaskTurn() {
         var denied = AccessDeniedException.class;
@@ -102,7 +102,7 @@ class ImOwnerNotifierTest {
         assertThrows(denied, () -> notifier.notifyForChatTurn(" ", "问题", null, "原因"));
         when(agents.findActiveRunByToolToken("dead")).thenReturn(null);
         assertThrows(denied, () -> notifier.notifyForChatTurn("dead", "问题", null, "原因"));
-        // 非 IM_TASK 来源的轮次
+        // 非 AGENT_TASK 来源的轮次
         when(agents.findActiveRunByToolToken("t-user")).thenReturn(run("r-u", "c-user", "owner", false));
         when(agents.findConversation("c-user")).thenReturn(conversation("c-user", USER, null, "agent-1"));
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-user", "问题", null, "原因"));
@@ -112,21 +112,21 @@ class ImOwnerNotifierTest {
         // 轮次没有会话，或会话不属于这个员工
         when(agents.findActiveRunByToolToken("t-bare")).thenReturn(run("r-b", null, "member", false));
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-bare", "问题", null, "原因"));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", IM_TASK, "im_n001", "agent-2"));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AGENT_TASK, "im_n001", "agent-2"));
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-im", "问题", null, "原因"));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", IM_TASK, "im_n001", "agent-1"));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AGENT_TASK, "im_n001", "agent-1"));
         // 已请求停止的轮次
         when(agents.findActiveRunByToolToken("t-stop")).thenReturn(run("r-x", "c-im", "member", true));
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-stop", "问题", null, "原因"));
 
-        // IM 轮次，但没有任务记录；任务登记的是别的会话；发起人对不上；任务已收口
+        // 平台任务轮次，但没有任务记录；任务登记的是别的会话；发起人对不上；任务已收口
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-im", "问题", null, "原因"));
         task("im_n001", "member", "c-other", STATUS_QUEUED, null, null);
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-im", "问题", null, "原因"));
-        jdbc("UPDATE pm_agent_im_task SET conversation_id='c-im' WHERE im_task_id='im_n001'");
-        jdbc("UPDATE pm_agent_im_task SET requester_username='third' WHERE im_task_id='im_n001'");
+        jdbc("UPDATE pm_agent_integration_task SET conversation_id='c-im' WHERE platform_task_id='im_n001'");
+        jdbc("UPDATE pm_agent_integration_task SET requester_username='third' WHERE platform_task_id='im_n001'");
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-im", "问题", null, "原因"));
-        jdbc("UPDATE pm_agent_im_task SET requester_username='member', status='COMPLETED' WHERE im_task_id='im_n001'");
+        jdbc("UPDATE pm_agent_integration_task SET requester_username='member', status='COMPLETED' WHERE platform_task_id='im_n001'");
         assertThrows(denied, () -> notifier.notifyForChatTurn("t-im", "问题", null, "原因"));
 
         assertEquals(0, count());
@@ -145,22 +145,22 @@ class ImOwnerNotifierTest {
         assertTrue(text("content").contains("「联调测试群」"));
         assertFalse(text("content").contains("别的群"));
 
-        // 任务记录没有群名时才用传入的；都没有时写「IM 群」；没有显示名时写账号
+        // 任务记录没有群名时才用传入的；都没有时写「会话」；没有显示名时写账号
         when(agents.findActiveRunByToolToken("t-im")).thenReturn(run("r-2", "c-im", "wangwu", false));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", IM_TASK, "im_n002", "agent-1"));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AGENT_TASK, "im_n002", "agent-1"));
         task("im_n002", "wangwu", "c-im", STATUS_QUEUED, null, null);
         notifier.notifyForChatTurn("t-im", "问题", "研发群", "原因");
-        assertTrue(text("content").contains("wangwu 在 IM 群「研发群」"));
+        assertTrue(text("content").contains("wangwu 在会话「研发群」"));
         when(agents.findActiveRunByToolToken("t-im")).thenReturn(run("r-3", "c-im", "wangwu", false));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", IM_TASK, "im_n003", "agent-1"));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AGENT_TASK, "im_n003", "agent-1"));
         task("im_n003", "wangwu", "c-im", STATUS_QUEUED, "  ", null);
         notifier.notifyForChatTurn("t-im", "问题", " ", "原因");
-        assertTrue(text("content").contains("wangwu 在 IM 群「IM 群」"));
+        assertTrue(text("content").contains("wangwu 在会话「会话」"));
         assertEquals(3, count());
 
         // 过长的问题与原因截到 500 字
         when(agents.findActiveRunByToolToken("t-im")).thenReturn(run("r-4", "c-im", "wangwu", false));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", IM_TASK, "im_n004", "agent-1"));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AGENT_TASK, "im_n004", "agent-1"));
         task("im_n004", "wangwu", "c-im", STATUS_QUEUED, "群", "王五");
         notifier.notifyForChatTurn("t-im", "问".repeat(600), null, "因".repeat(600));
         String[] lines = text("content").split("\n");
@@ -191,7 +191,7 @@ class ImOwnerNotifierTest {
     }
 
     private String text(String column) {
-        return db.jdbc.queryForObject("SELECT " + column + " FROM sys_notification WHERE dedupe_key LIKE 'im-owner-%' ORDER BY id DESC LIMIT 1",
+        return db.jdbc.queryForObject("SELECT " + column + " FROM sys_notification WHERE dedupe_key LIKE 'agent-integration-owner-%' ORDER BY id DESC LIMIT 1",
                 String.class);
     }
 

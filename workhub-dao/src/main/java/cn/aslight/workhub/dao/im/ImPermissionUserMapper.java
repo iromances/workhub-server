@@ -8,7 +8,7 @@ import org.apache.ibatis.annotations.Select;
 import java.util.List;
 
 /**
- * IM 接入里与权限有关的一处查询（REQ-f28567e3 T-08）：谁持有某个权限码。分身密钥失效时要给 agent:im:manage 的持有人发站内信。
+ * Agent 接入里与权限有关的一处查询（REQ-f28567e3 T-08）：谁持有某个权限码。分身密钥失效时要给 agent:integration:manage 的持有人发站内信。
  * 是否算持有与账号权限的计算口径一致（SysPermissionMapper.findPermissionCodesByUserId）：角色启用，权限点及其上级目录都启用。
  */
 @Mapper

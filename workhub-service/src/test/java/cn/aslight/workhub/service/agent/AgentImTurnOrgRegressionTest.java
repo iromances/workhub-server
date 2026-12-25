@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.im.AgentImTaskMapper;
+import cn.aslight.workhub.dao.im.ImAgentIntegrationSchema;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentSubordinateRequest;
 import cn.aslight.workhub.model.im.AgentImTaskEntity;
@@ -15,23 +16,25 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
 
-import static cn.aslight.workhub.model.agent.AgentConversationEntity.IM_TASK;
+import static cn.aslight.workhub.model.agent.AgentConversationEntity.AGENT_TASK;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * REQ-f28567e3 T-06 回归：IM 任务的准入装上以后，组织任务（REQ-2f35ccc2）按组织关系准入的那条路径不变。
- * 基座里组织任务是真实实现，这里把 IM 任务表和它的 Mapper 一并装上，两边同时在场。
+ * REQ-f28567e3 T-06 回归：平台任务的准入装上以后，组织任务（REQ-2f35ccc2）按组织关系准入的那条路径不变。
+ * 基座里组织任务是真实实现，这里把平台任务表和它的 Mapper 一并装上，两边同时在场。
  */
 class AgentImTurnOrgRegressionTest extends AgentOrgTestBase {
-    private static final String IM_MIGRATION =
+    /** 一期迁移（已执行过，文件不改）：这里的平台任务表从它建出来，再走改名迁移。 */
+    private static final String PHASE_ONE_MIGRATION =
             "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261224_093500__im_agent_integration.sql";
     private AgentImTaskMapper imTasks;
 
     @BeforeEach
     void imTasks() throws Exception {
-        PermissionTestSchema.statements(IM_MIGRATION).stream()
+        PermissionTestSchema.statements(PHASE_ONE_MIGRATION).stream()
                 .filter(statement -> statement.startsWith("CREATE TABLE IF NOT EXISTS pm_agent_im_task"))
                 .forEach(jdbc::execute);
+        ImAgentIntegrationSchema.applyNamingMigrationFor(jdbc, "pm_agent_im_task");
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(AgentImTaskMapper.class);
@@ -60,7 +63,7 @@ class AgentImTurnOrgRegressionTest extends AgentOrgTestBase {
         // alice 不是 worker 的归属人（归属人是 bob），也没有 agent:manage：放行靠的是组织关系
         assertEquals("bob", mapper.findAgent(worker.id()).ownerName());
         assertDoesNotThrow(() -> access.requireRunAuthorization(store.context(run)));
-        // 组织任务的轮次仍要求发起人持 agent:task:operate，IM 任务的那条放宽没有外溢到别的来源
+        // 组织任务的轮次仍要求发起人持 agent:task:operate，平台任务的那条放宽没有外溢到别的来源
         grants.put(2L, List.of("agent:view", "agent:task:view"));
         assertEquals("缺少权限: agent:task:operate", assertThrows(AccessDeniedException.class,
                 () -> access.requireRunAuthorization(store.context(run))).getMessage());
@@ -69,19 +72,19 @@ class AgentImTurnOrgRegressionTest extends AgentOrgTestBase {
         assertDoesNotThrow(() -> access.requireRunAuthorization(store.context(mapper.findRun(leadTurn.id()))));
     }
 
-    /** IM_TASK 来源不会借组织任务或普通系统发起的路：即使有一条真实的 IM 任务，也只能经 startImTurn 发起。 */
+    /** AGENT_TASK 来源不会借组织任务或普通系统发起的路：即使有一条真实的平台任务，也只能经 startImTurn 发起。 */
     @Test
     void imTaskSourceIsOnlyAdmittedThroughItsOwnTask() {
         var worker = agent("保费巡检员", "bob", List.of(test, prod));
-        var rejected = "IM 任务的会话只能由对应的 IM 任务发起轮次";
+        var rejected = "平台任务的会话只能由对应的平台任务发起轮次";
         assertEquals(rejected, assertThrows(AccessDeniedException.class, () -> conversations.startPatrolTurn(worker.id(),
-                IM_TASK, "im_none", "IM", "内容", "carol", test)).getMessage());
+                AGENT_TASK, "im_none", "群", "内容", "carol", test)).getMessage());
         assertEquals(rejected, assertThrows(AccessDeniedException.class, () -> conversations.startPatrolTurn(worker.id(),
-                IM_TASK, "im_none", "IM", "内容", "carol", null)).getMessage());
+                AGENT_TASK, "im_none", "群", "内容", "carol", null)).getMessage());
         assertEquals(rejected, assertThrows(AccessDeniedException.class, () -> conversations.startSystemTurn(worker.id(),
-                IM_TASK, "im_none", "IM", "内容", "bob")).getMessage(), "归属人自己也不能凭空造一个 IM_TASK 会话");
+                AGENT_TASK, "im_none", "群", "内容", "bob")).getMessage(), "归属人自己也不能凭空造一个 AGENT_TASK 会话");
 
-        // 真有一条已接单的 IM 任务：任务还没登记会话，普通系统发起照样不认
+        // 真有一条已接单的平台任务：任务还没登记会话，普通系统发起照样不认
         var task = new AgentImTaskEntity();
         task.setBindingId(1L);
         task.setImTaskId("im_org");
@@ -92,9 +95,9 @@ class AgentImTurnOrgRegressionTest extends AgentOrgTestBase {
         task.setUpdatedAt(utc());
         imTasks.insert(task);
         assertEquals(rejected, assertThrows(AccessDeniedException.class, () -> conversations.startSystemTurn(worker.id(),
-                IM_TASK, "im_org", "IM", "内容", "carol")).getMessage());
+                AGENT_TASK, "im_org", "群", "内容", "carol")).getMessage());
         assertEquals(rejected, assertThrows(AccessDeniedException.class, () -> conversations.startSystemTurn(worker.id(),
-                IM_TASK, "im_org", "IM", "内容", "bob")).getMessage());
+                AGENT_TASK, "im_org", "群", "内容", "bob")).getMessage());
         assertEquals(0L, mapper.countRunsByAgent(worker.id()));
         assertEquals(0L, mapper.countConversationsByAgent(worker.id()), "被拒绝的发起不留会话");
         assertNull(imTasks.findByImTaskId("im_org").getConversationId());

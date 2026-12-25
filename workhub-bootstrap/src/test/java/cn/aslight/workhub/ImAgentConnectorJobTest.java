@@ -19,15 +19,15 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
-/** REQ-f28567e3 T-08：连接器任务的登记信息与委派。开关（agent.im.enabled）在服务里判断，见 ImTaskServiceTest。 */
+/** REQ-f28567e3 T-08：连接器任务的登记信息与委派。开关（agent.integration.enabled）在服务里判断，见 ImTaskServiceTest。 */
 class ImAgentConnectorJobTest {
     private final ImTaskService taskService = mock(ImTaskService.class);
     private final ImAgentConnectorJob job = new ImAgentConnectorJob(taskService);
 
     @Test
     void registersAsAOneSecondFixedDelayJobOnItsOwnSchedulerAndIsPickedUpByTheScheduler() {
-        assertEquals("IM_AGENT_CONNECTOR", job.code());
-        assertEquals("IM分身连接器", job.name());
+        assertEquals("AGENT_CONNECTOR", job.code());
+        assertEquals("平台 Agent 连接器", job.name());
         assertEquals(WorkhubJob.ScheduleType.FIXED_DELAY, job.scheduleType());
         assertEquals("1000", job.defaultScheduleValue(), "平台给任务的接单窗口只有 5 分钟，每秒一轮");
         assertTrue(job.defaultEnabled());

@@ -34,7 +34,7 @@ import java.util.Set;
 import java.util.stream.Stream;
 
 /**
- * IM 任务触发消息里的附件（REQ-f28567e3 T-09，Design 3.6「给数字员工的输入」）：从平台的 /files/{fileId} 下载到该员工工作区的
+ * 平台任务触发消息里的附件（REQ-f28567e3 T-09，Design 3.6「给数字员工的输入」）：从平台的 /files/{fileId} 下载到该员工工作区的
  * {@code im/<任务号>/}，核对平台给的校验值，文本类的内容取出来给 {@link ImTaskPromptBuilder} 放进输入；任务结束后清理。
  *
  * <p>下载不了、没下完整、校验值对不上、写不进工作区，都抛 {@link AttachmentException}：任务按失败交回，数字员工不运行。
@@ -54,7 +54,7 @@ public class ImTaskAttachments {
         }
     }
 
-    /** 员工工作区下放 IM 附件的目录名。 */
+    /** 员工工作区下放平台任务附件的目录名。 */
     static final String DIRECTORY = "im";
     private static final String MISMATCH = " 下载后与平台给的校验值对不上，文件可能已经损坏";
     private static final String UNRECOGNIZED = " 的校验值不是认得的写法，没法核对";
@@ -141,7 +141,7 @@ public class ImTaskAttachments {
                 }
             }
         } catch (IOException | RuntimeException ex) {
-            log.warn("IM 附件没有清理干净，删员工时会一并清掉. agentId={}, imTaskId={}, errorType={}",
+            log.warn("平台任务附件没有清理干净，删员工时会一并清掉. agentId={}, platformTaskId={}, errorType={}",
                     agentId, imTaskId, ex.getClass().getSimpleName());
         }
     }

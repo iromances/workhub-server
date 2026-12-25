@@ -45,8 +45,8 @@ final class AgentMemoryPolicy {
             if (!actor.equals(agent.ownerName()) || !actor.equals(chat.createdBy())) return Mode.NONE;
             return scope == null ? Mode.PRIVATE : Mode.SCOPED;
         }
-        // REQ-f28567e3：IM 任务轮次，主人自己 @ 时带私人记忆，别人 @ 时不读不写。
-        if (IM_TASK.equals(chat.source())) return actor.equals(agent.ownerName()) ? Mode.PRIVATE : Mode.NONE;
+        // REQ-f28567e3：平台任务轮次，主人自己 @ 时带私人记忆，别人 @ 时不读不写。
+        if (AGENT_TASK.equals(chat.source())) return actor.equals(agent.ownerName()) ? Mode.PRIVATE : Mode.NONE;
         if (ORG_TASK.equals(chat.source()) || SIGNAL.equals(chat.source()) || TICKET_RECHECK.equals(chat.source())) {
             if (scope == null) return Mode.NONE; // 已由入队入口确认的人工追问
             if (chat.sourceRef() == null || chat.sourceRef().isBlank()) {

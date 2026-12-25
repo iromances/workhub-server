@@ -22,9 +22,9 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * IM 任务用哪个模型（REQ-f28567e3 T-09，Design 3.6「模型」「群内切换模型」）。
+ * 平台任务用哪个模型（REQ-f28567e3 T-09，Design 3.6「模型」「群内切换模型」）。
  *
- * <p>发起一轮时的取值顺序是群设置 → 员工自己的模型 → {@code agent.im.defaultModel}。会话级换模型只对命令行接入的数字员工有效，
+ * <p>发起一轮时的取值顺序是群设置 → 员工自己的模型 → {@code agent.integration.defaultModel}。会话级换模型只对命令行接入的数字员工有效，
  * 而且只能换到它自己那个接入上的模型；群设置解析不成立（模型下架了、换了接入、员工改成 API 接入）时退回员工自己的模型，
  * 不让任务卡住。这里的方法不向外抛解析失败，返回 null 就是「沿用员工自己的模型」。
  *
@@ -73,7 +73,7 @@ public class ImTaskModels {
 
     /**
      * 群内切换模型的结果。switched 为真时 model 是切到的模型、text 是发到群里的确认；
-     * 否则 code 记在任务上（交回 IM 时据此选失败原因），text 是发到群里的原因。
+     * 否则 code 记在任务上（交回接入平台时据此选失败原因），text 是发到群里的原因。
      */
     public record Outcome(boolean switched, String model, String code, String text) {
         static Outcome switched(String model) {
@@ -93,7 +93,7 @@ public class ImTaskModels {
             if (setting != null && !blank(setting.getModel())) {
                 Selection chosen = resolveFor(setting.getModel(), setting.getReasoningLevel(), configuration);
                 if (chosen != null) return chosen;
-                log.info("IM 群里设置的模型这个员工用不上，这一轮退回员工自己的模型. agentId={}, imGroupId={}", agent.id(), imGroupId);
+                log.info("会话里设置的模型这个员工用不上，这一轮退回员工自己的模型. agentId={}, platformGroupId={}", agent.id(), imGroupId);
             }
         }
         if (!blank(configuration.model())) return null;
@@ -119,7 +119,7 @@ public class ImTaskModels {
             catalog = models.options(agent.id(), false, requester);
         } catch (RuntimeException unavailable) {
             // 接入不存在，或者查模型目录失败（要问各接入的命令行，预算 40 秒）：原因类型记日志，不往群里带
-            log.warn("IM 群内切换模型：取不到模型目录. agentId={}, errorType={}", agent.id(), unavailable.getClass().getSimpleName());
+            log.warn("会话内切换模型：取不到模型目录. agentId={}, errorType={}", agent.id(), unavailable.getClass().getSimpleName());
             return Outcome.refused(CODE_UNAVAILABLE, "暂时取不到可用的模型列表，请稍后再试");
         }
         if (!CLI.equalsIgnoreCase(provider.getChannelType())) {
@@ -135,7 +135,7 @@ public class ImTaskModels {
         try {
             selection = models.resolve(match.name(), match.defaultReasoningLevel(), configuration);
         } catch (RuntimeException unavailable) {
-            log.warn("IM 群内切换模型：模型解析不成立. agentId={}, model={}", agent.id(), match.name());
+            log.warn("会话内切换模型：模型解析不成立. agentId={}, model={}", agent.id(), match.name());
             return Outcome.refused(CODE_UNAVAILABLE, "模型「" + match.name() + "」暂时不可用，请稍后再试");
         }
         if (!Objects.equals(selection.providerConfigId(), configuration.providerConfigId())) {
@@ -183,7 +183,7 @@ public class ImTaskModels {
                     ? selection : null;
         } catch (RuntimeException unavailable) {
             // 目录里没有这个组合，或者推理强度没给；也可能是查目录超时
-            log.info("IM 任务要用的模型解析不成立，退回员工自己的模型. providerConfigId={}, errorType={}",
+            log.info("平台任务要用的模型解析不成立，退回员工自己的模型. providerConfigId={}, errorType={}",
                     configuration.providerConfigId(), unavailable.getClass().getSimpleName());
             return null;
         }

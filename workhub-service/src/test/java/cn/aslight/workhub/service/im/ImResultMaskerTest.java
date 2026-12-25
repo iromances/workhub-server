@@ -20,7 +20,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-02：交回 IM 的结果脱敏与截断。脱敏不看强制脱敏开关，JSON 样式的文本不被重排，超过上限的文本截到上限并带提示。
+ * REQ-f28567e3 T-02：交回接入平台的结果脱敏与截断。脱敏不看强制脱敏开关，JSON 样式的文本不被重排，超过上限的文本截到上限并带提示。
  */
 class ImResultMaskerTest {
     private static final String MOBILE = "13800138000";

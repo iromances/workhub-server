@@ -15,7 +15,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 测试里的假 IM 平台（REQ-f28567e3 T-05、T-08）：用 JDK 自带的 HttpServer 起在本地，按「方法 路径」配路由，
+ * 测试里的假接入平台（REQ-f28567e3 T-05、T-08）：用 JDK 自带的 HttpServer 起在本地，按「方法 路径」配路由，
  * 记下每一个收到的请求。字段名按 2026-12-23 在真实平台上的实测整理，取值是编的。
  */
 final class ImFakePlatform implements AutoCloseable {
