@@ -25,3 +25,4 @@ WorkHub 自身已实施需求的方案副本。需求合入 `main` 时，从工�
 | 数字员工记忆隔离、迁移与召回（REQ-be3805a9） | [REQ-be3805a9-8e0e-4d93-8749-fb024ab1c835-数字员工记忆隔离、迁移与召回](./REQ-be3805a9-8e0e-4d93-8749-fb024ab1c835-数字员工记忆隔离、迁移与召回/) |
 | 企微审批附件下载与收录失败修复（REQ-4f18f847） | [REQ-4f18f847-c2cd-49a9-917d-1b4b6915c24d-企微审批附件下载与收录失败修复](./REQ-4f18f847-c2cd-49a9-917d-1b4b6915c24d-企微审批附件下载与收录失败修复/) |
 | MCP一键接入增加ZCode（REQ-3fc5ff68） | [REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode](./REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode/) |
+| MCP令牌与安装指令（REQ-f9aea9cb） | [REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令](./REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令/) |
