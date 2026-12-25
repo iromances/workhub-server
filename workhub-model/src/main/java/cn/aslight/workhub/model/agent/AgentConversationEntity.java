@@ -33,10 +33,10 @@ public record AgentConversationEntity(String id, String agentId, String title,
     public static final String SIGNAL = "SIGNAL";
     public static final String TICKET_RECHECK = "TICKET_RECHECK";
     /**
-     * REQ-f28567e3：IM 群里 @ 数字分身发起的任务会话，来源引用是 IM 任务号，每个任务各开一个会话；
+     * REQ-f28567e3：会话里 @ 数字分身发起的任务会话，来源引用是平台任务号，每个任务各开一个会话；
      * 发起人是 @ 的人，不是员工归属人，按任务记录准入。
      */
-    public static final String IM_TASK = "IM_TASK";
+    public static final String AGENT_TASK = "AGENT_TASK";
     /**
      * REQ-e28a2785：测试轮次的自动执行会话，来源引用是轮次编号；员工在这一轮里执行用例并通过
      * report_test_case_results 回写结果，发起人是点「启动」的人。
@@ -68,6 +68,6 @@ public record AgentConversationEntity(String id, String agentId, String title,
                 || ISSUE_FIX.equals(source) || TICKET_DEV.equals(source)
                 || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source) || orgSource(source)
                 || SIGNAL.equals(source) || TICKET_RECHECK.equals(source)
-                || IM_TASK.equals(source) || TEST_EXECUTE.equals(source);
+                || AGENT_TASK.equals(source) || TEST_EXECUTE.equals(source);
     }
 }

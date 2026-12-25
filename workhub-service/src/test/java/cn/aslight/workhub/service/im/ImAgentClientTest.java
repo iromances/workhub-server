@@ -45,7 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * REQ-f28567e3 T-02：IM 出站客户端。用 JDK 自带的 HttpServer 起一个本地假 IM 平台，核对每个接口的请求与返回、
+ * REQ-f28567e3 T-02：接入平台出站客户端。用 JDK 自带的 HttpServer 起一个本地假接入平台，核对每个接口的请求与返回、
  * 失败归类、超时和密钥不外露。
  *
  * <p>样本的字段名按 2026-12-23 在真实平台上的实测整理（/me、心跳、任务列表、接单、上下文、交回），
@@ -322,14 +322,14 @@ class ImAgentClientTest {
         assertEquals("application/json; charset=utf-8", complete.header("Content-type"));
         assertEquals("查到了：12 月 30 日上线", JSON.readTree(complete.body()).path("text").asText());
 
-        ImReceipt failed = client.fail(base, TOKEN, TASK, ImAgentClient.REASON_UNSUPPORTED, "你的 IM 账号还没有对应 WorkHub 账号");
+        ImReceipt failed = client.fail(base, TOKEN, TASK, ImAgentClient.REASON_UNSUPPORTED, "你的平台账号还没有对应 WorkHub 账号");
         assertEquals("failed", failed.status());
         Recorded fail = requests.get(1);
         assertEquals("POST /agent/v1/tasks/" + TASK + "/fail", fail.method() + " " + fail.path());
         assertEquals("wh-fail-" + TASK, fail.header("Idempotency-key"));
         JsonNode body = JSON.readTree(fail.body());
         assertEquals("unsupported", body.path("reason").asText());
-        assertEquals("你的 IM 账号还没有对应 WorkHub 账号", body.path("message").asText());
+        assertEquals("你的平台账号还没有对应 WorkHub 账号", body.path("message").asText());
     }
 
     @Test

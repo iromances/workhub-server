@@ -112,7 +112,7 @@ public class McpCapabilityCatalog {
         register(map, "submit_delivery", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工交付验证", true, true, "HIGH");
         register(map, "memory_save", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "保存数字员工记忆", true, true, "HIGH");
         register(map, "memory_delete", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "删除数字员工记忆", true, true, "HIGH");
-        // REQ-f28567e3：IM 轮次里把需要归属人本人处理的问题转达给他。只对 IM 轮次开放，同样不对外部开放。
+        // REQ-f28567e3：平台任务轮次里把需要归属人本人处理的问题转达给他。只对平台任务轮次开放，同样不对外部开放。
         register(map, cn.aslight.workhub.service.im.ImTurnToolPolicy.NOTIFY_OWNER_TOOL, McpCapabilityGroup.INTERNAL_AGENT_ONLY,
                 "转达问题给数字员工归属人", true, true, "HIGH");
         // REQ-2f35ccc2：组织关系。只说明责任分工，沿关系派发与汇报会消耗对方的模型调用，同样不对外部开放。

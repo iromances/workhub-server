@@ -22,7 +22,7 @@ import java.util.UUID;
  * 员工消息的状态由关联轮次合成（REPLYING/COMPLETED/FAILED/STOPPED/INTERRUPTED），消息表不单独保存状态；
  * 轮次入队经 {@link AgentWorkbenchService#enqueueTurn}，复用排队、租约、心跳与取消。
  * 系统发起的工作（REQ-c051a911：定时、需求 AI 开发、问题修复）由 {@link #startSystemTurn} 建会话并写入第一条使用者消息；
- * IM 群里 @ 数字分身的任务（REQ-f28567e3）由 {@link #startImTurn} 发起，发起人是 @ 的人，不是员工归属人。
+ * 会话里 @ 数字分身的任务（REQ-f28567e3）由 {@link #startImTurn} 发起，发起人是 @ 的人，不是员工归属人。
  */
 @Service
 public class AgentConversationService {
@@ -32,7 +32,7 @@ public class AgentConversationService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
-    /** REQ-f28567e3：IM 任务的轮次在建好会话后把会话登记到任务记录上，准入据此核对；未装配时发起不了 IM 轮次。 */
+    /** REQ-f28567e3：平台任务的轮次在建好会话后把会话登记到任务记录上，准入据此核对；未装配时发起不了平台任务轮次。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private cn.aslight.workhub.dao.im.AgentImTaskMapper imTasks;
     /** 会话列表摘要长度：最近一条消息截断展示，不落全文。 */
@@ -283,37 +283,37 @@ public class AgentConversationService {
     }
 
     /**
-     * IM 任务发起一轮（REQ-f28567e3）：群成员在 IM 里 @ 数字分身，平台替数字员工开一轮；发起人是 @ 的人，不是员工归属人。
-     * 每个任务各开一个会话（sourceRef 是 IM 任务号）。会话建好后、入队前写入模型和推理强度——会话级覆盖只在这一步写
+     * 平台任务发起一轮（REQ-f28567e3）：群成员在接入平台里 @ 数字分身，平台替数字员工开一轮；发起人是 @ 的人，不是员工归属人。
+     * 每个任务各开一个会话（sourceRef 是平台任务号）。会话建好后、入队前写入模型和推理强度——会话级覆盖只在这一步写
      * 才赶得上入队时的快照——并把会话登记到任务记录上，入队与执行中的准入据此放行。同一个任务只能发起一次。
      * model 为空表示沿用员工自己的模型。
      */
     @Transactional
     public SystemTurn startImTurn(String agentId, String sourceRef, String title, String content, String requestedBy,
                                   AgentConfigurationModelService.Selection model) {
-        if (sourceRef == null || sourceRef.isBlank()) throw new IllegalArgumentException("IM 任务号不能为空");
-        return startTurn(agentId, AgentConversationEntity.IM_TASK, sourceRef, title, content, requestedBy, null,
+        if (sourceRef == null || sourceRef.isBlank()) throw new IllegalArgumentException("平台任务号不能为空");
+        return startTurn(agentId, AgentConversationEntity.AGENT_TASK, sourceRef, title, content, requestedBy, null,
                 (agent, conversation) -> prepareImTurn(agent, conversation, model));
     }
 
-    /** IM 轮次入队前的两件事：写会话级模型（与页面换模型同一套校验，且须是员工当前接入上的模型），再把会话登记到任务记录上。 */
+    /** 平台任务轮次入队前的两件事：写会话级模型（与页面换模型同一套校验，且须是员工当前接入上的模型），再把会话登记到任务记录上。 */
     private void prepareImTurn(AgentDefinitionEntity agent, AgentConversationEntity conversation,
                                AgentConfigurationModelService.Selection model) {
-        if (imTasks == null) throw new IllegalStateException("IM 任务存储未装配，不能发起 IM 轮次");
+        if (imTasks == null) throw new IllegalStateException("平台任务存储未装配，不能发起平台任务轮次");
         var now = now();
         if (model != null) {
             // 会话级覆盖只换模型名，接入仍是员工自己的：别的接入上的模型在这里写不进去，入队后也跑不起来。
             var current = json.readValue(agent.configurationJson(), AgentConfiguration.class);
             if (model.providerConfigId() != null && !model.providerConfigId().equals(current.providerConfigId())) {
-                throw new IllegalArgumentException("所选模型不在该数字员工当前的 AI 接入上，不能用于 IM 轮次");
+                throw new IllegalArgumentException("所选模型不在该数字员工当前的 AI 接入上，不能用于平台任务轮次");
             }
             var selection = workbench.validateConversationModel(agent, model.model(), model.reasoningLevel());
             checkChanged(mapper.updateConversationModel(conversation.id(), selection.model(), selection.reasoningLevel(), now));
         }
         var task = imTasks.findByImTaskId(conversation.sourceRef());
-        if (task == null) throw new IllegalArgumentException("IM 任务不存在: " + conversation.sourceRef());
+        if (task == null) throw new IllegalArgumentException("平台任务不存在: " + conversation.sourceRef());
         if (imTasks.bindConversation(task.getId(), conversation.id(), now) != 1) {
-            throw new IllegalStateException("IM 任务已发起过轮次或已不在待发起状态");
+            throw new IllegalStateException("平台任务已发起过轮次或已不在待发起状态");
         }
     }
 
@@ -325,7 +325,7 @@ public class AgentConversationService {
 
     /**
      * 系统发起的共用流程：建会话或按来源对象复用会话，写入使用者消息与空的员工消息，入队并留审计。
-     * prepared 在会话建好（或复用）之后、写入消息和入队之前执行；IM 轮次用它写会话级模型并登记任务，定时与巡检不传。
+     * prepared 在会话建好（或复用）之后、写入消息和入队之前执行；平台任务轮次用它写会话级模型并登记任务，定时与巡检不传。
      */
     private SystemTurn startTurn(String agentId,String source,String sourceRef,String title,String content,
                                  String requestedBy,AgentScope scope,

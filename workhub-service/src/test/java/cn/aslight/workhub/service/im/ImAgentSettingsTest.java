@@ -13,14 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** REQ-f28567e3：IM 接入的系统配置（组 agent.im）。缺省值、现读、数字不合法时退回默认值。 */
+/** REQ-f28567e3：Agent 接入的系统配置（组 agent.integration）。缺省值、现读、数字不合法时退回默认值。 */
 class ImAgentSettingsTest {
     private final SysConfigService configs = mock(SysConfigService.class);
     private final ImAgentSettings settings = new ImAgentSettings(configs);
 
     @Test
     void nothingConfiguredMeansOffWithDefaultsAndNoModel() {
-        when(configs.findPlainValues("agent.im")).thenReturn(Map.of());
+        when(configs.findPlainValues("agent.integration")).thenReturn(Map.of());
 
         ImAgentSettings.Settings current = settings.current();
 
@@ -37,7 +37,7 @@ class ImAgentSettingsTest {
     @Test
     void valuesAreReadFreshOnEveryCall() {
         Map<String, String> values = new HashMap<>(Map.of("enabled", "false"));
-        when(configs.findPlainValues("agent.im")).thenReturn(values);
+        when(configs.findPlainValues("agent.integration")).thenReturn(values);
 
         assertFalse(settings.current().enabled());
 
@@ -67,7 +67,7 @@ class ImAgentSettingsTest {
         Map<String, String> values = new HashMap<>(Map.of(
                 "enabled", "yes", "defaultRunMode", "REMOTE",
                 "pollIntervalMs", "abc", "maxConcurrentTasks", "0", "resultMaxLength", "-5"));
-        when(configs.findPlainValues("agent.im")).thenReturn(values);
+        when(configs.findPlainValues("agent.integration")).thenReturn(values);
 
         ImAgentSettings.Settings current = settings.current();
 
@@ -80,7 +80,7 @@ class ImAgentSettingsTest {
 
     @Test
     void outOfRangeIntervalsAreClampedToDefaults() {
-        when(configs.findPlainValues("agent.im")).thenReturn(Map.of("pollIntervalMs", "400", "maxConcurrentTasks", "999999"));
+        when(configs.findPlainValues("agent.integration")).thenReturn(Map.of("pollIntervalMs", "400", "maxConcurrentTasks", "999999"));
         ImAgentSettings.Settings current = settings.current();
         assertEquals(2_000, current.pollIntervalMs(), "比连接器一轮（1 秒）还小没有意义");
         assertEquals(4, current.maxConcurrentTasks());

@@ -10,7 +10,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * IM 接入的系统配置（REQ-f28567e3，Design 3.5 的配置项表，组 agent.im）。每次都现读，管理员在系统配置页改了立即生效：
+ * Agent 接入的系统配置（REQ-f28567e3，Design 3.5 的配置项表，组 agent.integration）。每次都现读，管理员在系统配置页改了立即生效：
  * 关掉 enabled，连接器下一轮就停。
  *
  * <p>值在库里都是 TEXT，由这里转成数字。缺的键取默认值；enabled 缺省是关。数字填得不合法时取默认值并记一条告警
@@ -19,7 +19,7 @@ import java.util.Map;
 @Service
 public class ImAgentSettings {
 
-    public static final String CONFIG_GROUP = "agent.im";
+    public static final String CONFIG_GROUP = "agent.integration";
     public static final String DEFAULT_RUN_MODE = "SERVER";
     public static final int DEFAULT_POLL_INTERVAL_MS = 2_000;
     public static final int DEFAULT_MAX_CONCURRENT_TASKS = 4;
@@ -32,7 +32,7 @@ public class ImAgentSettings {
     private static final Logger log = LoggerFactory.getLogger(ImAgentSettings.class);
 
     /**
-     * agent.im 这组配置的当前值。defaultModel、defaultReasoningLevel 没有配置时为 null，
+     * agent.integration 这组配置的当前值。defaultModel、defaultReasoningLevel 没有配置时为 null，
      * 新建数字员工时由绑定服务给出明确的错误。
      */
     public record Settings(boolean enabled, String defaultRunMode, String defaultModel, String defaultReasoningLevel,
@@ -47,7 +47,7 @@ public class ImAgentSettings {
         this.configs = configs;
     }
 
-    /** 现读一遍 agent.im 这组配置。 */
+    /** 现读一遍 agent.integration 这组配置。 */
     public Settings current() {
         Map<String, String> values = configs == null ? Map.of() : configs.findPlainValues(CONFIG_GROUP);
         return new Settings(
@@ -73,7 +73,7 @@ public class ImAgentSettings {
             parsed = Integer.MIN_VALUE;
         }
         if (parsed < min || parsed > max) {
-            warn("系统配置 agent.im." + key + " 的值「" + raw + "」不是 " + min + " 到 " + max + " 之间的整数，暂按默认值 " + defaultValue + " 处理");
+            warn("系统配置 agent.integration." + key + " 的值「" + raw + "」不是 " + min + " 到 " + max + " 之间的整数，暂按默认值 " + defaultValue + " 处理");
             return defaultValue;
         }
         return parsed;
