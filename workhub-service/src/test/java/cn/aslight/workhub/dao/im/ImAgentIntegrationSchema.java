@@ -10,14 +10,15 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * REQ-f28567e3 的 H2（MODE=MySQL）测试底座：迁移前的表、一期迁移、改名迁移的拆分与执行。
+ * REQ-f28567e3 的 H2（MODE=MySQL）测试底座：迁移前的表、一期迁移、改名迁移、关联迁移的拆分与执行。
  * 权限表与快照沿用 {@link PermissionTestSchema}；配置项表和数字员工表取真实迁移的建表语句；
  * pm_agent_run 只建对账查询用到的三列。拆分规则与其他迁移的验收用例一致（脚本里的字符串不含分号）。
  * service.im 包里需要库的测试也从这里建表，与 dao.im 的用例共用同一份结构。
  *
- * <p>需要库的用例调 {@link #migrate}：依次执行一期迁移和改名迁移，库里的表名、列名与真实库一致。
+ * <p>需要库的用例调 {@link #migrate}：依次执行一期迁移、改名迁移和关联迁移，库里的表名、列名与真实库一致。
  * 改名迁移用的是 MySQL 8 的写法（RENAME TABLE、CHANGE COLUMN、RENAME INDEX），H2 不认这三种，
  * {@link #namingStatements} 把它们换成 H2 认的等价写法再执行，改名与数据的逻辑不变；
+ * 关联迁移里一条 ALTER TABLE 带几个子句的写法 H2 也不认，{@link #linkStatements} 同样换成等价写法。
  * MySQL 上的真实语法由 ImAgentIntegrationMigrationTest 用 Flyway 的 MySQL 解析器校验。
  */
 public final class ImAgentIntegrationSchema {
@@ -28,6 +29,9 @@ public final class ImAgentIntegrationSchema {
     /** 改名迁移（T-20）：带 im 的表、列、索引、配置、权限码、会话来源、任务码改成中性的名字。 */
     static final String NAMING_MIGRATION =
             "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261224_235900__agent_integration_naming.sql";
+    /** 关联迁移（T-23a）：关联表、待送达表、平台任务表加列、新配置项，去掉本地运行方式的数据。 */
+    static final String LINK_MIGRATION =
+            "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261225_030000__agent_integration_link.sql";
     /** 目录「Agent团队」由这条迁移建立，一期迁移的菜单挂在它下面。 */
     static final String AGENT_TEAM_MENU =
             "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261219_200000__agent_team_menu.sql";
@@ -38,6 +42,9 @@ public final class ImAgentIntegrationSchema {
     static final List<String> RENAMED_TABLES = List.of(
             "pm_agent_integration_binding", "pm_agent_integration_task", "pm_agent_integration_group_setting",
             "pm_agent_integration_identity");
+    /** 关联迁移建出来的两张表。 */
+    static final List<String> LINK_TABLES = List.of(
+            "pm_agent_integration_link", "pm_agent_integration_peer_outbox");
 
     private static final Pattern RENAME_PAIR = Pattern.compile("(\\w+)\\s+TO\\s+(\\w+)");
     private static final Pattern CHANGE_COLUMN = Pattern.compile("CHANGE\\s+COLUMN\\s+(\\w+)\\s+(\\w+)");
@@ -118,15 +125,21 @@ public final class ImAgentIntegrationSchema {
         return PermissionTestSchema.statements(MIGRATION);
     }
 
-    /** 一期迁移、改名迁移依次执行完：库里的结构和数据与新名字和真实库一致。先用 {@link #create} 建好基础表再调用。 */
+    /** 一期迁移、改名迁移、关联迁移依次执行完：库里的结构和数据与真实库一致。先用 {@link #create} 建好基础表再调用。 */
     public static void migrate(JdbcTemplate jdbc) {
         statements().forEach(jdbc::execute);
         namingStatements().forEach(jdbc::execute);
+        linkStatements().forEach(jdbc::execute);
     }
 
     /** 改名迁移的全部语句（照脚本原样，MySQL 写法）。 */
     public static List<String> namingMigrationStatements() {
         return PermissionTestSchema.statements(NAMING_MIGRATION);
+    }
+
+    /** 关联迁移的全部语句（照脚本原样，MySQL 写法）。 */
+    public static List<String> linkMigrationStatements() {
+        return PermissionTestSchema.statements(LINK_MIGRATION);
     }
 
     /**
@@ -171,6 +184,66 @@ public final class ImAgentIntegrationSchema {
             }
         }
         return List.copyOf(h2);
+    }
+
+    /**
+     * 关联迁移在 H2 上的等价语句：
+     * <ul>
+     *   <li>CREATE TABLE IF NOT EXISTS、INSERT、UPDATE 原样执行（H2 的 MySQL 模式认得 ENGINE、CHARSET、COLLATE 和列注释）；</li>
+     *   <li>ALTER TABLE … ADD COLUMN …, ADD COLUMN …, ADD KEY … → MySQL 允许一条语句里写几个子句，H2 一次只认一个：
+     *       按不在括号和引号里的逗号拆开，每一段补上 ALTER TABLE 表名；</li>
+     *   <li>ALTER TABLE … MODIFY COLUMN …（只为改列注释，类型和约束原样重述）→ 原样执行：H2 不保留列注释，
+     *       按同样的类型和约束再改一次等于什么都没变。</li>
+     * </ul>
+     * 脚本里出现别的写法时直接报错，免得底座悄悄漏执行一条。
+     */
+    public static List<String> linkStatements() {
+        List<String> h2 = new ArrayList<>();
+        for (String statement : linkMigrationStatements()) {
+            String body = statement.stripLeading();
+            String upper = body.toUpperCase(Locale.ROOT);
+            if (upper.startsWith("CREATE TABLE ") || upper.startsWith("INSERT ") || upper.startsWith("UPDATE ")) {
+                h2.add(statement);
+            } else if (upper.startsWith("ALTER TABLE ") && upper.contains(" ADD COLUMN ")) {
+                int firstClause = upper.indexOf("ADD COLUMN");
+                String head = body.substring(0, firstClause).strip() + " ";
+                for (String clause : splitClauses(body.substring(firstClause))) {
+                    if (!clause.stripLeading().toUpperCase(Locale.ROOT).startsWith("ADD ")) {
+                        throw new IllegalStateException("关联迁移的 ALTER TABLE 里出现了底座不认识的子句：" + statement);
+                    }
+                    h2.add(head + clause.strip());
+                }
+            } else if (upper.startsWith("ALTER TABLE ") && upper.contains(" MODIFY COLUMN ")) {
+                h2.add(statement);
+            } else {
+                throw new IllegalStateException("关联迁移里出现了底座不认识的语句：" + statement);
+            }
+        }
+        return List.copyOf(h2);
+    }
+
+    /** 按不在括号和单引号里的逗号把一段 SQL 拆开。 */
+    private static List<String> splitClauses(String text) {
+        List<String> clauses = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        int depth = 0;
+        boolean quoted = false;
+        for (int index = 0; index < text.length(); index++) {
+            char symbol = text.charAt(index);
+            if (symbol == '\'') quoted = !quoted;
+            if (!quoted) {
+                if (symbol == '(') depth++;
+                if (symbol == ')') depth--;
+                if (symbol == ',' && depth == 0) {
+                    clauses.add(current.toString());
+                    current.setLength(0);
+                    continue;
+                }
+            }
+            current.append(symbol);
+        }
+        clauses.add(current.toString());
+        return clauses;
     }
 
     /**

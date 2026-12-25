@@ -5,6 +5,7 @@ import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -18,8 +19,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import static cn.aslight.workhub.dao.im.ImAgentIntegrationSchema.LINK_TABLES;
 import static cn.aslight.workhub.dao.im.ImAgentIntegrationSchema.NEW_TABLES;
 import static cn.aslight.workhub.dao.im.ImAgentIntegrationSchema.RENAMED_TABLES;
+import static cn.aslight.workhub.service.system.PermissionTestSchema.column;
 import static cn.aslight.workhub.service.system.PermissionTestSchema.grantsByRole;
 import static cn.aslight.workhub.service.system.PermissionTestSchema.intColumn;
 import static cn.aslight.workhub.service.system.PermissionTestSchema.permission;
@@ -37,6 +40,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>T-20 的改名迁移（V20261224_235900）也在这里验收：前三个用例核对一期迁移本身（旧名字），后三个在一期迁移之后执行改名迁移，
  * 核对表、列、索引的新名字、数据的搬迁、防重复与可重复性。改名迁移在 H2 上按 {@code ImAgentIntegrationSchema.namingStatements}
  * 的等价语句执行，MySQL 上的真实语法见 bootstrap 模块的 ImAgentIntegrationMigrationTest。
+ *
+ * <p>T-23a 的关联迁移（V20261225_030000）同理：最后两个用例在改名迁移之后执行它，核对两张新表和唯一键、平台任务表加列、
+ * 本地运行方式的数据去掉、新配置项，以及数据语句的防重复与可重复性（{@code ImAgentIntegrationSchema.linkStatements}）。
  */
 class ImAgentIntegrationMigrationH2Test {
     private static final String CODE = "agent:im:manage";
@@ -284,6 +290,150 @@ class ImAgentIntegrationMigrationH2Test {
         List<List<String>> first = namingState();
         ImAgentIntegrationSchema.namingStatements().stream().filter(statement -> statement.startsWith("UPDATE")).forEach(jdbc::execute);
         assertEquals(first, namingState(), "重复执行数据语句后配置、权限、授权、会话来源、任务配置都不变");
+    }
+
+    // ================= T-23a：关联迁移（在 H2 上按 ImAgentIntegrationSchema.linkStatements 的等价语句执行）=================
+
+    @Test
+    void linkMigrationCreatesBothTablesAddsTaskColumnsAndDropsLocalRunMode() {
+        seedAfterNaming();
+        int configRows = count("sys_config_item");
+        ImAgentIntegrationSchema.linkStatements().forEach(jdbc::execute);
+
+        // 两张新表都建出来了，且是空表
+        for (String table : LINK_TABLES) {
+            assertEquals(1, tablesNamed(table), table);
+            assertEquals(0, count(table), table);
+        }
+
+        // 关联表：同一个对方 Agent 对一个云端分身只有一条，凭据的摘要唯一；类型不同的对方 Agent 是另一条
+        insertLink(1L, "agent-1", "LOCAL", "peer-1", "hash-1", "shihao");
+        Map<String, Object> link = jdbc.queryForMap("SELECT * FROM pm_agent_integration_link WHERE id = 1");
+        assertEquals("agent-1", stringColumn(link, "agent_id"));
+        assertEquals("LOCAL", stringColumn(link, "peer_type"));
+        assertEquals("peer-1", stringColumn(link, "peer_agent_id"));
+        assertEquals("本地助手", stringColumn(link, "peer_agent_name"));
+        assertEquals("http://10.10.8.21:18080/agent/peer", stringColumn(link, "peer_endpoint"));
+        assertEquals("mcp:v1:cipher", stringColumn(link, "peer_token_encrypted"));
+        assertEquals("hash-1", stringColumn(link, "credential_hash"));
+        assertEquals("shihao", stringColumn(link, "peer_username"));
+        assertEquals("ACTIVE", stringColumn(link, "status"));
+        assertEquals(0, ((Number) column(link, "version")).intValue());
+        assertThrows(DuplicateKeyException.class, () -> insertLink(2L, "agent-1", "LOCAL", "peer-1", "hash-2", "shihao"),
+                "同一个对方 Agent 对一个云端分身只有一条");
+        assertThrows(DuplicateKeyException.class, () -> insertLink(3L, "agent-2", "LOCAL", "peer-2", "hash-1", "shihao"),
+                "凭据的摘要唯一");
+        insertLink(4L, "agent-1", "PLATFORM", "peer-1", "hash-4", "shihao");
+        assertEquals(2, count("pm_agent_integration_link"));
+        assertEquals(1, indexColumnCount("pm_agent_integration_link", "idx_agent_integration_link_peer_username", "peer_username"));
+
+        // 待送达表：正文可空，推送次数默认 0；(link_id, message_id) 唯一，不同关联的同一个消息号互不影响
+        insertOutbox(1L, 1L, "reply", "msg-1", "{\"text\":\"好的\"}");
+        Map<String, Object> outbox = jdbc.queryForMap("SELECT * FROM pm_agent_integration_peer_outbox WHERE id = 1");
+        assertEquals("reply", stringColumn(outbox, "type"));
+        assertEquals("msg-1", stringColumn(outbox, "message_id"));
+        assertEquals("{\"text\":\"好的\"}", stringColumn(outbox, "payload"));
+        assertEquals(0, ((Number) column(outbox, "attempts")).intValue());
+        assertEquals("PENDING", stringColumn(outbox, "status"));
+        assertNull(column(outbox, "quote_message_id"));
+        assertThrows(DuplicateKeyException.class, () -> insertOutbox(2L, 1L, "message", "msg-1", null), "同一条消息只入队一次");
+        insertOutbox(3L, 4L, "message", "msg-1", null);
+        assertEquals(2, count("pm_agent_integration_peer_outbox"));
+        assertEquals(3, indexColumnCount("pm_agent_integration_peer_outbox", "idx_agent_integration_peer_outbox_link", null),
+                "关联、状态、下一次推送时间三列的索引");
+
+        // 平台任务表：存量任务的来源是 PLATFORM，没有关联；关联列上有索引
+        Map<String, Object> task = jdbc.queryForMap("SELECT source, link_id FROM pm_agent_integration_task WHERE platform_task_id = 'tsk-1'");
+        assertEquals("PLATFORM", stringColumn(task, "source"));
+        assertNull(column(task, "link_id"));
+        assertEquals(1, indexColumnCount("pm_agent_integration_task", "idx_agent_integration_task_link", "link_id"));
+
+        // 本地运行方式：LOCAL 的绑定改成 SERVER，别的绑定不动；run_mode 仍是非空的 VARCHAR(16)
+        assertEquals(List.of("SERVER", "SERVER"), jdbc.queryForList(
+                "SELECT run_mode FROM pm_agent_integration_binding ORDER BY id", String.class));
+        assertEquals("agt-1", jdbc.queryForObject(
+                "SELECT platform_agent_id FROM pm_agent_integration_binding WHERE id = 1", String.class), "其余的列不动");
+        assertThrows(DataIntegrityViolationException.class,
+                () -> jdbc.update("UPDATE pm_agent_integration_binding SET run_mode = NULL WHERE id = 1"), "仍然非空");
+        assertEquals(16, ((Number) jdbc.queryForObject("SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns "
+                + "WHERE UPPER(table_name) = 'PM_AGENT_INTEGRATION_BINDING' AND UPPER(column_name) = 'RUN_MODE'", Object.class)).intValue(),
+                "仍然是最多 16 个字符");
+
+        // 配置项：默认运行方式的值不再是 LOCAL，备注换成新说法，名称没提 LOCAL 所以不变；待送达保留天数默认 7
+        assertEquals("SERVER", configValue("agent.integration", "defaultRunMode", "plain_value"));
+        assertEquals("经接入平台新建分身的默认运行方式", configValue("agent.integration", "defaultRunMode", "config_name"));
+        assertEquals("SERVER 由 WorkHub 服务器运行分身，已不再提供 LOCAL，本地 Agent 通过关联与云端分身直连",
+                configValue("agent.integration", "defaultRunMode", "remark"));
+        assertEquals("7", configValue("agent.integration", "peerOutboxRetentionDays", "plain_value"));
+        assertEquals("TEXT", configValue("agent.integration", "peerOutboxRetentionDays", "value_type"));
+        assertEquals("待送达消息保留天数", configValue("agent.integration", "peerOutboxRetentionDays", "config_name"));
+        assertEquals("推给对方 Agent 但没送到的消息最多保留多少天，到期丢弃并记告警，填 1 到 365 的整数",
+                configValue("agent.integration", "peerOutboxRetentionDays", "remark"));
+        assertEquals(configRows + 1, count("sys_config_item"), "只多了这一个配置项");
+    }
+
+    @Test
+    void linkMigrationIsRepeatableAndKeepsWhatTheAdministratorChanged() {
+        seedAfterNaming();
+        // 管理员改过默认运行方式的名称和备注，并且已经在新的组里自己建了一个保留天数（14 天）
+        jdbc.update("UPDATE sys_config_item SET config_name = '自己起的名称', remark = '自己写的备注' "
+                + "WHERE config_group = 'agent.integration' AND config_key = 'defaultRunMode'");
+        jdbc.update("INSERT INTO sys_config_item(config_group, config_key, config_name, value_type, plain_value, enabled) "
+                + "VALUES ('agent.integration', 'peerOutboxRetentionDays', '管理员自己建的', 'TEXT', '14', 1)");
+        int configRows = count("sys_config_item");
+        List<String> statements = ImAgentIntegrationSchema.linkStatements();
+        statements.forEach(jdbc::execute);
+
+        // 建表、加列那几条由 Flyway 只执行一次（再执行会报已存在），其余语句全部可重复
+        List<List<String>> first = linkState();
+        statements.stream().filter(statement -> statement.startsWith("UPDATE") || statement.startsWith("INSERT")).forEach(jdbc::execute);
+        assertEquals(first, linkState(), "重复执行数据语句后配置项和运行方式都不变");
+        assertEquals(configRows, count("sys_config_item"), "已存在的键不覆盖，也不多出一行");
+        assertEquals("14", configValue("agent.integration", "peerOutboxRetentionDays", "plain_value"), "管理员自己建的保留");
+        assertEquals("SERVER", configValue("agent.integration", "defaultRunMode", "plain_value"), "值是 LOCAL 时照常改成 SERVER");
+        assertEquals("自己起的名称", configValue("agent.integration", "defaultRunMode", "config_name"), "管理员改过的文字保留");
+        assertEquals("自己写的备注", configValue("agent.integration", "defaultRunMode", "remark"));
+    }
+
+    /** 改名迁移执行完之后（关联迁移之前）的数据：两条绑定，一条 SERVER、一条 LOCAL；管理员把默认运行方式设成了 LOCAL。 */
+    private void seedAfterNaming() {
+        seedAfterPhaseOne();
+        ImAgentIntegrationSchema.namingStatements().forEach(jdbc::execute);
+        insertRenamedBinding(2L, "agent-2", "agt-2");
+        jdbc.update("UPDATE pm_agent_integration_binding SET run_mode = 'LOCAL' WHERE id = 2");
+        jdbc.update("UPDATE sys_config_item SET plain_value = 'LOCAL' "
+                + "WHERE config_group = 'agent.integration' AND config_key = 'defaultRunMode'");
+    }
+
+    /** 关联迁移动到的数据：绑定的运行方式和配置项的完整状态（不含会自动更新的时间戳）。 */
+    private List<List<String>> linkState() {
+        List<List<String>> state = new ArrayList<>();
+        state.addAll(jdbc.query("SELECT id, agent_id, run_mode, status FROM pm_agent_integration_binding ORDER BY id", (rs, index) -> row(rs, 4)));
+        state.addAll(jdbc.query("SELECT config_group, config_key, config_name, value_type, plain_value, enabled, remark FROM sys_config_item "
+                + "ORDER BY config_group, config_key", (rs, index) -> row(rs, 7)));
+        return state;
+    }
+
+    private void insertLink(long id, String agentId, String peerType, String peerAgentId, String credentialHash, String peerUsername) {
+        jdbc.update("INSERT INTO pm_agent_integration_link(id, agent_id, peer_type, peer_agent_id, peer_agent_name, peer_endpoint, "
+                        + "peer_token_encrypted, credential_hash, peer_username, status, created_by, created_at, updated_at, version) "
+                        + "VALUES (?, ?, ?, ?, '本地助手', 'http://10.10.8.21:18080/agent/peer', 'mcp:v1:cipher', ?, ?, 'ACTIVE', 'system', "
+                        + "'2026-12-25 03:00:00', '2026-12-25 03:00:00', 0)",
+                id, agentId, peerType, peerAgentId, credentialHash, peerUsername);
+    }
+
+    private void insertOutbox(long id, long linkId, String type, String messageId, String payload) {
+        jdbc.update("INSERT INTO pm_agent_integration_peer_outbox(id, link_id, type, message_id, payload, status, created_at) "
+                + "VALUES (?, ?, ?, ?, ?, 'PENDING', '2026-12-25 03:00:00')", id, linkId, type, messageId, payload);
+    }
+
+    /** 某个索引里有几列（column 为 null 时数它的全部列）。 */
+    private int indexColumnCount(String table, String index, String column) {
+        String sql = "SELECT COUNT(*) FROM information_schema.index_columns WHERE UPPER(table_name) = ? AND UPPER(index_name) = ?";
+        return column == null
+                ? jdbc.queryForObject(sql, Integer.class, table.toUpperCase(Locale.ROOT), index.toUpperCase(Locale.ROOT))
+                : jdbc.queryForObject(sql + " AND UPPER(column_name) = ?", Integer.class, table.toUpperCase(Locale.ROOT),
+                        index.toUpperCase(Locale.ROOT), column.toUpperCase(Locale.ROOT));
     }
 
     /** 一期迁移执行完之后、改名之前的数据：四张表各一行，员工已开放，开关已被管理员打开、一个配置项被改过名称，另有一个 IM_TASK 会话和连接器的任务配置。 */
