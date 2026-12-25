@@ -78,6 +78,14 @@ class AiKeyResolverTest {
             assertEquals("接入配置密钥", provider.label());
         }
         verify(mapper, never()).touchLastUsed(anyLong());
+
+        // 公共 AI 密钥未填写：平台数字员工也不可执行，服务器 ZCode 配置里的密钥不兜底
+        when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenReturn(null);
+        var none = resolver.resolve("PLATFORM", null, "ZCODE");
+        assertEquals(ResolvedAiKey.NONE, none.source());
+        assertFalse(none.overrides());
+        assertEquals("密钥未就绪，无法执行", none.label());
+        assertFalse(resolver.publicKeyConfigured());
     }
 
     @Test
@@ -87,7 +95,7 @@ class AiKeyResolverTest {
         var none = resolver.resolve("PRIVATE", "shihao", "ZCODE");
         assertEquals(ResolvedAiKey.NONE, none.source(), "私有员工没有可用的个人密钥就不能在 ZCode 通道执行");
         assertFalse(none.overrides());
-        assertEquals("未登记个人 AI 密钥，无法执行", none.label());
+        assertEquals("密钥未就绪，无法执行", none.label());
         verify(mapper, never()).touchLastUsed(anyLong());
         doReturn(user).when(permissions).requireActiveUser("shihao");
 
@@ -100,13 +108,9 @@ class AiKeyResolverTest {
         assertEquals(ResolvedAiKey.PROVIDER, resolver.resolve("PRIVATE", "shihao", "CODEX").source(), "Codex 与 API 通道仍用接入配置密钥");
         assertEquals(ResolvedAiKey.PROVIDER, resolver.resolve("PRIVATE", "shihao", "API").source());
 
-        // 平台数字员工不受影响：公共密钥未填写时回服务器 ZCode 配置里的密钥
+        // 平台数字员工同样不兜底：公共密钥未填写时不可执行
         when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenReturn(null);
-        var host = resolver.resolve("PLATFORM", null, "ZCODE");
-        assertEquals(ResolvedAiKey.HOST, host.source());
-        assertFalse(host.overrides());
-        assertEquals("服务器 ZCode 配置密钥", host.label());
-        assertFalse(resolver.publicKeyConfigured());
+        assertEquals(ResolvedAiKey.NONE, resolver.resolve("PLATFORM", null, "ZCODE").source());
 
         // 登记过的密文损坏：等同未登记
         when(mapper.findByUserId(7L)).thenAnswer(call -> {
