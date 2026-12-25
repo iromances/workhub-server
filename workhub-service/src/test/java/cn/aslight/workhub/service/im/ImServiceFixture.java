@@ -50,7 +50,7 @@ import static org.mockito.Mockito.when;
 /**
  * REQ-f28567e3 T-05、T-08 服务层测试共用的装配：真实迁移建在 H2 上的绑定表、任务表、账号对应表，
  * 一个内存里的数字员工表（AgentMapper 与 AgentWorkbenchService 的替身背后就是它），账号与权限的替身，
- * 本地的假 IM 平台，以及一个装配好的 {@link ImBindingService}。
+ * 本地的假接入平台，以及一个装配好的 {@link ImBindingService}。
  */
 final class ImServiceFixture implements AutoCloseable {
     static final String TOKEN = "agt-secret-7f3a9c";
@@ -66,7 +66,7 @@ final class ImServiceFixture implements AutoCloseable {
     final Set<String> sharedAgents = new LinkedHashSet<>();
     /** 记下的审计：动作 + payload。 */
     final List<String> audits = new ArrayList<>();
-    /** 系统配置 agent.im 这组的内容，用例按需改。 */
+    /** 系统配置 agent.integration 这组的内容，用例按需改。 */
     final Map<String, String> configValues = new HashMap<>();
     final AgentMapper agents;
     final AgentWorkbenchService workbench;
@@ -158,7 +158,7 @@ final class ImServiceFixture implements AutoCloseable {
         models = mock(AgentConfigurationModelService.class);
         when(models.resolve(MODEL, "high", null)).thenReturn(new AgentConfigurationModelService.Selection(7L, MODEL, "high"));
 
-        // 账号与权限：shihao、wangwu、admin 有 agent:view，noview 没有；admin 另有 agent:im:manage
+        // 账号与权限：shihao、wangwu、admin 有 agent:view，noview 没有；admin 另有 agent:integration:manage
         var permissions = mock(PermissionContextService.class);
         Map<String, Long> accountIds = Map.of("shihao", 1L, "wangwu", 2L, "noview", 3L, "admin", 4L);
         when(permissions.requireActiveUser(anyString())).thenAnswer(call -> {
@@ -169,15 +169,15 @@ final class ImServiceFixture implements AutoCloseable {
             return user;
         });
         Map<Long, List<String>> grants = Map.of(1L, List.of("agent:view", "agent:manage"), 2L, List.of("agent:view"),
-                3L, List.of("system:profile:view"), 4L, List.of("agent:view", "agent:manage", "agent:im:manage", "agent:task:view"));
+                3L, List.of("system:profile:view"), 4L, List.of("agent:view", "agent:manage", "agent:integration:manage", "agent:task:view"));
         when(permissions.permissionCodes(anyLong())).thenAnswer(call -> grants.getOrDefault(call.<Long>getArgument(0), List.of()));
         access = new AgentAccessService(permissions, mock(BusinessLineMapper.class), agents, JSON);
 
         notifications = mock(NotificationService.class);
         permissionUsers = mock(ImPermissionUserMapper.class);
-        when(permissionUsers.listActiveUserNamesWithPermission("agent:im:manage")).thenReturn(List.of("admin"));
+        when(permissionUsers.listActiveUserNamesWithPermission("agent:integration:manage")).thenReturn(List.of("admin"));
         var configs = mock(SysConfigService.class);
-        when(configs.findPlainValues("agent.im")).thenReturn(configValues);
+        when(configs.findPlainValues("agent.integration")).thenReturn(configValues);
         identities = new ImIdentityService(identityMapper, users, tasks, mock(SystemAuditService.class));
         client = new ImAgentClient(HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build(), Duration.ofSeconds(5));
@@ -213,7 +213,7 @@ final class ImServiceFixture implements AutoCloseable {
 
     private SysConfigService configs() {
         var configs = mock(SysConfigService.class);
-        when(configs.findPlainValues("agent.im")).thenReturn(configValues);
+        when(configs.findPlainValues("agent.integration")).thenReturn(configValues);
         return configs;
     }
 

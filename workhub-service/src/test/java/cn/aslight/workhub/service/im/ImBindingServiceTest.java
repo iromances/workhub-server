@@ -14,6 +14,7 @@ import cn.aslight.workhub.model.im.ImAgentImView;
 import cn.aslight.workhub.model.im.ImAgentRenameRequest;
 import cn.aslight.workhub.model.im.ImAgentRenameResponse;
 import cn.aslight.workhub.model.im.ImAgentStatusResponse;
+import cn.aslight.workhub.model.im.ImAccessUpdateRequest;
 import cn.aslight.workhub.model.im.ImBindingListItem;
 import cn.aslight.workhub.model.im.ImEmployeeView;
 import cn.aslight.workhub.model.im.ImEmployeesResponse;
@@ -73,7 +74,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * REQ-f28567e3 T-05：绑定服务。装配见 {@link ImServiceFixture}：绑定表、任务表、账号对应表用真实迁移建在 H2（MODE=MySQL）上，
- * 账号和权限是替身，数字员工的建与启停是替身（背后一个内存表），平台是本地起的假 IM 服务（/me 按用例返回指定编号、401 或 500）。
+ * 账号和权限是替身，数字员工的建与启停是替身（背后一个内存表），平台是本地起的假接入平台（/me 按用例返回指定编号、401 或 500）。
  * 核对 Design 3.2、3.4 的每条规则，以及密钥只以密文入库、不出现在任何返回和审计里。
  */
 class ImBindingServiceTest {
@@ -130,7 +131,7 @@ class ImBindingServiceTest {
         AgentDefinitionEntity agent = agentStore.get(result.workhubAgentId());
         assertNotNull(agent);
         assertTrue(agent.enabled(), "创建后启用");
-        assertEquals("shihao", agent.ownerName(), "归属人是 IM 报文里的 owner");
+        assertEquals("shihao", agent.ownerName(), "归属人是接入平台报文里的 owner");
         AgentConfiguration configuration = JSON.readValue(agent.configurationJson(), AgentConfiguration.class);
         assertEquals(ImBindingService.description(SHIHAO), configuration.description(), "岗位说明用代答默认文案");
         assertEquals(MODEL, configuration.model());
@@ -151,7 +152,7 @@ class ImBindingServiceTest {
         assertEquals(1, platform.count("GET", "/agent/v1/me"));
         verify(models).resolve(MODEL, "high", null);
 
-        // owner 的 IM 标识对应到他的账号，来源 CREATE
+        // owner 的平台标识对应到他的账号，来源 CREATE
         assertEquals(SOURCE_CREATE, db.mapper(ImIdentityMapper.class).findByUsername("shihao").getSource());
         assertEquals("shihao", db.mapper(ImIdentityMapper.class).findByImUserId("shihao").getUsername());
 
@@ -167,7 +168,7 @@ class ImBindingServiceTest {
 
         assertEquals(first, second, "重复调用返回第一次的结果");
         assertEquals(1, agentStore.size(), "不产生第二个员工");
-        assertEquals(1, db.count("pm_agent_im_binding"));
+        assertEquals(1, db.count("pm_agent_integration_binding"));
         assertEquals(1, platform.count("GET", "/agent/v1/me"), "重复调用不再调平台");
         verify(workbench, times(1)).create(any(), anyString());
     }
@@ -178,7 +179,7 @@ class ImBindingServiceTest {
         assertEquals(Code.OWNER_NOT_FOUND, code(() -> service.createAndBind(create("agt-1", "lisi"))), "账号停用也算没有");
 
         assertTrue(agentStore.isEmpty());
-        assertEquals(0, db.count("pm_agent_im_binding"));
+        assertEquals(0, db.count("pm_agent_integration_binding"));
         assertTrue(platform.requests.isEmpty(), "没认出归属人之前不调平台");
     }
 
@@ -187,7 +188,7 @@ class ImBindingServiceTest {
         assertEquals(Code.OWNER_FORBIDDEN, code(() -> service.createAndBind(create("agt-1", "noview"))));
 
         assertTrue(agentStore.isEmpty());
-        assertEquals(0, db.count("pm_agent_im_binding"));
+        assertEquals(0, db.count("pm_agent_integration_binding"));
         assertTrue(platform.requests.isEmpty());
     }
 
@@ -199,16 +200,16 @@ class ImBindingServiceTest {
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> service.createAndBind(create("agt-1", "shihao")));
 
-        assertTrue(failure.getMessage().contains("agent.im.defaultModel=" + MODEL), failure.getMessage());
-        assertTrue(failure.getMessage().contains("agent.im.defaultReasoningLevel=high"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("agent.integration.defaultModel=" + MODEL), failure.getMessage());
+        assertTrue(failure.getMessage().contains("agent.integration.defaultReasoningLevel=high"), failure.getMessage());
         assertTrue(failure.getMessage().contains("所选模型或推理强度不可用"), failure.getMessage());
         assertTrue(agentStore.isEmpty());
-        assertEquals(0, db.count("pm_agent_im_binding"));
+        assertEquals(0, db.count("pm_agent_integration_binding"));
         assertTrue(platform.requests.isEmpty());
 
         // 根本没有配置默认模型
         configValues.put("defaultModel", "");
-        assertTrue(reason(() -> service.createAndBind(create("agt-1", "shihao"))).contains("agent.im.defaultModel"));
+        assertTrue(reason(() -> service.createAndBind(create("agt-1", "shihao"))).contains("agent.integration.defaultModel"));
         assertTrue(agentStore.isEmpty());
     }
 
@@ -232,7 +233,7 @@ class ImBindingServiceTest {
         assertTrue(mismatched.getMessage().contains("agt_someone_else") && mismatched.getMessage().contains("agt_shihao_001"));
 
         assertTrue(agentStore.isEmpty(), "核对不通过时不留半截的员工");
-        assertEquals(0, db.count("pm_agent_im_binding"));
+        assertEquals(0, db.count("pm_agent_integration_binding"));
         assertNull(db.mapper(ImIdentityMapper.class).findByUsername("shihao"), "也没有留下账号对应");
     }
 
@@ -249,7 +250,7 @@ class ImBindingServiceTest {
                 () -> service.createAndBind(unreachable)).category(), "连不上平台");
 
         assertTrue(agentStore.isEmpty());
-        assertEquals(0, db.count("pm_agent_im_binding"));
+        assertEquals(0, db.count("pm_agent_integration_binding"));
     }
 
     @Test
@@ -265,23 +266,23 @@ class ImBindingServiceTest {
         assertEquals("runMode 只能是 SERVER 或 LOCAL", reason(() -> service.createAndBind(
                 new ImAgentCreateRequest("agt-bad", "石浩分身", "REMOTE",
                         new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN)))));
-        assertEquals(2, db.count("pm_agent_im_binding"));
+        assertEquals(2, db.count("pm_agent_integration_binding"));
     }
 
     @Test
     void invalidRequestsAreRejectedBeforeAnythingIsWritten() {
-        assertEquals("imAgentId 不能为空", reason(() -> service.createAndBind(
+        assertEquals("agentId 不能为空", reason(() -> service.createAndBind(
                 new ImAgentCreateRequest(" ", "石浩分身", null, new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN)))));
         assertEquals("owner 不能为空", reason(() -> service.createAndBind(
                 new ImAgentCreateRequest("agt-1", "石浩分身", null, null, new ImAccess(platform.base, TOKEN)))));
-        assertEquals("IM 网关地址必须以 http:// 或 https:// 开头", reason(() -> service.createAndBind(
+        assertEquals("平台网关地址必须以 http:// 或 https:// 开头", reason(() -> service.createAndBind(
                 new ImAgentCreateRequest("agt-1", "石浩分身", null, new ImOwner("shihao", "石浩", null), new ImAccess("10.0.0.1:11010", TOKEN)))));
         IllegalArgumentException leaked = assertThrows(IllegalArgumentException.class, () -> service.createAndBind(
                 new ImAgentCreateRequest("agt-1", "石浩分身", null, new ImOwner("shihao", "石浩", null),
                         new ImAccess(platform.base, "abc\ndef"))));
         assertEquals("分身接入密钥含有空白或非 ASCII 字符", leaked.getMessage());
 
-        assertEquals(0, db.count("pm_agent_im_binding"));
+        assertEquals(0, db.count("pm_agent_integration_binding"));
         assertTrue(platform.requests.isEmpty());
     }
 
@@ -301,26 +302,26 @@ class ImBindingServiceTest {
         ImAgentBindingResult mine = service.bindExisting("agt-1", bind(own, "agt-1", "shihao"));
         assertEquals(own, mine.workhubAgentId());
         assertEquals("周报助手", mine.name());
-        assertEquals("agt-1分身", bindings().findByAgentId(own).getImAgentName(), "IM 里的显示名以平台 /me 为准");
+        assertEquals("agt-1分身", bindings().findByAgentId(own).getImAgentName(), "接入平台里的显示名以平台 /me 为准");
         assertEquals(ImBindingService.INTEGRATION_ACTOR, bindings().findByAgentId(own).getCreatedBy());
 
         // 别人不能绑定非公共员工
         assertEquals(Code.OWNER_FORBIDDEN, code(() -> service.bindExisting("agt-2", bind(other, "agt-2", "wangwu"))));
         assertNull(bindings().findByAgentId(other));
 
-        // 公共员工：任何已对应的 IM 用户都可以发起
+        // 公共员工：任何已对应的平台用户都可以发起
         assertEquals(publicOne, service.bindExisting("agt-3", bind(publicOne, "agt-3", "wangwu")).workhubAgentId());
         assertEquals("wangwu", db.mapper(ImIdentityMapper.class).findByImUserId("wangwu").getUsername());
 
         // 停用的员工不能绑定
-        assertEquals("数字员工已停用，启用后才能绑定到 IM", reason(() -> service.bindExisting("agt-4", bind(disabled, "agt-4", "shihao"))));
+        assertEquals("数字员工已停用，启用后才能绑定到接入平台", reason(() -> service.bindExisting("agt-4", bind(disabled, "agt-4", "shihao"))));
         // 归属人没有 agent:view 的员工不能绑定，哪怕是公共员工
         assertEquals(Code.OWNER_FORBIDDEN, code(() -> service.bindExisting("agt-5", bind(weak, "agt-5", "wangwu"))));
         // 员工不存在；发起人没有账号
         assertTrue(reason(() -> service.bindExisting("agt-6", bind("no-such-agent", "agt-6", "shihao"))).startsWith("数字员工不存在"));
         assertEquals(Code.OWNER_NOT_FOUND, code(() -> service.bindExisting("agt-7", bind(other, "agt-7", "stranger"))));
 
-        assertEquals(2, db.count("pm_agent_im_binding"));
+        assertEquals(2, db.count("pm_agent_integration_binding"));
         assertNoTokenLeak();
     }
 
@@ -331,21 +332,21 @@ class ImBindingServiceTest {
         service.bindExisting("agt-1", bind(own, "agt-1", "shihao"));
         AgentImBindingEntity binding = bindings().findByAgentId(own);
 
-        // 同一个 IM Agent 再绑别的员工；同一个员工再绑别的 IM Agent
+        // 同一个平台 Agent 再绑别的员工；同一个员工再绑别的平台 Agent
         assertEquals(Code.AGENT_ALREADY_BOUND, code(() -> service.bindExisting("agt-1", bind(another, "agt-1", "shihao"))));
         assertEquals(Code.AGENT_ALREADY_BOUND, code(() -> service.bindExisting("agt-2", bind(own, "agt-2", "shihao"))));
-        // 密钥失效的绑定：IM 侧不能覆盖，要由管理员重新绑定
+        // 密钥失效的绑定：平台侧不能覆盖，要由管理员重新绑定
         bindings().markTokenInvalid(binding.getId(), NOW);
         assertEquals(Code.AGENT_ALREADY_BOUND, code(() -> service.bindExisting("agt-2", bind(own, "agt-2", "shihao"))));
-        assertEquals(1, db.count("pm_agent_im_binding"));
+        assertEquals(1, db.count("pm_agent_integration_binding"));
 
-        // 删除同步留下的旧绑定：IM 侧重新绑定已有员工时在原行上重新启用
+        // 删除同步留下的旧绑定：平台侧重新绑定已有员工时在原行上重新启用
         bindings().markRemoved(binding.getId(), NOW);
         ImAgentBindingResult revived = service.bindExisting("agt-9", bind(own, "agt-9", "shihao"));
         assertEquals(own, revived.workhubAgentId());
         assertEquals(STATUS_ACTIVE, revived.status());
         assertEquals("agt-9", bindings().findByAgentId(own).getImAgentId());
-        assertEquals(1, db.count("pm_agent_im_binding"), "仍是同一行，任务记录还挂在它下面");
+        assertEquals(1, db.count("pm_agent_integration_binding"), "仍是同一行，任务记录还挂在它下面");
     }
 
     // ================= 改名、删除、状态 =================
@@ -392,7 +393,7 @@ class ImBindingServiceTest {
         assertEquals(STATUS_REJECTED, tasks().findById(rejected).getStatus());
         assertEquals(STATUS_REPORTED, tasks().findById(reported).getStatus(), "已交回的不动");
 
-        // 在途任务向 IM 报了失败
+        // 在途任务向接入平台报了失败
         var report = platform.last("POST", "/agent/v1/tasks/tsk-in-flight/fail");
         assertNotNull(report);
         assertEquals("Bearer " + TOKEN, report.header("Authorization"));
@@ -419,7 +420,7 @@ class ImBindingServiceTest {
 
         assertFalse(agentStore.get(agentId).enabled(), "退回直接停用，删除同步不会卡在停用这一步");
         assertEquals(STATUS_REMOVED, bindings().findByImAgentId("agt_shihao_001").getStatus());
-        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("IM_REMOVE_DISABLE")));
+        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("AGENT_INTEGRATION_REMOVE_DISABLE")));
     }
 
     @Test
@@ -472,14 +473,14 @@ class ImBindingServiceTest {
         Map<String, ImEmployeeView> byId = new LinkedHashMap<>();
         response.employees().forEach(employee -> byId.put(employee.workhubAgentId(), employee));
         assertEquals(Set.of(online, disabled, ownPublic, longDescription, foreignPublic), byId.keySet(),
-                "名下的全部员工，加上开放到 IM 且启用的公共员工；别人停用的、没开放的不列");
+                "名下的全部员工，加上开放给接入平台且启用的公共员工；别人停用的、没开放的不列");
 
         ImEmployeeView bound = byId.get(online);
         assertTrue(bound.enabled());
         assertTrue(bound.online(), "45 秒内有心跳");
         assertFalse(bound.shared());
-        assertEquals("agt-online", bound.imAgentId());
-        assertEquals("agt-online名", bound.imAgentName());
+        assertEquals("agt-online", bound.agentId());
+        assertEquals("agt-online名", bound.agentName());
         assertEquals("SERVER", bound.runMode());
         assertFalse(bound.canBind(), "已绑定的不能再绑");
         assertEquals(MODEL, bound.model());
@@ -488,7 +489,7 @@ class ImBindingServiceTest {
         assertFalse(byId.get(foreignPublic).online(), "最近一次心跳在 45 秒之外");
         assertTrue(byId.get(foreignPublic).shared());
         assertEquals("王五", byId.get(foreignPublic).ownerDisplayName());
-        assertNull(byId.get(disabled).imAgentId(), "未绑定时为空");
+        assertNull(byId.get(disabled).agentId(), "未绑定时为空");
         assertNull(byId.get(disabled).runMode());
         assertFalse(byId.get(disabled).canBind(), "未绑定但没启用");
         assertTrue(byId.get(ownPublic).canBind(), "未绑定且启用");
@@ -502,10 +503,10 @@ class ImBindingServiceTest {
 
         assertEquals(Code.OWNER_NOT_FOUND, code(() -> service.employees("stranger", null)));
         assertEquals(Code.OWNER_NOT_FOUND, code(() -> service.employees("lisi", null)), "账号停用");
-        assertEquals("imUserId 与 email 至少要提供一个", reason(() -> service.employees(" ", " ")));
+        assertEquals("userId 与 email 至少要提供一个", reason(() -> service.employees(" ", " ")));
     }
 
-    // ================= 登录态：开放到 IM、绑定状态、绑定列表、手工绑定 =================
+    // ================= 登录态：开放给接入平台、绑定状态、绑定列表、手工绑定 =================
 
     @Test
     void sharedToggleAndBindingStatusRespectOwnership() {
@@ -519,14 +520,14 @@ class ImBindingServiceTest {
         assertNull(unbound.binding());
         assertFalse(unbound.shared());
 
-        // 只有归属人或持 agent:im:manage 的人能改
-        assertEquals("只有归属人或持 agent:im:manage 的人可以修改「开放到 IM」",
+        // 只有归属人或持 agent:integration:manage 的人能改
+        assertEquals("只有归属人或持 agent:integration:manage 的人可以修改「开放给接入平台」",
                 assertThrows(AccessDeniedException.class, () -> service.setShared(agentId, true, "wangwu")).getMessage());
         assertTrue(service.setShared(agentId, true, "shihao").shared());
         assertTrue(sharedAgents.contains(agentId));
-        assertFalse(service.setShared(agentId, false, "admin").shared(), "持 agent:im:manage 的管理员也能改");
-        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("IM_SHARED_ON")));
-        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("IM_SHARED_OFF")));
+        assertFalse(service.setShared(agentId, false, "admin").shared(), "持 agent:integration:manage 的管理员也能改");
+        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("AGENT_INTEGRATION_SHARED_ON")));
+        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("AGENT_INTEGRATION_SHARED_OFF")));
 
         // 持 agent:manage 的人能看别人的员工的接入状态；普通人不能
         assertEquals(agentId, service.agentIm(agentId, "admin").agentId());
@@ -549,8 +550,8 @@ class ImBindingServiceTest {
         assertTrue(item.agentEnabled());
         assertEquals("shihao", item.ownerUserName());
         assertEquals("石浩", item.ownerDisplayName());
-        assertEquals("agt_shihao_001", item.imAgentId());
-        assertEquals("石浩分身", item.imAgentName());
+        assertEquals("agt_shihao_001", item.platformAgentId());
+        assertEquals("石浩分身", item.platformAgentName());
         assertEquals("SERVER", item.runMode());
         assertEquals(STATUS_ACTIVE, item.status());
         assertTrue(item.online());
@@ -567,7 +568,7 @@ class ImBindingServiceTest {
         platform.me("agt-1", "一分身");
         ImAgentImView view = service.bindManual(agentId, platform.base, TOKEN2, "admin");
         assertTrue(view.bound());
-        assertEquals("agt-1", view.binding().imAgentId());
+        assertEquals("agt-1", view.binding().platformAgentId());
         assertEquals(STATUS_ACTIVE, view.binding().status());
         assertEquals("admin", bindings().findByAgentId(agentId).getCreatedBy());
         assertEquals(TOKEN2, service.access(bindings().findByAgentId(agentId)).token());
@@ -590,16 +591,16 @@ class ImBindingServiceTest {
         // 删除同步之后：原行重新启用到新的分身
         bindings().markRemoved(bindings().findByAgentId(agentId).getId(), NOW);
         platform.me("agt-9", "九号分身");
-        assertEquals("agt-9", service.bindManual(agentId, platform.base, TOKEN, "admin").binding().imAgentId());
-        assertEquals(1, db.count("pm_agent_im_binding"), "仍是同一行");
+        assertEquals("agt-9", service.bindManual(agentId, platform.base, TOKEN, "admin").binding().platformAgentId());
+        assertEquals(1, db.count("pm_agent_integration_binding"), "仍是同一行");
 
         // 平台拒绝密钥；员工停用
         platform.route("GET", "/agent/v1/me",
                 recorded -> Reply.json(403, "{\"error\":{\"code\":\"FORBIDDEN\",\"message\":\"revoked\"}}"));
         assertEquals(Code.TOKEN_INVALID, code(() -> service.bindManual(another, platform.base, TOKEN, "admin")));
         String disabled = agent("停用助手", "shihao", false, "说明");
-        assertEquals("数字员工已停用，启用后才能绑定到 IM", reason(() -> service.bindManual(disabled, platform.base, TOKEN, "admin")));
-        assertEquals(1, db.count("pm_agent_im_binding"));
+        assertEquals("数字员工已停用，启用后才能绑定到接入平台", reason(() -> service.bindManual(disabled, platform.base, TOKEN, "admin")));
+        assertEquals(1, db.count("pm_agent_integration_binding"));
         assertNoTokenLeak();
     }
 
@@ -609,7 +610,7 @@ class ImBindingServiceTest {
         AgentImBindingEntity binding = bindings().findByImAgentId("agt_shihao_001");
         bindings().markOnline(binding.getId(), NOW);
 
-        assertTrue(service.revoke(binding, "IM 平台拒绝了分身密钥（HTTP 401）"));
+        assertTrue(service.revoke(binding, "接入平台拒绝了分身密钥（HTTP 401）"));
 
         AgentImBindingEntity revoked = bindings().findById(binding.getId());
         assertEquals(STATUS_TOKEN_INVALID, revoked.getStatus());
@@ -618,16 +619,130 @@ class ImBindingServiceTest {
         assertEquals(TOKEN, service.access(revoked).token(), "密钥本身还在，换新密钥重新绑定前原样保留");
 
         assertFalse(service.revoke(binding, "又一次"), "只生效一次");
-        // 只通知 agent:im:manage 的持有人；通知里写清是哪个分身、该怎么办，没有密钥
+        // 只通知 agent:integration:manage 的持有人；通知里写清是哪个分身、该怎么办，没有密钥
         ArgumentCaptor<String> content = ArgumentCaptor.forClass(String.class);
-        verify(notifications, times(1)).createSystemNotification(eq("admin"), eq("IM_AGENT"), contains("石浩分身"),
-                content.capture(), isNull(), isNull(), startsWith("im-token-invalid-"));
+        verify(notifications, times(1)).createSystemNotification(eq("admin"), eq("AGENT_INTEGRATION_AGENT"), contains("石浩分身"),
+                content.capture(), isNull(), isNull(), startsWith("agent-integration-token-invalid-"));
         assertTrue(content.getValue().contains("agt_shihao_001"));
         assertTrue(content.getValue().contains("重新手工绑定"));
         assertFalse(content.getValue().contains(TOKEN));
         verify(notifications, never()).createSystemNotification(eq("shihao"), any(), any(), any(), any(), any(), any());
-        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("IM_TOKEN_INVALID")));
+        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("AGENT_INTEGRATION_TOKEN_INVALID")));
         assertNoTokenLeak();
+    }
+
+    // ================= T-21：更新接入密钥 =================
+
+    @Test
+    void updateAccessReplacesTheKeyAndGatewayOnlyAfterThePlatformConfirmsThem() {
+        service.createAndBind(create("agt_shihao_001", "shihao"));
+        String newGateway = platform.base + "/agent/v1";
+
+        ImAgentBindingResult result = service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(newGateway, TOKEN2));
+
+        // 返回与新建相同的绑定结果
+        assertEquals(bindings().findByImAgentId("agt_shihao_001").getAgentId(), result.workhubAgentId());
+        assertEquals("石浩分身", result.name());
+        assertEquals(MODEL, result.model());
+        assertEquals("SERVER", result.runMode());
+        assertEquals(STATUS_ACTIVE, result.status());
+        // 换了密文和网关；平台 Agent 编号、显示名、运行方式不动
+        AgentImBindingEntity binding = bindings().findByImAgentId("agt_shihao_001");
+        assertEquals(newGateway, binding.getImGateway());
+        assertTrue(binding.getImTokenEncrypted().startsWith("mcp:v1:"), "库里仍是密文");
+        assertFalse(binding.getImTokenEncrypted().contains(TOKEN2));
+        assertEquals(TOKEN2, service.access(binding).token(), "换成了新密钥");
+        assertEquals("agt_shihao_001", binding.getImAgentId());
+        assertEquals("石浩分身", binding.getImAgentName());
+        assertEquals("SERVER", binding.getRunMode());
+        // 核对用的是新密钥：请求头里是新密钥，不是旧的
+        assertEquals("Bearer " + TOKEN2, platform.last("GET", "/agent/v1/me").header("Authorization"));
+        assertEquals(2, platform.count("GET", "/agent/v1/me"), "新建时核对一次、更新时核对一次");
+        assertTrue(audits.stream().anyMatch(audit -> audit.startsWith("AGENT_INTEGRATION_ACCESS_UPDATE ")
+                && audit.contains("\"platformAgentId\":\"agt_shihao_001\"")), () -> "缺少更新接入密钥的审计：" + audits);
+        assertFalse(JSON.writeValueAsString(result).contains(TOKEN2));
+        assertNoTokenLeak();
+    }
+
+    @Test
+    void updateAccessRevivesABindingWhoseKeyStoppedWorking() {
+        service.createAndBind(create("agt_shihao_001", "shihao"));
+        AgentImBindingEntity binding = bindings().findByImAgentId("agt_shihao_001");
+        bindings().markTokenInvalid(binding.getId(), NOW);
+        assertTrue(bindings().listConnectorBindings().isEmpty(), "失效后连接器不再管它");
+
+        ImAgentBindingResult result = service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(null, TOKEN2));
+
+        assertEquals(STATUS_ACTIVE, result.status());
+        AgentImBindingEntity revived = bindings().findById(binding.getId());
+        assertEquals(STATUS_ACTIVE, revived.getStatus(), "密钥失效的绑定回到启用");
+        assertEquals(platform.base, revived.getImGateway(), "不传网关时保持原值");
+        assertEquals(TOKEN2, service.access(revived).token());
+        assertEquals(1, bindings().listConnectorBindings().size(), "连接器下一轮接着为它发心跳");
+        assertEquals(1, db.count("pm_agent_integration_binding"), "仍是同一行");
+
+        // 网关是空白同样保持原值
+        bindings().markTokenInvalid(binding.getId(), NOW);
+        assertEquals(STATUS_ACTIVE, service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest("   ", TOKEN)).status());
+        assertEquals(platform.base, bindings().findById(binding.getId()).getImGateway());
+    }
+
+    @Test
+    void updateAccessSavesNothingWhenThePlatformRejectsTheKeyOrItBelongsToAnotherAgent() {
+        service.createAndBind(create("agt_shihao_001", "shihao"));
+        String cipherBefore = bindings().findByImAgentId("agt_shihao_001").getImTokenEncrypted();
+
+        // 密钥能用，但 /me 返回的是别的平台 Agent：TOKEN_INVALID
+        platform.me("agt_someone_else", "别人的分身");
+        BindingException mismatched = assertThrows(BindingException.class,
+                () -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(platform.base, TOKEN2)));
+        assertEquals(Code.TOKEN_INVALID, mismatched.code());
+        assertTrue(mismatched.getMessage().contains("agt_someone_else") && mismatched.getMessage().contains("agt_shihao_001"));
+
+        // 平台拒绝密钥（403）：TOKEN_INVALID
+        platform.route("GET", "/agent/v1/me",
+                recorded -> Reply.json(403, "{\"error\":{\"code\":\"FORBIDDEN\",\"message\":\"revoked\"}}"));
+        assertEquals(Code.TOKEN_INVALID, code(() -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(platform.base, TOKEN2))));
+
+        // 调不通：按 502 那一类原样抛出
+        assertEquals(Category.UNREACHABLE, assertThrows(ImAgentClientException.class,
+                () -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest("http://127.0.0.1:9", TOKEN2))).category());
+
+        AgentImBindingEntity binding = bindings().findByImAgentId("agt_shihao_001");
+        assertEquals(cipherBefore, binding.getImTokenEncrypted(), "核对不通过时密文不变");
+        assertEquals(platform.base, binding.getImGateway());
+        assertEquals(TOKEN, service.access(binding).token(), "仍是原来的密钥");
+        assertFalse(audits.stream().anyMatch(audit -> audit.startsWith("AGENT_INTEGRATION_ACCESS_UPDATE")));
+    }
+
+    @Test
+    void updateAccessIsIdempotentRefusesRemovedBindingsAndValidatesTheRequest() {
+        // 传入与现有相同的值也照常成功，不多出绑定
+        service.createAndBind(create("agt_shihao_001", "shihao"));
+        assertEquals(STATUS_ACTIVE, service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(platform.base, TOKEN)).status());
+        assertEquals(STATUS_ACTIVE, service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest("  ", TOKEN)).status());
+        AgentImBindingEntity binding = bindings().findByImAgentId("agt_shihao_001");
+        assertEquals(STATUS_ACTIVE, binding.getStatus());
+        assertEquals(TOKEN, service.access(binding).token());
+        assertEquals(1, db.count("pm_agent_integration_binding"));
+
+        // 从来没有绑定；删除同步之后
+        assertEquals(Code.AGENT_NOT_FOUND, code(() -> service.updateAccess("agt_none", new ImAccessUpdateRequest(null, TOKEN2))));
+        bindings().markRemoved(binding.getId(), NOW);
+        assertEquals(Code.AGENT_NOT_FOUND, code(() -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(null, TOKEN2))));
+        assertEquals(STATUS_REMOVED, bindings().findById(binding.getId()).getStatus());
+
+        // 参数不合法
+        assertEquals("agentId 不能为空", reason(() -> service.updateAccess(" ", new ImAccessUpdateRequest(null, TOKEN2))));
+        assertEquals("请求体不能为空", reason(() -> service.updateAccess("agt_shihao_001", null)));
+        assertEquals("token 不能为空", reason(() -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(null, " "))));
+        assertEquals("token 不能超过 512 个字符",
+                reason(() -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest(null, "x".repeat(513)))));
+        assertEquals("gateway 不能超过 255 个字符",
+                reason(() -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest("http://platform.test/" + "x".repeat(300), TOKEN2))));
+        assertEquals("平台网关地址必须以 http:// 或 https:// 开头",
+                reason(() -> service.updateAccess("agt_shihao_001", new ImAccessUpdateRequest("ftp://platform.test", TOKEN2))));
+        assertEquals(0, platform.count("GET", "/agent/v1/me") - 3, "参数不合法时不调平台");
     }
 
     // ================= 工具 =================

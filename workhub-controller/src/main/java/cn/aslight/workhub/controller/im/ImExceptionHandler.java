@@ -22,7 +22,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import java.util.Map;
 
 /**
- * IM 接入相关接口（cn.aslight.workhub.controller.im 包）专用的异常处理（REQ-f28567e3 T-03）。
+ * Agent 接入相关接口（cn.aslight.workhub.controller.im 包）专用的异常处理（REQ-f28567e3 T-03）。
  * 失败时 HTTP 状态表达含义，响应沿用 ApiResponse，data 里带机器可读的 errorCode（Design 3.2）。
  * 只作用于本包的控制器，不改 {@code GlobalExceptionHandler} 的现有映射；
  * 这里没有接住的异常（例如方法权限的 AccessDeniedException）仍由全局处理器返回。
@@ -37,7 +37,7 @@ public class ImExceptionHandler {
                 .body(new ApiResponse<>(1, ex.getMessage(), ImIntegrationException.errorData(ex.code())));
     }
 
-    /** 登录态的账号对应：该 IM 用户或该账号已经对应过，409（Design 3.4）。 */
+    /** 登录态的账号对应：该平台用户或该账号已经对应过，409（Design 3.4）。 */
     @ExceptionHandler(ImIdentityService.AlreadyMappedException.class)
     public ResponseEntity<ApiResponse<Map<String, String>>> alreadyMapped(ImIdentityService.AlreadyMappedException ex) {
         return integration(ImIntegrationException.identityAlreadyMapped(ex.getMessage()));
@@ -59,8 +59,8 @@ public class ImExceptionHandler {
     }
 
     /**
-     * 调 IM 平台失败。密钥被平台拒掉是 422 IM_TOKEN_INVALID；其余类别（连不上、超时、平台报错、返回认不出）都按调不通处理，
-     * 502 IM_UNREACHABLE。异常消息里不含密钥和平台返回的原文，可以直接返回。
+     * 调接入平台失败。密钥被平台拒掉是 422 AGENT_TOKEN_INVALID；其余类别（连不上、超时、平台报错、返回认不出）都按调不通处理，
+     * 502 AGENT_UNREACHABLE。异常消息里不含密钥和平台返回的原文，可以直接返回。
      */
     @ExceptionHandler(ImAgentClientException.class)
     public ResponseEntity<ApiResponse<Map<String, String>>> client(ImAgentClientException ex) {
@@ -69,7 +69,7 @@ public class ImExceptionHandler {
                 : ImIntegrationException.unreachable(ex.getMessage()));
     }
 
-    /** 参数不合法：400，errorCode 为 IM_VALIDATION_FAILED。消息与全局处理器的写法一致。 */
+    /** 参数不合法：400，errorCode 为 AGENT_VALIDATION_FAILED。消息与全局处理器的写法一致。 */
     @ExceptionHandler({MethodArgumentNotValidException.class, BindException.class, HttpMessageNotReadableException.class,
             MissingServletRequestParameterException.class, MethodArgumentTypeMismatchException.class,
             HandlerMethodValidationException.class, IllegalArgumentException.class})

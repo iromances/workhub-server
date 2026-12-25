@@ -21,8 +21,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * 数字员工的 IM 接入相关的登录态接口（REQ-f28567e3，Design 3.4）。按员工访问的四个在这里：
- * 绑定状态、「开放到 IM」、试点期手工绑定、IM 任务列表；按 IM 接入管理访问的三个在 {@link ImAdminController}。
+ * 数字员工的 Agent 接入相关的登录态接口（REQ-f28567e3，Design 3.4）。按员工访问的四个在这里：
+ * 绑定状态、「开放给接入平台」、试点期手工绑定、平台任务列表；按 Agent 接入管理访问的三个在 {@link ImAdminController}。
  * 权限注解写在每个方法上；「是不是这个员工的归属人」在服务里按数字员工的口径判断（归属人或 agent:manage）。
  * 放在本包（controller.im）里，失败时由 {@link ImExceptionHandler} 带上 errorCode。
  */
@@ -39,14 +39,14 @@ public class AgentImController {
     }
 
     /** 绑定状态。没有绑定时照常返回 bound=false、binding=null，不返回 404（前端用 404 判断「后端还没升级」）。 */
-    @GetMapping("/{agentId}/im")
+    @GetMapping("/{agentId}/integration")
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<ImAgentImView> im(@PathVariable String agentId, Authentication auth) {
         return ApiResponse.success(bindings.agentIm(agentId, auth.getName()));
     }
 
-    /** 开放或关闭到 IM。归属人或持 agent:im:manage 的人可改。 */
-    @PutMapping("/{agentId}/im/shared")
+    /** 开放或关闭给接入平台。归属人或持 agent:integration:manage 的人可改。 */
+    @PutMapping("/{agentId}/integration/shared")
     @PreAuthorize("hasAuthority('agent:view')")
     public ApiResponse<ImAgentImView> shared(@PathVariable String agentId,
                                             @Valid @RequestBody ImSharedRequest request,
@@ -55,16 +55,16 @@ public class AgentImController {
     }
 
     /** 试点期手工绑定，请求 {gateway, token}。EXT-01 上线后停用。 */
-    @PostMapping("/{agentId}/im/bind-manual")
-    @PreAuthorize("hasAuthority('agent:im:manage')")
+    @PostMapping("/{agentId}/integration/bind-manual")
+    @PreAuthorize("hasAuthority('agent:integration:manage')")
     public ApiResponse<ImAgentImView> bindManual(@PathVariable String agentId,
                                                  @Valid @RequestBody ImManualBindRequest request,
                                                  Authentication auth) {
         return ApiResponse.success(bindings.bindManual(agentId, request.gateway(), request.token(), auth.getName()));
     }
 
-    /** 该员工的 IM 任务，新的在前；page 从 1 起，返回工程现有的分页结构。 */
-    @GetMapping("/{agentId}/im/tasks")
+    /** 该员工的平台任务，新的在前；page 从 1 起，返回工程现有的分页结构。 */
+    @GetMapping("/{agentId}/integration/tasks")
     @PreAuthorize("hasAuthority('agent:task:view')")
     public ApiResponse<PageResponse<ImTaskView>> tasks(@PathVariable String agentId,
                                                        @RequestParam(defaultValue = "1") int page,

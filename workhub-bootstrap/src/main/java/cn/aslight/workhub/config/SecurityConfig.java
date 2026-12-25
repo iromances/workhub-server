@@ -59,9 +59,9 @@ public class SecurityConfig {
                                 "/oauth2/token",
                                 "/oauth2/revoke"
                         ).permitAll()
-                        // IM 平台调 WorkHub 的系统间接口（REQ-f28567e3）：不走登录，放行后由下方注册的 ImIntegrationTokenFilter
+                        // 接入平台调 WorkHub 的系统间接口（REQ-f28567e3）：不走登录，放行后由下方注册的 ImIntegrationTokenFilter
                         // 按约定密钥把关；系统里没有配置密钥时该过滤器一律拒绝。
-                        .requestMatchers("/api/im/integration/**").permitAll()
+                        .requestMatchers("/api/agent/integration/**").permitAll()
                         .requestMatchers("/api/mcp/runtime").hasRole("MCP")
                         .anyRequest().authenticated()
                 )

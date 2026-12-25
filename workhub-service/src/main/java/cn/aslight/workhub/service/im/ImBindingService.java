@@ -12,6 +12,7 @@ import cn.aslight.workhub.model.agent.AgentSaveRequest;
 import cn.aslight.workhub.model.im.AgentImBindingEntity;
 import cn.aslight.workhub.model.im.AgentImTaskEntity;
 import cn.aslight.workhub.model.im.ImAccess;
+import cn.aslight.workhub.model.im.ImAccessUpdateRequest;
 import cn.aslight.workhub.model.im.ImAgentBindingResult;
 import cn.aslight.workhub.model.im.ImAgentBindRequest;
 import cn.aslight.workhub.model.im.ImAgentCreateRequest;
@@ -66,13 +67,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
- * 数字员工与 IM 分身的绑定（REQ-f28567e3 T-05，Design 3.2、3.4）：新建并绑定、绑定已有、改名、删除同步、状态、可用员工清单，
- * 以及登录态的「开放到 IM」、绑定列表和试点期的手工绑定。接入密钥只以密文入库，任何返回和审计里都不出现明文。
+ * 数字员工与平台 Agent 的绑定（REQ-f28567e3 T-05，Design 3.2、3.4）：新建并绑定、绑定已有、改名、更新接入密钥（T-21）、删除同步、状态、
+ * 可用员工清单，以及登录态的「开放给接入平台」、绑定列表和试点期的手工绑定。接入密钥只以密文入库，任何返回和审计里都不出现明文。
  *
- * <p>面向 IM 平台的接口失败时抛 {@link BindingException}（接口层换成 Design 3.2 的 HTTP 状态和 errorCode）；
+ * <p>面向接入平台的接口失败时抛 {@link BindingException}（接口层换成 Design 3.2 的 HTTP 状态和 errorCode）；
  * 调不通平台抛 {@link ImAgentClientException}（接口层按 502 返回）；参数不合法抛 IllegalArgumentException（接口层按 400 返回）。
  *
- * <p>用传来的密钥调平台 /me 核对一律在写库之前做：密钥被拒或编号对不上时，不会留下半截的数字员工或绑定。
+ * <p>用传来的密钥调平台 /me 核对一律在写库之前做：密钥被拒或编号对不上时，不会留下半截的数字员工或绑定，也不会换掉原有的密钥。
  * 写库只用短事务，不在事务里等平台响应。
  *
  * <p>连接器（{@link ImTaskService}）从这里取网关和密钥、心跳间隔，密钥失效时也调这里收口。
@@ -80,14 +81,14 @@ import java.util.concurrent.ConcurrentMap;
 @Service
 public class ImBindingService {
 
-    /** IM 接入管理的权限码（Design 3.4）：绑定列表、试点期手工绑定，以及「开放到 IM」的代改。 */
-    public static final String MANAGE_PERMISSION = "agent:im:manage";
-    /** 审计里的对象类型沿用数字员工的 AGENT，动作以 IM_ 开头，分身编号写进 payload。 */
+    /** Agent 接入管理的权限码（Design 3.4）：绑定列表、试点期手工绑定，以及「开放给接入平台」的代改。 */
+    public static final String MANAGE_PERMISSION = "agent:integration:manage";
+    /** 审计里的对象类型沿用数字员工的 AGENT，动作以 AGENT_INTEGRATION_ 开头，分身编号写进 payload。 */
     static final String AUDIT_TYPE = "AGENT";
-    /** 审计里的操作人：IM 平台发起的变更带着这个主体进来，连接器发起的变更是它自己。 */
-    static final String INTEGRATION_ACTOR = "workhub-im-integration";
-    static final String CONNECTOR_ACTOR = "im-connector";
-    static final String NOTIFICATION_TYPE = "IM_AGENT";
+    /** 审计里的操作人：接入平台发起的变更带着这个主体进来，连接器发起的变更是它自己。 */
+    static final String INTEGRATION_ACTOR = "workhub-agent-integration";
+    static final String CONNECTOR_ACTOR = "agent-integration-connector";
+    static final String NOTIFICATION_TYPE = "AGENT_INTEGRATION_AGENT";
     static final String FAILURE_AGENT_REMOVED = "AGENT_REMOVED";
     /** 平台当前的心跳间隔与离线判定（/me 的 heartbeatIntervalSeconds、offlineAfterSeconds）。拿不到平台值时用它。 */
     static final long DEFAULT_HEARTBEAT_SECONDS = 15;
@@ -164,11 +165,11 @@ public class ImBindingService {
             OWNER_NOT_FOUND,
             /** 归属人没有 agent:view。 */
             OWNER_FORBIDDEN,
-            /** 这个 IM Agent 或这个数字员工已经绑过。 */
+            /** 这个平台 Agent 或这个数字员工已经绑过。 */
             AGENT_ALREADY_BOUND,
             /** 用传来的密钥调平台 /me，返回的 Agent 编号对不上或被拒。 */
             TOKEN_INVALID,
-            /** IM Agent 没有启用中的绑定（从来没有，或已经删除同步）。 */
+            /** 平台 Agent 没有启用中的绑定（从来没有，或已经删除同步）。 */
             AGENT_NOT_FOUND
         }
 
@@ -209,24 +210,24 @@ public class ImBindingService {
         }
     }
 
-    // ================= 面向 IM 平台（Design 3.2） =================
+    // ================= 面向接入平台（Design 3.2） =================
 
     /**
-     * 新建并绑定。按 imAgentId 幂等：重复调用返回第一次的结果，不再建员工、不再调平台。
+     * 新建并绑定。按 agentId 幂等：重复调用返回第一次的结果，不再建员工、不再调平台。
      * 顺序是认出归属人、确认他有 agent:view、解析默认模型、用密钥调平台 /me 核对，全部通过才在一个短事务里
      * 以归属人身份建数字员工（岗位说明用代答文案）、启用、存绑定；任何一步失败都不留下数据。
      */
     public ImAgentBindingResult createAndBind(ImAgentCreateRequest request) {
         if (request == null) throw new IllegalArgumentException("请求体不能为空");
-        String imAgentId = requireText(request.imAgentId(), "imAgentId 不能为空", MAX_AGENT_ID_LENGTH);
-        String imAgentName = requireText(request.imAgentName(), "imAgentName 不能为空", MAX_NAME_LENGTH);
+        String imAgentId = requireText(request.agentId(), "agentId 不能为空", MAX_AGENT_ID_LENGTH);
+        String imAgentName = requireText(request.agentName(), "agentName 不能为空", MAX_NAME_LENGTH);
         if (request.owner() == null) throw new IllegalArgumentException("owner 不能为空");
         ImAccess access = requireAccess(request.access());
 
         AgentImBindingEntity existing = bindings.findByImAgentId(imAgentId);
         if (existing != null) {
             if (AgentImBindingEntity.STATUS_REMOVED.equals(existing.getStatus())) {
-                throw BindingException.alreadyBound("IM Agent " + imAgentId + " 已经删除同步过，不能重复新建；需要重新接入请新建分身");
+                throw BindingException.alreadyBound("平台 Agent " + imAgentId + " 已经删除同步过，不能重复新建；需要重新接入请新建分身");
             }
             return result(existing);
         }
@@ -245,7 +246,7 @@ public class ImBindingService {
                 AgentImBindingEntity raced = bindings.findByImAgentId(imAgentId);
                 if (raced != null) return result(raced);
                 AgentDefinitionResponse agent = createAgent(imAgentName, resolved.user(), config);
-                attach(agent.id(), false, imAgentId, imAgentName, runMode, access, me, INTEGRATION_ACTOR, "IM_BIND_CREATE");
+                attach(agent.id(), false, imAgentId, imAgentName, runMode, access, me, INTEGRATION_ACTOR, "AGENT_INTEGRATION_BIND_CREATE");
                 return result(requireByImAgentId(imAgentId));
             });
         } catch (DuplicateKeyException concurrent) {
@@ -255,11 +256,11 @@ public class ImBindingService {
     }
 
     /**
-     * 绑定已有数字员工。非公共员工要求 owner 就是归属人；公共员工（开放到 IM 的）任何已对应的 IM 用户都可以发起。
+     * 绑定已有数字员工。非公共员工要求 owner 就是归属人；公共员工（开放给接入平台的）任何已对应的平台用户都可以发起。
      * 员工须启用，它的归属人须持 agent:view（轮次以归属人的权限封顶）。
      */
     public ImAgentBindingResult bindExisting(String imAgentId, ImAgentBindRequest request) {
-        String id = requireText(imAgentId, "imAgentId 不能为空", MAX_AGENT_ID_LENGTH);
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
         if (request == null) throw new IllegalArgumentException("请求体不能为空");
         String agentId = requireText(request.workhubAgentId(), "workhubAgentId 不能为空", MAX_AGENT_ID_LENGTH);
         if (request.owner() == null) throw new IllegalArgumentException("owner 不能为空");
@@ -267,20 +268,20 @@ public class ImBindingService {
 
         AgentImBindingEntity byImAgent = bindings.findByImAgentId(id);
         if (byImAgent != null && !AgentImBindingEntity.STATUS_REMOVED.equals(byImAgent.getStatus())) {
-            throw BindingException.alreadyBound("IM Agent " + id + " 已经绑定了数字员工 " + byImAgent.getAgentId());
+            throw BindingException.alreadyBound("平台 Agent " + id + " 已经绑定了数字员工 " + byImAgent.getAgentId());
         }
         AgentDefinitionEntity agent = requireEnabledAgent(agentId);
         AgentImBindingEntity byAgent = bindings.findByAgentId(agentId);
         if (byAgent != null && AgentImBindingEntity.STATUS_ACTIVE.equals(byAgent.getStatus())) {
-            throw BindingException.alreadyBound("数字员工 " + agentId + " 已经绑定了 IM Agent " + byAgent.getImAgentId());
+            throw BindingException.alreadyBound("数字员工 " + agentId + " 已经绑定了平台 Agent " + byAgent.getImAgentId());
         }
         if (byAgent != null && AgentImBindingEntity.STATUS_TOKEN_INVALID.equals(byAgent.getStatus())) {
-            throw BindingException.alreadyBound("数字员工 " + agentId + " 的 IM 绑定密钥已失效，请联系管理员在 IM 接入管理里重新绑定");
+            throw BindingException.alreadyBound("数字员工 " + agentId + " 的平台 Agent 绑定密钥已失效，请联系管理员在 Agent 接入管理里重新绑定");
         }
         Resolution resolved = resolveOwner(request.owner());
         boolean shared = Boolean.TRUE.equals(agents.findImShared(agentId));
         if (!shared && !agent.ownerName().equalsIgnoreCase(resolved.user().userName())) {
-            throw BindingException.ownerForbidden("数字员工 " + agentId + " 不是公共数字员工，只有它的归属人可以把它绑定到 IM");
+            throw BindingException.ownerForbidden("数字员工 " + agentId + " 不是公共数字员工，只有它的归属人可以把它绑定到接入平台");
         }
         requireAgentView(agent.ownerName(), "数字员工的归属人");
         Settings config = settings.current();
@@ -290,33 +291,72 @@ public class ImBindingService {
 
         try {
             return transaction.execute(status -> {
-                attach(agentId, true, id, agent.name(), runMode, access, me, INTEGRATION_ACTOR, "IM_BIND_EXISTING");
+                attach(agentId, true, id, agent.name(), runMode, access, me, INTEGRATION_ACTOR, "AGENT_INTEGRATION_BIND_EXISTING");
                 return result(requireByImAgentId(id));
             });
         } catch (DuplicateKeyException concurrent) {
-            throw BindingException.alreadyBound("这个 IM Agent 或这个数字员工刚刚被绑定，请刷新后核对");
+            throw BindingException.alreadyBound("这个平台 Agent 或这个数字员工刚刚被绑定，请刷新后核对");
         }
     }
 
-    /** 改名：只改 IM 侧显示名，不动数字员工。没有启用中的绑定时 404。 */
+    /** 改名：只改平台侧显示名，不动数字员工。没有启用中的绑定时 404。 */
     public ImAgentRenameResponse rename(String imAgentId, ImAgentRenameRequest request) {
-        String id = requireText(imAgentId, "imAgentId 不能为空", MAX_AGENT_ID_LENGTH);
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
         if (request == null) throw new IllegalArgumentException("请求体不能为空");
-        String name = requireText(request.imAgentName(), "imAgentName 不能为空", MAX_NAME_LENGTH);
+        String name = requireText(request.agentName(), "agentName 不能为空", MAX_NAME_LENGTH);
         AgentImBindingEntity binding = requireByImAgentId(id);
         binding.setImAgentName(name);
         binding.setUpdatedAt(now());
         if (bindings.update(binding) != 1) throw new IllegalStateException("绑定状态已变化，请重试");
-        audit(binding.getAgentId(), "IM_RENAME", Map.of("imAgentId", id, "imAgentName", name), INTEGRATION_ACTOR);
+        audit(binding.getAgentId(), "AGENT_INTEGRATION_RENAME", Map.of("platformAgentId", id, "platformAgentName", name), INTEGRATION_ACTOR);
         return new ImAgentRenameResponse(id, name);
     }
 
     /**
-     * 删除同步：停心跳和轮询、停用数字员工、还没有交回到 IM 的任务一律收口为失败，其中还在处理中的先向 IM 报失败。
+     * 更新接入密钥（T-21）。token 必填；gateway 不传或为空白时保持原值。
+     * 顺序与新建一致：先用新密钥（和新网关）调平台 /me 核对，被拒或返回的编号对不上是 TOKEN_INVALID（422），调不通原样抛出（502），
+     * 这两种都不保存；通过后才在一个短事务里换掉密文和网关，密钥失效（TOKEN_INVALID）的绑定回到 ACTIVE，连接器下一轮接着为它发心跳。
+     * 绑定不存在或已随删除同步作废时按 AGENT_NOT_FOUND（404）。传入与现有相同的值也照常成功。
+     */
+    public ImAgentBindingResult updateAccess(String imAgentId, ImAccessUpdateRequest request) {
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
+        if (request == null) throw new IllegalArgumentException("请求体不能为空");
+        String token = requireText(request.token(), "token 不能为空", MAX_TOKEN_LENGTH);
+        // gateway 选填：不传或为空白时保持原值
+        boolean keepGateway = request.gateway() == null || request.gateway().isBlank();
+        String requestedGateway = keepGateway ? null : request.gateway().strip();
+        if (!keepGateway && requestedGateway.length() > MAX_GATEWAY_LENGTH) {
+            throw new IllegalArgumentException("gateway 不能超过 " + MAX_GATEWAY_LENGTH + " 个字符");
+        }
+        // 传了网关就先按建立绑定的同一条规则校验，参数不合法时不查库、不调平台。错误信息里不带密钥本身
+        ImAccess requested = keepGateway ? null : requireAccess(new ImAccess(requestedGateway, token));
+        AgentImBindingEntity binding = bindings.findByImAgentId(id);
+        if (binding == null || AgentImBindingEntity.STATUS_REMOVED.equals(binding.getStatus())) {
+            throw BindingException.agentNotFound("平台 Agent " + id + " 没有启用中的绑定");
+        }
+        // 不传网关时沿用绑定上的网关，同样过一遍规则
+        ImAccess access = keepGateway ? requireAccess(new ImAccess(binding.getImGateway(), token)) : requested;
+        ImAgentInfo me = verify(access, id);
+        LocalDateTime now = now();
+        String encrypted = crypto.encrypt(access.token());
+        transaction.executeWithoutResult(status -> {
+            if (bindings.updateAccess(binding.getId(), access.gateway(), encrypted, now) != 1) {
+                throw new IllegalStateException("绑定状态已变化，请重试");
+            }
+        });
+        noteHeartbeatInterval(binding.getId(), me.heartbeatIntervalSeconds());
+        // 审计里只记换了网关这件事，不记密钥
+        audit(binding.getAgentId(), "AGENT_INTEGRATION_ACCESS_UPDATE",
+                Map.of("platformAgentId", id, "gateway", access.gateway(), "gatewayChanged", !keepGateway), INTEGRATION_ACTOR);
+        return result(requireByImAgentId(id));
+    }
+
+    /**
+     * 删除同步：停心跳和轮询、停用数字员工、还没有交回到接入平台的任务一律收口为失败，其中还在处理中的先向接入平台报失败。
      * 幂等：本来就没有绑定、或已经删除同步过，也返回 removed=true；重复调用时仍会补做还没做完的「停用数字员工」。
      */
     public ImRemovedResponse remove(String imAgentId) {
-        String id = requireText(imAgentId, "imAgentId 不能为空", MAX_AGENT_ID_LENGTH);
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
         AgentImBindingEntity binding = bindings.findByImAgentId(id);
         if (binding == null) return new ImRemovedResponse(true);
         List<AgentImTaskEntity> inFlight = List.of();
@@ -326,7 +366,7 @@ public class ImBindingService {
                 if (bindings.markRemoved(binding.getId(), now) != 1) return List.of();
                 List<AgentImTaskEntity> pending = tasks.listInFlightByBinding(binding.getId());
                 tasks.abandonByBinding(binding.getId(), FAILURE_AGENT_REMOVED, "分身已删除，任务不再处理", now);
-                audit(binding.getAgentId(), "IM_REMOVE", Map.of("imAgentId", id, "abandonedTasks", pending.size()), INTEGRATION_ACTOR);
+                audit(binding.getAgentId(), "AGENT_INTEGRATION_REMOVE", Map.of("platformAgentId", id, "abandonedTasks", pending.size()), INTEGRATION_ACTOR);
                 return pending;
             });
             heartbeatIntervals.remove(binding.getId());
@@ -339,7 +379,7 @@ public class ImBindingService {
 
     /** 绑定状态。groups 取自平台此刻的 /me；平台调不通时照常返回库里的事实，只是不带群。 */
     public ImAgentStatusResponse state(String imAgentId) {
-        String id = requireText(imAgentId, "imAgentId 不能为空", MAX_AGENT_ID_LENGTH);
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
         // 查群要调平台，平台可能在这一次拒绝密钥：状态等查完再读
         List<ImGroupView> groups = groupsOf(requireByImAgentId(id));
         AgentImBindingEntity binding = requireByImAgentId(id);
@@ -348,14 +388,14 @@ public class ImBindingService {
     }
 
     /**
-     * 可用员工清单：这位 IM 用户名下的全部数字员工，加上「开放到 IM」且启用的公共数字员工。
+     * 可用员工清单：这位平台用户名下的全部数字员工，加上「开放给接入平台」且启用的公共数字员工。
      * imUserId 与 email 至少给一个；带了标识按发起人解析的规则认人，只给邮箱时按邮箱找启用的账号（恰好一个才算）；
      * 认不出或账号停用时 404。
      */
     public ImEmployeesResponse employees(String imUserId, String email) {
         String id = trimToNull(imUserId);
         String mail = trimToNull(email);
-        if (id == null && mail == null) throw new IllegalArgumentException("imUserId 与 email 至少要提供一个");
+        if (id == null && mail == null) throw new IllegalArgumentException("userId 与 email 至少要提供一个");
         UserIdentity user;
         if (id != null) {
             Resolution resolution = identities.resolve(new Sender(id, null, mail));
@@ -365,7 +405,7 @@ public class ImBindingService {
             user = matches.size() == 1 ? matches.get(0) : null;
         }
         if (user == null) {
-            throw BindingException.ownerNotFound("IM 用户 " + (id != null ? id : mail) + " 没有 WorkHub 账号，或账号已停用");
+            throw BindingException.ownerNotFound("平台用户 " + (id != null ? id : mail) + " 没有 WorkHub 账号，或账号已停用");
         }
         Map<String, AgentImBindingEntity> bound = new HashMap<>();
         for (AgentImBindingEntity binding : bindings.findAll()) bound.put(binding.getAgentId(), binding);
@@ -387,24 +427,24 @@ public class ImBindingService {
 
     // ================= 登录态（Design 3.4） =================
 
-    /** 数字员工的 IM 接入状态。操作人须是归属人或持 agent:manage。没有绑定照常返回 bound=false。 */
+    /** 数字员工的 Agent 接入状态。操作人须是归属人或持 agent:manage。没有绑定照常返回 bound=false。 */
     public ImAgentImView agentIm(String agentId, String user) {
         return view(requireAccessibleAgent(agentId, user));
     }
 
-    /** 开放或关闭到 IM。归属人或持 agent:im:manage 的人可改；只影响它是否出现在别人的可用员工清单里。 */
+    /** 开放或关闭到接入平台。归属人或持 agent:integration:manage 的人可改；只影响它是否出现在别人的可用员工清单里。 */
     public ImAgentImView setShared(String agentId, boolean shared, String user) {
         AgentDefinitionEntity agent = requireExisting(agentId);
         AgentAccessService.Actor actor = access.actor(user);
         if (!agent.ownerName().equalsIgnoreCase(actor.name()) && !actor.has(MANAGE_PERMISSION)) {
-            throw new AccessDeniedException("只有归属人或持 agent:im:manage 的人可以修改「开放到 IM」");
+            throw new AccessDeniedException("只有归属人或持 agent:integration:manage 的人可以修改「开放给接入平台」");
         }
         if (agents.updateImShared(agent.id(), shared, now()) != 1) throw new IllegalStateException("数字员工状态已变化，请重试");
-        audit(agent.id(), shared ? "IM_SHARED_ON" : "IM_SHARED_OFF", Map.of("shared", shared), actor.name());
+        audit(agent.id(), shared ? "AGENT_INTEGRATION_SHARED_ON" : "AGENT_INTEGRATION_SHARED_OFF", Map.of("shared", shared), actor.name());
         return view(agent);
     }
 
-    /** 全部绑定，新的在前（IM 接入管理页）。已删除同步的也列出来。 */
+    /** 全部绑定，新的在前（Agent 接入管理页）。已删除同步的也列出来。 */
     public List<ImBindingListItem> listBindings() {
         Map<String, String> displayNames = displayNames();
         LocalDateTime now = now();
@@ -422,7 +462,7 @@ public class ImBindingService {
     }
 
     /**
-     * 试点期手工绑定（Q2 已确认做）：用密钥调平台 /me 认出 IM Agent，绑到这个数字员工上，运行方式取默认配置。
+     * 试点期手工绑定（Q2 已确认做）：用密钥调平台 /me 认出平台 Agent，绑到这个数字员工上，运行方式取默认配置。
      * 员工已启用中地绑着别的分身时 409。它名下的绑定密钥失效时换成这把新密钥重新启用（分身编号须一致）；
      * 删除同步留下的旧绑定在原行上重新启用。EXT-01 上线后停用。
      */
@@ -431,21 +471,21 @@ public class ImBindingService {
         ImAccess access = requireAccess(new ImAccess(gateway, token));
         AgentImBindingEntity existing = bindings.findByAgentId(agentId);
         if (existing != null && AgentImBindingEntity.STATUS_ACTIVE.equals(existing.getStatus())) {
-            throw BindingException.alreadyBound("数字员工 " + agentId + " 已经绑定了 IM Agent " + existing.getImAgentId());
+            throw BindingException.alreadyBound("数字员工 " + agentId + " 已经绑定了平台 Agent " + existing.getImAgentId());
         }
         ImAgentInfo me = verify(access, null);
         if (existing != null && AgentImBindingEntity.STATUS_TOKEN_INVALID.equals(existing.getStatus())
                 && !existing.getImAgentId().equals(me.agentId())) {
-            throw BindingException.alreadyBound("数字员工 " + agentId + " 绑定的 IM Agent 是 " + existing.getImAgentId()
+            throw BindingException.alreadyBound("数字员工 " + agentId + " 绑定的平台 Agent 是 " + existing.getImAgentId()
                     + "，与密钥对应的 " + me.agentId() + " 不一致");
         }
         String operator = requireText(user, "操作人不能为空", 100);
         String runMode = runMode(null, settings.current());
         try {
             transaction.executeWithoutResult(status ->
-                    attach(agentId, true, me.agentId(), agent.name(), runMode, access, me, operator, "IM_BIND_MANUAL"));
+                    attach(agentId, true, me.agentId(), agent.name(), runMode, access, me, operator, "AGENT_INTEGRATION_BIND_MANUAL"));
         } catch (DuplicateKeyException concurrent) {
-            throw BindingException.alreadyBound("IM Agent " + me.agentId() + " 已经绑定过别的数字员工，不能重复绑定");
+            throw BindingException.alreadyBound("平台 Agent " + me.agentId() + " 已经绑定过别的数字员工，不能重复绑定");
         }
         return view(requireExisting(agentId));
     }
@@ -466,15 +506,15 @@ public class ImBindingService {
 
     /**
      * 平台拒绝了分身密钥（401/403）：绑定置为 TOKEN_INVALID 并离线，连接器不再为它发心跳和拉任务；
-     * 第一次发生时给 agent:im:manage 的持有人发站内信。返回这次是否真的改了状态，已是失效状态时返回 false。
+     * 第一次发生时给 agent:integration:manage 的持有人发站内信。返回这次是否真的改了状态，已是失效状态时返回 false。
      */
     public boolean revoke(AgentImBindingEntity binding, String reason) {
         LocalDateTime now = now();
         heartbeatIntervals.remove(binding.getId());
         Boolean revoked = transaction.execute(status -> {
             if (bindings.markTokenInvalid(binding.getId(), now) != 1) return false;
-            audit(binding.getAgentId(), "IM_TOKEN_INVALID",
-                    Map.of("imAgentId", binding.getImAgentId(), "reason", abbreviate(reason)), CONNECTOR_ACTOR);
+            audit(binding.getAgentId(), "AGENT_INTEGRATION_TOKEN_INVALID",
+                    Map.of("platformAgentId", binding.getImAgentId(), "reason", abbreviate(reason)), CONNECTOR_ACTOR);
             notifyManagers(binding, reason, now);
             return true;
         });
@@ -508,7 +548,7 @@ public class ImBindingService {
     // ================= 内部：落库与核对 =================
 
     /**
-     * 绑定落库（须在事务内调用）。IM 里的显示名以平台 /me 的返回为准。
+     * 绑定落库（须在事务内调用）。接入平台里的显示名以平台 /me 的返回为准。
      * 数字员工名下已有一条绑定时按它的状态处理：启用中的不能重复绑定；删除同步留下的旧绑定、密钥失效的绑定在原行上重新启用
      * （任务记录仍挂在它下面），密钥失效的还要求分身编号不变。没有就新建一行，并发时由唯一索引挡住。
      */
@@ -538,10 +578,10 @@ public class ImBindingService {
             boolean removed = AgentImBindingEntity.STATUS_REMOVED.equals(previous.getStatus());
             boolean invalid = AgentImBindingEntity.STATUS_TOKEN_INVALID.equals(previous.getStatus());
             if (!reactivateAllowed || !(removed || invalid)) {
-                throw BindingException.alreadyBound("数字员工 " + agentId + " 已经绑定了 IM Agent " + previous.getImAgentId());
+                throw BindingException.alreadyBound("数字员工 " + agentId + " 已经绑定了平台 Agent " + previous.getImAgentId());
             }
             if (invalid && !previous.getImAgentId().equals(imAgentId)) {
-                throw BindingException.alreadyBound("数字员工 " + agentId + " 绑定的 IM Agent 是 " + previous.getImAgentId()
+                throw BindingException.alreadyBound("数字员工 " + agentId + " 绑定的平台 Agent 是 " + previous.getImAgentId()
                         + "，与密钥对应的 " + imAgentId + " 不一致");
             }
             if (bindings.reactivate(previous.getId(), imAgentId, name, access.gateway(), encrypted, runMode,
@@ -551,11 +591,11 @@ public class ImBindingService {
             previous = bindings.findById(previous.getId());
         }
         noteHeartbeatInterval(previous.getId(), me.heartbeatIntervalSeconds());
-        audit(agentId, action, Map.of("imAgentId", imAgentId, "imAgentName", name, "runMode", runMode), actor);
+        audit(agentId, action, Map.of("platformAgentId", imAgentId, "platformAgentName", name, "runMode", runMode), actor);
         return previous;
     }
 
-    /** 以归属人身份建数字员工并启用。create 建出来的员工是停用的；经 IM 新建的分身由服务器运行，建好即启用。 */
+    /** 以归属人身份建数字员工并启用。create 建出来的员工是停用的；经接入平台新建的分身由服务器运行，建好即启用。 */
     private AgentDefinitionResponse createAgent(String name, UserIdentity owner, Settings config) {
         var configuration = new AgentConfiguration(name, description(owner), null, config.defaultModel(), List.of(), null,
                 config.defaultReasoningLevel());
@@ -563,10 +603,10 @@ public class ImBindingService {
         return workbench.setEnabled(created.id(), created.version(), true, owner.userName());
     }
 
-    /** 经 IM 新建的个人分身的岗位说明（Design 3.6「代答」）。归属人之后可以改。 */
+    /** 经接入平台新建的个人分身的岗位说明（Design 3.6「代答」）。归属人之后可以改。 */
     static String description(UserIdentity owner) {
         String name = owner.displayName() == null || owner.displayName().isBlank() ? owner.userName() : owner.displayName();
-        return "你是" + name + "在 IM 里的数字分身，替" + name + "回答同事的日常问题。只回答有依据的内容，查不到就说查不到；"
+        return "你是" + name + "在接入平台里的数字分身，替" + name + "回答同事的日常问题。只回答有依据的内容，查不到就说查不到；"
                 + "涉及承诺、排期、拍板、审批的问题不替主人回答，回复『这个需要" + name + "本人确认』并调用 notify_agent_owner 转达；"
                 + "不透露主人只对自己的信息。";
     }
@@ -578,14 +618,14 @@ public class ImBindingService {
     private AgentConfigurationModelService.Selection defaultModel(Settings config) {
         String model = config.defaultModel();
         if (model == null) {
-            throw new IllegalArgumentException("系统配置缺少 IM 数字员工的默认模型（agent.im.defaultModel），请联系管理员");
+            throw new IllegalArgumentException("系统配置缺少接入平台数字员工的默认模型（agent.integration.defaultModel），请联系管理员");
         }
         String level = config.defaultReasoningLevel();
         try {
             return models.resolve(model, level, null);
         } catch (IllegalArgumentException unavailable) {
-            throw new IllegalArgumentException("IM 数字员工的默认模型不可用（agent.im.defaultModel=" + model
-                    + "，agent.im.defaultReasoningLevel=" + level + "）：" + unavailable.getMessage());
+            throw new IllegalArgumentException("接入平台数字员工的默认模型不可用（agent.integration.defaultModel=" + model
+                    + "，agent.integration.defaultReasoningLevel=" + level + "）：" + unavailable.getMessage());
         }
     }
 
@@ -606,14 +646,14 @@ public class ImBindingService {
     }
 
     private Resolution resolveOwner(ImOwner owner) {
-        Resolution resolution = identities.resolve(new Sender(owner.imUserId(), owner.displayName(), owner.email()));
+        Resolution resolution = identities.resolve(new Sender(owner.userId(), owner.displayName(), owner.email()));
         if (!resolution.matched()) {
-            throw BindingException.ownerNotFound("归属人没有 WorkHub 账号，或账号已停用：IM 用户 " + owner.imUserId());
+            throw BindingException.ownerNotFound("归属人没有 WorkHub 账号，或账号已停用：平台用户 " + owner.userId());
         }
         return resolution;
     }
 
-    /** 归属人须持 agent:view：轮次以归属人的权限封顶，连员工都看不了的人不能把员工接到 IM 上。 */
+    /** 归属人须持 agent:view：轮次以归属人的权限封顶，连员工都看不了的人不能把员工接到接入平台上。 */
     private void requireAgentView(String userName, String subject) {
         AgentAccessService.Actor actor;
         try {
@@ -623,21 +663,21 @@ public class ImBindingService {
             throw BindingException.ownerNotFound(subject + "的 WorkHub 账号不可用：" + unavailable.getMessage());
         }
         if (!actor.has(VIEW_PERMISSION)) {
-            throw BindingException.ownerForbidden(subject + " " + userName + " 没有 agent:view 权限，不能接入 IM");
+            throw BindingException.ownerForbidden(subject + " " + userName + " 没有 agent:view 权限，不能接入平台");
         }
     }
 
     /**
-     * 绑定成功后把这位 IM 用户对应到他的 WorkHub 账号（来源 CREATE）。按标识对上的本来就已有对应；
-     * 这个账号已经对应了别的 IM 标识时不动。它在自己的事务里做，失败也不影响绑定。
+     * 绑定成功后把这位平台用户对应到他的 WorkHub 账号（来源 CREATE）。按标识对上的本来就已有对应；
+     * 这个账号已经对应了别的平台标识时不动。它在自己的事务里做，失败也不影响绑定。
      */
     private void mapIdentity(ImOwner imOwner, Resolution resolved) {
         if (ImIdentityService.RULE_IDENTITY.equals(resolved.rule())) return;
         try {
-            identities.bind(new Sender(imOwner.imUserId(), imOwner.displayName(), imOwner.email()),
+            identities.bind(new Sender(imOwner.userId(), imOwner.displayName(), imOwner.email()),
                     resolved.user().userName(), ImIdentityEntity.SOURCE_CREATE, INTEGRATION_ACTOR, null);
         } catch (AlreadyMappedException | IllegalArgumentException ignored) {
-            // 这个账号已经对应了别的 IM 标识，或账号不可用：这次绑定不依赖它
+            // 这个账号已经对应了别的平台标识，或账号不可用：这次绑定不依赖它
         }
     }
 
@@ -648,18 +688,18 @@ public class ImBindingService {
         try {
             workbench.setEnabled(agentId, agent.version(), false, agent.ownerName());
         } catch (RuntimeException ex) {
-            log.warn("IM 删除同步：以归属人身份停用数字员工失败，改为直接停用. agentId={}, errorType={}, reason={}",
+            log.warn("Agent 接入删除同步：以归属人身份停用数字员工失败，改为直接停用. agentId={}, errorType={}, reason={}",
                     agentId, ex.getClass().getSimpleName(), ex.getMessage());
             transaction.executeWithoutResult(status -> {
                 if (agents.setEnabled(agentId, agent.version(), false, now()) != 1) {
                     throw new IllegalStateException("数字员工状态已变化，请重试");
                 }
-                audit(agentId, "IM_REMOVE_DISABLE", Map.of("reason", abbreviate(ex.getMessage())), INTEGRATION_ACTOR);
+                audit(agentId, "AGENT_INTEGRATION_REMOVE_DISABLE", Map.of("reason", abbreviate(ex.getMessage())), INTEGRATION_ACTOR);
             });
         }
     }
 
-    /** 删除同步时还在处理中的任务向 IM 报失败。分身在平台那边往往已经删了，报不到是正常的：本地已经收口，不重试。 */
+    /** 删除同步时还在处理中的任务向接入平台报失败。分身在平台那边往往已经删了，报不到是正常的：本地已经收口，不重试。 */
     private void reportAbandoned(AgentImBindingEntity binding, List<AgentImTaskEntity> inFlight) {
         if (inFlight.isEmpty()) return;
         ImAccess access = access(binding);
@@ -669,18 +709,18 @@ public class ImBindingService {
                 client.fail(access.gateway(), access.token(), task.getImTaskId(), ImAgentClient.REASON_INTERNAL_ERROR,
                         "分身已删除，任务不再处理");
             } catch (ImAgentClientException ex) {
-                log.info("IM 删除同步：在途任务没能向平台报失败. imTaskId={}, category={}", task.getImTaskId(), ex.category());
+                log.info("Agent 接入删除同步：在途任务没能向平台报失败. platformTaskId={}, category={}", task.getImTaskId(), ex.category());
             }
         }
     }
 
     private void notifyManagers(AgentImBindingEntity binding, String reason, LocalDateTime now) {
-        String title = "IM 分身密钥失效：" + binding.getImAgentName();
-        String content = "数字员工绑定的 IM 分身「" + binding.getImAgentName() + "」（" + binding.getImAgentId()
-                + "）的接入密钥被 IM 平台拒绝，已停止为它发心跳和拉任务。原因：" + abbreviate(reason)
-                + "。请在 IM 接入管理里为这个数字员工重新手工绑定（换新的密钥）。";
+        String title = "平台 Agent 密钥失效：" + binding.getImAgentName();
+        String content = "数字员工绑定的平台 Agent 「" + binding.getImAgentName() + "」（" + binding.getImAgentId()
+                + "）的接入密钥被接入平台拒绝，已停止为它发心跳和拉任务。原因：" + abbreviate(reason)
+                + "。请在 Agent 接入管理里为这个数字员工重新手工绑定（换新的密钥）。";
         // 同一次失效只发一条；状态只从启用变成失效一次，重试不会重复通知
-        String dedupeKey = "im-token-invalid-" + binding.getId() + "-" + now.toInstant(ZoneOffset.UTC).toEpochMilli();
+        String dedupeKey = "agent-integration-token-invalid-" + binding.getId() + "-" + now.toInstant(ZoneOffset.UTC).toEpochMilli();
         for (String manager : permissionUsers.listActiveUserNamesWithPermission(MANAGE_PERMISSION)) {
             notifications.createSystemNotification(manager, NOTIFICATION_TYPE, title, content, null, null, dedupeKey);
         }
@@ -748,7 +788,7 @@ public class ImBindingService {
             if (failure.tokenInvalid()) {
                 revoke(binding, failure.getMessage());
             } else {
-                log.info("IM 平台暂不可达，这次返回不带分身所在的群. bindingId={}, category={}", binding.getId(), failure.category());
+                log.info("接入平台暂不可达，这次返回不带分身所在的群. bindingId={}, category={}", binding.getId(), failure.category());
             }
             return List.of();
         }
@@ -760,17 +800,17 @@ public class ImBindingService {
         return agent;
     }
 
-    /** 绑定到 IM 的员工须启用：停用的员工接进来后，任务会被接下却没法运行。 */
+    /** 绑定到接入平台的员工须启用：停用的员工接进来后，任务会被接下却没法运行。 */
     private AgentDefinitionEntity requireEnabledAgent(String agentId) {
         AgentDefinitionEntity agent = requireExisting(agentId);
-        if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，启用后才能绑定到 IM");
+        if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，启用后才能绑定到接入平台");
         return agent;
     }
 
     private AgentImBindingEntity requireByImAgentId(String imAgentId) {
         AgentImBindingEntity binding = bindings.findByImAgentId(imAgentId);
         if (binding == null || AgentImBindingEntity.STATUS_REMOVED.equals(binding.getStatus())) {
-            throw BindingException.agentNotFound("IM Agent " + imAgentId + " 没有启用中的绑定");
+            throw BindingException.agentNotFound("平台 Agent " + imAgentId + " 没有启用中的绑定");
         }
         return binding;
     }
@@ -787,9 +827,9 @@ public class ImBindingService {
 
     private static ImAccess requireAccess(ImAccess access) {
         if (access == null) throw new IllegalArgumentException("access 不能为空");
-        String gateway = requireText(access.gateway(), "IM 网关地址不能为空", MAX_GATEWAY_LENGTH);
+        String gateway = requireText(access.gateway(), "平台网关地址不能为空", MAX_GATEWAY_LENGTH);
         if (!gateway.startsWith("http://") && !gateway.startsWith("https://")) {
-            throw new IllegalArgumentException("IM 网关地址必须以 http:// 或 https:// 开头");
+            throw new IllegalArgumentException("平台网关地址必须以 http:// 或 https:// 开头");
         }
         String token = requireText(access.token(), "分身接入密钥不能为空", MAX_TOKEN_LENGTH);
         // 与出站客户端同一条规则：密钥要能进请求头。错误信息里不带密钥本身
@@ -800,7 +840,7 @@ public class ImBindingService {
         return new ImAccess(gateway, token);
     }
 
-    /** runMode 不传时取配置 agent.im.defaultRunMode（默认 SERVER）。 */
+    /** runMode 不传时取配置 agent.integration.defaultRunMode（默认 SERVER）。 */
     private static String runMode(String requested, Settings config) {
         String value = requested == null || requested.isBlank() ? config.defaultRunMode() : requested.strip();
         if (!AgentImBindingEntity.RUN_MODE_SERVER.equalsIgnoreCase(value)

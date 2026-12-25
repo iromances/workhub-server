@@ -92,7 +92,7 @@ class SecurityConfigTest {
     }
 
     /**
-     * REQ-f28567e3 T-03：/api/im/integration/** 在公开路径清单里，由 ImIntegrationTokenFilter 按约定密钥把关。
+     * REQ-f28567e3 T-03：/api/agent/integration/** 在公开路径清单里，由 ImIntegrationTokenFilter 按约定密钥把关。
      * 没带、带错、系统里没有配置密钥都是 401；带对了才放行，主体是固定的系统主体；其他入口不受影响。
      */
     @Test
@@ -107,17 +107,17 @@ class SecurityConfigTest {
             SysConfigService configs = context.getBean(SysConfigService.class);
 
             // 系统里没有配置密钥（不存在、未启用或不是加密类型）：带着正确的密钥也一律 401
-            when(configs.requireSecretValue("im.integration", "inboundToken"))
-                    .thenThrow(new IllegalArgumentException("密钥配置不存在、未启用或不是加密类型：im.integration.inboundToken"));
+            when(configs.requireSecretValue("agent.integration", "serviceToken"))
+                    .thenThrow(new IllegalArgumentException("密钥配置不存在、未启用或不是加密类型：agent.integration.serviceToken"));
             assertImRejected(filterChain, imRequest(null));
-            assertImRejected(filterChain, imRequest("Bearer im-secret"));
+            assertImRejected(filterChain, imRequest("Bearer integration-secret"));
 
             // 配置了密钥：没带、带错、带的是别的认证方式，都是 401（上一句桩会抛错，这里换一种写法重设）
-            doReturn("im-secret").when(configs).requireSecretValue("im.integration", "inboundToken");
+            doReturn("integration-secret").when(configs).requireSecretValue("agent.integration", "serviceToken");
             assertImRejected(filterChain, imRequest(null));
             assertImRejected(filterChain, imRequest("Bearer wrong"));
             assertImRejected(filterChain, imRequest("Basic aW06c2VjcmV0"));
-            // 带登录令牌也不行：IM 入口只认约定密钥，不借用登录态
+            // 带登录令牌也不行：Agent 接入入口只认约定密钥，不借用登录态
             when(context.getBean(JwtTokenService.class).parseUsername("test-session")).thenReturn("dev_li");
             SysUserEntity dev = new SysUserEntity();
             dev.setId(2L);
@@ -126,7 +126,7 @@ class SecurityConfigTest {
             assertImRejected(filterChain, imRequest("Bearer test-session"));
 
             // 带对了进入后面的处理，主体是固定的系统主体
-            MockHttpServletRequest allowed = imRequest("Bearer im-secret");
+            MockHttpServletRequest allowed = imRequest("Bearer integration-secret");
             AtomicReference<Authentication> authentication = new AtomicReference<>();
             MockHttpServletResponse allowedResponse = new MockHttpServletResponse();
             filterChain.doFilter(allowed, allowedResponse,
@@ -136,7 +136,7 @@ class SecurityConfigTest {
             assertEquals(ImIntegrationTokenFilter.SYSTEM_PRINCIPAL, authentication.get().getName());
             // 路径里带分号参数的写法进不了过滤链：Spring Security 的防火墙直接以 400 拒绝，同样到不了后面的处理
             // （过滤器自己对这种写法的判断见 ImIntegrationTokenFilterTest）
-            MockHttpServletRequest parameterized = im("/api/im/integration;x=1/agents", null);
+            MockHttpServletRequest parameterized = im("/api/agent/integration;x=1/agents", null);
             MockHttpServletResponse parameterizedResponse = new MockHttpServletResponse();
             AtomicReference<Boolean> parameterizedReached = new AtomicReference<>(false);
             filterChain.doFilter(parameterized, parameterizedResponse,
@@ -144,9 +144,9 @@ class SecurityConfigTest {
             assertEquals(400, parameterizedResponse.getStatus());
             assertFalse(parameterizedReached.get());
 
-            // 该前缀之外不受影响：登录态接口照旧要登录，提示来自登录入口，不是 IM 的错误码
+            // 该前缀之外不受影响：登录态接口照旧要登录，提示来自登录入口，不是接入平台的错误码
             clearInvocations(configs);
-            for (String header : new String[]{null, "Bearer im-secret"}) {
+            for (String header : new String[]{null, "Bearer integration-secret"}) {
                 MockHttpServletRequest anonymous = new MockHttpServletRequest("GET", "/api/agents/agent-1");
                 anonymous.setServletPath("/api/agents/agent-1");
                 if (header != null) {
@@ -181,13 +181,13 @@ class SecurityConfigTest {
             assertEquals(200, pingResponse.getStatus());
             assertTrue(pingPassed.get());
 
-            // 以上前缀之外的请求都没有去读 IM 密钥
+            // 以上前缀之外的请求都没有去读接入密钥
             verify(configs, never()).requireSecretValue(any(), any());
         }
     }
 
     private static MockHttpServletRequest imRequest(String authorization) {
-        return im("/api/im/integration/agents", authorization);
+        return im("/api/agent/integration/agents", authorization);
     }
 
     private static MockHttpServletRequest im(String path, String authorization) {
@@ -204,8 +204,8 @@ class SecurityConfigTest {
         AtomicReference<Boolean> reached = new AtomicReference<>(false);
         filterChain.doFilter(request, response, (servletRequest, servletResponse) -> reached.set(true));
         assertEquals(401, response.getStatus());
-        assertFalse(reached.get(), "没通过密钥校验的 IM 请求不应放行");
-        assertTrue(response.getContentAsString().contains("\"data\":{\"errorCode\":\"IM_UNAUTHORIZED\"}"),
+        assertFalse(reached.get(), "没通过密钥校验的接入平台请求不应放行");
+        assertTrue(response.getContentAsString().contains("\"data\":{\"errorCode\":\"AGENT_UNAUTHORIZED\"}"),
                 response.getContentAsString());
     }
 
@@ -413,7 +413,7 @@ class SecurityConfigTest {
             return new McpAccessTokenAuthenticationFilter(mcpProperties, "test-mcp-token");
         }
 
-        /** 系统配置是替身：默认没有配置 IM 密钥，各用例按需要再给出密钥。 */
+        /** 系统配置是替身：默认没有配置接入密钥，各用例按需要再给出密钥。 */
         @Bean
         SysConfigService sysConfigService() {
             return mock(SysConfigService.class);

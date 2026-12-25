@@ -188,12 +188,12 @@ class AgentTurnHooksTest {
 
     @Test
     void imTaskTurnsAreHandedToTheImSettlementAndOtherSourcesAreNot() {
-        // REQ-f28567e3：IM 群里 @ 数字分身的轮次结束后把结果交回 IM；成功、失败、被取消的轮次都要收口，其他来源的不调
+        // REQ-f28567e3：会话里 @ 数字分身的轮次结束后把结果交回接入平台；成功、失败、被取消的轮次都要收口，其他来源的不调
         var imTasks = mock(cn.aslight.workhub.service.im.ImTaskService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", imTasks);
-        turn("COMPLETED", AgentConversationEntity.IM_TASK);
+        turn("COMPLETED", AgentConversationEntity.AGENT_TASK);
         hooks.afterTurn("run-1");
-        turn("FAILED", AgentConversationEntity.IM_TASK);
+        turn("FAILED", AgentConversationEntity.AGENT_TASK);
         hooks.afterTurn("run-1");
         verify(imTasks, times(2)).settle("run-1");
 
@@ -205,15 +205,15 @@ class AgentTurnHooksTest {
 
     @Test
     void imSettlementFailureIsRetriedThenSwallowedAndIsOptionalWhenNotWired() {
-        // 交回失败只记日志并重试，不能让派发循环受影响；对账另由 IM 连接器兜底
+        // 交回失败只记日志并重试，不能让派发循环受影响；对账另由 Agent 接入连接器兜底
         var imTasks = mock(cn.aslight.workhub.service.im.ImTaskService.class);
         doThrow(new IllegalStateException("数据库不可用")).doNothing().when(imTasks).settle("run-1");
         org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", imTasks);
-        turn("COMPLETED", AgentConversationEntity.IM_TASK);
+        turn("COMPLETED", AgentConversationEntity.AGENT_TASK);
         assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
         verify(imTasks, times(2)).settle("run-1");
 
-        // 没有装配 IM 服务时（裁剪组装）照常结束
+        // 没有装配平台任务服务时（裁剪组装）照常结束
         org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", null);
         assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
         verify(imTasks, times(2)).settle("run-1");

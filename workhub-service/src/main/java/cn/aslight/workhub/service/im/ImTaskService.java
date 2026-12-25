@@ -44,8 +44,8 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * IM 任务的接收与对账（REQ-f28567e3 T-08，Design 2.2、3.3、3.5、3.8）。连接器每一轮（{@link #tick}）对每个启用且由服务器运行的绑定
- * 发心跳、拉任务；拉到的任务先落库（im_task_id 唯一，只处理一次），认出发起人，接单，然后交给 {@link ImTaskProcessor}（T-09 实现）；
+ * 平台任务的接收与对账（REQ-f28567e3 T-08，Design 2.2、3.3、3.5、3.8）。连接器每一轮（{@link #tick}）对每个启用且由服务器运行的绑定
+ * 发心跳、拉任务；拉到的任务先落库（platform_task_id 唯一，只处理一次），认出发起人，接单，然后交给 {@link ImTaskProcessor}（T-09 实现）；
  * 最后对一次账，把中断的步骤补做。发起轮次和交回结果本身不在这里。
  *
  * <p>平台调不通按指数退避重试，连续失败 5 次记一条告警日志，不停止重试；平台拒绝分身密钥（401/403）时把绑定置为 TOKEN_INVALID、
@@ -60,7 +60,7 @@ public class ImTaskService {
     /** 平台的接单窗口过了还没被接单（failure_code）。 */
     public static final String FAILURE_ACCEPT_EXPIRED = "ACCEPT_EXPIRED";
     /** 审计的对象类型；object_id 用任务记录的数字主键（平台任务号可能超过 object_id 的宽度）。 */
-    static final String AUDIT_TYPE = "IM_TASK";
+    static final String AUDIT_TYPE = "AGENT_INTEGRATION_TASK";
     /** 接单后超过这么久还没发起轮次的，对账补做。 */
     static final Duration START_GRACE = Duration.ofMinutes(1);
     /** 交回失败后的重试间隔（分钟）：第 n 次失败后等第 min(n, 4) 档。 */
@@ -169,7 +169,7 @@ public class ImTaskService {
     // ================= 连接器每一轮 =================
 
     /**
-     * 连接器每一轮。总开关 agent.im.enabled 关着时直接返回，不读绑定、不发任何请求。
+     * 连接器每一轮。总开关 agent.integration.enabled 关着时直接返回，不读绑定、不发任何请求。
      * 打开时对每个启用且由服务器运行的绑定发心跳、拉任务、处理拉到的任务，最后对一次账。一个绑定出问题不影响其余的。
      */
     public void tick() {
@@ -182,14 +182,14 @@ public class ImTaskService {
                 connect(binding, config, now);
             } catch (RuntimeException ex) {
                 // 只记类型：别的异常的消息里难保不带请求内容
-                log.warn("IM 连接器处理一个绑定失败. bindingId={}, imAgentId={}, errorType={}",
+                log.warn("Agent 接入连接器处理一个绑定失败. bindingId={}, platformAgentId={}, errorType={}",
                         binding.getId(), binding.getImAgentId(), ex.getClass().getSimpleName());
             }
         }
         try {
             reconcile(config, now);
         } catch (RuntimeException ex) {
-            log.warn("IM 连接器对账失败. errorType={}", ex.getClass().getSimpleName());
+            log.warn("Agent 接入连接器对账失败. errorType={}", ex.getClass().getSimpleName());
         }
     }
 
@@ -198,7 +198,7 @@ public class ImTaskService {
         if (state != null && state.retryAt() != null && now.isBefore(state.retryAt())) return;
         ImAccess access = bindingService.access(binding);
         if (access == null) {
-            log.warn("IM 绑定的接入密钥解不开，按密钥失效处理. bindingId={}, imAgentId={}", binding.getId(), binding.getImAgentId());
+            log.warn("平台 Agent 绑定的接入密钥解不开，按密钥失效处理. bindingId={}, platformAgentId={}", binding.getId(), binding.getImAgentId());
             bindingService.revoke(binding, "绑定的接入密钥解不开（主密钥可能已经更换）");
             return;
         }
@@ -208,7 +208,7 @@ public class ImTaskService {
             failures.remove(binding.getId());
         } catch (ImAgentClientException ex) {
             if (ex.tokenInvalid()) {
-                log.warn("IM 平台拒绝了分身密钥，停止为这个绑定发心跳和拉任务. bindingId={}, imAgentId={}",
+                log.warn("接入平台拒绝了分身密钥，停止为这个绑定发心跳和拉任务. bindingId={}, platformAgentId={}",
                         binding.getId(), binding.getImAgentId());
                 bindingService.revoke(binding, ex.getMessage());
                 failures.remove(binding.getId());
@@ -225,7 +225,7 @@ public class ImTaskService {
         if (last != null && now.isBefore(last.plusNanos((long) (intervalNanos * HEARTBEAT_RATIO)))) return;
         ImHeartbeat reply = client.heartbeat(access.gateway(), access.token(), instanceId);
         if (!reply.online()) {
-            log.warn("IM 平台没有确认心跳. bindingId={}, status={}", binding.getId(), reply.status());
+            log.warn("接入平台没有确认心跳. bindingId={}, status={}", binding.getId(), reply.status());
             return;
         }
         bindings.markOnline(binding.getId(), now);
@@ -245,9 +245,9 @@ public class ImTaskService {
                 receive(binding, access, task, now);
             } catch (ImAgentClientException ex) {
                 if (ex.tokenInvalid()) throw ex;
-                log.warn("IM 任务处理中调平台失败，下一轮重试. imTaskId={}, category={}", task.taskId(), ex.category());
+                log.warn("平台任务处理中调平台失败，下一轮重试. platformTaskId={}, category={}", task.taskId(), ex.category());
             } catch (RuntimeException ex) {
-                log.warn("IM 任务处理失败，下一轮重试. imTaskId={}, errorType={}", task.taskId(), ex.getClass().getSimpleName());
+                log.warn("平台任务处理失败，下一轮重试. platformTaskId={}, errorType={}", task.taskId(), ex.getClass().getSimpleName());
             }
         }
     }
@@ -260,7 +260,7 @@ public class ImTaskService {
         failures.put(binding.getId(), new Failures(count, now.plusSeconds(seconds)));
         bindings.markOffline(binding.getId());
         if (count == ALERT_AFTER_FAILURES) {
-            log.warn("IM 平台连续 5 次调不通，继续按退避重试. bindingId={}, imAgentId={}, category={}",
+            log.warn("接入平台连续 5 次调不通，继续按退避重试. bindingId={}, platformAgentId={}, category={}",
                     binding.getId(), binding.getImAgentId(), ex.category());
         }
     }
@@ -268,7 +268,7 @@ public class ImTaskService {
     // ================= 接收一个任务 =================
 
     /**
-     * 处理从平台拉到的一个任务：落库 → 认出发起人 → 接单 → 交给任务处理发起一轮；发起人没对应上则向 IM 报失败并记 REJECTED。
+     * 处理从平台拉到的一个任务：落库 → 认出发起人 → 接单 → 交给任务处理发起一轮；发起人没对应上则向接入平台报失败并记 REJECTED。
      * 任务记录不是「已收到」时直接返回：别的实例刚插入的由它处理，已经处理过的不再处理。
      */
     void receive(AgentImBindingEntity binding, ImAccess access, ImTask task, LocalDateTime now) {
@@ -276,7 +276,7 @@ public class ImTaskService {
         if (record == null || !AgentImTaskEntity.STATUS_RECEIVED.equals(record.getStatus())) return;
         ImTrigger trigger = task.trigger();
         Sender sender = Sender.of(trigger == null ? null : trigger.sender(), null);
-        // 没对应上时不写 requester_username：这个标识才会进 IM 接入管理的「待对应」
+        // 没对应上时不写 requester_username：这个标识才会进 Agent 接入管理的「待对应」
         Resolution resolution = identities.resolve(sender);
         if (resolution.matched()) tasks.bindRequester(record.getId(), resolution.user().userName());
 
@@ -294,7 +294,7 @@ public class ImTaskService {
                 if (!confirmAfterTimeout(binding, access, record, now)) return;
             } else {
                 // 平台暂时出错：记录留在「已收到」，任务仍在待接，下一轮还会拉到
-                log.warn("IM 接单没有成功，下一轮重试. imTaskId={}, category={}", task.taskId(), ex.category());
+                log.warn("平台任务接单没有成功，下一轮重试. platformTaskId={}, category={}", task.taskId(), ex.category());
                 return;
             }
         }
@@ -305,7 +305,7 @@ public class ImTaskService {
             }
         }
         record = tasks.findById(record.getId());
-        audit(record, "ACCEPT", Map.of("imTaskId", record.getImTaskId(), "requester", String.valueOf(record.getRequesterUsername())), now);
+        audit(record, "ACCEPT", Map.of("platformTaskId", record.getImTaskId(), "requester", String.valueOf(record.getRequesterUsername())), now);
         if (resolution.matched()) {
             start(record, now);
         } else {
@@ -313,7 +313,7 @@ public class ImTaskService {
         }
     }
 
-    /** 先落库。im_task_id 的唯一索引挡住重复的任务：别的实例刚插入的不再处理；自己上次没收完的（重启后）接着做。 */
+    /** 先落库。platform_task_id 的唯一索引挡住重复的任务：别的实例刚插入的不再处理；自己上次没收完的（重启后）接着做。 */
     private AgentImTaskEntity record(AgentImBindingEntity binding, ImTask task, LocalDateTime now) {
         AgentImTaskEntity existing = tasks.findByImTaskId(task.taskId());
         if (existing != null) return existing;
@@ -351,14 +351,14 @@ public class ImTaskService {
             client.getTask(access.gateway(), access.token(), record.getImTaskId());
         } catch (ImAgentClientException ex) {
             if (ex.tokenInvalid()) throw ex;
-            log.warn("IM 接单冲突后没能重查任务，下一轮再判断. imTaskId={}, category={}", record.getImTaskId(), ex.category());
+            log.warn("平台任务接单冲突后没能重查任务，下一轮再判断. platformTaskId={}, category={}", record.getImTaskId(), ex.category());
             return;
         }
         AgentImTaskEntity local = tasks.findById(record.getId());
         if (local != null && AgentImTaskEntity.STATUS_ACCEPTED.equals(local.getStatus())) return;
         if (tasks.markDuplicate(record.getId(), now) == 1) {
-            log.info("IM 任务已被别的程序接走，放弃. imTaskId={}", record.getImTaskId());
-            audit(record, "DUPLICATE", Map.of("imTaskId", record.getImTaskId()), now);
+            log.info("平台任务已被别的程序接走，放弃. platformTaskId={}", record.getImTaskId());
+            audit(record, "DUPLICATE", Map.of("platformTaskId", record.getImTaskId()), now);
         }
     }
 
@@ -371,14 +371,14 @@ public class ImTaskService {
             return tasks.markAccepted(record.getId(), deadline == null ? now.plusHours(DEFAULT_DEADLINE_HOURS) : deadline, now) == 1;
         } catch (ImAgentClientException ex) {
             if (ex.tokenInvalid()) throw ex;
-            log.warn("IM 接单超时后没能重查任务，下一轮再试. imTaskId={}, category={}", record.getImTaskId(), ex.category());
+            log.warn("平台任务接单超时后没能重查任务，下一轮再试. platformTaskId={}, category={}", record.getImTaskId(), ex.category());
             return false;
         }
     }
 
     /**
-     * 发起人没对应上（Design 3.6「发起人解析」）：不运行，向 IM 报失败（reason=unsupported），任务记为 REJECTED。
-     * 提示里写清他的 IM 标识和该怎么办；群消息原文不进日志。
+     * 发起人没对应上（Design 3.6「发起人解析」）：不运行，向接入平台报失败（reason=unsupported），任务记为 REJECTED。
+     * 提示里写清他的平台标识和该怎么办；群消息原文不进日志。
      */
     private void reject(AgentImBindingEntity binding, ImAccess access, AgentImTaskEntity record, Sender sender, LocalDateTime now) {
         String message = unmappedMessage(sender.imUserId());
@@ -390,17 +390,17 @@ public class ImTaskService {
             if (ex.tokenInvalid()) {
                 bindingService.revoke(binding, ex.getMessage());
             } else {
-                log.warn("IM 任务已拒绝，但没能向平台报失败. imTaskId={}, category={}", record.getImTaskId(), ex.category());
+                log.warn("平台任务已拒绝，但没能向平台报失败. platformTaskId={}, category={}", record.getImTaskId(), ex.category());
             }
         }
         tasks.markRejected(record.getId(), FAILURE_UNMAPPED_REQUESTER, message, now);
-        audit(record, "REJECT", Map.of("imUserId", String.valueOf(sender.imUserId()), "reported", reported), now);
+        audit(record, "REJECT", Map.of("platformUserId", String.valueOf(sender.imUserId()), "reported", reported), now);
     }
 
     /** 没对应上时发到群里的说明（Design 3.6「发起人解析」的文案）。 */
     static String unmappedMessage(String imUserId) {
-        return "你的 IM 账号（" + (imUserId == null ? "未知" : imUserId)
-                + "）还没有对应 WorkHub 账号。没有账号的请先开通；已有账号的请联系管理员在 IM 接入管理里做对应";
+        return "你的平台账号（" + (imUserId == null ? "未知" : imUserId)
+                + "）还没有对应 WorkHub 账号。没有账号的请先开通；已有账号的请联系管理员在 Agent 接入管理里做对应";
     }
 
     // ================= 对账 =================
@@ -414,7 +414,7 @@ public class ImTaskService {
     void reconcile(Settings config, LocalDateTime now) {
         for (AgentImTaskEntity task : tasks.listReceivedPastAcceptWindow(now)) {
             if (tasks.expire(task.getId(), FAILURE_ACCEPT_EXPIRED, "平台等待接单的时间已过（生成后 5 分钟），任务没有被接单", now) == 1) {
-                log.warn("IM 任务过了平台的接单窗口，记为过期. imTaskId={}", task.getImTaskId());
+                log.warn("平台任务过了平台的接单窗口，记为过期. platformTaskId={}", task.getImTaskId());
                 audit(task, "EXPIRE", Map.of("reason", FAILURE_ACCEPT_EXPIRED), now);
             }
         }
@@ -422,7 +422,7 @@ public class ImTaskService {
         for (AgentImTaskEntity task : tasks.listAcceptedPastDeadline(now)) {
             if (tasks.expire(task.getId(), ImTaskExecutionService.FAILURE_DEADLINE_PASSED, ImTaskExecutionService.DEADLINE_PASSED_MESSAGE,
                     now) == 1) {
-                log.warn("IM 任务过了平台的完成截止还没有发起，记为过期. imTaskId={}", task.getImTaskId());
+                log.warn("平台任务过了平台的完成截止还没有发起，记为过期. platformTaskId={}", task.getImTaskId());
                 audit(task, "EXPIRE", Map.of("reason", ImTaskExecutionService.FAILURE_DEADLINE_PASSED), now);
             }
         }
@@ -461,11 +461,11 @@ public class ImTaskService {
         try {
             handler.start(task);
         } catch (RuntimeException ex) {
-            log.warn("IM 任务发起失败，对账会补做. imTaskId={}, errorType={}", task.getImTaskId(), ex.getClass().getSimpleName());
+            log.warn("平台任务发起失败，对账会补做. platformTaskId={}, errorType={}", task.getImTaskId(), ex.getClass().getSimpleName());
         }
     }
 
-    /** 交给任务处理收口、交回 IM。没有实现时任务停在「已结束」，对账会再交。 */
+    /** 交给任务处理收口、交回接入平台。没有实现时任务停在「已结束」，对账会再交。 */
     private void settle(AgentImTaskEntity task, LocalDateTime now) {
         ImTaskProcessor handler = processor();
         if (handler == null) {
@@ -476,7 +476,7 @@ public class ImTaskService {
         try {
             handler.settle(task);
         } catch (RuntimeException ex) {
-            log.warn("IM 任务收口失败，对账会补做. imTaskId={}, errorType={}", task.getImTaskId(), ex.getClass().getSimpleName());
+            log.warn("平台任务收口失败，对账会补做. platformTaskId={}, errorType={}", task.getImTaskId(), ex.getClass().getSimpleName());
         }
     }
 
@@ -498,14 +498,14 @@ public class ImTaskService {
     private void skip(String step) {
         if (!skippedLogged) {
             skippedLogged = true;
-            log.info("IM 任务在等待{}：任务处理（ImTaskProcessor）还没有实现，任务原地等待，对账会继续补做", step);
+            log.info("平台任务在等待{}：任务处理（ImTaskProcessor）还没有实现，任务原地等待，对账会继续补做", step);
         }
     }
 
     // ================= 轮次结束后的收口入口（T-09 的 AgentTurnHooks.afterTurn 调这里） =================
 
     /**
-     * 轮次结束后收口对应的 IM 任务。只对「已发起」的任务起作用，其余的什么都不做，留给对账。
+     * 轮次结束后收口对应的平台任务。只对「已发起」的任务起作用，其余的什么都不做，留给对账。
      * 没有任务处理时同样安全跳过。
      */
     public void settle(String runId) {
@@ -517,7 +517,7 @@ public class ImTaskService {
 
     // ================= 任务列表（Design 3.4） =================
 
-    /** 某个数字员工的 IM 任务，新的在前；triggerText 截到 200 字。没有绑定时是空页。 */
+    /** 某个数字员工的平台任务，新的在前；triggerText 截到 200 字。没有绑定时是空页。 */
     public AgentPage<ImTaskView> listTasks(String agentId, String user, int page, int size) {
         bindingService.requireAccessibleAgent(agentId, user);
         int pageSize = Math.clamp(size, 1, PAGE_SIZE_LIMIT);

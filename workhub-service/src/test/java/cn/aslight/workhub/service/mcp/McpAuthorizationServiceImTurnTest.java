@@ -34,7 +34,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3：IM 轮次每次调用工具前按 @ 的人（发起人）的角色授权（{@link McpAuthorizationService#authorizeImTurnToolCall}）。
+ * REQ-f28567e3：平台任务轮次每次调用工具前按 @ 的人（发起人）的角色授权（{@link McpAuthorizationService#authorizeImTurnToolCall}）。
  * 两个角色都必须获授这个工具；数据范围只按发起人的 grant 判定，归属人的 grant 既不放宽也不收紧；
  * 不看「外部 MCP 开放」总开关。能力目录用真实的，治理配置与数据访问用替身。
  */
@@ -69,7 +69,7 @@ class McpAuthorizationServiceImTurnTest {
             List.of(server("line-uat-server", LINE, "UAT"), server("other-uat-server", OTHER_LINE, "UAT")),
             Map.of(), Map.of());
 
-    /** 「外部 MCP 开放」总开关关着：外部调用方照旧被挡；IM 轮次的入口不读这份配置。 */
+    /** 「外部 MCP 开放」总开关关着：外部调用方照旧被挡；平台任务轮次的入口不读这份配置。 */
     @Test
     void masterSwitchOffDoesNotBlockImTurnCalls() {
         when(governance.getEntity()).thenReturn(config(false, false));
@@ -195,7 +195,7 @@ class McpAuthorizationServiceImTurnTest {
         assertDenied(() -> call(both, both, QUERY, args("targetKey", "line-prod-db", "sql", "select 1")), "生产环境");
     }
 
-    /** 回归：外部调用方与数字员工自己的轮次仍走原来的入口，IM 轮次的入口也不碰角色策略服务。 */
+    /** 回归：外部调用方与数字员工自己的轮次仍走原来的入口，平台任务轮次的入口也不碰角色策略服务。 */
     @Test
     void otherCallersKeepTheirOwnEntry() {
         when(governance.getEntity()).thenReturn(config(true, false));
@@ -213,7 +213,7 @@ class McpAuthorizationServiceImTurnTest {
         verify(roles).evaluateForUser(any(), any(), any());
     }
 
-    /** 目录按给定的 grant 过滤（外部调用方与 IM 轮次共用）：只留获授的业务线、允许的环境和其中的目标；未授权的 grant 得到空目录。 */
+    /** 目录按给定的 grant 过滤（外部调用方与平台任务轮次共用）：只留获授的业务线、允许的环境和其中的目标；未授权的 grant 得到空目录。 */
     @Test
     void catalogIsNarrowedToTheGivenGrant() {
         var narrow = auth.filterCatalogForGrant(grant(READ_TOOLS, Set.of(LINE), false), resourceCatalog);

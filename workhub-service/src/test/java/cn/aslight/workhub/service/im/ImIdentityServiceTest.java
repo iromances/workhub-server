@@ -51,7 +51,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-04：IM 用户到 WorkHub 账号的解析与对应。
+ * REQ-f28567e3 T-04：平台用户到 WorkHub 账号的解析与对应。
  * 用真实迁移在 H2（MODE=MySQL）上建表，核对三条规则的顺序、账号停用的处理、待对应清单和两侧唯一。
  */
 class ImIdentityServiceTest {
@@ -77,7 +77,7 @@ class ImIdentityServiceTest {
         keepAlive = source.getConnection();
         jdbc = new JdbcTemplate(source);
         ImAgentIntegrationSchema.create(jdbc);
-        ImAgentIntegrationSchema.statements().forEach(jdbc::execute);
+        ImAgentIntegrationSchema.migrate(jdbc);
         // 邮箱列不唯一：shared@example.com 对应两个启用的账号
         jdbc.update("INSERT INTO sys_user (user_name, display_name, email, status, deleted) VALUES "
                 + "('shihao', '石浩', 'ShiHao@Example.com', 'ACTIVE', 0), "
@@ -106,7 +106,7 @@ class ImIdentityServiceTest {
 
     @Test
     void resolvesByIdentityFirstThenUniqueEmailThenExactUserName() {
-        // 第三条：IM 标识与账号名完全相等，多一个空格都不行
+        // 第三条：平台标识与账号名完全相等，多一个空格都不行
         assertEquals(new Resolution("wangwu", RULE_USERNAME, WANGWU), service.resolve(new Sender("wangwu", "王五", null)));
         assertEquals(new Resolution("wangwu ", null, null), service.resolve(new Sender("wangwu ", "王五", null)));
 
@@ -121,7 +121,7 @@ class ImIdentityServiceTest {
         // 三条都不中就是没对应上
         assertEquals(new Resolution("nobody", null, null), service.resolve(new Sender("nobody", "无名", "shared@example.com")));
         assertEquals(new Resolution("nobody", null, null), service.resolve(new Sender("nobody", "无名", null)));
-        // 没有 IM 标识就没法解析
+        // 没有平台标识就没法解析
         assertFalse(service.resolve(new Sender("", "空", "shihao@example.com")).matched());
         assertFalse(service.resolve(null).matched());
 
@@ -137,7 +137,7 @@ class ImIdentityServiceTest {
         assertEquals(new Resolution("lisi", null, null), service.resolve(new Sender("lisi", "李四", "lisi@example.com")));
         assertEquals(new Resolution("zhaoliu", null, null), service.resolve(new Sender("zhaoliu", "赵六", "zhaoliu@example.com")));
 
-        // 已对应，但账号后来停用：算没对应上，也不再按邮箱或用户名换成别的账号（这里 IM 标识 wangwu 恰好是另一个启用账号的名字）
+        // 已对应，但账号后来停用：算没对应上，也不再按邮箱或用户名换成别的账号（这里平台标识 wangwu 恰好是另一个启用账号的名字）
         service.bind(new Sender("wangwu", "王五", null), "shihao", SOURCE_CREATE, "system", null);
         sql("UPDATE sys_user SET status = 'DISABLED' WHERE user_name = 'shihao'");
         assertEquals(new Resolution("wangwu", null, null), service.resolve(new Sender("wangwu", "王五", "shihao@example.com")));
@@ -178,10 +178,10 @@ class ImIdentityServiceTest {
 
     @Test
     void bindRequiresAnEnabledAccountAndOneMappingPerSide() {
-        assertEquals("IM 用户标识不能为空", reason(() -> service.bind(null, "shihao", SOURCE_ADMIN, "admin", null)));
-        assertEquals("IM 用户标识不能为空",
+        assertEquals("平台用户标识不能为空", reason(() -> service.bind(null, "shihao", SOURCE_ADMIN, "admin", null)));
+        assertEquals("平台用户标识不能为空",
                 reason(() -> service.bind(new Sender("  ", "空", null), "shihao", SOURCE_ADMIN, "admin", null)));
-        assertEquals("IM 用户标识不能超过 128 个字符",
+        assertEquals("平台用户标识不能超过 128 个字符",
                 reason(() -> service.bind(new Sender("x".repeat(129), "长", null), "shihao", SOURCE_ADMIN, "admin", null)));
         assertEquals("WorkHub 账号不能为空", reason(() -> service.bind(new Sender("a", "甲", null), " ", SOURCE_ADMIN, "admin", null)));
         assertEquals("WorkHub 账号不能超过 64 个字符",
@@ -196,32 +196,32 @@ class ImIdentityServiceTest {
                 reason(() -> service.bind(new Sender("a", "甲", null), "lisi", SOURCE_ADMIN, "admin", null)));
         assertEquals("WorkHub 账号不存在或已停用：zhaoliu",
                 reason(() -> service.bind(new Sender("a", "甲", null), "zhaoliu", SOURCE_ADMIN, "admin", null)));
-        assertEquals(0, count("pm_im_identity"));
+        assertEquals(0, count("pm_agent_integration_identity"));
         verifyNoInteractions(audit);
 
         // 建立：显示名和邮箱去掉首尾空白，审计写 sys_operation_log
         ImIdentityView view = service.bind(new Sender(" a ", " 甲 ", " a@example.com "), "shihao", SOURCE_ADMIN, "admin", "10.0.0.1");
         assertEquals(new ImIdentityView("a", "甲", "a@example.com", "shihao", "石浩", SOURCE_ADMIN, view.boundAt()), view);
-        verify(audit).operation("admin", "agent:im:manage", "CREATE", "IM_IDENTITY", "a", null,
-                "IM 用户 a 对应账号 shihao（来源 ADMIN）", "SUCCESS", null, "10.0.0.1");
+        verify(audit).operation("admin", "agent:integration:manage", "CREATE", "AGENT_INTEGRATION_IDENTITY", "a", null,
+                "平台用户 a 对应账号 shihao（来源 ADMIN）", "SUCCESS", null, "10.0.0.1");
 
-        // 一个 IM 标识只能对应一个账号
+        // 一个平台标识只能对应一个账号
         AlreadyMappedException byImUser = assertThrows(AlreadyMappedException.class,
                 () -> service.bind(new Sender("a", "甲", null), "wangwu", SOURCE_ADMIN, "admin", null));
-        assertEquals("IM 用户 a 已经对应账号 shihao，请先取消原对应", byImUser.getMessage());
+        assertEquals("平台用户 a 已经对应账号 shihao，请先取消原对应", byImUser.getMessage());
         assertEquals("a", byImUser.imUserId());
         assertEquals("wangwu", byImUser.username());
 
-        // 一个账号也只能对应一个 IM 标识
+        // 一个账号也只能对应一个平台标识
         AlreadyMappedException byAccount = assertThrows(AlreadyMappedException.class,
                 () -> service.bindByAdmin("b", "shihao", "admin", null));
-        assertEquals("账号 shihao 已经对应 IM 用户 a，请先取消原对应", byAccount.getMessage());
+        assertEquals("账号 shihao 已经对应平台用户 a，请先取消原对应", byAccount.getMessage());
         assertEquals("b", byAccount.imUserId());
-        assertEquals(1, count("pm_im_identity"), "重复对应没有写入");
-        // 已被对应的账号可以取消后再对应给别的 IM 用户
+        assertEquals(1, count("pm_agent_integration_identity"), "重复对应没有写入");
+        // 已被对应的账号可以取消后再对应给别的平台用户
         assertTrue(service.unbind("a", "admin", "10.0.0.2"));
-        verify(audit).operation("admin", "agent:im:manage", "DELETE", "IM_IDENTITY", "a",
-                "IM 用户 a 对应账号 shihao（来源 ADMIN）", null, "SUCCESS", null, "10.0.0.2");
+        verify(audit).operation("admin", "agent:integration:manage", "DELETE", "AGENT_INTEGRATION_IDENTITY", "a",
+                "平台用户 a 对应账号 shihao（来源 ADMIN）", null, "SUCCESS", null, "10.0.0.2");
         assertEquals("shihao", service.bindByAdmin("b", "shihao", "admin", null).username());
     }
 
@@ -231,12 +231,12 @@ class ImIdentityServiceTest {
         var identities = mock(ImIdentityMapper.class);
         var users = mock(UserMapper.class);
         when(users.findActiveByUserName("shihao")).thenReturn(SHIHAO);
-        when(identities.insert(any(ImIdentityEntity.class))).thenThrow(new DuplicateKeyException("uk_im_identity_user"));
+        when(identities.insert(any(ImIdentityEntity.class))).thenThrow(new DuplicateKeyException("uk_agent_integration_identity_user"));
         var racing = new ImIdentityService(identities, users, tasks, audit);
 
         AlreadyMappedException failure = assertThrows(AlreadyMappedException.class,
                 () -> racing.bind(new Sender("a", "甲", null), "shihao", SOURCE_ADMIN, "admin", null));
-        assertEquals("这个 IM 用户或该账号刚刚被对应，请刷新后核对", failure.getMessage());
+        assertEquals("这个平台用户或该账号刚刚被对应，请刷新后核对", failure.getMessage());
         assertEquals("a", failure.imUserId());
         assertEquals("shihao", failure.username());
         verifyNoInteractions(audit);
@@ -246,7 +246,7 @@ class ImIdentityServiceTest {
     void boundListIsNewestFirstAndShowsDisabledAccountsWithoutDisplayName() {
         ImIdentityView first = service.bind(new Sender("a", "甲", "a@example.com"), "shihao", SOURCE_CREATE, "system", null);
         ImIdentityView second = service.bind(new Sender("b", "乙", null), "wangwu", SOURCE_ADMIN, "admin", null);
-        assertEquals("a@example.com", first.imEmail(), "邮箱原样保留");
+        assertEquals("a@example.com", first.platformEmail(), "邮箱原样保留");
         assertEquals(List.of(
                 new ImIdentityView("b", "乙", null, "wangwu", "王五", SOURCE_ADMIN, second.boundAt()),
                 new ImIdentityView("a", "甲", "a@example.com", "shihao", "石浩", SOURCE_CREATE, first.boundAt())),
@@ -255,7 +255,7 @@ class ImIdentityServiceTest {
         // 账号停用后这条对应还在清单里，只是没有显示名
         sql("UPDATE sys_user SET status = 'DISABLED' WHERE user_name = 'shihao'");
         List<ImIdentityView> afterDisable = service.listBound();
-        assertEquals("a", afterDisable.get(1).imUserId());
+        assertEquals("a", afterDisable.get(1).platformUserId());
         assertNull(afterDisable.get(1).userDisplayName());
         assertEquals("王五", afterDisable.get(0).userDisplayName());
 

@@ -28,7 +28,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-07 补：IM 轮次的有效工具集合 = 只读白名单 ∩ @ 的人所属角色获授 ∩ 归属人所属角色获授，外加 notify_agent_owner。
+ * REQ-f28567e3 T-07 补：平台任务轮次的有效工具集合 = 只读白名单 ∩ @ 的人所属角色获授 ∩ 归属人所属角色获授，外加 notify_agent_owner。
  * 能力目录用真实的；轮次、会话、账号与角色策略用替身。
  */
 class ImTurnToolPolicyTest {
@@ -85,7 +85,7 @@ class ImTurnToolPolicyTest {
         assertTrue(catalog.toolsInGroups(List.of("INTERNAL_AGENT_ONLY")).contains(ImTurnToolPolicy.NOTIFY_OWNER_TOOL));
     }
 
-    /** 只有限于 IM_TASK 会话的进行中轮次才有范围；其余情况返回空，交给原规则，也不会去查账号和角色获授。 */
+    /** 只有限于 AGENT_TASK 会话的进行中轮次才有范围；其余情况返回空，交给原规则，也不会去查账号和角色获授。 */
     @Test
     void restrictionAppliesOnlyToRunningTurnsOfImTaskConversations() {
         assertTrue(policy.restrictedTools(null).isEmpty());
@@ -101,7 +101,7 @@ class ImTurnToolPolicyTest {
         assertTrue(policy.restrictedTools("t-bare").isEmpty(), "轮次没有会话");
         verifyNoInteractions(roles, permissions);
 
-        // IM 轮次：@ 的人与归属人的角色都获授全部只读工具时，有效集合就是白名单（审批回查除外）
+        // 平台任务轮次：@ 的人与归属人的角色都获授全部只读工具时，有效集合就是白名单（审批回查除外）
         stubImTurn();
         stubGrants(everyReadOnlyTool(), everyReadOnlyTool());
         var scope = policy.restrictedTools("t-im").orElseThrow();
@@ -131,7 +131,7 @@ class ImTurnToolPolicyTest {
         assertEquals(Set.of("search_intakes", "run_readonly_query", ImTurnToolPolicy.NOTIFY_OWNER_TOOL), scope.tools());
         assertFalse(scope.contains("get_knowledge_context"), "只有 @ 的人获授的不够");
         assertFalse(scope.contains("get_intake_detail"), "只有归属人获授的不够");
-        assertFalse(scope.contains(McpCapabilityCatalog.APPROVAL_RESULT_TOOL), "IM 轮次里没有审批单可查");
+        assertFalse(scope.contains(McpCapabilityCatalog.APPROVAL_RESULT_TOOL), "平台任务轮次里没有审批单可查");
         assertFalse(scope.contains("create_issue"), "白名单之外的写工具不因角色放开而可用");
         assertTrue(scope.accountsResolved());
         verify(permissions).requireActiveUser("member");
@@ -196,14 +196,14 @@ class ImTurnToolPolicyTest {
         stubGrants(everyReadOnlyTool(), everyReadOnlyTool());
         var granted = policy.restrictedTools("t-im").orElseThrow();
         String write = policy.denialText(granted, "create_issue");
-        assertTrue(write.contains("IM 轮次仅允许使用只读工具") && write.contains("create_issue"), write);
+        assertTrue(write.contains("平台任务轮次仅允许使用只读工具") && write.contains("create_issue"), write);
         assertFalse(write.contains("获授"), write);
 
         stubGrants(EffectiveRoleGrant.empty(), everyReadOnlyTool());
         var ungranted = policy.restrictedTools("t-im").orElseThrow();
         String notGranted = policy.denialText(ungranted, "search_intakes");
         assertTrue(notGranted.contains("search_intakes") && notGranted.contains("没有获授"), notGranted);
-        assertFalse(notGranted.contains("IM 轮次仅允许使用只读工具"), notGranted);
+        assertFalse(notGranted.contains("平台任务轮次仅允许使用只读工具"), notGranted);
 
         doThrow(new IllegalArgumentException("账号已停用")).when(permissions).requireActiveUser("owner");
         var unresolved = policy.restrictedTools("t-im").orElseThrow();
@@ -214,10 +214,10 @@ class ImTurnToolPolicyTest {
 
     // ---- 夹具 ----
 
-    /** 一轮 IM 任务轮次：令牌 t-im，发起人 member，员工的归属人是 owner。 */
+    /** 一轮平台任务轮次：令牌 t-im，发起人 member，员工的归属人是 owner。 */
     private void stubImTurn() {
         when(agents.findActiveRunByToolToken("t-im")).thenReturn(run("r-im", "c-im"));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AgentConversationEntity.IM_TASK));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AgentConversationEntity.AGENT_TASK));
         when(agents.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "分身", "{}", true, "owner", 0, AT, AT));
         when(permissions.requireActiveUser("member")).thenReturn(user(REQUESTER_ID, "member"));
         when(permissions.requireActiveUser("owner")).thenReturn(user(OWNER_ID, "owner"));

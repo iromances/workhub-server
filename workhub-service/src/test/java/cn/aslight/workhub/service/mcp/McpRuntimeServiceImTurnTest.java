@@ -68,7 +68,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-07 补：MCP 运行时对 IM 轮次的工具限制——清单与调用共用同一个有效工具集合
+ * REQ-f28567e3 T-07 补：MCP 运行时对平台任务轮次的工具限制——清单与调用共用同一个有效工具集合
  * （白名单 ∩ @ 的人与归属人的角色获授，外加 notify_agent_owner），每次调用再按 @ 的人的角色过授权与风控；
  * 以及对原有规则（普通轮次、受控协作轮次、外部调用方）的回归。
  * 工具集合、授权、风控都用真实的实现（按能力目录算）；轮次、任务记录、账号、角色策略、风控规则用替身。
@@ -111,9 +111,9 @@ class McpRuntimeServiceImTurnTest {
     @BeforeEach
     void setUp() {
         when(collaboration.enabled()).thenReturn(true);
-        // 一轮 IM 任务轮次（令牌 im-turn）、一轮人工对话的轮次（令牌 user-turn）；其余令牌对不上进行中的轮次
+        // 一轮平台任务轮次（令牌 im-turn）、一轮人工对话的轮次（令牌 user-turn）；其余令牌对不上进行中的轮次
         when(agents.findActiveRunByToolToken("im-turn")).thenReturn(run("r-im", "c-im", "member"));
-        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AgentConversationEntity.IM_TASK, "im_001"));
+        when(agents.findConversation("c-im")).thenReturn(conversation("c-im", AgentConversationEntity.AGENT_TASK, "im_001"));
         when(agents.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "石浩分身", "{}", true, "owner", 0, AT, AT));
         var task = new AgentImTaskEntity();
         task.setId(7L);
@@ -128,7 +128,7 @@ class McpRuntimeServiceImTurnTest {
         when(agents.findConversation("c-user")).thenReturn(conversation("c-user", AgentConversationEntity.USER, null));
 
         // 发起人 member（账号 11）与归属人 owner（账号 12）都是启用的账号，默认两个角色都获授全部只读工具、全部业务线（含生产）；
-        // 「外部 MCP 开放」总开关关着、没有风控规则、AI 风险审查关着：IM 轮次的授权与风控不看总开关。
+        // 「外部 MCP 开放」总开关关着、没有风控规则、AI 风险审查关着：平台任务轮次的授权与风控不看总开关。
         when(permissions.requireActiveUser("member")).thenReturn(user(REQUESTER_ID, "member"));
         when(permissions.requireActiveUser("owner")).thenReturn(user(OWNER_ID, "owner"));
         grantBoth(fullGrant());
@@ -163,8 +163,8 @@ class McpRuntimeServiceImTurnTest {
     }
 
     /**
-     * IM_TASK 轮次的工具清单里没有写工具和内部专用工具（notify_agent_owner 除外）；两个角色都获授的只读工具照常可用；
-     * 直接调用写工具被拒且没有执行；审批回查在 IM 轮次不可用。
+     * AGENT_TASK 轮次的工具清单里没有写工具和内部专用工具（notify_agent_owner 除外）；两个角色都获授的只读工具照常可用；
+     * 直接调用写工具被拒且没有执行；审批回查在平台任务轮次不可用。
      */
     @Test
     void imTurnsListAndAllowOnlyReadOnlyToolsPlusTheOwnerNotification() throws Exception {
@@ -183,7 +183,7 @@ class McpRuntimeServiceImTurnTest {
                     "get_knowledge_context", "read_workhub_guide")), "数据库只读、需求只读、知识库、指引等只读工具照常可用");
             for (String blocked : List.of("sync_gitlab_group_repositories", "create_issue", "update_schedule", "list_issues",
                     "memory_save", "memory_delete", "get_agent_organization", "assign_subordinate_task", "list_org_tasks", INBOX)) {
-                assertFalse(listed.contains(blocked), blocked + " 不应出现在 IM 轮次的清单里");
+                assertFalse(listed.contains(blocked), blocked + " 不应出现在平台任务轮次的清单里");
             }
             // 新版协议的清单是同一份
             var modern = objectMapper.readTree(runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{"
@@ -196,7 +196,7 @@ class McpRuntimeServiceImTurnTest {
             assertEquals("对账", intake.searchKeyword);
             assertFalse(call(runtime, "list_mcp_targets", "{}").at("/result/isError").asBoolean());
             // 写工具、内部专用工具：不在有效集合里，直接调用被拒，且没有执行
-            String readOnlyOnly = "IM 轮次仅允许使用只读工具";
+            String readOnlyOnly = "平台任务轮次仅允许使用只读工具";
             assertTrue(errorTextOf(call(runtime, "sync_gitlab_group_repositories", "{\"businessLine\":\"BL000012\"}")).contains(readOnlyOnly));
             for (String blocked : List.of("create_issue", "update_schedule", "list_issues", "memory_save", "memory_delete",
                     "get_agent_organization", "assign_subordinate_task", "report_to_superior", "list_org_tasks")) {
@@ -216,16 +216,16 @@ class McpRuntimeServiceImTurnTest {
             // 协作工具照旧被拒
             assertTrue(errorTextOf(call(runtime, INBOX, "{}")).contains("仅限已授权的内部协作轮次"));
             verify(collaboration, never()).call(any(), any(), any());
-            // 审批回查：IM 轮次里没有审批单可查，不可见也不可调；审批服务除了登记冻结执行器之外没有被调用
+            // 审批回查：平台任务轮次里没有审批单可查，不可见也不可调；审批服务除了登记冻结执行器之外没有被调用
             assertTrue(errorTextOf(call(runtime, APPROVAL_RESULT, "{\"approvalNo\":\"A1\"}")).contains("没有审批单可查"));
             verify(approvals).registerFrozenToolExecutor(any());
             verifyNoMoreInteractions(approvals);
 
-            // 转达归属人：IM 轮次里可用
+            // 转达归属人：平台任务轮次里可用
             var notified = objectMapper.readTree(resultOf(call(runtime, NOTIFY, NOTIFY_ARGS)));
             assertTrue(notified.path("notified").asBoolean());
-            verify(notifications).createSystemNotification(eq("owner"), eq("IM_AGENT"), anyString(),
-                    contains("张三 在 IM 群「联调测试群」"), isNull(), isNull(), eq("im-owner-im_001"));
+            verify(notifications).createSystemNotification(eq("owner"), eq("AGENT_INTEGRATION_AGENT"), anyString(),
+                    contains("张三 在会话「联调测试群」"), isNull(), isNull(), eq("agent-integration-owner-im_001"));
             // 缺参数照旧是参数错误，不发站内信
             assertTrue(errorTextOf(call(runtime, NOTIFY, "{\"question\":\"只有问题\"}")).contains("reason"));
             verify(notifications, times(1)).createSystemNotification(any(), any(), any(), any(), any(), any(), any());
@@ -254,7 +254,7 @@ class McpRuntimeServiceImTurnTest {
     private void assertDetailHiddenWhileOtherToolsWork() throws Exception {
         var listed = listed(runtime);
         assertFalse(listed.contains("get_intake_detail"), listed.toString());
-        assertFalse(listed.contains(APPROVAL_RESULT), "审批回查在 IM 轮次不可用");
+        assertFalse(listed.contains(APPROVAL_RESULT), "审批回查在平台任务轮次不可用");
         assertTrue(listed.containsAll(List.of("search_intakes", "list_mcp_targets", NOTIFY)), listed.toString());
         // 新版协议的清单是同一份
         var modern = objectMapper.readTree(runtime.handleHttp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{"
@@ -269,7 +269,7 @@ class McpRuntimeServiceImTurnTest {
         assertEquals("对账", intake.searchKeyword);
     }
 
-    /** 风控规则照看 IM 轮次：命中红线的拒绝；需要审批的按拒绝、不生成审批单；被拒的调用都没有执行。 */
+    /** 风控规则照看平台任务轮次：命中红线的拒绝；需要审批的按拒绝、不生成审批单；被拒的调用都没有执行。 */
     @Test
     void imTurnCallsAreCheckedAgainstRiskRules() throws Exception {
         rules.add(rule("R-001", "search_intakes", "DENY", "生产数据不得带出 WorkHub"));
@@ -294,7 +294,7 @@ class McpRuntimeServiceImTurnTest {
         }
     }
 
-    /** 全局启用了 AI 风险审查时，IM 轮次同样审查；审查看到的是数字员工自己的调用方身份。 */
+    /** 全局启用了 AI 风险审查时，平台任务轮次同样审查；审查看到的是数字员工自己的调用方身份。 */
     @Test
     void imTurnCallsGoThroughTheAiReviewWhenEnabledGlobally() throws Exception {
         when(governance.getEntity()).thenReturn(governance(true));
@@ -437,42 +437,42 @@ class McpRuntimeServiceImTurnTest {
             assertTrue(errorTextOf(call(runtime, "search_intakes", "{\"keyword\":\"对账\"}")).contains("没有获授"));
             assertNull(intake.searchKeyword);
             assertTrue(objectMapper.readTree(resultOf(call(runtime, NOTIFY, NOTIFY_ARGS))).path("notified").asBoolean());
-            verify(notifications).createSystemNotification(eq("owner"), eq("IM_AGENT"), anyString(), anyString(),
-                    isNull(), isNull(), eq("im-owner-im_001"));
+            verify(notifications).createSystemNotification(eq("owner"), eq("AGENT_INTEGRATION_AGENT"), anyString(), anyString(),
+                    isNull(), isNull(), eq("agent-integration-owner-im_001"));
         }
     }
 
-    /** 回归：非 IM 来源的轮次工具清单不变；notify_agent_owner 不出现、调用被拒；不会去查账号和角色获授。 */
+    /** 回归：非平台任务来源的轮次工具清单不变；notify_agent_owner 不出现、调用被拒；不会去查账号和角色获授。 */
     @Test
     void ordinaryTurnsKeepTheirToolList() throws Exception {
         var noTurn = listed(runtime);
         assertEquals(noTurn, runtime.toolNames(), "不带令牌的清单与放开给运行时的清单一致");
-        assertFalse(noTurn.contains(NOTIFY), "只对 IM 轮次开放");
+        assertFalse(noTurn.contains(NOTIFY), "只对平台任务轮次开放");
         assertTrue(noTurn.containsAll(List.of("sync_gitlab_group_repositories", "create_issue", "update_schedule", "list_issues",
                 "memory_save", "get_agent_organization", "assign_subordinate_task", "list_org_tasks")));
         assertTrue(noTurn.stream().noneMatch(CollaborationTools.PERMISSION::containsKey));
 
-        // 带令牌但不是 IM 轮次：清单与不带令牌时相同
+        // 带令牌但不是平台任务轮次：清单与不带令牌时相同
         assertEquals(noTurn, listedIn("none"));
         assertEquals(noTurn, listedIn("user-turn"));
         try (var ignored = turn("user-turn")) {
             when(bridge.updateScheduleForChatTurn(null, null, null)).thenReturn(Map.of("enabled", true));
             assertEquals(true, objectMapper.readTree(resultOf(call(runtime, "update_schedule", "{}"))).path("enabled").asBoolean(),
                     "写工具照常执行");
-            // notify_agent_owner 在非 IM_TASK 轮次里被拒绝
+            // notify_agent_owner 在非 AGENT_TASK 轮次里被拒绝
             assertTrue(errorTextOf(call(runtime, NOTIFY, "{\"question\":\"几号上线？\",\"reason\":\"要主人确认\"}"))
-                    .contains("只能在 IM 任务的轮次中调用"));
+                    .contains("只能在平台任务的轮次中调用"));
         }
         try (var ignored = turn("none")) {
             assertTrue(errorTextOf(call(runtime, NOTIFY, "{\"question\":\"几号上线？\",\"reason\":\"要主人确认\"}"))
-                    .contains("只能在 IM 任务的轮次中调用"));
+                    .contains("只能在平台任务的轮次中调用"));
         }
         verifyNoInteractions(notifications);
         verify(permissions, never()).requireActiveUser(any());
         verify(roles, never()).evaluateForUser(any(), any(), any());
     }
 
-    /** 回归：受控协作轮次照旧只能用专用工具；协作的判断在前，不会落到 IM 分支。 */
+    /** 回归：受控协作轮次照旧只能用专用工具；协作的判断在前，不会落到接入平台分支。 */
     @Test
     void controlledCollaborationTurnsAreUnchanged() throws Exception {
         try (var ignored = turn("controlled")) {
@@ -494,7 +494,7 @@ class McpRuntimeServiceImTurnTest {
         verifyNoInteractions(notifications, roles, permissions);
     }
 
-    /** 回归：外部调用方照旧走角色策略与外部风控入口；带 turn 也不会碰到 IM 轮次的授权；notify_agent_owner 到不了外部调用方。 */
+    /** 回归：外部调用方照旧走角色策略与外部风控入口；带 turn 也不会碰到平台任务轮次的授权；notify_agent_owner 到不了外部调用方。 */
     @Test
     void externalCallersAreUnchanged() throws Exception {
         var authz = mock(McpAuthorizationService.class);
@@ -513,7 +513,7 @@ class McpRuntimeServiceImTurnTest {
             assertFalse(listed.contains(NOTIFY));
             assertTrue(listed.stream().noneMatch(CollaborationTools.PERMISSION::containsKey));
             assertFalse(call(runtime, "list_mcp_targets", "{}").at("/result/isError").asBoolean());
-            assertTrue(errorTextOf(call(runtime, NOTIFY, "{\"question\":\"q\",\"reason\":\"r\"}")).contains("仅限数字员工的 IM 轮次"));
+            assertTrue(errorTextOf(call(runtime, NOTIFY, "{\"question\":\"q\",\"reason\":\"r\"}")).contains("仅限数字员工的平台任务轮次"));
             verify(authz).authorizeToolCall(any(), eq(NOTIFY), any(), any());
         }
         verify(authz, never()).authorizeImTurnToolCall(any(), any(), any(), any(), any());
@@ -527,7 +527,7 @@ class McpRuntimeServiceImTurnTest {
     // ---- 请求与断言 ----
 
     /**
-     * IM 轮次里的目录类工具只列 @ 的人所属角色看得到的业务线（与外部调用方同一口径）；归属人的范围更宽也不放宽；
+     * 平台任务轮次里的目录类工具只列 @ 的人所属角色看得到的业务线（与外部调用方同一口径）；归属人的范围更宽也不放宽；
      * 人工对话的轮次目录不变。
      */
     @Test
@@ -661,7 +661,7 @@ class McpRuntimeServiceImTurnTest {
         grantOwner(grant);
     }
 
-    /** 全局治理配置：外部 MCP 开放与外部写操作都关着（IM 轮次不看它们），AI 风险审查按参数。 */
+    /** 全局治理配置：外部 MCP 开放与外部写操作都关着（平台任务轮次不看它们），AI 风险审查按参数。 */
     private static McpGovernanceConfigEntity governance(boolean aiRiskReviewEnabled) {
         var config = new McpGovernanceConfigEntity();
         config.setExternalMcpEnabled(false);

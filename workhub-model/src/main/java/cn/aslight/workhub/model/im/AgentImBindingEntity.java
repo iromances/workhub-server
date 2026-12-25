@@ -3,7 +3,7 @@ package cn.aslight.workhub.model.im;
 import java.time.LocalDateTime;
 
 /**
- * 数字员工与 IM 分身的绑定（REQ-f28567e3）。一个数字员工只绑一个 IM Agent，反过来也是。
+ * 数字员工与平台 Agent 的绑定（REQ-f28567e3）。一个数字员工只绑一个平台 Agent，反过来也是。
  * runMode 取 SERVER、LOCAL；status 取 ACTIVE、TOKEN_INVALID（密钥失效，停心跳和轮询）、REMOVED（已删除）。
  * 密钥只存密文 imTokenEncrypted，接口和页面都不回显。version 做乐观锁，每次变更加 1。
  */
@@ -18,13 +18,13 @@ public class AgentImBindingEntity {
 
     private Long id;
     private String agentId;
-    private String imAgentId;
-    private String imAgentName;
-    private String imGateway;
-    private String imTokenEncrypted;
+    private String platformAgentId;
+    private String platformAgentName;
+    private String platformGateway;
+    private String platformTokenEncrypted;
     private String runMode;
     private String status;
-    private Boolean imOnline;
+    private Boolean platformOnline;
     private LocalDateTime lastHeartbeatAt;
     private LocalDateTime nextPollAt;
     private String createdBy;
@@ -49,35 +49,35 @@ public class AgentImBindingEntity {
     }
 
     public String getImAgentId() {
-        return imAgentId;
+        return platformAgentId;
     }
 
     public void setImAgentId(String imAgentId) {
-        this.imAgentId = imAgentId;
+        this.platformAgentId = imAgentId;
     }
 
     public String getImAgentName() {
-        return imAgentName;
+        return platformAgentName;
     }
 
     public void setImAgentName(String imAgentName) {
-        this.imAgentName = imAgentName;
+        this.platformAgentName = imAgentName;
     }
 
     public String getImGateway() {
-        return imGateway;
+        return platformGateway;
     }
 
     public void setImGateway(String imGateway) {
-        this.imGateway = imGateway;
+        this.platformGateway = imGateway;
     }
 
     public String getImTokenEncrypted() {
-        return imTokenEncrypted;
+        return platformTokenEncrypted;
     }
 
     public void setImTokenEncrypted(String imTokenEncrypted) {
-        this.imTokenEncrypted = imTokenEncrypted;
+        this.platformTokenEncrypted = imTokenEncrypted;
     }
 
     public String getRunMode() {
@@ -97,11 +97,11 @@ public class AgentImBindingEntity {
     }
 
     public Boolean getImOnline() {
-        return imOnline;
+        return platformOnline;
     }
 
     public void setImOnline(Boolean imOnline) {
-        this.imOnline = imOnline;
+        this.platformOnline = imOnline;
     }
 
     public LocalDateTime getLastHeartbeatAt() {
