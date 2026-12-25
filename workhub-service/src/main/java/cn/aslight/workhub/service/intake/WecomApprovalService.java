@@ -72,7 +72,7 @@ public class WecomApprovalService {
     /**
      * 列表数据只查本地同步表（审批人姓名的取法见类注释）。mineOnly 按当前登录人绑定的企微账号筛选；没绑定时按不限审批人返回，me 为 null。
      * 没有需求录入权限的人（canCreate 为 false，REQ-d4ba7da5）只能看自己是审批人的单：强制按「我」筛、不返回候选审批人，
-     * 没绑定企微账号时返回空页，restricted 为 true。
+     * 没绑定企微账号时返回空页，restricted 为 true。开始与结束时间都缺省表示不限时间（REQ-84c3c058）。
      */
     public WecomApproval.Page search(WecomApproval.Search request, String operator, boolean canCreate) {
         Scope scope = access.require();
@@ -165,7 +165,10 @@ public class WecomApprovalService {
                 state.getLeaseUntil() != null && state.getLeaseUntil() > now);
     }
 
-    /** 游标绑定用户、企业、模板、审批人、收录状态和时间段；游标只记上一页最后一行的位置。 */
+    /**
+     * 游标绑定用户、企业、模板、审批人、收录状态和时间段；游标只记上一页最后一行的位置。
+     * 开始与结束都缺省表示不限时间（REQ-84c3c058，页面上清除了申请时间）；只缺一个时维持旧兜底，显式范围仍不超过 31 天。
+     */
     private synchronized Cursor pageStart(WecomApproval.Search request, String operator, Scope scope,
                                           String type, String approver, long now) {
         pages.values().removeIf(page -> page.expires() <= now);
@@ -182,9 +185,14 @@ public class WecomApprovalService {
             return page;
         }
         long end = request.endTime() == null ? now : request.endTime();
-        long start = request.startTime() == null ? end - 7 * DAY : request.startTime();
-        if (start <= 0 || end <= start || end - start > 31 * DAY) {
-            throw new IllegalArgumentException("请选择不超过 31 天的有效时间范围");
+        long start;
+        if (request.startTime() == null && request.endTime() == null) {
+            start = 0;
+        } else {
+            start = request.startTime() == null ? end - 7 * DAY : request.startTime();
+            if (start <= 0 || end <= start || end - start > 31 * DAY) {
+                throw new IllegalArgumentException("请选择不超过 31 天的有效时间范围");
+            }
         }
         return new Cursor(operator, scope.corpId(), scope.templates(), type, approver, request.alreadyImported(),
                 start, end, null, null, now + 900);
