@@ -54,6 +54,10 @@ import java.util.UUID;
  *
  * <p>事务：{@link #create} 和 {@link #revokeByAgent} 自己不开事务，由调用方放进它的事务里（创建并关联、删除同步），
  * 审计和写入落在同一个事务；其余方法各开一个短事务。
+ *
+ * <p>给绑定服务接线用的几个入口都不写库：{@link #validate} 只校验参数，{@link #requirePeerUsername} 只认对方 Agent 背后的人
+ * （创建并关联时在建员工之前调它们，认不出就不留下员工和绑定），{@link #requireOwned}、{@link #requireActive(String, long)}
+ * 按云端分身编号认领一条关联（平台侧的更新、解除和接入管理页的解除都是拿分身编号进来的）。
  */
 @Service
 public class AgentIntegrationLinkService {
@@ -82,6 +86,8 @@ public class AgentIntegrationLinkService {
     /** 审计的操作人和关联的 created_by 都是 100 个字符的列。 */
     private static final int MAX_ACTOR_LENGTH = 100;
     private static final int REASON_LIMIT = 300;
+    /** 按分身编号认领不到关联时的话。不是这个分身的、已解除的都说同一句，见 {@link #requireActive(String, long)}。 */
+    private static final String LINK_NOT_FOUND = "关联不存在：";
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final AgentIntegrationLinkMapper links;
@@ -127,34 +133,29 @@ public class AgentIntegrationLinkService {
      */
     public ImAgentLinkResult create(String agentId, ImAgentLinkRequest request, String actor) {
         String id = requireText(agentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
-        if (request == null) throw new IllegalArgumentException("请求体不能为空");
-        String peerAgentId = requireText(request.peerAgentId(), "对方 Agent 编号不能为空", MAX_PEER_AGENT_ID_LENGTH);
-        String peerAgentName = requireText(request.peerAgentName(), "对方 Agent 名称不能为空", MAX_NAME_LENGTH);
-        String peerType = requirePeerType(request.peerType());
-        String endpoint = requireEndpoint(request.endpoint());
-        String token = requireToken(request.token());
+        ImAgentLinkRequest link = validate(request);
         String operator = requireText(actor, "操作人不能为空", MAX_ACTOR_LENGTH);
 
         AgentDefinitionEntity agent = agents.findAgent(id);
         if (agent == null) throw BindingException.agentNotFound("数字员工不存在：" + id);
-        AgentIntegrationLinkEntity existing = links.findByAgentAndPeer(id, peerType, peerAgentId);
+        AgentIntegrationLinkEntity existing = links.findByAgentAndPeer(id, link.peerType(), link.peerAgentId());
         if (existing != null && AgentIntegrationLinkEntity.STATUS_ACTIVE.equals(existing.getStatus())) {
             return new ImAgentLinkResult(existing.getId(), null);
         }
-        String peerUsername = peerUsername(request.owner(), agent);
+        String peerUsername = peerUsername(link.owner(), "数字员工 " + id, agent.ownerName());
         LocalDateTime now = now();
         String credential = newCredential();
-        String encrypted = crypto.encrypt(token);
+        String encrypted = crypto.encrypt(link.token());
 
         AgentIntegrationLinkEntity saved;
         String action;
         if (existing == null) {
             saved = new AgentIntegrationLinkEntity();
             saved.setAgentId(id);
-            saved.setPeerType(peerType);
-            saved.setPeerAgentId(peerAgentId);
-            saved.setPeerAgentName(peerAgentName);
-            saved.setPeerEndpoint(endpoint);
+            saved.setPeerType(link.peerType());
+            saved.setPeerAgentId(link.peerAgentId());
+            saved.setPeerAgentName(link.peerAgentName());
+            saved.setPeerEndpoint(link.endpoint());
             saved.setPeerTokenEncrypted(encrypted);
             saved.setCredentialHash(digest(credential));
             saved.setPeerUsername(peerUsername);
@@ -168,13 +169,13 @@ public class AgentIntegrationLinkService {
             } catch (DuplicateKeyException concurrent) {
                 // 两个请求同时过了上面的检查，唯一键只放一个过去。先建好的那个带着凭据返回了，这里按幂等返回它那一条。
                 // 用加锁读重读：事务里的普通读停在旧的快照上，可能还看不到刚提交的那一行
-                AgentIntegrationLinkEntity raced = links.lockByAgentAndPeer(id, peerType, peerAgentId);
+                AgentIntegrationLinkEntity raced = links.lockByAgentAndPeer(id, link.peerType(), link.peerAgentId());
                 if (raced == null || !AgentIntegrationLinkEntity.STATUS_ACTIVE.equals(raced.getStatus())) throw concurrent;
                 return new ImAgentLinkResult(raced.getId(), null);
             }
             action = ACTION_CREATE;
         } else {
-            if (links.reactivate(existing.getId(), peerAgentName, endpoint, encrypted, digest(credential), peerUsername,
+            if (links.reactivate(existing.getId(), link.peerAgentName(), link.endpoint(), encrypted, digest(credential), peerUsername,
                     existing.getVersion(), now) != 1) {
                 throw new IllegalStateException("关联状态已变化，请重试");
             }
@@ -189,6 +190,30 @@ public class AgentIntegrationLinkService {
     /** 创建之后补关联的入口：自己开一个短事务调 {@link #create}。 */
     public ImAgentLinkResult link(String agentId, ImAgentLinkRequest request, String actor) {
         return transaction.execute(status -> create(agentId, request, actor));
+    }
+
+    /**
+     * 只校验、不写库：建立关联的参数合不合规则（编号、名称、类型、地址、对方凭据的格式与长度），不合法抛 IllegalArgumentException。
+     * 返回规范化后的请求：文本去掉首尾空白，类型规范成大写。「创建并关联」在建员工之前调它，{@link #create} 内部也用它，两处是同一套规则。
+     */
+    public ImAgentLinkRequest validate(ImAgentLinkRequest request) {
+        if (request == null) throw new IllegalArgumentException("请求体不能为空");
+        return new ImAgentLinkRequest(
+                requireText(request.peerAgentId(), "对方 Agent 编号不能为空", MAX_PEER_AGENT_ID_LENGTH),
+                requireText(request.peerAgentName(), "对方 Agent 名称不能为空", MAX_NAME_LENGTH),
+                requirePeerType(request.peerType()),
+                requireEndpoint(request.endpoint()),
+                requireToken(request.token()),
+                request.owner());
+    }
+
+    /**
+     * 先认人、不写库：对方 Agent 背后的人对到哪个启用的 WorkHub 账号，返回账号名；对不上按 OWNER_NOT_FOUND 失败。
+     * 「创建并关联」在建员工之前调它，那时分身还不存在，所以不给分身编号、给它将来的归属人账号名 ownerUserName：没传背后的人时按他算。
+     * 这里只为了尽早失败，真正写进关联的仍是 {@link #create} 里认出来的那个。
+     */
+    public String requirePeerUsername(ImAgentLinkRequest request, String ownerUserName) {
+        return peerUsername(request == null ? null : request.owner(), "云端分身", ownerUserName);
     }
 
     // ================= 更新、重发、解除 =================
@@ -299,23 +324,46 @@ public class AgentIntegrationLinkService {
         return link;
     }
 
+    /**
+     * 某个云端分身名下的关联，不看状态：给按分身编号进来的解除用，已解除的也认（调用方按幂等返回 removed=false）。
+     * 不是它的（别的分身的，或从来没有这条）按 AGENT_NOT_FOUND 失败。
+     */
+    public AgentIntegrationLinkEntity requireOwned(String agentId, long linkId) {
+        String id = requireText(agentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
+        AgentIntegrationLinkEntity link = links.findById(linkId);
+        if (link == null || !id.equals(link.getAgentId())) throw BindingException.agentNotFound(LINK_NOT_FOUND + linkId);
+        return link;
+    }
+
+    /**
+     * 某个云端分身名下启用中的一条关联，给按分身编号进来的更新用。不是它的、已解除的，一律按 AGENT_NOT_FOUND 失败，并且是同一句话：
+     * 调用方拿的是自己那个分身的编号，不能让它从措辞上看出别的分身有没有这条关联、是不是已经解除。
+     */
+    public AgentIntegrationLinkEntity requireActive(String agentId, long linkId) {
+        AgentIntegrationLinkEntity link = requireOwned(agentId, linkId);
+        if (!AgentIntegrationLinkEntity.STATUS_ACTIVE.equals(link.getStatus())) {
+            throw BindingException.agentNotFound(LINK_NOT_FOUND + linkId);
+        }
+        return link;
+    }
+
     // ================= 内部 =================
 
     /**
-     * 对方 Agent 背后的人：传了就按发起人解析的三条规则对账号（和创建分身一样），没传取这个云端分身的归属人。
-     * 两种情况都要求是启用的 WorkHub 账号，否则 OWNER_NOT_FOUND。
+     * 对方 Agent 背后的人：传了就按发起人解析的三条规则对账号（和创建分身一样），没传取这个云端分身的归属人（ownerUserName）。
+     * 两种情况都要求是启用的 WorkHub 账号，否则 OWNER_NOT_FOUND。subject 只用在错误信息里：分身已存在时是「数字员工 x」，建员工之前是「云端分身」。
      */
-    private String peerUsername(ImOwner owner, AgentDefinitionEntity agent) {
+    private String peerUsername(ImOwner owner, String subject, String ownerUserName) {
         UserIdentity user;
         if (owner == null) {
-            user = users.findActiveByUserName(agent.ownerName());
+            user = users.findActiveByUserName(ownerUserName);
         } else {
             Resolution resolution = identities.resolve(new Sender(owner.userId(), owner.displayName(), owner.email()));
             user = resolution.matched() ? resolution.user() : null;
         }
         if (user == null) {
             throw BindingException.ownerNotFound(owner == null
-                    ? "数字员工 " + agent.id() + " 的归属人 " + agent.ownerName() + " 没有 WorkHub 账号，或账号已停用"
+                    ? subject + " 的归属人 " + ownerUserName + " 没有 WorkHub 账号，或账号已停用"
                     : "对方 Agent 背后的人没有 WorkHub 账号，或账号已停用：平台用户 " + owner.userId());
         }
         return user.userName();

@@ -53,26 +53,26 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 仅需自助服务的角色应移除资源查看、资源管理和开放治理权限，核对其他角色的叠加授权。升级不会自动更改已有权限。管理页与自助页共用入口，保留资源查看权限的账号仍会看到管理界面。
 
-### 接入平台数字分身的本地运行方式（REQ-f28567e3）
+### 接入平台数字分身的运行方式与关联（REQ-f28567e3）
 
-接入平台里的数字分身有两种运行方式。在数字员工设置的「Agent 接入」区能看到每个分身是哪一种。
+经接口建立的数字分身一律由 WorkHub 服务器运行，已不再提供本地运行：WorkHub 常驻，发心跳、接单、用数字员工跑、把结果交回群里，员工电脑开不开机都不影响。`POST /api/agent/integration/agents` 不再接受 `runMode = LOCAL`（传了返回 400），存量 `LOCAL` 绑定已由迁移 `V20261225_030000` 改成 `SERVER`。
 
-| 运行方式 | 谁让分身在线、谁干活 | WorkHub 做什么 |
-| --- | --- | --- |
-| 服务器运行（默认） | WorkHub 常驻：发心跳、接单、用数字员工跑、把结果交回群里 | 全部包办，员工电脑开不开机都不影响 |
-| 本地运行 | 员工本机的 AI 客户端：自己连到接入平台发心跳、接单、干活、交结果 | 只记一条绑定，不发心跳、不拉任务，只通过 MCP 提供能力 |
+本地 Agent（以及平台内、平台外的其他 Agent）不再单独绑定，而是与云端分身建立**关联**：通过「创建并关联」或「创建之后补关联」拿到一张关联凭据，之后用 `/api/agent/peer` 与云端分身直连，可以把活交给云端分身，也可以双向传消息。对方 Agent 背后是谁，就以谁的身份行事：权限跟这个人走，受云端分身归属人的权限封顶；背后的人没有 WorkHub 账号时建立关联会被拒，要先开通。关联不是必须的，云端分身单独就能用。
 
-本地运行不另做专用程序，WorkHub 这一侧只有「接入 MCP」一步：
+已实现（在功能分支上，未合入 `main`、未发布）：
 
-1. 管理员在「系统管理 → MCP → 开放治理与风控」打开外部 MCP 总开关（用个人令牌的再打开个人令牌开关），并在「角色管理 → MCP 授权」给本人所属角色勾选要用的工具。
-2. 员工在「AI 插件与一键接入」里按客户端一键安装，或按上面的客户端配置表手工配置。凭据用本人登录授权（OAuth）或个人访问令牌，不要用内部共享 Token。
-3. 本机客户端按接入平台的说明连上自己的分身。这一步不在 WorkHub 里；WorkHub 绑定时用分身的接入密钥核对身份并加密保存，但不会用它发心跳、拉任务。
+| 接口 | 用途 |
+| --- | --- |
+| `POST /api/agent/integration/agents`，带 `mode` | `CREATE`（默认）单纯创建；`CREATE_AND_LINK` 创建并关联请求里 `link` 描述的对方 Agent，响应多一个 `link{linkId, credential}` |
+| `POST /api/agent/integration/agents/{agentId}/links` | 创建之后补关联，响应 `{linkId, credential}`；同一个对方 Agent 重复关联是幂等的，返回已有那条、不重发凭据 |
+| `GET /api/agent/integration/agents/{agentId}/links` | 关联清单，含已解除的（带 `status`），不带任何凭据 |
+| `PUT /api/agent/integration/agents/{agentId}/links/{linkId}` | 更新对方 Agent 的地址或它给的凭据；带 `rotateCredential: true` 时重发关联凭据，旧的立即作废 |
+| `DELETE /api/agent/integration/agents/{agentId}/links/{linkId}` | 解除关联；删除云端分身时它的关联一并解除 |
+| `GET /api/agents/{agentId}/integration/links`、`GET /api/agents/integration/links`、`DELETE /api/agents/{agentId}/integration/links/{linkId}`（登录态） | 给数字员工设置页的接入区显示「已关联的对方 Agent」用（`agent:view`，归属人或持 `agent:manage`），给「Agent 接入管理」页做关联清单与解除用（`agent:integration:manage`）；这里的 `{agentId}` 是 WorkHub 数字员工编号。页面本身待前端实施 |
 
-需要知道的三件事：
+平台侧接口（`/api/agent/integration/...`）路径里的 `{agentId}` 是接入平台里的 Agent 编号。`credential` 是 WorkHub 发给对方 Agent 的关联凭据，只在建立和重发的那一次返回，由接入平台转交给对方 Agent，库里只存摘要。
 
-- **分身在线依赖员工电脑。** 电脑关机、休眠或客户端退出后分身离线，群里 @ 它不会被处理。平台规则是任务生成后 5 分钟内必须接单；本机客户端离线期间生成的任务，WorkHub 不会代为接单和处理。
-- **能查到什么按本人角色。** 本机客户端以本人身份调用 WorkHub，工具清单和数据范围按本人的「MCP 授权」裁剪。这和服务器运行不同：本地运行时群里谁 @ 分身，用的都是分身主人本人的权限。
-- **默认只读，结果是否脱敏由本机客户端负责。** 外部调用不带写操作，WorkHub 返回的内容按「开放治理」的强制脱敏设置处理；把结果转发到群里之前的处理不在 WorkHub 的控制范围内。
+还没做（T-23b，待实施）：对方 Agent 调 WorkHub 的 `/api/agent/peer/**` 五个接口、WorkHub 直连推送给对方 Agent 和待送达重推。所以现在关联可以建立、查询、更新、解除，但对方 Agent 还不能凭它通讯。直连要求对方 Agent 的 `endpoint` 能被 WorkHub 服务器访问到。
 
 ## 两代协议
 
@@ -489,7 +489,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-12f7aadf · MCP开放能力认证授权与风险治理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/proposal.md>)（OAuth 2.1、角色授权、放行清单与脱敏、双层风控与人工二次授权）。[v2 个人访问令牌自助管理](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v2草案/tasks.md>) 已完成本地验证，待入库、发布。[v3.0 非生产环境放开登录凭据](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3草案/tasks.md>) 已合入 main，未发布。[v3.1 取消登录凭据的环境限制](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-12f7aadf-db63-478e-b511-0135fdd1cb74-MCP开放能力认证授权与风险治理/v3.1草案/tasks.md>) 已合入 main，未发布。
 - [REQ-47e72fa4 · MCP读取需求增加企微审批回退](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-47e72fa4-6e43-41c6-a7e6-a64bdfbcba1d-MCP读取需求增加企微审批回退/proposal.md>)（读三工具在需求清单未命中审批编号时回退查企微审批同步表，不调企微；v1.2 起同步任务把正文也落库，迁移 `V20261218_180000`；v1.3 起附件文件也入库，两个附件工具按 `approvalCode` 读取，迁移 `V20261218_193000`；规格为本机草案，尚未入库）
 - [REQ-8537152e · 数字员工巡检团队问题发现与通报闭环](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-8537152e-f758-4e65-bdd9-d625715f4bd1-数字员工巡检团队问题发现与通报闭环/proposal.md>)（不新增工具；会话来源 `SIGNAL`、`TICKET_RECHECK`，信号核实轮次可开子代理，迁移 `V20261219_100000` 到 `V20261219_140000`；在功能分支上完成联调，未合入 `main`）
-- [REQ-f28567e3 · 数字分身接入IM协作平台与群聊需求上下文](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-f28567e3-09b8-4c08-8a15-65fdc5abb3a0-数字分身接入IM协作平台与群聊需求上下文/proposal.md>)（数字员工经 Agent 接入协作平台：会话来源 `AGENT_TASK`、按 @ 的人的角色授权的工具范围、`notify_agent_owner`、任务码 `AGENT_CONNECTOR`，迁移 `V20261224_093500`；一期已合入 `main` 并发布，本批把接口、错误码和库表改成中性命名，迁移 `V20261224_235900` 执行后旧名字不再可用；尚未与接入平台联调）
+- [REQ-f28567e3 · 数字分身接入IM协作平台与群聊需求上下文](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-f28567e3-09b8-4c08-8a15-65fdc5abb3a0-数字分身接入IM协作平台与群聊需求上下文/proposal.md>)（数字员工经 Agent 接入协作平台：会话来源 `AGENT_TASK`、按 @ 的人的角色授权的工具范围、`notify_agent_owner`、任务码 `AGENT_CONNECTOR`，迁移 `V20261224_093500`；一期已合入 `main` 并发布，本批把接口、错误码和库表改成中性命名，迁移 `V20261224_235900` 执行后旧名字不再可用；尚未与接入平台联调；Design 3.12 的关联已实现建立、查询、更新、解除和创建的两种模式，不再提供本地运行，迁移 `V20261225_030000`，对方 Agent 的接口与直连推送待实施，这部分在功能分支上、未合入 `main`、未发布）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

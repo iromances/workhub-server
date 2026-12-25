@@ -9,10 +9,13 @@ import cn.aslight.workhub.controller.im.ImExceptionHandler;
 import cn.aslight.workhub.controller.im.ImIntegrationController;
 import cn.aslight.workhub.model.agent.AgentPage;
 import cn.aslight.workhub.model.im.ImAgentBindingResult;
+import cn.aslight.workhub.model.im.ImAgentCreateResult;
+import cn.aslight.workhub.model.im.ImAgentLinkResult;
 import cn.aslight.workhub.model.im.ImAgentRenameResponse;
 import cn.aslight.workhub.model.im.ImAgentStatusResponse;
 import cn.aslight.workhub.model.im.ImAgentImView;
 import cn.aslight.workhub.model.im.ImEmployeesResponse;
+import cn.aslight.workhub.model.im.ImLinkRemovedResponse;
 import cn.aslight.workhub.model.im.ImRemovedResponse;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.security.ImIntegrationTokenFilter;
@@ -50,6 +53,8 @@ import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -74,6 +79,7 @@ class ImIntegrationSecurityChainTest {
     private static final String SECRET = "integration-secret";
     private static final String INTEGRATION = "Bearer " + SECRET;
     private static final String SESSION = "Bearer owner-session";
+    private static final String CREDENTIAL = "whp_" + "A".repeat(43);
 
     @AfterEach
     void clearAuthentication() {
@@ -86,7 +92,11 @@ class ImIntegrationSecurityChainTest {
             when(context.getBean(SysConfigService.class).requireSecretValue("agent.integration", "serviceToken")).thenReturn(SECRET);
             ImBindingService bindings = context.getBean(ImBindingService.class);
             when(bindings.createAndBind(any())).thenReturn(
-                    new ImAgentBindingResult("agent-1", "石浩分身", "new-provider/glm-5.3-flash", "SERVER", "ACTIVE"));
+                    new ImAgentCreateResult("agent-1", "石浩分身", "new-provider/glm-5.3-flash", "SERVER", "ACTIVE", null));
+            when(bindings.link(any(), any())).thenReturn(new ImAgentLinkResult(7L, CREDENTIAL));
+            when(bindings.links("agt_shihao_001")).thenReturn(List.of());
+            when(bindings.updateLink(any(), anyLong(), any())).thenReturn(new ImAgentLinkResult(7L, CREDENTIAL));
+            when(bindings.revokeLink(any(), anyLong())).thenReturn(new ImLinkRemovedResponse(7L, true));
             when(bindings.bindExisting(any(), any())).thenReturn(
                     new ImAgentBindingResult("agent-1", "周报助手", null, "SERVER", "ACTIVE"));
             when(bindings.rename(any(), any())).thenReturn(new ImAgentRenameResponse("agt_shihao_001", "新名字"));
@@ -97,7 +107,7 @@ class ImIntegrationSecurityChainTest {
                     new ImEmployeesResponse.ImUserView("shihao", "石浩"), List.of()));
             MockMvc mvc = mvc(context);
 
-            // Design 3.2 的六个接口，带着正确的密钥：都是 200，并且确实进到了接口方法（服务被调到）
+            // Design 3.2 的六个接口和 Design 3.12 关联的四个接口，带着正确的密钥：都是 200，并且确实进到了接口方法（服务被调到）
             String owner = "\"owner\":{\"userId\":\"shihao\",\"displayName\":\"石浩\"}";
             String access = "\"access\":{\"gateway\":\"http://platform.test/agent/v1\",\"token\":\"agt-secret\"}";
             mvc.perform(post("/api/agent/integration/agents").header(HttpHeaders.AUTHORIZATION, INTEGRATION)
@@ -105,7 +115,8 @@ class ImIntegrationSecurityChainTest {
                                     "{\"agentId\":\"agt_shihao_001\",\"agentName\":\"石浩分身\"," + owner + "," + access + "}"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.code").value(0))
-                    .andExpect(jsonPath("$.data.workhubAgentId").value("agent-1"));
+                    .andExpect(jsonPath("$.data.workhubAgentId").value("agent-1"))
+                    .andExpect(jsonPath("$.data.link").isEmpty());
             mvc.perform(post("/api/agent/integration/agents/agt_shihao_001/bind").header(HttpHeaders.AUTHORIZATION, INTEGRATION)
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"workhubAgentId\":\"agent-1\"," + owner + "," + access + "}"))
@@ -124,12 +135,36 @@ class ImIntegrationSecurityChainTest {
             mvc.perform(get("/api/agent/integration/employees").param("userId", "shihao").header(HttpHeaders.AUTHORIZATION, INTEGRATION))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.user.username").value("shihao"));
+            // 关联的四个接口（Design 3.12）：同一个前缀、同一把密钥、同一道方法安全
+            String link = "{\"agentId\":\"peer-local-1\",\"name\":\"本地助手\",\"type\":\"LOCAL\","
+                    + "\"endpoint\":\"http://10.10.8.21:18080/agent/peer\",\"token\":\"peer-secret\"}";
+            mvc.perform(post("/api/agent/integration/agents/agt_shihao_001/links").header(HttpHeaders.AUTHORIZATION, INTEGRATION)
+                            .contentType(MediaType.APPLICATION_JSON).content(link))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.linkId").value(7))
+                    .andExpect(jsonPath("$.data.credential").value(CREDENTIAL));
+            mvc.perform(get("/api/agent/integration/agents/agt_shihao_001/links").header(HttpHeaders.AUTHORIZATION, INTEGRATION))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data").isArray());
+            mvc.perform(put("/api/agent/integration/agents/agt_shihao_001/links/7").header(HttpHeaders.AUTHORIZATION, INTEGRATION)
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"rotateCredential\":true}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.linkId").value(7))
+                    .andExpect(jsonPath("$.data.credential").value(CREDENTIAL));
+            mvc.perform(delete("/api/agent/integration/agents/agt_shihao_001/links/7").header(HttpHeaders.AUTHORIZATION, INTEGRATION))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.linkId").value(7))
+                    .andExpect(jsonPath("$.data.removed").value(true));
             verify(bindings).createAndBind(any());
             verify(bindings).bindExisting(any(), any());
             verify(bindings).rename(any(), any());
             verify(bindings).state("agt_shihao_001");
             verify(bindings).remove("agt_shihao_001");
             verify(bindings).employees("shihao", null);
+            verify(bindings).link(any(), any());
+            verify(bindings).links("agt_shihao_001");
+            verify(bindings).updateLink(any(), anyLong(), any());
+            verify(bindings).revokeLink(any(), anyLong());
         }
     }
 
@@ -157,6 +192,14 @@ class ImIntegrationSecurityChainTest {
                     .andExpect(jsonPath("$.data.errorCode").value("AGENT_UNAUTHORIZED"));
             verify(bindings, never()).createAndBind(any());
             verify(bindings, never()).remove(any());
+            // 关联的接口在同一个前缀下：过滤器按前缀把关，没带密钥同样 401，到不了接口方法
+            mvc.perform(get("/api/agent/integration/agents/x/links"))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.data.errorCode").value("AGENT_UNAUTHORIZED"));
+            mvc.perform(post("/api/agent/integration/agents/x/links").contentType(MediaType.APPLICATION_JSON).content("{}"))
+                    .andExpect(status().isUnauthorized());
+            verify(bindings, never()).links(any());
+            verify(bindings, never()).link(any(), any());
 
             // 接入密钥不是登录态：登录态接口不在这个前缀下，不认它，没登录就是 401
             mvc.perform(get("/api/agents/agent-1/integration").header(HttpHeaders.AUTHORIZATION, INTEGRATION))
@@ -182,6 +225,15 @@ class ImIntegrationSecurityChainTest {
                     .andExpect(jsonPath("$.data.binding").isEmpty());
             // 没登录：401
             mvc.perform(get("/api/agents/agent-1/integration")).andExpect(status().isUnauthorized());
+            // 归属人能看这个员工的关联（是不是归属人在服务里判断）；接入管理页的清单和解除关联要 agent:integration:manage，是 403
+            when(bindings.agentLinks("agent-1", "shihao")).thenReturn(List.of());
+            mvc.perform(get("/api/agents/agent-1/integration/links").header(HttpHeaders.AUTHORIZATION, SESSION))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data").isArray());
+            mvc.perform(get("/api/agents/integration/links").header(HttpHeaders.AUTHORIZATION, SESSION))
+                    .andExpect(status().isForbidden());
+            mvc.perform(delete("/api/agents/agent-1/integration/links/7").header(HttpHeaders.AUTHORIZATION, SESSION))
+                    .andExpect(status().isForbidden());
             // 归属人没有 agent:task:view、agent:integration:manage：任务列表、绑定列表、手工绑定都是 403，服务没被调到
             mvc.perform(get("/api/agents/agent-1/integration/tasks").header(HttpHeaders.AUTHORIZATION, SESSION))
                     .andExpect(status().isForbidden());
@@ -195,6 +247,8 @@ class ImIntegrationSecurityChainTest {
             verify(tasks, never()).listTasks(any(), any(), anyInt(), anyInt());
             verify(bindings, never()).listBindings();
             verify(bindings, never()).bindManual(any(), any(), any(), any());
+            verify(bindings, never()).activeLinks();
+            verify(bindings, never()).revokeLinkByAdmin(any(), anyLong(), any());
 
             // 管理员：有 agent:integration:manage 和 agent:task:view
             login(jwt, permissions, "admin-session", "admin", 2L, "agent:view", "agent:task:view", "agent:integration:manage");
@@ -208,6 +262,20 @@ class ImIntegrationSecurityChainTest {
                     .andExpect(jsonPath("$.data.total").value(0));
             mvc.perform(get("/api/agents/agent-1/integration").header(HttpHeaders.AUTHORIZATION, "Bearer admin-session"))
                     .andExpect(status().isOk());
+            // 关联清单归接入管理：字面路径不会被 /api/agents/{agentId}/integration/links 当成 agentId=integration 接走；
+            // 解除关联的操作人是登录的管理员
+            when(bindings.activeLinks()).thenReturn(List.of());
+            when(bindings.revokeLinkByAdmin("agent-1", 7L, "admin")).thenReturn(new ImLinkRemovedResponse(7L, true));
+            mvc.perform(get("/api/agents/integration/links").header(HttpHeaders.AUTHORIZATION, "Bearer admin-session"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data").isArray());
+            mvc.perform(delete("/api/agents/agent-1/integration/links/7").header(HttpHeaders.AUTHORIZATION, "Bearer admin-session"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.linkId").value(7))
+                    .andExpect(jsonPath("$.data.removed").value(true));
+            verify(bindings).activeLinks();
+            verify(bindings, never()).agentLinks(eq("integration"), any());
+            verify(bindings).revokeLinkByAdmin("agent-1", 7L, "admin");
         }
     }
 

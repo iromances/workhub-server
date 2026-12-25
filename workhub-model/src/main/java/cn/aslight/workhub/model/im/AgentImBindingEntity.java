@@ -4,13 +4,13 @@ import java.time.LocalDateTime;
 
 /**
  * 数字员工与平台 Agent 的绑定（REQ-f28567e3）。一个数字员工只绑一个平台 Agent，反过来也是。
- * runMode 取 SERVER、LOCAL；status 取 ACTIVE、TOKEN_INVALID（密钥失效，停心跳和轮询）、REMOVED（已删除）。
+ * runMode 恒为 SERVER：经接口建立的分身一律由 WorkHub 服务器运行，本地运行已不再提供（存量 LOCAL 绑定已由迁移改成 SERVER，
+ * 本地 Agent 改为关联后与云端分身直连）；status 取 ACTIVE、TOKEN_INVALID（密钥失效，停心跳和轮询）、REMOVED（已删除）。
  * 密钥只存密文 imTokenEncrypted，接口和页面都不回显。version 做乐观锁，每次变更加 1。
  */
 public class AgentImBindingEntity {
 
     public static final String RUN_MODE_SERVER = "SERVER";
-    public static final String RUN_MODE_LOCAL = "LOCAL";
 
     public static final String STATUS_ACTIVE = "ACTIVE";
     public static final String STATUS_TOKEN_INVALID = "TOKEN_INVALID";

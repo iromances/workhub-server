@@ -6,12 +6,19 @@ import cn.aslight.workhub.controller.agent.AgentController;
 import cn.aslight.workhub.model.im.ImAccessUpdateRequest;
 import cn.aslight.workhub.model.im.ImAgentBindingResult;
 import cn.aslight.workhub.model.im.ImAgentCreateRequest;
+import cn.aslight.workhub.model.im.ImAgentCreateResult;
+import cn.aslight.workhub.model.im.ImAgentLinkResult;
+import cn.aslight.workhub.model.im.ImAgentLinkView;
 import cn.aslight.workhub.model.im.ImAgentRenameRequest;
 import cn.aslight.workhub.model.im.ImAgentRenameResponse;
 import cn.aslight.workhub.model.im.ImAgentStatusResponse;
 import cn.aslight.workhub.model.im.ImEmployeesResponse;
 import cn.aslight.workhub.model.im.ImGroupView;
 import cn.aslight.workhub.model.im.ImIdentityBindRequest;
+import cn.aslight.workhub.model.im.ImLinkRemovedResponse;
+import cn.aslight.workhub.model.im.ImLinkRequest;
+import cn.aslight.workhub.model.im.ImLinkUpdateRequest;
+import cn.aslight.workhub.model.im.ImOwner;
 import cn.aslight.workhub.model.im.ImRemovedResponse;
 import cn.aslight.workhub.security.ImIntegrationTokenFilter;
 import cn.aslight.workhub.service.agent.AgentConfigurationModelService;
@@ -52,6 +59,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 
@@ -65,6 +73,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -80,8 +89,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * REQ-f28567e3 T-03、T-05：面向接入平台的入口 /api/agent/integration/**。
  *
  * <p>过滤器放行与拒绝、每种失败按 Design 3.2 返回 HTTP 状态和 data.errorCode，用同包里的探针控制器核对（探针只在测试里，不进正式代码）；
- * 正式的 {@link ImIntegrationController} 的六个接口核对路径、请求体绑定、转调服务和错误码换算，规则本身见 ImBindingServiceTest；
- * T-21 的「更新接入密钥」也一样。
+ * 正式的 {@link ImIntegrationController} 的十一个接口核对路径、请求体绑定、转调服务和错误码换算，规则本身见 ImBindingServiceTest；
+ * T-21 的「更新接入密钥」、T-23a 的「创建的两种模式与关联」也一样。
  * 这里是 standalone 装配：类上 @PreAuthorize 的运行时效果见 bootstrap 模块的 ImIntegrationSecurityChainTest。
  */
 class ImIntegrationControllerTest {
@@ -89,6 +98,11 @@ class ImIntegrationControllerTest {
     private static final String AUTHORIZED = "Bearer " + SECRET;
     private static final String AGENT = "agt_shihao_001";
     private static final String AGENT_TOKEN = "agt-secret-7f3a9c";
+    /** 对方 Agent 给 WorkHub 的凭据（link.token），和分身接入密钥不是一把。 */
+    private static final String PEER_TOKEN = "peer-secret-9c1d2e";
+    private static final String LINK_BODY = """
+            {"agentId":"peer-local-1","name":"本地助手","type":"LOCAL",
+             "endpoint":"http://10.10.8.21:18080/agent/peer","token":"%s"}""".formatted(PEER_TOKEN);
 
     private final SysConfigService configs = mock(SysConfigService.class);
     private final ImBindingService bindings = mock(ImBindingService.class);
@@ -250,7 +264,7 @@ class ImIntegrationControllerTest {
     @Test
     void createBindsTheRequestAndReturnsTheServiceResult() throws Exception {
         when(bindings.createAndBind(any())).thenReturn(
-                new ImAgentBindingResult("agent-1", "石浩分身", "new-provider/glm-5.3-flash", "SERVER", "ACTIVE"));
+                new ImAgentCreateResult("agent-1", "石浩分身", "new-provider/glm-5.3-flash", "SERVER", "ACTIVE", null));
 
         mvc.perform(post("/api/agent/integration/agents").header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
                         .contentType(MediaType.APPLICATION_JSON).content("""
@@ -263,7 +277,8 @@ class ImIntegrationControllerTest {
                 .andExpect(jsonPath("$.data.name").value("石浩分身"))
                 .andExpect(jsonPath("$.data.model").value("new-provider/glm-5.3-flash"))
                 .andExpect(jsonPath("$.data.runMode").value("SERVER"))
-                .andExpect(jsonPath("$.data.status").value("ACTIVE"));
+                .andExpect(jsonPath("$.data.status").value("ACTIVE"))
+                .andExpect(jsonPath("$.data.link").isEmpty());
 
         ArgumentCaptor<ImAgentCreateRequest> request = ArgumentCaptor.forClass(ImAgentCreateRequest.class);
         verify(bindings).createAndBind(request.capture());
@@ -508,6 +523,242 @@ class ImIntegrationControllerTest {
         mvc.perform(get("/api/agent/integration/employees").param("userId", "shihao").header(HttpHeaders.AUTHORIZATION, "Bearer wrong"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.data.errorCode").value("AGENT_UNAUTHORIZED"));
+        verifyNoInteractions(bindings);
+    }
+
+    // ================= T-23a：创建的两种模式、关联（Design 3.12） =================
+
+    @Test
+    void createBindsTheModeAndTheLinkAndReturnsTheLinkWithItsCredential() throws Exception {
+        String credential = "whp_" + "A".repeat(43);
+        when(bindings.createAndBind(any())).thenReturn(new ImAgentCreateResult("agent-1", "石浩分身",
+                "new-provider/glm-5.3-flash", "SERVER", "ACTIVE", new ImAgentLinkResult(7L, credential)));
+
+        mvc.perform(post("/api/agent/integration/agents").header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                        {"agentId":"agt_shihao_001","agentName":"石浩分身","mode":"create_and_link",
+                         "owner":{"userId":"shihao"},"access":{"gateway":"http://platform.test","token":"%s"},
+                         "link":{"agentId":"peer-local-1","name":"本地助手","type":"local",
+                                 "endpoint":"http://10.10.8.21:18080/agent/peer","token":"%s",
+                                 "owner":{"userId":"wangwu","displayName":"王五"}}}""".formatted(AGENT_TOKEN, PEER_TOKEN)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.workhubAgentId").value("agent-1"))
+                .andExpect(jsonPath("$.data.status").value("ACTIVE"))
+                .andExpect(jsonPath("$.data.link.linkId").value(7))
+                .andExpect(jsonPath("$.data.link.credential").value(credential));
+
+        // JSON 字段名按 Design 3.12（agentId、name、type）；mode 原样交给服务去认，不分大小写
+        ArgumentCaptor<ImAgentCreateRequest> request = ArgumentCaptor.forClass(ImAgentCreateRequest.class);
+        verify(bindings).createAndBind(request.capture());
+        assertEquals("create_and_link", request.getValue().mode());
+        assertEquals(new ImLinkRequest("peer-local-1", "本地助手", "local", "http://10.10.8.21:18080/agent/peer", PEER_TOKEN,
+                new ImOwner("wangwu", "王五", null)), request.getValue().link());
+        assertEquals("ImLinkRequest[agentId=peer-local-1, name=本地助手, type=local, endpoint=http://10.10.8.21:18080/agent/peer, "
+                + "token=***, owner=ImOwner[userId=wangwu, displayName=王五, email=null]]", request.getValue().link().toString(),
+                "link 的 toString 不带对方给的凭据");
+    }
+
+    @Test
+    void linkEndpointsBindTheRequestsAndGoToTheirOwnServiceMethods() throws Exception {
+        String credential = "whp_" + "B".repeat(43);
+        String links = "/api/agent/integration/agents/{agentId}/links";
+        String one = "/api/agent/integration/agents/{agentId}/links/{linkId}";
+
+        // 建立关联：请求体就是 link 对象；返回 {linkId, credential}
+        when(bindings.link(eq(AGENT), any())).thenReturn(new ImAgentLinkResult(7L, credential));
+        mvc.perform(post(links, AGENT).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content(LINK_BODY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.linkId").value(7))
+                .andExpect(jsonPath("$.data.credential").value(credential))
+                .andExpect(content().string(not(containsString(PEER_TOKEN))));
+
+        // 关联清单：数组，含已解除的（带 status），没有任何凭据
+        LocalDateTime at = LocalDateTime.of(2026, 12, 25, 11, 30);
+        String endpoint = "http://10.10.8.21:18080/agent/peer";
+        when(bindings.links(AGENT)).thenReturn(List.of(
+                new ImAgentLinkView(7L, "agent-1", "LOCAL", "peer-local-1", "本地助手", endpoint, "shihao", "ACTIVE",
+                        ImIntegrationTokenFilter.SYSTEM_PRINCIPAL, at, at),
+                new ImAgentLinkView(6L, "agent-1", "PLATFORM", "peer-platform-1", "平台内助手", "http://platform.test/agent", "wangwu",
+                        "REVOKED", ImIntegrationTokenFilter.SYSTEM_PRINCIPAL, at, at)));
+        mvc.perform(get(links, AGENT).header(HttpHeaders.AUTHORIZATION, AUTHORIZED))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data[0].linkId").value(7))
+                .andExpect(jsonPath("$.data[0].agentId").value("agent-1"))
+                .andExpect(jsonPath("$.data[0].peerType").value("LOCAL"))
+                .andExpect(jsonPath("$.data[0].peerAgentId").value("peer-local-1"))
+                .andExpect(jsonPath("$.data[0].peerAgentName").value("本地助手"))
+                .andExpect(jsonPath("$.data[0].peerEndpoint").value(endpoint))
+                .andExpect(jsonPath("$.data[0].peerUsername").value("shihao"))
+                .andExpect(jsonPath("$.data[0].status").value("ACTIVE"))
+                .andExpect(jsonPath("$.data[0].createdBy").value(ImIntegrationTokenFilter.SYSTEM_PRINCIPAL))
+                .andExpect(jsonPath("$.data[0].createdAt").isNotEmpty())
+                .andExpect(jsonPath("$.data[0].updatedAt").isNotEmpty())
+                .andExpect(jsonPath("$.data[1].status").value("REVOKED"))
+                .andExpect(jsonPath("$.data[0].credential").doesNotExist())
+                .andExpect(jsonPath("$.data[0].credentialHash").doesNotExist())
+                .andExpect(jsonPath("$.data[0].peerTokenEncrypted").doesNotExist());
+        // 没有关联时是空数组
+        when(bindings.links("agt_none")).thenReturn(List.of());
+        mvc.perform(get(links, "agt_none").header(HttpHeaders.AUTHORIZATION, AUTHORIZED))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // 更新：{endpoint, token, rotateCredential} 原样交给服务；只改地址和对方凭据时 credential 为 null
+        when(bindings.updateLink(eq(AGENT), eq(7L), any())).thenReturn(new ImAgentLinkResult(7L, null));
+        mvc.perform(put(one, AGENT, 7).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"endpoint\":\"%s/v2\",\"token\":\"%s\",\"rotateCredential\":true}".formatted(endpoint, "t".repeat(9))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.linkId").value(7))
+                .andExpect(jsonPath("$.data.credential").isEmpty());
+        // 只传 rotateCredential 也行
+        mvc.perform(put(one, AGENT, 7).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"rotateCredential\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.linkId").value(7));
+        ArgumentCaptor<ImLinkUpdateRequest> update = ArgumentCaptor.forClass(ImLinkUpdateRequest.class);
+        verify(bindings, times(2)).updateLink(eq(AGENT), eq(7L), update.capture());
+        assertEquals(endpoint + "/v2", update.getAllValues().get(0).endpoint());
+        assertEquals("t".repeat(9), update.getAllValues().get(0).token());
+        assertEquals(Boolean.TRUE, update.getAllValues().get(0).rotateCredential());
+        assertEquals("ImLinkUpdateRequest[endpoint=" + endpoint + "/v2, token=***, rotateCredential=true]",
+                update.getAllValues().get(0).toString(), "toString 不带对方给的凭据");
+        assertNull(update.getAllValues().get(1).endpoint());
+        assertNull(update.getAllValues().get(1).token());
+        assertEquals(Boolean.TRUE, update.getAllValues().get(1).rotateCredential());
+
+        // 解除：{linkId, removed}
+        when(bindings.revokeLink(AGENT, 7L)).thenReturn(new ImLinkRemovedResponse(7L, true));
+        mvc.perform(delete(one, AGENT, 7).header(HttpHeaders.AUTHORIZATION, AUTHORIZED))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.linkId").value(7))
+                .andExpect(jsonPath("$.data.removed").value(true));
+        when(bindings.revokeLink(AGENT, 7L)).thenReturn(new ImLinkRemovedResponse(7L, false));
+        mvc.perform(delete(one, AGENT, 7).header(HttpHeaders.AUTHORIZATION, AUTHORIZED))
+                .andExpect(jsonPath("$.data.removed").value(false));
+
+        ArgumentCaptor<ImLinkRequest> link = ArgumentCaptor.forClass(ImLinkRequest.class);
+        verify(bindings).link(eq(AGENT), link.capture());
+        assertEquals(new ImLinkRequest("peer-local-1", "本地助手", "LOCAL", endpoint, PEER_TOKEN, null), link.getValue());
+        verify(bindings).links(AGENT);
+        verify(bindings).links("agt_none");
+        verify(bindings, times(2)).revokeLink(AGENT, 7L);
+    }
+
+    @Test
+    void linkEndpointsMapServiceFailuresToTheErrorCodesAndRejectInvalidBodiesBeforeTheService() throws Exception {
+        String links = "/api/agent/integration/agents/{agentId}/links";
+        String one = "/api/agent/integration/agents/{agentId}/links/{linkId}";
+
+        // 平台 Agent 不存在、已随删除同步作废：404 AGENT_NOT_FOUND
+        when(bindings.link(eq("agt_none"), any())).thenThrow(BindingException.agentNotFound("平台 Agent agt_none 没有启用中的绑定"));
+        mvc.perform(post(links, "agt_none").header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content(LINK_BODY))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value(1))
+                .andExpect(jsonPath("$.message").value("平台 Agent agt_none 没有启用中的绑定"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_NOT_FOUND"));
+        // 对方 Agent 背后的人对不上账号：404 AGENT_OWNER_NOT_FOUND（在 link 后面补一个 owner，最外层的右括号要留着）
+        when(bindings.link(eq(AGENT), any())).thenThrow(BindingException.ownerNotFound(
+                "对方 Agent 背后的人没有 WorkHub 账号，或账号已停用：平台用户 stranger"));
+        mvc.perform(post(links, AGENT).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(LINK_BODY.replace("}", ",\"owner\":{\"userId\":\"stranger\"}}")))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_OWNER_NOT_FOUND"));
+        // linkId 不是这个分身的关联、或已解除：404 AGENT_NOT_FOUND；三样都不传：服务里的参数不合法，400
+        when(bindings.updateLink(eq(AGENT), eq(99L), any())).thenThrow(BindingException.agentNotFound("关联不存在：99"));
+        mvc.perform(put(one, AGENT, 99).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"rotateCredential\":true}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("关联不存在：99"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_NOT_FOUND"));
+        when(bindings.updateLink(eq(AGENT), eq(7L), any()))
+                .thenThrow(new IllegalArgumentException("endpoint 与 token 至少要提供一个"));
+        mvc.perform(put(one, AGENT, 7).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("endpoint 与 token 至少要提供一个"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+
+        // link 的字段不合规：请求体校验就挡住，400，不进服务。依次是：全缺、编号空白、名称超长、类型超长、地址超长、凭据超长、
+        // 带了 owner 却没有 userId
+        reset(bindings);
+        String prefix = "{\"agentId\":\"peer-local-1\",\"name\":\"本地助手\",\"type\":\"LOCAL\"";
+        String tail = ",\"endpoint\":\"http://10.10.8.21:18080/agent/peer\",\"token\":\"" + PEER_TOKEN + "\"}";
+        for (String body : List.of("{}",
+                "{\"agentId\":\" \",\"name\":\"本地助手\",\"type\":\"LOCAL\"" + tail,
+                "{\"agentId\":\"peer-local-1\",\"name\":\"" + "名".repeat(129) + "\",\"type\":\"LOCAL\"" + tail,
+                "{\"agentId\":\"peer-local-1\",\"name\":\"本地助手\",\"type\":\"" + "X".repeat(17) + "\"" + tail,
+                prefix + ",\"endpoint\":\"" + "http://x/".repeat(40) + "\",\"token\":\"t\"}",
+                prefix + ",\"endpoint\":\"http://10.10.8.21\",\"token\":\"" + "x".repeat(513) + "\"}",
+                prefix + tail.replace("}", ",\"owner\":{\"displayName\":\"王五\"}}"))) {
+            mvc.perform(post(links, AGENT).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value(1))
+                    .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+        }
+        // 创建并关联时 link 不合规同样挡在接口层；带了 link 而 mode 没对上由服务报 400
+        String create = "{\"agentId\":\"agt_shihao_001\",\"agentName\":\"石浩分身\",\"mode\":\"CREATE_AND_LINK\","
+                + "\"owner\":{\"userId\":\"shihao\"},\"access\":{\"gateway\":\"http://platform.test\",\"token\":\"agt-secret\"},"
+                + "\"link\":{\"agentId\":\" \"}}";
+        mvc.perform(post("/api/agent/integration/agents").header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content(create))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+        // 更新请求里的地址、凭据超长
+        for (String body : List.of("{\"endpoint\":\"" + "http://x/".repeat(40) + "\"}", "{\"token\":\"" + "x".repeat(513) + "\"}")) {
+            mvc.perform(put(one, AGENT, 7).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+        }
+        // linkId 不是数字：400
+        mvc.perform(put(one, AGENT, "x").header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"rotateCredential\":true}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("linkId 格式不正确"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+        // 请求体不是合法的 JSON
+        mvc.perform(post(links, AGENT).header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"agentId\":"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("请求体格式不合法"));
+        verifyNoInteractions(bindings);
+
+        // 服务里的参数不合法（mode 与 link 对不上、link 的格式）照常是 400
+        when(bindings.createAndBind(any())).thenThrow(new IllegalArgumentException("带了 link 时 mode 必须是 CREATE_AND_LINK"));
+        mvc.perform(post("/api/agent/integration/agents").header(HttpHeaders.AUTHORIZATION, AUTHORIZED)
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                        {"agentId":"agt_shihao_001","agentName":"石浩分身",
+                         "owner":{"userId":"shihao"},"access":{"gateway":"http://platform.test","token":"agt-secret"},
+                         "link":{"agentId":"peer-1","name":"本地助手","type":"LOCAL","endpoint":"ftp://10.10.8.21","token":"t"}}"""))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("带了 link 时 mode 必须是 CREATE_AND_LINK"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+    }
+
+    @Test
+    void linkEndpointsNeedTheSecretAndNeverReachTheServiceWithoutIt() throws Exception {
+        mvc.perform(post("/api/agent/integration/agents/{agentId}/links", AGENT)
+                        .contentType(MediaType.APPLICATION_JSON).content(LINK_BODY))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_UNAUTHORIZED"));
+        mvc.perform(get("/api/agent/integration/agents/{agentId}/links", AGENT).header(HttpHeaders.AUTHORIZATION, "Bearer wrong"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_UNAUTHORIZED"));
+        mvc.perform(put("/api/agent/integration/agents/{agentId}/links/{linkId}", AGENT, 7)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"rotateCredential\":true}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(delete("/api/agent/integration/agents/{agentId}/links/{linkId}", AGENT, 7))
+                .andExpect(status().isUnauthorized());
         verifyNoInteractions(bindings);
     }
 

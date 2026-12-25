@@ -1,6 +1,7 @@
 package cn.aslight.workhub.controller.im;
 
 import cn.aslight.workhub.common.api.ApiResponse;
+import cn.aslight.workhub.model.im.ImAgentLinkView;
 import cn.aslight.workhub.model.im.ImBindingListResponse;
 import cn.aslight.workhub.model.im.ImIdentityBindRequest;
 import cn.aslight.workhub.model.im.ImIdentityListResponse;
@@ -20,12 +21,15 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.List;
+
 /**
- * Agent 接入管理的登录态接口（REQ-f28567e3，Design 3.4），前缀 /api/agents/integration，权限 agent:integration:manage。
+ * Agent 接入管理的登录态接口（REQ-f28567e3，Design 3.4、3.12），前缀 /api/agents/integration，权限 agent:integration:manage。
  * 每个方法各自写 @PreAuthorize：员工设置页的「开放给接入平台」等只要求 agent:view，不能在类上统一限定。
  *
- * <p>账号对应（T-04）和绑定列表（T-05）在这里。按数字员工访问的那组接口（绑定状态、开放给接入平台、手工绑定、平台任务列表）
- * 在 {@link AgentImController}，路径是 /api/agents/{agentId}/integration/...，与本类不冲突。
+ * <p>账号对应（T-04）、绑定列表（T-05）和关联清单在这里。按数字员工访问的那组接口（绑定状态、开放给接入平台、手工绑定、平台任务列表、
+ * 关联清单与解除）在 {@link AgentImController}，路径是 /api/agents/{agentId}/integration/...。
+ * 本类的 /links 是字面路径，与它的 /{agentId}/integration/links 并存时 Spring 按更具体的那个匹配，不冲突。
  */
 @RestController
 @RequestMapping("/api/agents/integration")
@@ -46,6 +50,15 @@ public class ImAdminController {
     @PreAuthorize("hasAuthority('agent:integration:manage')")
     public ApiResponse<ImBindingListResponse> bindings() {
         return ApiResponse.success(new ImBindingListResponse(bindingService.listBindings()));
+    }
+
+    // ================= 关联（Design 3.12） =================
+
+    /** 全部启用中的关联，新的在前（Agent 接入管理页的关联清单）。不带员工名：页面拿 agentId 去绑定列表里对。 */
+    @GetMapping("/links")
+    @PreAuthorize("hasAuthority('agent:integration:manage')")
+    public ApiResponse<List<ImAgentLinkView>> links() {
+        return ApiResponse.success(bindingService.activeLinks());
     }
 
     // ================= 账号对应 =================

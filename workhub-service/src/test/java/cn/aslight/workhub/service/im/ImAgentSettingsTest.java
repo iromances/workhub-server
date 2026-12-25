@@ -43,7 +43,7 @@ class ImAgentSettingsTest {
 
         // 管理员在系统配置页把开关打开：下一次读到的就是新值，不用重启
         values.put("enabled", "true");
-        values.put("defaultRunMode", "local");
+        values.put("defaultRunMode", "Server");
         values.put("defaultModel", "new-provider/glm-5.3-flash");
         values.put("defaultReasoningLevel", "high");
         values.put("pollIntervalMs", " 3500 ");
@@ -53,7 +53,7 @@ class ImAgentSettingsTest {
 
         ImAgentSettings.Settings current = settings.current();
         assertTrue(current.enabled());
-        assertEquals("LOCAL", current.defaultRunMode());
+        assertEquals("SERVER", current.defaultRunMode(), "不分大小写");
         assertEquals("new-provider/glm-5.3-flash", current.defaultModel());
         assertEquals("high", current.defaultReasoningLevel());
         assertEquals(3_500, current.pollIntervalMs());
@@ -72,7 +72,10 @@ class ImAgentSettingsTest {
         ImAgentSettings.Settings current = settings.current();
 
         assertFalse(current.enabled(), "只有 true 才算开");
-        assertEquals("SERVER", current.defaultRunMode(), "只认 SERVER 和 LOCAL");
+        assertEquals("SERVER", current.defaultRunMode(), "只认 SERVER");
+        // 配置里还留着 LOCAL（迁移之前的值）：本地运行已不再提供，同样回落到 SERVER
+        values.put("defaultRunMode", "LOCAL");
+        assertEquals("SERVER", settings.current().defaultRunMode(), "LOCAL 不再是一种运行方式");
         assertEquals(2_000, current.pollIntervalMs());
         assertEquals(4, current.maxConcurrentTasks());
         assertEquals(9_000, current.resultMaxLength());

@@ -86,8 +86,9 @@ public class ImAgentSettings {
         }
     }
 
+    /** 默认运行方式只认 SERVER（不分大小写）：本地运行已不再提供，配置里还留着 LOCAL 或别的值时回落到 SERVER。 */
     private static String defaultOf(String value, String fallback) {
-        return "SERVER".equalsIgnoreCase(value) || "LOCAL".equalsIgnoreCase(value) ? value.toUpperCase(Locale.ROOT) : fallback;
+        return "SERVER".equalsIgnoreCase(value) ? value.toUpperCase(Locale.ROOT) : fallback;
     }
 
     private static String trim(String value) {
