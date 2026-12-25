@@ -509,7 +509,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-8537152e · 数字员工巡检团队问题发现与通报闭环](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-8537152e-f758-4e65-bdd9-d625715f4bd1-数字员工巡检团队问题发现与通报闭环/proposal.md>)（不新增工具；会话来源 `SIGNAL`、`TICKET_RECHECK`，信号核实轮次可开子代理，迁移 `V20261219_100000` 到 `V20261219_140000`；在功能分支上完成联调，未合入 `main`）
 - [REQ-f28567e3 · 数字分身接入IM协作平台与群聊需求上下文](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-f28567e3-09b8-4c08-8a15-65fdc5abb3a0-数字分身接入IM协作平台与群聊需求上下文/proposal.md>)（数字员工接入 IM 协作平台：会话来源 `IM_TASK`、按 @ 的人的角色授权的工具范围、`notify_agent_owner`、任务码 `IM_AGENT_CONNECTOR`，迁移 `V20261224_093500`；在功能分支上完成开发与单测，未合入 `main`、未与 IM 平台联调）
 - [REQ-3fc5ff68 · MCP一键接入增加ZCode](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode/proposal.md>)（「AI 插件与一键接入」页签的 ZCode 两步卡片；已合入 main，随后被 REQ-f9aea9cb 连同页签一起下线）
-- [REQ-f9aea9cb · MCP令牌与安装指令](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令/proposal.md>)（下线「AI 插件与一键接入」页签；页签改名「MCP 令牌」，创建后给出地址和「复制 MCP 安装指令」；只改前端和文档，在功能分支上，未合入 main）
+- [REQ-f9aea9cb · MCP令牌与安装指令](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令/proposal.md>)（下线「AI 插件与一键接入」页签；页签改名「MCP 令牌」，创建后给出地址和「复制 MCP 安装指令」；只改前端和文档，已合入 main，尚未发布）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

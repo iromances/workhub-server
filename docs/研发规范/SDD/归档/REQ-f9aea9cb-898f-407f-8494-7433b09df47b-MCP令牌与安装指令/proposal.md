@@ -1,6 +1,6 @@
 # Proposal：MCP令牌与安装指令（REQ-f9aea9cb-898f-407f-8494-7433b09df47b）
 
-> SDD 流程的 Proposal，作为 Design 的需求边界。用户 2026-12-25 给出六点指示，并要求先在独立分支上改和验证、看过结果再决定是否合并。本规格在实施之后补记，第 2 节的「默认口径」是按指示补的细节，仍待用户确认。AI 不得自行填写“已批准”。
+> SDD 流程的 Proposal，作为 Design 的需求边界。用户 2026-12-25 给出六点指示，并要求先在独立分支上改和验证、看过结果再决定是否合并。本规格在实施之后补记；第 2 节的「默认口径」是按指示补的细节，汇报给用户后用户没有要求修改。AI 不得自行填写“已批准”。
 
 | 项目 | 内容 |
 | --- | --- |
@@ -8,7 +8,7 @@
 | 涉及仓库与功能域 | `workhub-web`：系统管理 → MCP 页。改动 `McpResourceView.vue`、`McpPersonalTokensPanel.vue`、`McpPersonalTokenTab.vue`、`McpView.vue`、`McpGovernancePanel.vue`、`mcpPersonalToken.ts`、`api/mcp.ts`、`types/mcp.ts`、`layouts/menuTree.ts`、`types/menu.ts`、`tests/mcp-personal-token.test.mjs`；新增 `mcpInstallInstruction.ts`；删除 `McpPluginAccessPanel.vue`、`mcpClientAccess.ts`、`mcpClientAccess.test.ts`。`workhub-server`：只改文档，不改代码 |
 | 所属项目或业务线 | 工作台（BL000000） |
 | 版本 | v1.0 |
-| 状态 | 已按用户指示实施并验证，在两仓功能分支上本地提交；未合并、未推送。合并与推送等用户决定；默认口径 5 项待用户确认 |
+| 状态 | 已按用户指示实施并验证。用户 2026-12-25 看过实施汇报后指示「都合并到main并推送」，随同名分支合入两仓 `main` 并推送；默认口径 5 项按汇报所述保留 |
 | 目标系统 | WorkHub 前端 |
 | 原始需求来源及版本 | 用户 2026-12-25 会话，附一张创建令牌后的截图（原文见 1.1） |
 | 研发分支 | `feature/REQ-f9aea9cb-mcp-token-install`（两仓同名）。用 `git worktree` 另开目录开发：前端 `D:\IDEAWorkspace\workhub-web-mcp-token`、后端 `D:\IDEAWorkspace\workhub-server-mcp-token`；共用的 `main` 工作区没有改动 |
@@ -55,7 +55,9 @@
 5. 列表操作列的「复制安装指令」按钮。
 6. 文档：`docs/研发规范/mcp-server.md`、`plugins/workhub-mcp-marketplace/README.md`，以及本方案的归档副本。
 
-### 默认口径（按指示补的细节，待用户确认）
+### 默认口径（按指示补的细节）
+
+以下五项是实施时自行定的，汇报给用户后用户没有要求修改，按此保留。
 
 | 编号 | 口径 | 备选做法 |
 | --- | --- | --- |
