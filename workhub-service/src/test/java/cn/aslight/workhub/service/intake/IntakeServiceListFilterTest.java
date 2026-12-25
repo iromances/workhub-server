@@ -49,7 +49,7 @@ class IntakeServiceListFilterTest {
         when(mapper.count(any())).thenReturn(31L);
         when(mapper.findPage(any())).thenReturn(List.of(first, second));
 
-        var result = service(mapper).page(" 待整理 ", " 名称 ", " REQ ", " 周 ", " BL000001 ",
+        var result = service(mapper).page(" 待整理 ", " 名称 ", " REQ ", " 周 ", " 石 ", " BL000001 ",
                 " 研发需求 ", " 开发中 ", "2026/9/1", "2026-09-08", 2, 10);
 
         assertEquals(31, result.total());
@@ -63,8 +63,8 @@ class IntakeServiceListFilterTest {
         var captor = ArgumentCaptor.forClass(IntakeListQuery.class);
         verify(mapper).count(captor.capture());
         IntakeListQuery query = captor.getValue();
-        assertEquals(new IntakeListQuery("待整理", "名称", "REQ", "周", "BL000001", "研发需求", "开发中",
-                LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 8), 10, 10), query);
+        assertEquals(new IntakeListQuery("待整理", "名称", "REQ", "周", "石", "BL000001", "研发需求", "开发中",
+                LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 8), 10, 10, null), query);
         verify(mapper).findPage(query);
         verify(mapper, never()).findAll(any());
     }
@@ -75,8 +75,8 @@ class IntakeServiceListFilterTest {
         when(mapper.count(any())).thenReturn(0L, 11L);
         IntakeService service = service(mapper);
 
-        assertTrue(service.page(null, null, null, null, null, null, null, null, null, 1, 10).items().isEmpty());
-        var beyondEnd = service.page(null, null, null, null, null, null, null, null, null, 3, 10);
+        assertTrue(service.page(null, null, null, null, null, null, null, null, null, null, 1, 10).items().isEmpty());
+        var beyondEnd = service.page(null, null, null, null, null, null, null, null, null, null, 3, 10);
         assertEquals(11, beyondEnd.total());
         assertTrue(beyondEnd.items().isEmpty());
         verify(mapper, never()).findPage(any());
@@ -87,10 +87,10 @@ class IntakeServiceListFilterTest {
         IntakeMapper mapper = mock(IntakeMapper.class);
         when(mapper.count(any())).thenReturn(0L);
         IntakeService service = service(mapper);
-        service.page(" ", " ", " ", " ", " ", " ", " ", " ", " ", 0, -1);
+        service.page(" ", " ", " ", " ", " ", " ", " ", " ", " ", " ", 0, -1);
         verify(mapper).count(new IntakeListQuery(null, null, null, null, null, null, null, null, null, 0, 1));
 
-        service.page(null, null, null, null, null, null, null, null, null, Integer.MAX_VALUE, Integer.MAX_VALUE);
+        service.page(null, null, null, null, null, null, null, null, null, null, Integer.MAX_VALUE, Integer.MAX_VALUE);
         verify(mapper).count(new IntakeListQuery(null, null, null, null, null, null, null, null, null,
                 (long) (Integer.MAX_VALUE - 1) * Integer.MAX_VALUE, Integer.MAX_VALUE));
     }
@@ -99,7 +99,7 @@ class IntakeServiceListFilterTest {
     void page_shouldRejectInvalidDatesBeforeQueryingDatabase() {
         IntakeMapper mapper = mock(IntakeMapper.class);
         IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
-                () -> service(mapper).page(null, null, null, null, null, null, null, "2026/02/30", null, 1, 10));
+                () -> service(mapper).page(null, null, null, null, null, null, null, null, "2026/02/30", null, 1, 10));
         assertEquals("上线开始日期格式不正确，请使用 yyyy/MM/dd", exception.getMessage());
         verifyNoInteractions(mapper);
     }
@@ -111,7 +111,7 @@ class IntakeServiceListFilterTest {
 
         service(mapper).search(" REQ ", " 名称 ", " MCP ", 10);
 
-        verify(mapper).findPage(new IntakeListQuery(null, "名称", "REQ", null, null, null, null,
+        verify(mapper).findPage(new IntakeListQuery(null, "名称", "REQ", null, null, null, null, null,
                 null, null, 0, 10, "MCP"));
         verify(mapper, never()).findAll(any());
         verify(mapper, never()).count(any());

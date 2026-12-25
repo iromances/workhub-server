@@ -523,6 +523,7 @@ public class IntakeService {
                                    String requirementName,
                                    String approvalCode,
                                    String proposerName,
+                                   String developmentOwnerUserName,
                                    String businessLine,
                                    String requirementType,
                                    String demandStatus,
@@ -530,8 +531,8 @@ public class IntakeService {
                                    String releasedEndDate,
                                    int page,
                                    int pageSize) {
-        return page(status, requirementName, approvalCode, proposerName, businessLine, requirementType, demandStatus,
-                releasedStartDate, releasedEndDate, page, pageSize, null);
+        return page(status, requirementName, approvalCode, proposerName, developmentOwnerUserName, businessLine,
+                requirementType, demandStatus, releasedStartDate, releasedEndDate, page, pageSize, null);
     }
 
     /** operatorUserName 是当前登录人：有它才算得出这一行 TA 能做哪些阶段动作（REQ-d4ba7da5）。 */
@@ -540,6 +541,7 @@ public class IntakeService {
                                    String requirementName,
                                    String approvalCode,
                                    String proposerName,
+                                   String developmentOwnerUserName,
                                    String businessLine,
                                    String requirementType,
                                    String demandStatus,
@@ -552,11 +554,12 @@ public class IntakeService {
         int normalizedPageSize = Math.max(pageSize, 1);
         IntakeListQuery query = new IntakeListQuery(
                 trimToNull(status), trimToNull(requirementName), trimToNull(approvalCode),
-                trimToNull(proposerName), trimToNull(businessLine), trimToNull(requirementType),
+                trimToNull(proposerName), trimToNull(developmentOwnerUserName),
+                trimToNull(businessLine), trimToNull(requirementType),
                 trimToNull(demandStatus),
                 parseFilterDate(releasedStartDate, "上线开始日期"),
                 parseFilterDate(releasedEndDate, "上线结束日期"),
-                (long) (normalizedPage - 1) * normalizedPageSize, normalizedPageSize);
+                (long) (normalizedPage - 1) * normalizedPageSize, normalizedPageSize, null);
         long total = intakeMapper.count(query);
         if (query.offset() >= total) {
             return new IntakePageResponse(total, List.of());
@@ -608,7 +611,7 @@ public class IntakeService {
 
     public List<IntakeSummaryResponse> search(String approvalCode, String requirementName, String keyword, int limit) {
         IntakeListQuery query = new IntakeListQuery(null, trimToNull(requirementName), trimToNull(approvalCode),
-                null, null, null, null, null, null, 0, Math.max(1, Math.min(limit, 50)), trimToNull(keyword));
+                null, null, null, null, null, null, null, 0, Math.max(1, Math.min(limit, 50)), trimToNull(keyword));
         return intakeMapper.findPage(query).stream()
                 .map(entity -> toSummaryResponse(entity, true))
                 .toList();

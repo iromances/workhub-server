@@ -133,6 +133,9 @@ public interface IntakeMapper {
                 <if test="query.proposerName != null">
                     AND LOCATE(CAST(#{query.proposerName} AS BINARY), CAST(proposer_name AS BINARY)) &gt; 0
                 </if>
+                <if test="query.developmentOwnerUserName != null">
+                    AND LOCATE(CAST(#{query.developmentOwnerUserName} AS BINARY), CAST(development_owner_user_name AS BINARY)) &gt; 0
+                </if>
                 <if test="query.keyword != null">
                     AND (LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(approval_code) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_name) AS BINARY)) &gt; 0

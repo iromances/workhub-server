@@ -131,6 +131,7 @@ public class IntakeController {
                                                                  @RequestParam(required = false) String requirementName,
                                                                  @RequestParam(required = false) String approvalCode,
                                                                  @RequestParam(required = false) String proposerName,
+                                                                 @RequestParam(required = false) String developmentOwnerUserName,
                                                                  @RequestParam(required = false) String businessLine,
                                                                  @RequestParam(required = false) String requirementType,
                                                                  @RequestParam(required = false) String demandStatus,
@@ -140,8 +141,8 @@ public class IntakeController {
                                                                  @RequestParam(defaultValue = "10") int pageSize,
                                                                  Authentication authentication) {
         // 把当前登录人传进去，列表每一行才能带上 TA 能做哪些阶段动作（REQ-d4ba7da5）。
-        var result = intakeService.page(status, requirementName, approvalCode, proposerName, businessLine,
-                requirementType, demandStatus, releasedStartDate, releasedEndDate, page, pageSize,
+        var result = intakeService.page(status, requirementName, approvalCode, proposerName, developmentOwnerUserName,
+                businessLine, requirementType, demandStatus, releasedStartDate, releasedEndDate, page, pageSize,
                 authentication == null ? null : authentication.getName());
         return ApiResponse.success(new PageResponse<>(result.total(), result.items()));
     }

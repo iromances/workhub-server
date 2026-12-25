@@ -44,6 +44,7 @@ class IntakeMapperPaginationTest {
                     requirement_name VARCHAR(255), requirement_digest VARCHAR(255),
                     requirement_summary VARCHAR(2000), remark VARCHAR(2000),
                     approval_code VARCHAR(64), proposer_name VARCHAR(128),
+                    development_owner_user_name VARCHAR(64),
                     business_line_code VARCHAR(32), requirement_type VARCHAR(32), released_date DATE,
                     structured_data_json VARCHAR(2000), raw_content VARCHAR(2000)
                 )
@@ -120,13 +121,18 @@ class IntakeMapperPaginationTest {
             update("""
                     UPDATE pm_intake_record SET requirement_name = '客户绑卡', requirement_digest = '流程优化',
                         approval_code = 'REQ-060001', proposer_name = '周拓', business_line_code = 'BL001',
-                        requirement_type = '研发需求', released_date = ? WHERE id = ?
-                    """, id == 5 ? null : LocalDate.of(2026, 9, id), id);
+                        requirement_type = '研发需求', development_owner_user_name = ?,
+                        released_date = ? WHERE id = ?
+                    """, id == 5 ? null : "shihao", id == 5 ? null : LocalDate.of(2026, 9, id), id);
         }
-        var query = new IntakeListQuery("待整理", "绑卡", "060001", "周", "BL001", "研发需求", "已完成",
-                LocalDate.of(2026, 9, 2), LocalDate.of(2026, 9, 3), 0, 20);
+        var query = new IntakeListQuery("待整理", "绑卡", "060001", "周", "shihao", "BL001", "研发需求", "已完成",
+                LocalDate.of(2026, 9, 2), LocalDate.of(2026, 9, 3), 0, 20, null);
         assertEquals(List.of(3L, 2L), page(query));
         assertEquals(2, count(query));
+        var noOwner = new IntakeListQuery(null, null, null, null, "wang", null, null, null, null, null, 0, 20, null);
+        assertEquals(0, count(noOwner), "负责人按主表独立列子串匹配，未命中返回空");
+        assertEquals(5, count(new IntakeListQuery(null, "流程", null, null, "资产业务", null, null, null, null, 0, 20)),
+                "不传负责人时行为不变");
 
         var nameQuery = new IntakeListQuery(null, "流程", null, null, "资产业务", null, null, null, null, 0, 20);
         assertEquals(5, count(nameQuery));
@@ -185,7 +191,7 @@ class IntakeMapperPaginationTest {
         insert(2, "开发中", "中", "2026-09-02 10:00:00");
         insert(3, "开发中", "低", "2026-09-01 10:00:00");
         update("UPDATE pm_intake_record SET remark = '支持 MCP 查询' WHERE id IN (2, 3)");
-        var query = new IntakeListQuery(null, null, null, null, null, null, null, null, null, 0, 1, "mcp");
+        var query = new IntakeListQuery(null, null, null, null, null, null, null, null, null, null, 0, 1, "mcp");
         assertEquals(List.of(2L), page(query));
         assertEquals(2, count(query));
     }
