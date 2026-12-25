@@ -10,7 +10,7 @@
 - Proposal 版本：v1.2
 - Design/契约版本：Design v1.2（函数约定写在 Design 第 3 节）
 - 研发分支：`feature/REQ-3fc5ff68-mcp-zcode-access`（两仓同名）。2026-12-25 用 `git worktree` 另开目录开发：前端 `D:\IDEAWorkspace\workhub-web-mcp-zcode`、后端 `D:\IDEAWorkspace\workhub-server-mcp-zcode`；共用的 `main` 工作区在开发期间没有改动
-- 任务计划状态：已确认，已实施。2026-12-25 凌晨按用户授权合并到两仓 `main` 并推送
+- 任务计划状态：已确认，已实施。2026-12-25 凌晨按用户授权合并到两仓 `main` 并推送。2026-12-25 上午：本需求交付的「ZCode 接入」卡片随「AI 插件与一键接入」页签一并下线，由 REQ-f9aea9cb 的「MCP 安装指令」取代
 - 负责人：待确认
 - 评审人：待确认
 
