@@ -62,6 +62,7 @@ logging:
 
 workhub:
   # 相对路径以 IDEA 后端工程根或独立 JAR 所在目录为起点，支持绝对路径。
+  # 开发环境（application-dev.yml）把 repositories、documents 改到工程的平级目录 ../workhub-cache/。
   paths:
     # GitLab 代码检出总目录，保留组、子组和项目层级。
     repositories: "${WORKHUB_REPOSITORIES_ROOT:workhub-cache/repos}"
