@@ -43,7 +43,8 @@ final class AgentCliIsolation implements AgentCliLauncher {
                 if (zcode) {
                     var conversation = (ZCodeChatConversation) launch.conversation();
                     conversation.memoryEnabled(turn.enabled());
-                    prepareZCode(root, staging, relay, model, reasoning == null ? provider.getDefaultReasoningLevel() : reasoning);
+                    prepareZCode(root, staging, relay, model, reasoning == null ? provider.getDefaultReasoningLevel() : reasoning,
+                            turn.aiCredential());
                 } else {
                     relay.bind(new AgentCliRelay.Upstream(provider.getApiBaseUrl(), turn.cliApiKey(), model, "/responses"));
                     prepareCodex(launch.builder(), relay, scoped);
@@ -85,7 +86,17 @@ final class AgentCliIsolation implements AgentCliLauncher {
         }
     }
 
+    /** 不带解析结果的入口（测试与未装配解析器时）：上游密钥沿用服务器 ZCode 个人配置里的 apiKey。 */
     void prepareZCode(Path root, Path staging, AgentCliRelay relay, String model, String reasoning) {
+        prepareZCode(root, staging, relay, model, reasoning, null);
+    }
+
+    /**
+     * REQ-d3447596：密钥跟人走。credential 带密钥（公共 AI 密钥或归属人的个人 AI 密钥）时用它作本轮中继的上游密钥；
+     * 没有解析结果或来源是服务器配置时，沿用个人配置里的 apiKey。地址、路由、模型不变。
+     */
+    void prepareZCode(Path root, Path staging, AgentCliRelay relay, String model, String reasoning,
+                      cn.aslight.workhub.service.ai.ResolvedAiKey credential) {
         var personal = json.readTree(read(staging, staging.resolve("provider.json"), 2_000_000));
         var selected = AiCliType.selection(model, reasoning, personal);
         String providerId = selected.get("providerId").toString();
@@ -107,8 +118,8 @@ final class AgentCliIsolation implements AgentCliLauncher {
             };
             // 不暴露宿主的登录态或账号文件，尚无可转发 API 地址的账号接入须拒绝。
             if (!"api-key".equals(access.path("type").asText())) throw isolation();
-            relay.bind(new AgentCliRelay.Upstream(api.path("baseUrl").asText(), access.path("apiKey").asText(),
-                    modelId, route));
+            String upstreamKey = credential != null && credential.overrides() ? credential.key() : access.path("apiKey").asText();
+            relay.bind(new AgentCliRelay.Upstream(api.path("baseUrl").asText(), upstreamKey, modelId, route));
             // ZCode 按序列化结果检查是否需要升级配置。无序 Map 会触发改写只读文件，
             // 使客户端回退到空供应商列表。按该版本原生格式逐层固定字段顺序。
             var provider = json.createObjectNode().put("schemaVersion", 1);

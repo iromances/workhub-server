@@ -71,6 +71,10 @@ public final class AgentChatOnlySchema {
         applyFile(connection, INSPECTION_AUTO_TICKET_MIGRATION_FILE);
         jdbc.execute("ALTER TABLE pm_agent_report_finding ADD COLUMN risk_json LONGTEXT NULL");
         AgentConversationSchema.applyMemory(connection);
+        // REQ-d3447596：员工类型与轮次的密钥来源。真实迁移 V20261226_100000 用 information_schema 守卫加 PREPARE 做到可重复执行，
+        // H2 不支持这一写法，这里直接补列。
+        addColumnIfMissing(jdbc, "pm_agent_definition", "agent_type", "VARCHAR(16) NOT NULL DEFAULT 'PLATFORM'");
+        addColumnIfMissing(jdbc, "pm_agent_run", "ai_credential_json", "TEXT");
     }
 
     private static void applyMigrationIfMissing(Connection connection, org.springframework.jdbc.core.JdbcTemplate jdbc,
@@ -88,6 +92,13 @@ public final class AgentChatOnlySchema {
 
     private static void createIfMissing(org.springframework.jdbc.core.JdbcTemplate jdbc, String table, String columns) {
         if (missing(jdbc, table)) jdbc.execute("CREATE TABLE " + table + columns);
+    }
+
+    /** 列已存在时不再添加；服务测试的表结构取迁移之后的形态。 */
+    private static void addColumnIfMissing(org.springframework.jdbc.core.JdbcTemplate jdbc, String table, String column, String definition) {
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+                Integer.class, table.toUpperCase(), column.toUpperCase());
+        if (count == null || count == 0) jdbc.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
     }
 
     private static final List<String> LEGACY_ONLY_TABLES = List.of(

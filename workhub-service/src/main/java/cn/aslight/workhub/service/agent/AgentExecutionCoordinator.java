@@ -19,7 +19,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 数字员工的派发循环（REQ-c051a911）：每轮先处理到期的员工定时（建会话、入队），再恢复过期租约，然后按“同一员工串行”领取排队轮次。
+ * 数字员工的派发循环（REQ-c051a911）：每轮先处理到期的员工定时（建会话、入队），再恢复过期租约，然后领取排队轮次。
+ * 同一员工最多同时执行 workhub.agent.concurrent-runs-per-employee 个轮次，同会话、带记忆与定时的轮次各自串行（REQ-d3447596）。
  * 工作线程只承载本机执行，数据库才是轮次真相；重启或多实例不依赖内存去重。
  */
 @Service

@@ -670,7 +670,7 @@ public class ImBindingService {
     /** 登录态接口的准入：数字员工要存在，操作人须是它的归属人或持 agent:manage（与数字员工的其他接口一致）。 */
     public AgentDefinitionEntity requireAccessibleAgent(String agentId, String user) {
         AgentDefinitionEntity agent = requireExisting(agentId);
-        access.requireAgent(access.actor(user), agent);
+        access.requireAgentManage(access.actor(user), agent);
         return agent;
     }
 

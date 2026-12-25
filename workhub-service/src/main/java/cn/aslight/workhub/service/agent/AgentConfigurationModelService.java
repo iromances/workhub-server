@@ -50,7 +50,7 @@ public class AgentConfigurationModelService {
         AgentConfiguration existing = null;
         if (agentId != null && !agentId.isBlank()) {
             var agent = agents.findAgent(agentId);
-            access.requireAgent(actor, agent);
+            access.requireAgentManage(actor, agent);
             existing = json.readValue(agent.configurationJson(), AgentConfiguration.class);
         }
         var catalog = catalog(existing, forceRefresh);

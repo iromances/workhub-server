@@ -55,7 +55,8 @@ class PatrolGradingIntegrationTest extends PatrolClosedLoopTestBase {
                     requested_by VARCHAR(100), configuration_json TEXT, specification_json TEXT, provider_binding_json TEXT,
                     status VARCHAR(32), step_count INT, elapsed_millis BIGINT, cancel_requested BIT, owner_token VARCHAR(64),
                     lease_until DATETIME(6), external_handle TEXT, result_text TEXT, error_message TEXT, version BIGINT,
-                    created_at DATETIME(6), updated_at DATETIME(6), conversation_id VARCHAR(36), message_id VARCHAR(36), tool_token VARCHAR(64))
+                    created_at DATETIME(6), updated_at DATETIME(6), conversation_id VARCHAR(36), message_id VARCHAR(36), tool_token VARCHAR(64),
+                    ai_credential_json TEXT)
                 """);
         jdbc.execute("""
                 CREATE TABLE pm_agent_event(id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36), event_key VARCHAR(128),

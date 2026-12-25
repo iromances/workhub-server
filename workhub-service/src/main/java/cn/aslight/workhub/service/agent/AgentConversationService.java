@@ -67,7 +67,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         String owner = actor.has("agent:manage") || agent.ownerName().equals(actor.name()) ? null : actor.name();
         String normalizedKeyword = keyword == null || keyword.isBlank() ? null : keyword.trim();
         int size = pageSize(pageSize);
@@ -81,7 +81,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，不能新建会话");
         String title = request == null || request.title() == null || request.title().isBlank() ? "新对话" : request.title().trim();
         if (title.length() > 200) throw new IllegalArgumentException("会话标题过长");
@@ -109,7 +109,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireTurnAccess(actor, agent, conversation);
@@ -129,7 +129,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = requireConversation(agentId, conversationId);
         requireConversationAccess(actor, agent, conversation);
         int size = pageSize(pageSize);
@@ -163,7 +163,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         // 删除权限：创建人或 agent:manage；员工归属人单独不够，避免误删他人会话。
@@ -201,7 +201,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireTurnAccess(actor, agent, conversation);
@@ -236,7 +236,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireTurnAccess(actor, agent, conversation);

@@ -72,11 +72,24 @@ public class AgentAccessService {
         return new Actor(user.getUserName(), Set.copyOf(permissions.permissionCodes(user.getId())));
     }
 
-    public void requireAgent(Actor actor, AgentDefinitionEntity agent) {
+    /** 管理级（REQ-d3447596 由 requireAgent 改名，放行条件不变）：员工归属人，或持 agent:manage。 */
+    public void requireAgentManage(Actor actor, AgentDefinitionEntity agent) {
         if (agent == null) throw new IllegalArgumentException("数字员工不存在");
-        if (!agent.ownerName().equals(actor.name()) && !actor.has("agent:manage")) {
-            throw new AccessDeniedException("无权访问该数字员工");
-        }
+        if (!canManage(actor, agent)) throw new AccessDeniedException("无权访问该数字员工");
+    }
+
+    public boolean canManage(Actor actor, AgentDefinitionEntity agent) {
+        return agent != null && (agent.ownerName().equals(actor.name()) || actor.has("agent:manage"));
+    }
+
+    /** 使用级（REQ-d3447596）：能管理该员工，或员工是平台数字员工（对全员开放使用）。 */
+    public boolean canUse(Actor actor, AgentDefinitionEntity agent) {
+        return agent != null && (agent.platform() || canManage(actor, agent));
+    }
+
+    public void requireAgentUse(Actor actor, AgentDefinitionEntity agent) {
+        if (agent == null) throw new IllegalArgumentException("数字员工不存在");
+        if (!canUse(actor, agent)) throw new AccessDeniedException("无权访问该数字员工");
     }
 
     public void validateScopes(List<AgentScope> scopes) {
@@ -141,13 +154,16 @@ public class AgentAccessService {
                 .toList();
     }
 
-    /** 多步骤外部操作在每次写入前复核同一操作授权，不能只依赖入口时的权限。 */
+    /**
+     * 多步骤外部操作在每次写入前复核同一操作授权，不能只依赖入口时的权限。
+     * REQ-d3447596：对员工的复核按使用级——平台数字员工上非归属人发起的轮次照常执行；带权限的外部操作仍要求发起人与归属人都持有对应权限。
+     */
     public void requireExecution(AgentToolContext context, String toolCode, Set<String> requiredPermissions) {
         if (patrol!=null && patrol.delegated(context)) throw new AccessDeniedException("协作轮次仅允许专用工具");
         requireRunAuthorization(context);
         AgentDefinitionEntity current = mapper.findAgent(context.agentId());
         Actor requester = actor(context.requestedBy());
-        requireAgent(requester, current);
+        requireAgentUse(requester, current);
         requester.require("agent:task:operate");
         if (!current.enabled()) throw new AccessDeniedException("数字员工已停用");
         if (requiredPermissions.stream().noneMatch(requester::has) || requiredPermissions.stream().noneMatch(actor(current.ownerName())::has)) {
@@ -156,7 +172,8 @@ public class AgentAccessService {
     }
 
     /**
-     * 轮次准入：发起人是员工归属人或持 agent:manage，持 agent:task:operate，员工归属人持 agent:view，员工启用，AI 接入未变更。
+     * 轮次准入：发起人能使用该员工（REQ-d3447596：归属人、agent:manage，或员工是平台数字员工），持 agent:task:operate，
+     * 员工归属人持 agent:view，员工启用，AI 接入未变更。
      * 受控协作的轮次与组织任务的轮次例外：按协作执行记录或组织关系准入，不要求发起人是员工的归属人，执行中持续复核。
      * REQ-f28567e3：平台任务的轮次同理按任务记录准入，并且不要求 agent:task:operate（任何启用的账号都可以 @）。
      * 执行前重新检查账号、员工和所选 AI 接入；快照不能延续被撤销的授权。
@@ -168,7 +185,7 @@ public class AgentAccessService {
         boolean delegated = patrol != null && patrol.delegated(context) || orgTasks != null && orgTasks.delegated(context)
                 || imTurn;
         if (current == null) throw new IllegalArgumentException("数字员工不存在");
-        if (!delegated) requireAgent(requester, current);
+        if (!delegated) requireAgentUse(requester, current);
         // 平台任务由 @ 的人发起，不设任务执行权限的门槛；归属人仍须持 agent:view，员工须启用。
         if (!imTurn) requester.require("agent:task:operate");
         // 员工归属人可以是仅持 agent:view 的普通用户，放宽为 agent:view。

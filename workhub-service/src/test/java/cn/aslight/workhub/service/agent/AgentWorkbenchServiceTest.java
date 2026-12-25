@@ -60,6 +60,8 @@ class AgentWorkbenchServiceTest {
     private AgentConversationService conversations;
     private final Map<Long, List<String>> grants = new ConcurrentHashMap<>();
     private AgentRunStore store;
+    /** store 的事务代理所包的目标对象：代理上的字段赋值到不了目标，改并发上限这类字段要用它。 */
+    private AgentRunStore storeTarget;
     private AgentCliProcessProbe processes;
     private AiProviderConfigService providers;
 
@@ -140,7 +142,8 @@ class AgentWorkbenchServiceTest {
         conversations = (AgentConversationService) conversationProxy.getProxy();
         processes = mock(AgentCliProcessProbe.class);
         when(processes.observe(any(), any(), any())).thenReturn("REMOTE_HOST");
-        var storeProxy = new ProxyFactory(new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, processes, clock));
+        storeTarget = new AgentRunStore(mapper, json, access, new AgentToolData(json), providers, processes, clock);
+        var storeProxy = new ProxyFactory(storeTarget);
         storeProxy.addAdvice(interceptor);
         store = (AgentRunStore) storeProxy.getProxy();
     }
@@ -563,7 +566,7 @@ class AgentWorkbenchServiceTest {
     // ---- 领取、令牌与失联恢复 ----
 
     @Test
-    void concurrentWorkersClaimEveryTurnExactlyOnceAndEmployeesStaySerial() throws Exception {
+    void concurrentWorkersClaimEveryTurnExactlyOnceAndMemoryTurnsOfOneEmployeeStaySerial() throws Exception {
         var agent = enabledAgent();
         for (int i = 0; i < 40; i++) {
             var another = enabledAgent();
@@ -580,7 +583,7 @@ class AgentWorkbenchServiceTest {
             assertEquals(40, ids.size());
         }
         assertNull(store.claim());
-        // 同一员工串行且先入队先执行：第二个会话的轮次在第一个轮次结束后才被领取
+        // 归属人自己的两个会话都带记忆：带记忆的轮次之间串行，且先入队先执行
         var first = send(agent, "会话一", "第一个问题", "a1").run();
         clock.advance(1);
         var second = send(agent, "会话二", "第二个问题", "b1").run();
@@ -593,6 +596,99 @@ class AgentWorkbenchServiceTest {
         assertNotEquals(claim.ownerToken(), next.ownerToken());
         store.finishChat(next.id(), next.ownerToken(), "第二个问题已答复", null, null, null);
         assertNull(store.claim());
+    }
+
+    /**
+     * REQ-d3447596：同一员工最多同时执行 5 个轮次。其他使用者在平台数字员工上的会话不带记忆，可以并行；
+     * 第 6 个排队，空出位置后按入队顺序补上。
+     */
+    @Test
+    void upToFiveTurnsOfOneEmployeeRunTogetherAndTheRestQueue() {
+        var platform = enabledPlatformEmployee();
+        var queued = new ArrayList<String>();
+        for (int i = 0; i < 6; i++) {
+            var conversation = conversations.create(platform.id(), new AgentConversationCreateRequest("会话" + i), "other");
+            clock.advance(1);
+            queued.add(conversations.send(platform.id(), conversation.id(), new AgentMessageSendRequest("问题" + i, "parallel" + i), "other").run().id());
+        }
+        var claimed = new ArrayList<AgentRunEntity>();
+        for (int i = 0; i < 5; i++) claimed.add(store.claim());
+        assertEquals(queued.subList(0, 5), claimed.stream().map(AgentRunEntity::id).toList(), "先入队的 5 个并行执行");
+        assertNull(store.claim(), "第 6 个排队");
+        store.finishChat(claimed.get(2).id(), claimed.get(2).ownerToken(), "答复", null, null, null);
+        assertEquals(queued.get(5), store.claim().id(), "空出位置后补上");
+        assertNull(store.claim());
+    }
+
+    /** 并发上限可配置：设为 1 时回到同一员工串行。 */
+    @Test
+    void theConcurrencyLimitIsConfigurable() {
+        storeTarget.concurrentRunsPerEmployee = 1;
+        var platform = enabledPlatformEmployee();
+        var first = sendAsOther(platform, "会话一", "limit-1");
+        clock.advance(1);
+        var second = sendAsOther(platform, "会话二", "limit-2");
+        assertEquals(first.run().id(), store.claim().id());
+        assertNull(store.claim(), "上限为 1 时第二个轮次排队");
+        assertEquals("QUEUED", jdbc.queryForObject("SELECT status FROM pm_agent_run WHERE id=?", String.class, second.run().id()));
+    }
+
+    /** 同一会话里的消息按顺序执行：上一条还没结束时，下一条不会被并行领取。 */
+    @Test
+    void turnsOfTheSameConversationStillRunOneAfterAnother() {
+        var platform = enabledPlatformEmployee();
+        var conversation = conversations.create(platform.id(), new AgentConversationCreateRequest("同一会话"), "other");
+        var first = conversations.send(platform.id(), conversation.id(), new AgentMessageSendRequest("第一条", "order-1"), "other").run();
+        clock.advance(1);
+        var second = conversations.send(platform.id(), conversation.id(), new AgentMessageSendRequest("第二条", "order-2"), "other").run();
+        var claim = store.claim();
+        assertEquals(first.id(), claim.id());
+        assertNull(store.claim(), "同一会话的第二条等第一条结束");
+        store.finishChat(claim.id(), claim.ownerToken(), "答复", null, null, null);
+        assertEquals(second.id(), store.claim().id());
+    }
+
+    /** 定时任务不重叠：上一个定时轮次还在执行时，下一个定时轮次等待，即使不在同一个会话里。 */
+    @Test
+    void scheduledTurnsOfOneEmployeeDoNotOverlap() {
+        var platform = enabledPlatformEmployee();
+        var first = sendAsOther(platform, "定时会话一", "schedule-1");
+        clock.advance(1);
+        var second = sendAsOther(platform, "定时会话二", "schedule-2");
+        assertEquals("NONE", jdbc.queryForObject("SELECT memory_mode FROM pm_agent_memory_context WHERE run_id=?", String.class, first.run().id()));
+        jdbc.update("UPDATE pm_agent_conversation SET source='SCHEDULE' WHERE agent_id=?", platform.id());
+        var claim = store.claim();
+        assertEquals(first.run().id(), claim.id());
+        assertNull(store.claim(), "上一个定时轮次还在执行，下一个不并行");
+        store.finishChat(claim.id(), claim.ownerToken(), "答复", null, null, null);
+        assertEquals(second.run().id(), store.claim().id());
+    }
+
+    /** 归属人自己带记忆的轮次与其他使用者的轮次可以并行；带记忆的轮次之间才互斥。 */
+    @Test
+    void memoryTurnsRunWithOtherUsersTurnsButNotWithEachOther() {
+        var platform = enabledPlatformEmployee();
+        var ownerTurn = send(platform, "归属人的会话", "问题", "memory-1").run();
+        assertEquals("PRIVATE", jdbc.queryForObject("SELECT memory_mode FROM pm_agent_memory_context WHERE run_id=?", String.class, ownerTurn.id()));
+        clock.advance(1);
+        var otherTurn = sendAsOther(platform, "他人的会话", "memory-2").run();
+        var ownerClaim = store.claim();
+        assertEquals(ownerTurn.id(), ownerClaim.id());
+        assertEquals(otherTurn.id(), store.claim().id(), "其他使用者的轮次不带记忆，可以与归属人的轮次并行");
+        clock.advance(1);
+        var anotherOwnerTurn = send(platform, "归属人的另一个会话", "问题", "memory-3").run();
+        assertNull(store.claim(), "归属人的两个会话都带记忆，不能并行：" + anotherOwnerTurn.id());
+    }
+
+    private AgentDefinitionResponse enabledPlatformEmployee() {
+        var created = service.create(new AgentSaveRequest(null, config("平台员工", "first-model"), "PLATFORM"), "owner");
+        return service.setEnabled(created.id(), created.version(), true, "owner");
+    }
+
+    /** 其他使用者在平台数字员工上新开一个会话并发一条消息：不带记忆。 */
+    private AgentConversationTurnResponse sendAsOther(AgentDefinitionResponse agent, String title, String requestKey) {
+        var conversation = conversations.create(agent.id(), new AgentConversationCreateRequest(title), "other");
+        return conversations.send(agent.id(), conversation.id(), new AgentMessageSendRequest("问题 " + requestKey, requestKey), "other");
     }
 
     @Test
@@ -809,6 +905,161 @@ class AgentWorkbenchServiceTest {
         assertEquals("FAILED", settled.status());
         assertTrue(settled.errorMessage().contains("AI 调用已超时"), settled.errorMessage());
         assertNull(settled.toolToken());
+    }
+
+    // ---- REQ-d3447596：数字员工类型与平台数字员工开放使用 ----
+
+    /** 不传类型即私有员工；平台数字员工仅管理员能创建或改出，改回私有员工归归属人与管理员；取值不对保存被拒绝。 */
+    @Test
+    void employeeTypeDefaultsToPrivateAndOnlyManagersCanSetPlatform() {
+        var created = service.create(new AgentSaveRequest(null, config("私有员工", "first-model")), "other");
+        assertEquals("PRIVATE", created.employeeType());
+        assertEquals("PRIVATE", service.detail(created.id(), "other").employeeType());
+        assertEquals("PRIVATE", jdbc.queryForObject("SELECT agent_type FROM pm_agent_definition WHERE id = ?", String.class, created.id()));
+        // 旧页面不带类型键的请求照常可读
+        assertNull(json.readValue("""
+                {"expectedVersion":null,"configuration":{"name":"老页面员工","description":"按职责回答","providerConfigId":1,"model":"first-model","scopes":[]}}
+                """, AgentSaveRequest.class).employeeType());
+
+        var configuration = config("平台员工", "first-model");
+        assertThrows(AccessDeniedException.class, () -> service.create(new AgentSaveRequest(null, configuration, "PLATFORM"), "other"));
+        // 身份在创建时决定：私有员工即使由管理员保存也不能改成平台数字员工
+        var toPlatform = assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                new AgentSaveRequest(created.version(), configuration, "PLATFORM"), "owner"));
+        assertEquals("数字员工的类型在创建后不能修改", toPlatform.getMessage());
+        assertEquals("PRIVATE", service.detail(created.id(), "other").employeeType(), "被拒绝的修改不落库");
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_definition WHERE agent_type = 'PLATFORM'", Integer.class));
+
+        var platform = service.create(new AgentSaveRequest(null, configuration, "PLATFORM"), "owner");
+        assertEquals("PLATFORM", platform.employeeType());
+        assertEquals("PLATFORM", service.detail(platform.id(), "other").employeeType());
+
+        // 平台数字员工不能改回私有员工：归属人与管理员都一样；保存时不传类型、或原样回传现有类型，都保持不变
+        jdbc.update("UPDATE pm_agent_definition SET owner_name = 'other' WHERE id = ?", platform.id());
+        for (String operator : List.of("other", "owner")) {
+            var immutable = assertThrows(IllegalArgumentException.class, () -> service.update(platform.id(),
+                    new AgentSaveRequest(platform.version(), configuration, "PRIVATE"), operator));
+            assertEquals("数字员工的类型在创建后不能修改", immutable.getMessage());
+        }
+        assertEquals("PLATFORM", service.detail(platform.id(), "other").employeeType(), "被拒绝的修改不落库");
+        var unchanged = service.update(platform.id(), new AgentSaveRequest(platform.version(), configuration), "other");
+        assertEquals("PLATFORM", unchanged.employeeType());
+        assertEquals("PLATFORM", service.update(platform.id(),
+                new AgentSaveRequest(unchanged.version(), configuration, "PLATFORM"), "other").employeeType());
+
+        var rejected = assertThrows(IllegalArgumentException.class,
+                () -> service.create(new AgentSaveRequest(null, configuration, "TEAM"), "owner"));
+        assertEquals("员工类型只能是私有员工或平台数字员工", rejected.getMessage());
+    }
+
+    /**
+     * 平台数字员工对全员开放使用：其他用户看得到启用的平台数字员工，能进入、新建会话、发消息、看自己的会话与轮次；
+     * 创建人对自己员工的全部设置不变，其他用户做这些设置均被拒绝。这是两级访问的边界。
+     */
+    @Test
+    void platformEmployeeIsOpenForUseWhileManagementStaysWithOwnerAndManagers() {
+        var createdPlatform = service.create(new AgentSaveRequest(null, config("平台员工", "first-model"), "PLATFORM"), "owner");
+        var platform = service.setEnabled(createdPlatform.id(), createdPlatform.version(), true, "owner");
+        // 停用的平台数字员工只对归属人与管理员可见；另一个普通用户的私有员工不在 other 的清单里
+        service.create(new AgentSaveRequest(null, config("停用的平台员工", "first-model"), "PLATFORM"), "owner");
+        enabledAgent("other");
+        var strangerPrivate = service.create(new AgentSaveRequest(null, config("第三人的私有员工", "first-model")), "stranger");
+        service.setEnabled(strangerPrivate.id(), strangerPrivate.version(), true, "stranger");
+
+        var visible = service.list("other", 1, 50);
+        assertEquals(2, visible.total());
+        assertEquals(Set.of("平台员工", "巡检"), new HashSet<>(visible.items().stream().map(item -> item.configuration().name()).toList()));
+        assertEquals(1, visible.items().stream().filter(item -> "PLATFORM".equals(item.employeeType())).count());
+        assertEquals(4, service.list("owner", 1, 50).total(), "管理员照旧看到全部员工");
+
+        // 使用级：详情、会话、发消息、轮次详情
+        assertEquals("PLATFORM", service.detail(platform.id(), "other").employeeType());
+        var conversation = conversations.create(platform.id(), new AgentConversationCreateRequest("向平台员工提问"), "other");
+        var turn = conversations.send(platform.id(), conversation.id(),
+                new AgentMessageSendRequest("整理今天的巡检结论", "platform-one"), "other");
+        assertEquals("QUEUED", service.runDetail(platform.id(), turn.run().id(), "other").run().status());
+        conversations.create(platform.id(), new AgentConversationCreateRequest("归属人的会话"), "owner");
+        assertEquals(1, conversations.list(platform.id(), null, 1, 50, "other").total(), "只看得到自己的会话");
+        assertEquals(2, conversations.list(platform.id(), null, 1, 50, "owner").total(), "归属人看得到该员工的全部会话");
+
+        // 管理级：配置、启停、删除、定时仍只归归属人与管理员
+        assertThrows(AccessDeniedException.class, () -> service.update(platform.id(),
+                new AgentSaveRequest(platform.version(), config("改名", "first-model")), "other"));
+        assertThrows(AccessDeniedException.class, () -> service.setEnabled(platform.id(), platform.version(), false, "other"));
+        assertThrows(AccessDeniedException.class, () -> service.deleteAgent(platform.id(), platform.version(), "other"));
+        assertThrows(AccessDeniedException.class, () -> service.schedule(platform.id(), "other"));
+        assertThrows(AccessDeniedException.class, () -> service.setScheduleEnabled(platform.id(),
+                new AgentScheduleUpdateRequest(0L, true), "other"));
+        var denied = assertThrows(AccessDeniedException.class, () -> service.updateSchedule(platform.id(),
+                new AgentScheduleRequest(0L, "CRON", "0 0 9 * * *", "Asia/Shanghai", "RUN_ONCE", true), "每天九点巡检", "other", "other"));
+        assertEquals("无权调整该数字员工的定时", denied.getMessage());
+        assertEquals("MANUAL", service.schedule(platform.id(), "owner").mode(), "被拒绝的调整不落库");
+        assertTrue(service.detail(platform.id(), "owner").enabled());
+
+        // 私有员工的其他用户：使用级入口同样被拒绝
+        assertEquals("PRIVATE", strangerPrivate.employeeType());
+        assertEquals(2, service.list("stranger", 1, 50).total(), "第三人的清单是自己名下的员工加启用的平台数字员工");
+        assertThrows(AccessDeniedException.class, () -> service.detail(strangerPrivate.id(), "other"));
+        assertThrows(AccessDeniedException.class, () -> conversations.create(strangerPrivate.id(),
+                new AgentConversationCreateRequest("闯入"), "other"));
+    }
+
+    /** 模型可以切换：平台数字员工上任何使用者都能在自己的会话里指定模型与推理强度（REQ-d3447596，用户 2026-12-26 确认）。 */
+    @Test
+    void everyoneCanSwitchModelOnPlatformEmployees() {
+        var provider = providers.requireExisting(1L);
+        provider.setChannelType("CLI");
+        provider.setCliType("ZCODE");
+        provider.setDefaultReasoningLevel("low");
+        var createdPlatform = service.create(new AgentSaveRequest(null, config("平台员工", "first-model"), "PLATFORM"), "owner");
+        var platform = service.setEnabled(createdPlatform.id(), createdPlatform.version(), true, "owner");
+
+        assertEquals("high", conversations.create(platform.id(),
+                new AgentConversationCreateRequest("指定模型", "glm-5.4", "high"), "other").reasoningLevel());
+        var conversation = conversations.create(platform.id(), new AgentConversationCreateRequest("默认模型"), "other");
+        assertNull(conversation.model());
+        conversations.updateModel(platform.id(), conversation.id(), new AgentConversationModelRequest(null, "high"), "other");
+        assertEquals("high", conversations.detail(platform.id(), conversation.id(), null, 20, "other").reasoningLevel());
+        // 归属人与管理员自己的会话照旧可以指定
+        assertEquals("high", conversations.create(platform.id(),
+                new AgentConversationCreateRequest("归属人指定档位", null, "high"), "owner").reasoningLevel());
+    }
+
+    /**
+     * REQ-d3447596：执行开始时解析一次本轮的密钥，把来源与版本快照写入轮次并记事件；这一轮内复用同一把，
+     * 快照、事件与轮次详情里都只有来源与掩码，没有密钥；还没解析的轮次与未装配解析器时都不产生这一项。
+     */
+    @Test
+    void turnResolvesItsKeyOnceAndRecordsOnlyTheSource() {
+        var employee = enabledAgent("other");
+        var turn = send(employee, "私有员工的会话", "整理", "key-one");
+        var resolver = mock(cn.aslight.workhub.service.ai.AiKeyResolver.class);
+        var ownerKey = new cn.aslight.workhub.service.ai.ResolvedAiKey(cn.aslight.workhub.service.ai.ResolvedAiKey.OWNER,
+                "owner-key-synthetic-7Qb9", "**********7Qb9", 2);
+        when(resolver.resolve(any(AgentDefinitionEntity.class), org.mockito.ArgumentMatchers.anyString())).thenReturn(ownerKey);
+        store.setAiKeyResolver(resolver);
+
+        assertSame(ownerKey, store.aiCredential(turn.run().id()));
+        assertSame(ownerKey, store.aiCredential(turn.run().id()), "同一轮复用同一把");
+        verify(resolver, times(1)).resolve(any(AgentDefinitionEntity.class), org.mockito.ArgumentMatchers.eq("API"));
+
+        String snapshot = jdbc.queryForObject("SELECT ai_credential_json FROM pm_agent_run WHERE id = ?", String.class, turn.run().id());
+        assertTrue(snapshot.contains("\"source\":\"OWNER\"") && snapshot.contains("\"version\":2"), snapshot);
+        assertFalse(snapshot.contains("owner-key-synthetic"), "快照里没有密钥");
+        var aiKey = service.runDetail(employee.id(), turn.run().id(), "other").aiKey();
+        assertEquals("OWNER", aiKey.source());
+        assertEquals("个人 AI 密钥 **********7Qb9", aiKey.label());
+        assertEquals("owner-key-synthetic-7Qb9", store.cliApiKey(turn.run().id()), "通道默认密钥被本轮解析出的密钥替换");
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_event WHERE run_id = ? AND kind = 'AI_KEY_RESOLVED'",
+                Integer.class, turn.run().id()));
+        String event = jdbc.queryForObject("SELECT payload_json FROM pm_agent_event WHERE run_id = ? AND kind = 'AI_KEY_RESOLVED'",
+                String.class, turn.run().id());
+        assertTrue(event.contains("\"label\":\"个人 AI 密钥 **********7Qb9\"") && !event.contains("owner-key-synthetic"), event);
+
+        var queued = send(employee, "另一轮", "整理", "key-two");
+        assertNull(service.runDetail(employee.id(), queued.run().id(), "other").aiKey(), "排队中的轮次还没解析");
+        store.setAiKeyResolver(null);
+        assertNull(store.aiCredential(queued.run().id()), "未装配解析器时三处注入都不生效");
     }
 
     private AgentDefinitionResponse enabledAgent() { return enabledAgent("owner"); }

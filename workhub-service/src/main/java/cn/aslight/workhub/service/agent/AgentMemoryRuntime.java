@@ -361,6 +361,9 @@ public class AgentMemoryRuntime {
 
         String cliApiKey() { check(); return runs.cliApiKey(ctx.runId()); }
 
+        /** REQ-d3447596：本轮实际使用的密钥来源；未装配解析器时为空，沿用通道原有的密钥。 */
+        cn.aslight.workhub.service.ai.ResolvedAiKey aiCredential() { check(); return runs.aiCredential(ctx.runId()); }
+
         void authorizeRequest() { checkAttempt(mapper.findRun(ctx.runId())); }
 
         synchronized Output output() {

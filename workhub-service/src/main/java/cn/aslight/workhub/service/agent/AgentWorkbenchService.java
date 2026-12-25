@@ -87,6 +87,7 @@ public class AgentWorkbenchService {
 
     // ---- 员工 ----
 
+    /** 员工清单：管理员取全部；其他人取自己名下的全部员工，加上启用的平台数字员工（REQ-d3447596，范围在 AgentMapper 里）。 */
     public AgentPage<AgentDefinitionResponse> list(String user, int page, int pageSize) {
         var actor = access.actor(user);
         actor.require("agent:view");
@@ -100,7 +101,7 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         actor.require("agent:view");
         var agent = mapper.findAgent(id);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         return response(agent);
     }
 
@@ -109,11 +110,13 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         // 人人可创建归属自己的数字员工，创建权限为 agent:view；归属人固定为创建者，agent:manage 仍可管理全部员工。
         actor.require("agent:view");
+        // REQ-d3447596：不传类型即私有员工；平台数字员工仅管理员能创建。
+        String employeeType = employeeType(request.employeeType(), null, actor);
         var configuration = resolveConfiguration(request.configuration(), null);
         validateConfiguration(configuration, actor);
         LocalDateTime now = now();
         var agent = new AgentDefinitionEntity(id(), configuration.name(), encode(configuration),
-                false, actor.name(), 0, now, now);
+                false, actor.name(), 0, now, now).withAgentType(employeeType);
         mapper.insertAgent(agent);
         mapper.initializeMemory(agent.id(), now);
         audit("AGENT", agent.id(), "CREATE", actor.name(), Map.of("name", agent.name()));
@@ -124,19 +127,21 @@ public class AgentWorkbenchService {
     @Transactional
     public AgentDefinitionResponse update(String id, AgentSaveRequest request, String user) {
         var actor = access.actor(user);
-        // 配置修改放宽为归属人即可；requireAgent 保证仅归属人或 agent:manage 可操作。
+        // 配置修改放宽为归属人即可；管理级访问保证仅归属人或 agent:manage 可操作。
         actor.require("agent:view");
         // 目录可能需刷新。先校验归属和版本，在持有员工行锁之前完成匹配。
         var current = mapper.findAgent(id);
-        access.requireAgent(actor, current);
+        access.requireAgentManage(actor, current);
         requireVersion(current.version(), request.expectedVersion());
         var submitted = resolveConfiguration(request.configuration(), configuration(current.configurationJson()));
         var agent = mapper.lockAgent(id);
-        access.requireAgent(actor, agent);
+        access.requireAgentManage(actor, agent);
         requireVersion(agent.version(), request.expectedVersion());
         validateConfiguration(submitted, actor);
+        // REQ-d3447596：不传类型即保持原值；类型在创建时决定，保存时不能改。
+        String employeeType = employeeType(request.employeeType(), agent.agentType(), actor);
         checkChanged(mapper.updateAgent(agent.withConfiguration(encode(submitted), agent.enabled(),
-                agent.version(), now())));
+                agent.version(), now()).withAgentType(employeeType)));
         revokeIneligible(id, submitted, actor.name());
         audit("AGENT", id, "UPDATE", actor.name(), Map.of("name", submitted.name()));
         return response(mapper.findAgent(id));
@@ -148,7 +153,7 @@ public class AgentWorkbenchService {
         // 启停放宽为归属人即可；停用时级联请求取消未结束轮次。
         actor.require("agent:view");
         var agent = mapper.lockAgent(id);
-        access.requireAgent(actor, agent);
+        access.requireAgentManage(actor, agent);
         requireVersion(agent.version(), version);
         if (enabled) {
             validateConfiguration(configuration(agent.configurationJson()), actor);
@@ -175,7 +180,7 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         actor.require("agent:view");
         var agent = mapper.lockAgent(id);
-        access.requireAgent(actor, agent);
+        access.requireAgentManage(actor, agent);
         requireVersion(agent.version(), expectedVersion);
         if (patrolEvidence != null) patrolEvidence.guard(id, null);
         if (agent.enabled()) throw new IllegalArgumentException("数字员工尚未停用，请先停用后再删除");
@@ -224,7 +229,7 @@ public class AgentWorkbenchService {
     public AgentScheduleResponse schedule(String agentId, String user) {
         var actor = access.actor(user);
         actor.require("agent:task:view");
-        access.requireAgent(actor, mapper.findAgent(agentId));
+        access.requireAgentManage(actor, mapper.findAgent(agentId));
         return scheduleResponse(requireAgent(agentId));
     }
 
@@ -234,7 +239,7 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = requireAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentManage(actor, agent);
         if (request.enabled() && !hasCron(agent)) {
             throw new IllegalArgumentException("尚未设置定时周期，请在对话中告诉数字员工定时执行的时间");
         }
@@ -253,7 +258,8 @@ public class AgentWorkbenchService {
                                                 String initiatedBy, String operator) {
         var agent = requireAgent(agentId);
         var actor = access.actor(operator);
-        access.requireAgent(actor, agent);
+        // REQ-d3447596：平台数字员工对全员开放使用，但调整定时是设置操作，仅归属人与管理员可用。
+        if (!access.canManage(actor, agent)) throw new org.springframework.security.access.AccessDeniedException("无权调整该数字员工的定时");
         actor.require("agent:task:operate");
         saveSchedule(agent, request, instruction, initiatedBy, actor.name());
         return scheduleResponse(requireAgent(agentId));
@@ -297,7 +303,7 @@ public class AgentWorkbenchService {
 
     /**
      * 轮次入队（人工对话与系统发起共用）：必带会话与员工消息；同一员工的同一触发键只产生一轮（幂等）。
-     * 发起人持 agent:task:operate 且为归属人或 agent:manage；入队时快照员工配置、AI 接入与本轮范围，后续修改员工配置不影响已入队的轮次。
+     * 发起人持 agent:task:operate 且能使用该员工（归属人、agent:manage，或平台数字员工）；入队时快照员工配置、AI 接入与本轮范围，后续修改员工配置不影响已入队的轮次。
      */
     @Transactional
     public AgentRunEntity enqueueTurn(String agentId, String conversationId, String assistantMessageId,
@@ -319,11 +325,11 @@ public class AgentWorkbenchService {
                 && mapper.countRunsByConversation(conversationId) == 0) {
             orgTasks.validateDispatch(conversation, agent, scope, requestedBy);
         } else if (imTurn) access.requireImTurn(conversation, agent, requestedBy);
-        else if (scope==null) access.requireAgent(actor, agent);
+        else if (scope==null) access.requireAgentUse(actor, agent);
         else if (platformSource(conversation)) {
             // REQ-8537152e：信号核实与工单复查是平台自己起的受范围轮次，按发起人与员工的归属关系准入，
             // 范围只有事件或工单所在的业务线与环境，必须是员工授权过的范围；不涉及跨业务线读取，不受协作平台受控轮次的限制。
-            access.requireAgent(actor, agent);
+            access.requireAgentUse(actor, agent);
             access.validateScopes(List.of(scope));
             if (!configuration(agent.configurationJson()).allowsScope(scope)) {
                 throw new IllegalArgumentException("所选数字员工没有该业务线或环境的授权");
@@ -403,19 +409,19 @@ public class AgentWorkbenchService {
         actor.require("agent:task:view");
         var run = mapper.findRun(runId);
         if (run == null || !agentId.equals(run.agentId())) throw new IllegalArgumentException("轮次不存在");
-        access.requireAgent(actor, mapper.findAgent(agentId));
+        access.requireAgentUse(actor, mapper.findAgent(agentId));
         var report = reports.read(runId);
         if (report == null) return Map.of("available", false);
         return Map.of("available", true, "report", report, "schemaVersion", reports.schemaVersion(runId),
                 "decisions", decisions == null ? List.of() : decisions.notes(runId, user));
     }
 
-    /** 交付物内容下载：权限为员工归属人或 agent:manage（交付物属员工产出，会话参与者不可下载他人员工的附件）。 */
+    /** 交付物内容下载：能使用该员工即可（REQ-d3447596：归属人、agent:manage 或平台数字员工）；会话参与者不可下载他人员工的附件。 */
     public AgentDeliverableEntity deliverableContent(String agentId, String runId, String deliverableId, String user) {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        if (agent == null || (!agent.ownerName().equals(actor.name()) && !actor.has("agent:manage"))) {
+        if (!access.canUse(actor, agent)) {
             throw new org.springframework.security.access.AccessDeniedException("无权下载该数字员工的交付物");
         }
         var deliverable = mapper.findDeliverable(deliverableId);
@@ -430,7 +436,7 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var run = requireRun(agentId, runId, false);
         if (run.conversationId() != null) {
             var conversation = mapper.findConversation(run.conversationId());
@@ -439,8 +445,12 @@ public class AgentWorkbenchService {
         }
         var events = mapper.listEvents(runId).stream()
                 .filter(event -> !"CHAT_THINKING".equals(event.kind())).toList();
+        // REQ-d3447596：本轮实际使用的密钥来源。快照里只有来源、掩码与版本；未解析的轮次（旧数据或未装配解析器）不返回这一项。
+        var snapshot = run.aiCredentialJson() == null || run.aiCredentialJson().isBlank() ? null
+                : json.readValue(run.aiCredentialJson(), cn.aslight.workhub.service.ai.AiCredentialSnapshot.class);
         return new AgentRunDetailResponse(response(run), configuration(run.configurationJson()),
-                json.readValue(run.specificationJson(), AgentRunSpec.class), json.readValue(run.providerBindingJson(), AgentProviderBinding.class), events);
+                json.readValue(run.specificationJson(), AgentRunSpec.class), json.readValue(run.providerBindingJson(), AgentProviderBinding.class), events,
+                snapshot == null ? null : new AgentRunDetailResponse.AiKey(snapshot.source(), snapshot.describe().label()));
     }
 
     /** 请求停止：排队中的轮次直接取消，执行中的置为取消中，由执行器确认 CLI 进程树停止后收尾。 */
@@ -449,7 +459,7 @@ public class AgentWorkbenchService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var run = requireRun(agentId, runId, true);
-        access.requireAgent(actor, mapper.lockAgent(run.agentId()));
+        access.requireAgentUse(actor, mapper.lockAgent(run.agentId()));
         if (TERMINAL.contains(run.status()) || run.cancelRequested()) return response(run);
         requireVersion(run.version(), version);
         checkChanged(mapper.requestCancel(runId, version, now()));
@@ -510,7 +520,7 @@ public class AgentWorkbenchService {
         actor.require("agent:task:operate");
         var agent = mapper.findAgent(agentId);
         if (agent == null) throw new IllegalArgumentException("所选数字员工不存在，请重新选择");
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         if (!agent.enabled()) throw new IllegalArgumentException("所选数字员工已停用，请选择可用的数字员工");
         var configuration = configuration(agent.configurationJson());
         if (scopes.stream().anyMatch(scope -> !configuration.allowsScope(scope)))
@@ -567,6 +577,26 @@ public class AgentWorkbenchService {
         return agent;
     }
 
+    /**
+     * 员工类型（REQ-d3447596）：创建时不传即私有员工，保存时不传即保持原值；取值只能是 PRIVATE 或 PLATFORM。
+     * 身份在创建时决定，之后不能修改：保存时带了与现有类型不同的值一律拒绝，归属人与管理员都一样。
+     * 创建为平台数字员工仅限持 agent:manage 的管理员。
+     */
+    static String employeeType(String submitted, String current, AgentAccessService.Actor actor) {
+        if (submitted == null || submitted.isBlank()) {
+            return current == null ? AgentDefinitionEntity.PRIVATE : current;
+        }
+        if (!AgentDefinitionEntity.PRIVATE.equals(submitted) && !AgentDefinitionEntity.PLATFORM.equals(submitted)) {
+            throw new IllegalArgumentException("员工类型只能是私有员工或平台数字员工");
+        }
+        if (current == null) {
+            if (AgentDefinitionEntity.PLATFORM.equals(submitted)) actor.require("agent:manage");
+        } else if (!current.equals(submitted)) {
+            throw new IllegalArgumentException("数字员工的类型在创建后不能修改");
+        }
+        return submitted;
+    }
+
     private AgentRunEntity requireRun(String agentId, String runId, boolean lock) {
         var run = lock ? mapper.lockRun(runId) : mapper.findRun(runId);
         if (run == null || !agentId.equals(run.agentId())) throw new IllegalArgumentException("轮次不属于当前数字员工");
@@ -583,7 +613,7 @@ public class AgentWorkbenchService {
 
     private AgentDefinitionResponse response(AgentDefinitionEntity entity) {
         return new AgentDefinitionResponse(entity.id(), configuration(entity.configurationJson()), entity.enabled(),
-                entity.ownerName(), entity.version(), entity.createdAt(), entity.updatedAt());
+                entity.ownerName(), entity.agentType(), entity.scheduleEnabled(), entity.version(), entity.createdAt(), entity.updatedAt());
     }
 
     private AgentRunResponse response(AgentRunEntity entity) {

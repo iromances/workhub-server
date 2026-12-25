@@ -11,12 +11,12 @@ import java.util.List;
  */
 @Mapper
 public interface AgentMapper extends AgentMemoryMapper {
-    String AGENT_COLUMNS = "id, name, configuration_json, enabled, owner_name, version, created_at, updated_at, "
+    String AGENT_COLUMNS = "id, name, configuration_json, enabled, owner_name, agent_type, version, created_at, updated_at, "
             + "schedule_mode, cron_expression, zone_id, misfire_policy, schedule_enabled, next_run_at, "
             + "schedule_instruction, last_scheduled_at, schedule_version";
     String RUN_COLUMNS = "id, agent_id, trigger_key, requested_by, configuration_json, specification_json, provider_binding_json, "
             + "status, step_count, elapsed_millis, cancel_requested, owner_token, lease_until, external_handle, "
-            + "result_text, error_message, version, created_at, updated_at, conversation_id, message_id, tool_token";
+            + "result_text, error_message, version, created_at, updated_at, conversation_id, message_id, tool_token, ai_credential_json";
     String CONVERSATION_COLUMNS = "id, agent_id, title, native_session_id, cli_type, context_version, created_by, version, "
             + "created_at, updated_at, source, source_ref, model, reasoning_level";
     String MESSAGE_COLUMNS = "id, conversation_id, agent_id, ordinal, role, content, run_id, request_key, created_by, created_at";
@@ -29,24 +29,30 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Select("SELECT " + AGENT_COLUMNS + " FROM pm_agent_definition WHERE id=#{id} FOR UPDATE")
     AgentDefinitionEntity lockAgent(String id);
 
-    @Select("SELECT " + AGENT_COLUMNS + " FROM pm_agent_definition WHERE (#{owner} IS NULL OR owner_name=#{owner}) ORDER BY created_at DESC,id LIMIT #{limit} OFFSET #{offset}")
+    /**
+     * 员工清单的范围（REQ-d3447596）：owner 为空即管理员取全部；否则是自己名下的全部员工，加上启用的平台数字员工。
+     * 列表与计数用同一个条件。
+     */
+    String VISIBLE_AGENTS = "((#{owner} IS NULL OR owner_name=#{owner}) OR (agent_type='" + AgentDefinitionEntity.PLATFORM + "' AND enabled=1))";
+
+    @Select("SELECT " + AGENT_COLUMNS + " FROM pm_agent_definition WHERE " + VISIBLE_AGENTS + " ORDER BY created_at DESC,id LIMIT #{limit} OFFSET #{offset}")
     List<AgentDefinitionEntity> listAgents(@Param("owner") String owner, @Param("offset") int offset, @Param("limit") int limit);
 
-    @Select("SELECT COUNT(*) FROM pm_agent_definition WHERE (#{owner} IS NULL OR owner_name=#{owner})")
-    long countAgents(String owner);
+    @Select("SELECT COUNT(*) FROM pm_agent_definition WHERE " + VISIBLE_AGENTS)
+    long countAgents(@Param("owner") String owner);
 
-    /** 新建员工即“手动、无定时”：定时字段按实体显式写入，不依赖列默认值。 */
+    /** 新建员工即“手动、无定时”：定时字段与员工类型按实体显式写入，不依赖列默认值（列默认值只用于迁移存量）。 */
     @Insert("""
-            INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,version,created_at,updated_at,
+            INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,agent_type,version,created_at,updated_at,
               schedule_mode,cron_expression,zone_id,misfire_policy,schedule_enabled,schedule_version)
-            VALUES (#{id},#{name},#{configurationJson},#{enabled},#{ownerName},#{version},#{createdAt},#{updatedAt},
+            VALUES (#{id},#{name},#{configurationJson},#{enabled},#{ownerName},#{agentType},#{version},#{createdAt},#{updatedAt},
               #{scheduleMode},#{cronExpression},#{zoneId},#{misfirePolicy},#{scheduleEnabled},#{scheduleVersion})
             """)
     int insertAgent(AgentDefinitionEntity entity);
 
-    /** 配置保存：名称、配置、启停与配置版本一起写入，定时字段不动。 */
+    /** 配置保存：名称、类型、配置、启停与配置版本一起写入，定时字段不动。 */
     @Update("""
-            UPDATE pm_agent_definition SET name=#{name},configuration_json=#{configurationJson},enabled=#{enabled},
+            UPDATE pm_agent_definition SET name=#{name},agent_type=#{agentType},configuration_json=#{configurationJson},enabled=#{enabled},
               version=version+1,updated_at=#{updatedAt}
             WHERE id=#{id} AND version=#{version}
             """)
@@ -109,6 +115,10 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Select("SELECT " + RUN_COLUMNS + " FROM pm_agent_run WHERE id=#{id}")
     AgentRunEntity findRun(String id);
 
+    /** REQ-d3447596：写入本轮实际使用的密钥来源快照（来源、掩码与版本，不含密钥）。执行开始时写一次。 */
+    @Update("UPDATE pm_agent_run SET ai_credential_json=#{credential} WHERE id=#{id}")
+    int updateAiCredential(@Param("id") String id, @Param("credential") String credential);
+
     @Select("SELECT " + RUN_COLUMNS + " FROM pm_agent_run WHERE id=#{id} FOR UPDATE")
     AgentRunEntity lockRun(String id);
 
@@ -154,18 +164,32 @@ public interface AgentMapper extends AgentMemoryMapper {
     String lockDispatcher();
 
     /**
-     * 待领取的轮次。同一员工串行：员工已有执行中的轮次时，它排队中的轮次不被领取（定时与系统发起的轮次、同会话排队消息因此顺序执行）。
+     * 待领取的轮次。同一员工最多同时执行 concurrency 个轮次，超出的排队（REQ-d3447596）。有三处仍然串行，
+     * 因为并行会出错或改变语义：同一会话（续聊目录与消息顺序）、带记忆的轮次（PRIVATE / SCOPED，并发写记忆会报版本冲突，
+     * 所以带记忆的轮次之间互斥）、定时任务（每次的时间窗从上一次执行时间算起，重叠会重复检查同一段数据）。
      * 按 created_at、消息序号（同会话固定时钟/同微秒下保序）、id 排序。
      */
     @Select("""
             SELECT r.id FROM pm_agent_run r
             LEFT JOIN pm_agent_message m ON m.id=r.message_id
+            LEFT JOIN pm_agent_conversation c ON c.id=r.conversation_id
             WHERE r.status='QUEUED' AND r.owner_token IS NULL AND r.external_handle IS NULL AND r.cancel_requested=0
               AND EXISTS (SELECT 1 FROM pm_agent_definition a WHERE a.id=r.agent_id AND a.enabled=1)
-              AND NOT EXISTS (SELECT 1 FROM pm_agent_run active WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING'))
+              AND (SELECT COUNT(*) FROM pm_agent_run active
+                   WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING')) < #{concurrency}
+              AND NOT EXISTS (
+                SELECT 1 FROM pm_agent_run active
+                LEFT JOIN pm_agent_conversation ca ON ca.id=active.conversation_id
+                WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING')
+                  AND (active.conversation_id=r.conversation_id
+                       OR (c.source='SCHEDULE' AND ca.source='SCHEDULE')
+                       OR (EXISTS (SELECT 1 FROM pm_agent_memory_context am
+                                   WHERE am.run_id=active.id AND am.memory_mode IN ('PRIVATE','SCOPED'))
+                           AND EXISTS (SELECT 1 FROM pm_agent_memory_context rm
+                                       WHERE rm.run_id=r.id AND rm.memory_mode IN ('PRIVATE','SCOPED')))))
             ORDER BY r.created_at, COALESCE(m.ordinal, 0), r.id LIMIT 100
             """)
-    List<String> findQueuedRunIds();
+    List<String> findQueuedRunIds(@Param("concurrency") int concurrency);
 
     /** 领取：写入租约持有者与本轮工具令牌。 */
     @Update("""
@@ -445,7 +469,7 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Delete("DELETE FROM pm_agent_message WHERE agent_id=#{agentId}")
     int deleteMessagesByAgent(@Param("agentId") String agentId);
 
-    /** 员工维度进行中的轮次：同一员工同时只跑一个轮次（Design §3 幂等与并发）。 */
+    /** 员工维度进行中的轮次（排队、执行中、停止中）。用作「员工是否空闲」的判断：记忆迁移、初始化等要求没有进行中的轮次。 */
     @Select("SELECT COUNT(*) FROM pm_agent_run WHERE agent_id=#{agentId} AND status IN ('QUEUED','RUNNING','CANCELLING')")
     int countActiveRuns(@Param("agentId") String agentId);
 
