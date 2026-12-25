@@ -15,6 +15,11 @@ spring:
       password: amp_pre_%^888
 
 workhub:
+  # 开发环境（Mac 与 Windows 都以 dev 启动）把缓存放到工程的平级目录 <工程根>/../workhub-cache，
+  # 与 workhub-server、workhub-web 并列。以 JAR 运行不走本文件，默认位置仍是 JAR 所在目录下的 workhub-cache/。
+  paths:
+    repositories: "${WORKHUB_REPOSITORIES_ROOT:../workhub-cache/repos}"
+    documents: "${WORKHUB_DOCS_ROOT:../workhub-cache/docs}"
   desktop:
     open-folder-enabled: true
   jwt:

@@ -4,7 +4,7 @@
 
 ## 正式目录
 
-协作仓库按以下顺序定位：先取环境变量 `WORKHUB_PLAYBOOK_PATH` 指定的仓库绝对路径，再取系统配置 `knowledge.project/playbookPath`，均未配置时使用 `<仓库根>/engineering/agents-playbook/`。仓库根由 `WORKHUB_REPOSITORIES_ROOT` 指定，默认是 IDEA 后端工程根或独立 JAR 所在目录下的 `workhub-cache/repos/`。下列协作仓库文件路径均相对于该仓库根目录。
+协作仓库按以下顺序定位：先取环境变量 `WORKHUB_PLAYBOOK_PATH` 指定的仓库绝对路径，再取系统配置 `knowledge.project/playbookPath`，均未配置时使用 `<仓库根>/engineering/agents-playbook/`。仓库根由 `WORKHUB_REPOSITORIES_ROOT` 指定：开发环境（`dev`）默认在工程的平级目录下，即 `workhub-server/` 的上级目录里的 `workhub-cache/repos/`；以 JAR 运行时默认是 JAR 所在目录下的 `workhub-cache/repos/`。下文写作 `workhub-cache/…` 的路径都相对于当前环境的缓存根。下列协作仓库文件路径均相对于该仓库根目录。
 
 - 业务线归档分两处，均按 `{业务线编码}-{业务线名称}/` 组织：
   - WorkHub 平台（BL000000）的系统现状、迭代日志、测试用例和 REQ 目录全套资料归档在数据库。所有 AGENTS.md 与研发规范由 Git 管理。

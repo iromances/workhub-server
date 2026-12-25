@@ -33,7 +33,7 @@ WorkHub 是负责研发协作、平台管理、受控运维、监测与集成配
 
 ## 资料维护
 
-- WorkHub 平台自身见[工作台现状](<workhub-cache/docs/BL000000-工作台/现状.md>)。若默认缓存尚未生成，可通过 WorkHub MCP 调用 `read_workhub_document`，传入 `path=现状.md`。
+- WorkHub 平台自身见[工作台现状](<../workhub-cache/docs/BL000000-工作台/现状.md>)。开发环境的缓存在工程的平级目录 `workhub-cache/`（与 `workhub-server`、`workhub-web` 并列）；以 JAR 运行时默认在 JAR 所在目录下。若默认缓存尚未生成，可通过 WorkHub MCP 调用 `read_workhub_document`，传入 `path=现状.md`。
 - 协作业务线与支付中台见协作仓库的归档指引（`docs/AGENTS.md`）。
 
 ## 安全规范
