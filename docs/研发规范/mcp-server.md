@@ -28,7 +28,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | 客户端 | 写法 | 资料来源 | 核对状态 |
 | --- | --- | --- | --- |
 | ZCode | `~/.zcode/cli/config.json` 的 `mcp.servers.workhub`：`type: http`、`url`、`headers.Authorization` | ZCode 配置指引 | 已核对 |
-| Codex | 将访问令牌存入环境变量 `WORKHUB_MCP_TOKEN`。在 `codex mcp add workhub --url <地址>` 命令后追加选项 `--bearer-token-env-var` 及其参数 `WORKHUB_MCP_TOKEN` | 本机 `codex-cli 0.80.0` 的 `codex mcp add --help` | 只核对该版本 |
+| Codex | 将访问令牌存入环境变量 `WORKHUB_MCP_TOKEN`。在 `codex mcp add workhub --url <地址>` 命令后追加选项 `--bearer-token-env-var` 及其参数 `WORKHUB_MCP_TOKEN`。也可在 `~/.codex/config.toml` 的 `[mcp_servers.workhub]` 下直接写 `url` 和 `http_headers` 的 `Authorization`，此时令牌明文保存在该文件里 | 本机 `codex-cli 0.80.0` 的 `codex mcp add --help`、官方文档 `developers.openai.com/codex/mcp` | 已核对 |
 | Claude Code | `claude mcp add --transport http workhub <地址> --header "$WORKHUB_AUTH_HEADER"` | 官方文档 `code.claude.com/docs/en/mcp` | 已核对 |
 | VS Code | `~/.copilot/mcp-config.json` 的 `mcpServers.workhub`：`type: http`、`url`、`headers` | VS Code 官方 MCP 配置参考 | 已核对 |
 | Cursor | `~/.cursor/mcp.json` 的 `mcpServers.workhub`：`url`、`headers` | 非官方资料，官方文档访问超时 | 未核对 |
