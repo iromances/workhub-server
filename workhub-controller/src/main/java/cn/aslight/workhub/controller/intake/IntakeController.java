@@ -139,11 +139,12 @@ public class IntakeController {
                                                                  @RequestParam(required = false) String releasedEndDate,
                                                                  @RequestParam(defaultValue = "1") int page,
                                                                  @RequestParam(defaultValue = "10") int pageSize,
+                                                                 @RequestParam(required = false) String keyword,
                                                                  Authentication authentication) {
         // 把当前登录人传进去，列表每一行才能带上 TA 能做哪些阶段动作（REQ-d4ba7da5）。
         var result = intakeService.page(status, requirementName, approvalCode, proposerName, developmentOwnerUserName,
                 businessLine, requirementType, demandStatus, releasedStartDate, releasedEndDate, page, pageSize,
-                authentication == null ? null : authentication.getName());
+                authentication == null ? null : authentication.getName(), keyword);
         return ApiResponse.success(new PageResponse<>(result.total(), result.items()));
     }
 

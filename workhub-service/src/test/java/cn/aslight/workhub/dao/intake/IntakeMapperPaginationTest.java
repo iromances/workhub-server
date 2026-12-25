@@ -50,6 +50,8 @@ class IntakeMapperPaginationTest {
                 )
                 """);
         update("CREATE TABLE pm_business_line (business_line_code VARCHAR(32), business_line_name VARCHAR(128))");
+        // 关键词按研发负责人显示名匹配时要关联用户表
+        update("CREATE TABLE sys_user (user_name VARCHAR(64), display_name VARCHAR(128))");
         configuration = new Configuration();
         configuration.addMapper(IntakeMapper.class);
         var source = new XMLLanguageDriver().createSqlSource(configuration,
@@ -194,6 +196,33 @@ class IntakeMapperPaginationTest {
         var query = new IntakeListQuery(null, null, null, null, null, null, null, null, null, null, 0, 1, "mcp");
         assertEquals(List.of(2L), page(query));
         assertEquals(2, count(query));
+    }
+
+    @Test
+    void searchKeywordShouldMatchProposerAndDevelopmentOwnerByAccountOrDisplayName() throws Exception {
+        insert(1, "开发中", "高", "2026-09-04 10:00:00");
+        insert(2, "开发中", "高", "2026-09-03 10:00:00");
+        insert(3, "开发中", "高", "2026-09-02 10:00:00");
+        insert(4, "开发中", "高", "2026-09-01 10:00:00");
+        update("UPDATE pm_intake_record SET proposer_name = '周拓' WHERE id = 1");
+        update("UPDATE pm_intake_record SET development_owner_user_name = 'SHIHAO' WHERE id = 2");
+        update("UPDATE pm_intake_record SET development_owner_user_name = 'zhangsan' WHERE id = 3");
+        update("UPDATE pm_intake_record SET development_owner_user_name = 'lisi' WHERE id = 4");
+        update("INSERT INTO sys_user(user_name, display_name) VALUES ('zhangsan', '张三'), ('lisi', '李四')");
+
+        // 提出人；研发负责人的账号不区分大小写；显示名走用户表
+        assertEquals(List.of(1L), page(keyword("周拓")));
+        assertEquals(List.of(2L), page(keyword("shihao")));
+        assertEquals(List.of(3L), page(keyword("张三")));
+        assertEquals(List.of(4L), page(keyword("李四")));
+        assertTrue(page(keyword("王五")).isEmpty());
+        assertEquals(1, count(keyword("张三")));
+        // 和其余条件是「并且」：只留下负责人是张三的那条
+        assertEquals(List.of(3L), page(new IntakeListQuery("待整理", null, null, null, null, null, null, "开发中", null, null, 0, 20, "张三")));
+    }
+
+    private IntakeListQuery keyword(String keyword) {
+        return new IntakeListQuery(null, null, null, null, null, null, null, null, null, null, 0, 20, keyword);
     }
 
     private IntakeListQuery all(long offset, int pageSize) {
