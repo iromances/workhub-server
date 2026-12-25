@@ -248,6 +248,18 @@ WorkHub 把一段对话和一次执行分开保存。**会话**串起一个问�
 
 组织派工同样有边界。上级可以选择是否要求下属自动回报。收到回报后，平台拒绝从下属汇报会话里再次派发或汇报，避免两名员工反复互相派工。
 
+### 这名员工谁可以用，这一轮用谁的密钥
+
+数字员工分两类。私有员工只有归属人与管理员能用；平台数字员工对所有登录用户开放使用，只有管理员能创建，创建时在「更多设置」里勾选。身份在创建时决定，之后不能修改。现有的员工全部是平台数字员工。
+
+两类员工的管理规则相同，都是归属人与管理员才能保存配置、启停、删除、调整定时、管理记忆与组织关系。区别只在使用：任何登录用户都能进入启用的平台数字员工，新建会话并发消息。其他使用者发起的轮次有两条限制。一是工具只有只读与查询类，调整定时、记忆读写、提交报告与交付、派工与汇报、发消息与建单都不可用，员工会转述该找谁来做。二是不读也不写这名员工的记忆。模型与推理强度可以在自己的会话里切换。每个人只看得到自己的会话。
+
+同一名员工最多同时执行 5 个轮次，超出的排队。其他使用者的会话不带记忆，所以大家同时提问可以并行，不必互相等待。有三处仍然一次只跑一个：同一会话里的前后两条消息、带记忆的轮次之间、定时任务之间。
+
+密钥跟人走，不跟员工走。平台数字员工用公共 AI 密钥，由管理员在「系统配置 → 系统参数」的 `ai / publicApiKey` 一行填写，留空时用服务器 ZCode 配置里的密钥。私有员工用归属人的个人 AI 密钥，由归属人在侧边栏顶部的「我的」里登记；没有登记时回落到公共 AI 密钥，行为与没有这个功能时相同。个人密钥在库里只有密文与掩码，页面上只显示末 4 位。
+
+一轮对话用哪把密钥在执行开始时确定一次，之后不变：删除个人密钥或改动员工类型，都从下一轮开始生效，进行中的轮次跑到结束。来源写进这一轮的记录（`pm_agent_run.ai_credential_json`，只有来源、掩码与版本，没有密钥），过程面板里显示为「本轮密钥：…」，事后可以查到某一轮是谁的密钥在消耗。个人 AI 密钥由开关 `workhub.ai.personal-key.enabled` 控制，默认关闭；关掉即让已登记的密钥失效，不需要回退版本。
+
 ### 外部请求没有回执时，为什么不能直接重试
 
 假设员工已经发出一个外部请求，执行节点却在收到回执前失联。此时直接重跑，可能把同一个动作执行两次。WorkHub 在调用前登记请求，执行期间用心跳续租。失去租约后，如果仍无法确定外部结果，平台会保留调用标识，进入 `WAITING_RESOURCE` 等待核实。值班人可以据此区分“已经确认失败”和“暂时不知道是否成功”。
@@ -279,6 +291,7 @@ WorkHub 把一段对话和一次执行分开保存。**会话**串起一个问�
 | [调度协调器](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentExecutionCoordinator.java)、[运行存储](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentRunStore.java) | 租约、恢复、外部句柄与收尾 |
 | [通道选择](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentChatExecutionService.java)、[工位](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentWorkspaceService.java)、[记忆](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentMemoryService.java) | 上下文、续聊、回放与工位文件 |
 | [运行授权](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentAccessService.java)、[组织任务](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentOrgTasks.java)、[受控执行](../../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/PatrolExecution.java) | 作用范围、委派准入与协作契约 |
+| [密钥解析](../../../workhub-service/src/main/java/cn/aslight/workhub/service/ai/AiKeyResolver.java)、[个人密钥](../../../workhub-service/src/main/java/cn/aslight/workhub/service/ai/AiPersonalKeyService.java)、[平台员工工具策略](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/PlatformAgentToolPolicy.java) | 员工类型、使用与管理的两级访问、每一轮的密钥来源与工具范围（REQ-d3447596，在功能分支上，未合入 `main`） |
 | [事件流](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentChatStreamService.java)、[报告契约](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentReportContract.java)、[收尾钩子](../../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/AgentTurnHooks.java) | 前端展示、报告校验、通报和业务回写 |
 
-关联需求为「数字员工工作规则、技能与能力评测」（REQ-4aefa085-d02c-4dcc-8d7d-bb32ea74f6a6）。本文记录代码现状和扩展建议，实施以统一确认的需求规格为准。
+关联需求为「数字员工工作规则、技能与能力评测」（REQ-4aefa085-d02c-4dcc-8d7d-bb32ea74f6a6）；「这名员工谁可以用，这一轮用谁的密钥」一节对应「个人配置页签与数字员工 AI 密钥」（REQ-d3447596-5267-4ddf-8f95-54f5cc801dca），该需求已开发并通过本地验证，尚未合入 `main`、未发布。本文记录代码现状和扩展建议，实施以统一确认的需求规格为准。

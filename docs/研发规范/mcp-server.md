@@ -17,13 +17,13 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
   1. **内部共享 Token** 由 `workhub.mcp.access-token` 提供，环境变量 `WORKHUB_MCP_ACCESS_TOKEN` 优先。内部系统保留 `workhub-mcp` 身份。服务端也用该密钥签发数字员工轮次凭据。
   2. **数字员工轮次凭据** 使用 `wh_agent_v1_` 前缀，须匹配唯一 `turn`、员工、运行中的 CLI 轮次及有效租约。未配置内部密钥时不接入平台 MCP。
   3. **OAuth 2.1 Access Token**（`wh_at_` 前缀）：员工经浏览器登录授权后由客户端持有，识别到具体员工与角色，按角色授权裁剪工具与数据范围。默认关闭，需管理员在「开放治理」打开总开关。
-  4. **个人访问令牌 PAT**（`wh_pat_` 前缀）默认关闭。员工可在「系统管理 → MCP → MCP 令牌」创建和吊销自己的令牌，详见[个人访问令牌](#个人访问令牌)。
+  4. **个人访问令牌 PAT**（`wh_pat_` 前缀）默认关闭。员工可在「我的 → MCP 令牌」创建和吊销自己的令牌，详见[个人访问令牌](#个人访问令牌)。
   后两类统称「外部调用」。未带或带了无效凭据访问 `/api/mcp/runtime` 返回 `401`，客户端从响应头 `WWW-Authenticate` 的 `Bearer` 质询中读取 `resource_metadata`，据此发现 OAuth 入口。资源维护等其余 `/api/mcp/**` 接口走常规登录认证与相应权限。
 - 配置：`workhub.mcp.public-base-url` 为页面展示与 OAuth 对外地址的默认值；页面上配置的「对外访问地址」优先，其次本配置，留空时按请求的协议、主机与端口拼接（兼容内网 `http://IP:端口`，将来换公网 HTTPS 域名只改配置）。`workhub.mcp.oauth.authorize-page-url` 可选，配置后 `/oauth2/authorize` 转到该前端页面，否则由后端直出同源登录授权页。
-- 接入信息接口：`GET /api/mcp/access` 需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`，返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。内部共享 Token 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人得到 `null`。每次返回明文记操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。这两个接口自 REQ-f9aea9cb 起没有页面调用：「AI 插件与一键接入」页签已于 2026-12-25 下线，连同 REQ-3fc5ff68 的「ZCode 接入」卡片，以及页签里展示内部共享 Token 和各客户端配置片段的折叠区。接口暂未删除，要不要删另行决定；员工接入改用「MCP 令牌」页签的「复制 MCP 安装指令」，见[个人访问令牌](#个人访问令牌)。
+- 接入信息接口：`GET /api/mcp/access` 需要 `ops:mcp-resource:view` 或 `ops:mcp-resource:manage`，返回 `path`、`publicBaseUrl`、`tokenConfigured`、`token`。内部共享 Token 明文只对持 `ops:mcp-resource:manage` 的操作人返回，其他人得到 `null`。每次返回明文记操作人和 IP。没有生成、写入或轮换该 Token 的接口。`GET /api/mcp/access/plugin-bundle`（登录即可）返回按当前对外地址生成的插件市场文件、各客户端一键链接与命令、开放状态及能力分组清单。这两个接口自 REQ-f9aea9cb 起没有页面调用：「AI 插件与一键接入」页签已于 2026-12-25 下线，连同 REQ-3fc5ff68 的「ZCode 接入」卡片，以及页签里展示内部共享 Token 和各客户端配置片段的折叠区。接口暂未删除，要不要删另行决定；员工接入改用「我的」页面里「MCP 令牌」的「复制 MCP 安装指令」，见[个人访问令牌](#个人访问令牌)。
 - 数字员工 CLI 的工具地址默认为 `http://127.0.0.1:{server.port}/api/mcp/runtime`，可用 `workhub.agent.cli-mcp-endpoint` 覆盖。CLI 只接收本轮签名凭据和带 `turn` 的地址。ZCode 通过 `McpRuntimeService.toolNames()` 取得工具名清单。数据库调用另经轮次、业务线、环境及结果脱敏校验。
 
-在「MCP 令牌」页签点「复制 MCP 安装指令」，可以把地址和令牌一起交给本机 AI 客户端代为配置（REQ-f9aea9cb）；下表是需要手工配置时的写法，`<地址>` 指 MCP 接入地址。员工应使用个人凭据（MCP 令牌或登录授权），不要使用内部共享 Token。Claude Code 示例中的 `WORKHUB_AUTH_HEADER` 环境变量保存完整的 `Authorization` 请求头，头部值由 `Bearer`、一个空格和访问令牌组成。
+在「我的 → MCP 令牌」点「复制 MCP 安装指令」，可以把地址和令牌一起交给本机 AI 客户端代为配置（REQ-f9aea9cb）；下表是需要手工配置时的写法，`<地址>` 指 MCP 接入地址。员工应使用个人凭据（MCP 令牌或登录授权），不要使用内部共享 Token。Claude Code 示例中的 `WORKHUB_AUTH_HEADER` 环境变量保存完整的 `Authorization` 请求头，头部值由 `Bearer`、一个空格和访问令牌组成。
 
 | 客户端 | 写法 | 资料来源 | 核对状态 |
 | --- | --- | --- | --- |
@@ -38,9 +38,9 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 ### 个人访问令牌
 
-页面上叫「MCP 令牌」，即个人访问令牌（PAT）。页签原名「个人访问令牌」，2026-12-25 改名（REQ-f9aea9cb）。
+页面上叫「MCP 令牌」，即个人访问令牌（PAT）。页签原名「个人访问令牌」，2026-12-25 改名（REQ-f9aea9cb）。2026-12-26 起入口从 MCP 管理页移到「我的」，与个人 AI 密钥放在一处（REQ-d3447596）；MCP 管理页不再有任何令牌入口。
 
-管理员在「系统管理 → MCP → 开放治理与风控」打开外部 MCP 总开关和 MCP 令牌开关，在「角色管理 → MCP 授权」勾选所需工具及客户端等级。员工无需工作台查看或 MCP 资源查看权限。只有自助资格的员工默认登录后直接进入「系统管理 → MCP → MCP 令牌」。
+管理员在「系统管理 → MCP → 开放治理与风控」打开外部 MCP 总开关和 MCP 令牌开关，在「角色管理 → MCP 授权」勾选所需工具及客户端等级。员工无需工作台查看或 MCP 资源查看权限。「我的」是与「系统管理」平级的顶级菜单，所有登录用户都有（权限 `system:personal-config:view` 由迁移授予全部启用角色）；「系统配置」在系统管理目录下，只有管理员有；没有资源查看权限的员工打开「系统管理 → MCP」时，由前端带到「我的」，没有资格的员工在那里看到空状态。
 
 员工选择用途、客户端等级和期限（默认 30 天，范围 1 至 365 天），创建成功后页面同时给出接入地址和令牌明文。点「复制 MCP 安装指令」得到一段给本机 AI 客户端的话，含接入地址和 `Authorization: Bearer <令牌>`，并要求 AI 只写进本机客户端配置、不写进项目仓库；把它交给 AI 可自动完成配置，也可以按「接入方式」的客户端配置表手工配置。请使用 HTTPS，不要将令牌写入项目仓库。关闭明文区或离开页面后只能看到前缀：本次页面停留期间创建的令牌仍可在操作列点「复制安装指令」，更早的令牌指令里是占位符，需要换成自己保存的令牌。遗失时吊销并重新创建。
 
@@ -64,12 +64,12 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 | 请求 | 用途 |
 | --- | --- |
-| `GET /api/mcp/personal-tokens/context` | 获取有效客户端等级 `clientTiers`、本人历史记录标志 `hasTokens`、开关 `externalMcpEnabled` 和 `patEnabled`、接入地址 `mcpEndpoint`。有有效客户端授权或历史记录即可进入自助页。 |
+| `GET /api/mcp/personal-tokens/context` | 获取有效客户端等级 `clientTiers`、本人历史记录标志 `hasTokens`、开关 `externalMcpEnabled` 和 `patEnabled`、接入地址 `mcpEndpoint`。有有效客户端授权或历史记录即可使用自助面板；都没有时 `clientTiers` 为空数组，「我的」页面里显示空状态。登录即可调用。 |
 | `GET /api/mcp/personal-tokens` | 列出本人记录及最近使用时间。开关关闭或失去创建授权后仍可查看并吊销。 |
 | `POST /api/mcp/personal-tokens` | 提交 `label`、`clientTier`、`expireDays`，服务端复核开关和角色授权。仅此次返回明文。 |
 | `POST /api/mcp/personal-tokens/{id}/revoke` | 普通用户按用户 ID 校验本人归属。保留原有管理员应急吊销能力。 |
 
-仅需自助服务的角色应移除资源查看、资源管理和开放治理权限，核对其他角色的叠加授权。升级不会自动更改已有权限。管理页与自助页共用入口，保留资源查看权限的账号仍会看到管理界面。
+仅需自助服务的角色应移除资源查看、资源管理和开放治理权限，核对其他角色的叠加授权。升级不会自动更改已有权限。自助入口在「我的」页面里，与 MCP 管理页分开：保留资源查看权限的账号进入管理界面，其余账号打开 MCP 页时被带到「我的」。
 
 ### 接入平台数字分身的运行方式与关联（REQ-f28567e3）
 
@@ -329,6 +329,18 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 
 任务流程：连接器（任务码 `AGENT_CONNECTOR`）为每个「服务器运行」的绑定发心跳、拉任务；任务生成后 5 分钟内接单，接单后用数字员工跑一轮，把最终答复脱敏、截到 9000 字交回群里；发起人没有对应 WorkHub 账号的，接单后报失败并提示先开通或请管理员做对应。群消息原文不落库，任务记录只存本次 @ 的那一条原文。
 
+### 平台数字员工的轮次（REQ-d3447596，不新增工具）
+
+数字员工分两类，由 `pm_agent_definition.agent_type` 记录，存量员工全部是平台数字员工：私有员工（`PRIVATE`）只有归属人与管理员能用；平台数字员工（`PLATFORM`）对所有登录用户开放使用，只有管理员能创建。身份在创建时决定，之后不能修改。平台数字员工的记忆与组织关系仍只对归属人自己的会话生效。
+
+非归属人、非管理员在平台数字员工里发起的轮次，工具范围如下：
+
+- **有效工具** = 能力目录里登记为非写操作的工具，去掉数字员工内部专用的三个只读工具（`get_agent_organization`、`list_subordinate_reports`、`list_org_tasks`，它们读的是归属人的组织关系），共 31 个：发现与规范、工作台文档、只读 SQL、服务器与日志只读、代码仓库只读、需求、禅道、Jenkins，以及 `list_issues`、`repository_blame`。受控协作工具沿用协作授权，同样不开放。`tools/list` 与 `tools/call` 共用同一个结果，每次调用重新计算：轮次进行中发起人被收回 `agent:manage`，从下一次调用起生效。
+- **调用未开放的工具**返回固定文案「无权操作：平台数字员工对其他使用者只开放只读与查询类工具，没有执行「工具名」。调整定时、记忆读写、提交报告与交付、派工与汇报、运行监测、对外发送与建单等设置类与写操作，请让数字员工的归属人或管理员来做，或到 WorkHub 里操作。」不回显参数，轮次不中断。
+- **`update_schedule` 的发起人限制**：只有发起人是该员工的归属人或持 `agent:manage` 的管理员时可用。其他使用者发起的轮次里调用被拒绝（「无权调整该数字员工的定时」），员工的定时不变；页面上的定时启停同理。模型与推理强度不设限，任何使用者都能在自己的会话里切换。
+- **数据范围**沿用员工配置的业务线范围与数据访问，对能使用这个员工的人都一样；带权限的外部操作仍要求发起人与归属人都持有对应权限。
+- **执行名额**：同一员工最多同时执行 5 个对话轮次，超出的排队，配置项 `workhub.agent.concurrent-runs-per-employee`。有三处仍然串行：同一会话里的消息、带记忆的轮次（归属人自己的会话，以及带业务范围的组织任务、信号核实与工单复查）之间、定时任务之间。其他使用者在平台数字员工上的会话不带记忆，所以大家同时提问可以并行，不必互相等待。
+
 ### 巡检信号核实与工单复查（REQ-8537152e，不新增工具）
 
 数字员工巡检团队问题发现与通报闭环没有新增 MCP 工具，也没有新增权限码。平台自己发起两类受范围约束的轮次，员工照常用 `workhub_task` 的现有工具核实，数据用 `run_readonly_query` 查工作台运行库。
@@ -510,6 +522,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-f28567e3 · 数字分身接入IM协作平台与群聊需求上下文](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-f28567e3-09b8-4c08-8a15-65fdc5abb3a0-数字分身接入IM协作平台与群聊需求上下文/proposal.md>)（数字员工经 Agent 接入协作平台：会话来源 `AGENT_TASK`、按 @ 的人的角色授权的工具范围、`notify_agent_owner`、任务码 `AGENT_CONNECTOR`，迁移 `V20261224_093500`；接口、错误码和库表已改成中性命名，迁移 `V20261224_235900` 执行后旧名字不再可用，一期与改名批都已合入 `main` 并于 2026-12-25 发布；尚未与接入平台联调；Design 3.12 的关联已实现建立、查询、更新、解除和创建的两种模式，不再提供本地运行，迁移 `V20261225_030000`，已合入 `main`、未发布；对方 Agent 的接口与直连推送待实施）
 - [REQ-3fc5ff68 · MCP一键接入增加ZCode](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode/proposal.md>)（「AI 插件与一键接入」页签的 ZCode 两步卡片；已合入 main，随后被 REQ-f9aea9cb 连同页签一起下线）
 - [REQ-f9aea9cb · MCP令牌与安装指令](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令/proposal.md>)（下线「AI 插件与一键接入」页签；页签改名「MCP 令牌」，创建后给出地址和「复制 MCP 安装指令」；只改前端和文档，已合入 main，2026-12-25 随发布上线）
+- [REQ-d3447596 · 个人配置页签与数字员工AI密钥](<../../workhub-cache/docs/BL000000-工作台/需求/REQ-d3447596-5267-4ddf-8f95-54f5cc801dca-个人配置页签与数字员工AI密钥/proposal.md>)（不新增工具；个人访问令牌入口移到「我的」页面，新增权限 `system:personal-config:view`，迁移 `V20261226_100000`；平台数字员工对其他使用者只开放只读与查询类工具，`update_schedule` 限归属人与管理员；同一员工最多同时执行 5 个轮次；开发与本地验证完成，未合入 main、未发布，迁移未在真实 MySQL 上执行）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 
