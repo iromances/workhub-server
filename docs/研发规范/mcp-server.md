@@ -28,7 +28,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | 客户端 | 写法 | 资料来源 | 核对状态 |
 | --- | --- | --- | --- |
 | ZCode | `~/.zcode/cli/config.json` 的 `mcp.servers.workhub`：`type: http`、`url`、`headers.Authorization` | ZCode 配置指引 | 已核对 |
-| Codex | 将访问令牌存入环境变量 `WORKHUB_MCP_TOKEN`。在 `codex mcp add workhub --url <地址>` 命令后追加选项 `--bearer-token-env-var` 及其参数 `WORKHUB_MCP_TOKEN` | 本机 `codex-cli 0.80.0` 的 `codex mcp add --help` | 只核对该版本 |
+| Codex | 将访问令牌存入环境变量 `WORKHUB_MCP_TOKEN`。在 `codex mcp add workhub --url <地址>` 命令后追加选项 `--bearer-token-env-var` 及其参数 `WORKHUB_MCP_TOKEN`。也可在 `~/.codex/config.toml` 的 `[mcp_servers.workhub]` 下直接写 `url` 和 `http_headers` 的 `Authorization`，此时令牌明文保存在该文件里 | 本机 `codex-cli 0.80.0` 的 `codex mcp add --help`、官方文档 `developers.openai.com/codex/mcp` | 已核对 |
 | Claude Code | `claude mcp add --transport http workhub <地址> --header "$WORKHUB_AUTH_HEADER"` | 官方文档 `code.claude.com/docs/en/mcp` | 已核对 |
 | VS Code | `~/.copilot/mcp-config.json` 的 `mcpServers.workhub`：`type: http`、`url`、`headers` | VS Code 官方 MCP 配置参考 | 已核对 |
 | Cursor | `~/.cursor/mcp.json` 的 `mcpServers.workhub`：`url`、`headers` | 非官方资料，官方文档访问超时 | 未核对 |
@@ -40,7 +40,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 管理员在「系统管理 → MCP → 开放治理与风控」打开外部 MCP 总开关和个人令牌开关，在「角色管理 → MCP 授权」勾选所需工具及客户端等级。员工无需工作台查看或 MCP 资源查看权限。只有自助资格的员工默认登录后直接进入「系统管理 → MCP → 个人访问令牌」。
 
-员工选择用途、客户端等级和期限（默认 30 天，范围 1 至 365 天），创建成功后立即复制令牌。页面不提供客户端配置模板和接入地址，按「接入方式」的客户端配置表配置，`Authorization` 为 `Bearer`、一个空格和本人令牌。请使用 HTTPS，不要将令牌写入项目仓库。关闭明文区或离开页面后只能看到前缀。遗失时吊销并重新创建。
+员工选择用途、客户端等级和期限（默认 30 天，范围 1 至 365 天），创建成功后立即复制令牌。页面在令牌列表下方提供 ZCode 与 Codex 的配置教程：接入地址取自 `mcpEndpoint`，刚创建令牌时片段带入明文，其余时候是 `<TOKEN>` 占位符。其他客户端按「接入方式」的客户端配置表配置，`Authorization` 为 `Bearer`、一个空格和本人令牌。请使用 HTTPS，不要将令牌写入项目仓库。关闭明文区或离开页面后只能看到前缀。遗失时吊销并重新创建。
 
 下列接口使用 WorkHub 登录态，用户身份取自认证上下文。
 
