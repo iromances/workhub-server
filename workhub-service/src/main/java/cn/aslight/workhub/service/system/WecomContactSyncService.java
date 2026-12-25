@@ -1,10 +1,8 @@
 package cn.aslight.workhub.service.system;
 
-import cn.aslight.workhub.dao.system.SysRoleMapper;
 import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.dao.system.WecomContactMapper;
 import cn.aslight.workhub.integration.wecom.WecomContactClient;
-import cn.aslight.workhub.model.system.SysRoleEntity;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.model.system.WecomDepartmentEntity;
 import cn.aslight.workhub.model.system.WecomMemberDepartmentRow;
@@ -36,9 +34,7 @@ import java.util.stream.Collectors;
 @Service
 public class WecomContactSyncService {
 
-    static final String DEFAULT_ROLE_CODE = "NORMAL_USER";
-    private static final String BUILT_IN_ADMIN = "admin";
-    private static final int PREVIEW_LIMIT = 50;
+    private static final String BUILT_IN_ADMIN = "admin";    private static final int PREVIEW_LIMIT = 50;
     private static final int MAX_TEXT_LENGTH = 128;
     private static final int MAX_USER_NAME_LENGTH = 64;
     /** 单轮离开人数达到这个数或上次在职人数的这个比例时视为异常（可见范围被调整、企微返回不完整），本轮不停用。 */
@@ -51,7 +47,6 @@ public class WecomContactSyncService {
     private final WecomContactClient client;
     private final WecomContactMapper contactMapper;
     private final SysUserMapper userMapper;
-    private final SysRoleMapper roleMapper;
     private final WecomContactSyncStore store;
     /** 定时触发和手动触发共用，避免两轮同步同时落库。 */
     private final AtomicBoolean running = new AtomicBoolean();
@@ -60,13 +55,11 @@ public class WecomContactSyncService {
                                    WecomContactClient client,
                                    WecomContactMapper contactMapper,
                                    SysUserMapper userMapper,
-                                   SysRoleMapper roleMapper,
                                    WecomContactSyncStore store) {
         this.credentialSource = credentialSource;
         this.client = client;
         this.contactMapper = contactMapper;
         this.userMapper = userMapper;
-        this.roleMapper = roleMapper;
         this.store = store;
     }
 
@@ -82,7 +75,7 @@ public class WecomContactSyncService {
                     .filter(WecomContactClient.Member::employed)
                     .sorted(Comparator.comparing(WecomContactClient.Member::userid))
                     .toList();
-            SyncPlan plan = plan(departments, employed, readState(employed), findDefaultRoleId(), LocalDateTime.now());
+            SyncPlan plan = plan(departments, employed, readState(employed), LocalDateTime.now());
             if (!dryRun) {
                 store.apply(plan);
             }
@@ -116,7 +109,6 @@ public class WecomContactSyncService {
     static SyncPlan plan(List<WecomContactClient.Department> departments,
                          List<WecomContactClient.Member> employed,
                          SyncPlan.State state,
-                         Long defaultRoleId,
                          LocalDateTime now) {
         List<WecomDepartmentEntity> newDepartments = new ArrayList<>();
         List<WecomDepartmentEntity> changedDepartments = new ArrayList<>();
@@ -229,11 +221,8 @@ public class WecomContactSyncService {
         if (!useridTakenByDeleted.isEmpty()) {
             warnings.add("以下企微 userid 已被已删除的账号占用，无法自动建号：" + String.join("、", useridTakenByDeleted));
         }
-        if (defaultRoleId == null && !toCreate.isEmpty()) {
-            warnings.add("没有启用的 " + DEFAULT_ROLE_CODE + " 角色，自动建的账号没有授予角色");
-        }
         return new SyncPlan(newDepartments, changedDepartments, newMembers, changedMembers, linkChangedUserids, links,
-                leftUserids, toDisable, toCreate, suggestedLinks, ambiguous, defaultRoleId, previousActiveCount, disableGuarded,
+                leftUserids, toDisable, toCreate, suggestedLinks, ambiguous, previousActiveCount, disableGuarded,
                 departments.size(), employed.size(), List.copyOf(warnings));
     }
 
@@ -274,11 +263,6 @@ public class WecomContactSyncService {
         }
         return new SyncPlan.State(departments, members, links, accounts, userMapper.findUnlinked(),
                 new HashSet<>(userMapper.findUserNames()));
-    }
-
-    private Long findDefaultRoleId() {
-        SysRoleEntity role = roleMapper.findByCode(DEFAULT_ROLE_CODE);
-        return role != null && Boolean.TRUE.equals(role.getEnabled()) ? role.getId() : null;
     }
 
     private static boolean isDisableTarget(SysUserEntity account) {

@@ -1,7 +1,6 @@
 package cn.aslight.workhub.service.system;
 
 import cn.aslight.workhub.dao.system.SysUserMapper;
-import cn.aslight.workhub.dao.system.SysUserRoleMapper;
 import cn.aslight.workhub.dao.system.WecomContactMapper;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.model.system.WecomDepartmentEntity;
@@ -33,11 +32,10 @@ class WecomContactSyncStoreTest {
 
     private final WecomContactMapper contactMapper = mock(WecomContactMapper.class);
     private final SysUserMapper userMapper = mock(SysUserMapper.class);
-    private final SysUserRoleMapper userRoleMapper = mock(SysUserRoleMapper.class);
     private final PasswordEncoder passwordEncoder = mock(PasswordEncoder.class);
     private final SystemAuditService auditService = mock(SystemAuditService.class);
     private final WecomContactSyncStore store = new WecomContactSyncStore(
-            contactMapper, userMapper, userRoleMapper, passwordEncoder, auditService);
+            contactMapper, userMapper, passwordEncoder, auditService);
 
     @Test
     void applyWritesTheMirrorCreatesAccountsAndDisablesWithAudit() {
@@ -71,7 +69,6 @@ class WecomContactSyncStoreTest {
         assertEquals(Boolean.FALSE, created.getValue().getMustChangePassword());
         assertEquals("unusable-hash", created.getValue().getPasswordHash());
         verify(passwordEncoder, times(1)).encode(anyString());
-        verify(userRoleMapper).insertUserRoles(100L, List.of(8L));
         verify(auditService).operation("wecom-sync", "system:user:manage", "CREATE", "SYS_USER", "100", null,
                 "来源=企业微信通讯录同步\n昵称=王五\n企业微信用户 ID=20001\n状态=启用", "SUCCESS", null, null);
 
@@ -124,7 +121,7 @@ class WecomContactSyncStoreTest {
                 List.of("20001", "20002"), Map.of("20001", List.of(1L, 2L)), List.of("20099"),
                 List.of(new WecomContactSyncStore.Disable(9L, "20099")),
                 withCreate ? List.of(new WecomContactSyncStore.NewAccount("20001", "王五", "w20001")) : List.of(),
-                List.of(), List.<WecomSyncResponse.Preview>of(), 8L, 10, guarded, 2, 5, List.of());
+                List.of(), List.<WecomSyncResponse.Preview>of(), 10, guarded, 2, 5, List.of());
     }
 
     private static SysUserEntity account(Long id, String userName, String status, String wecomUserid) {
