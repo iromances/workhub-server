@@ -39,19 +39,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
  * REQ-f28567e3 T-05、T-08 服务层测试共用的装配：真实迁移建在 H2 上的绑定表、任务表、账号对应表、关联表，
  * 一个内存里的数字员工表（AgentMapper 与 AgentWorkbenchService 的替身背后就是它），账号与权限的替身，
- * 本地的假接入平台，以及一个装配好的 {@link ImBindingService}。
+ * 本地的假接入平台，一个装配好的 {@link AgentIntegrationLinkService}（T-23a），以及注入了它的 {@link ImBindingService}。
  */
 final class ImServiceFixture implements AutoCloseable {
     static final String TOKEN = "agt-secret-7f3a9c";
@@ -83,6 +85,7 @@ final class ImServiceFixture implements AutoCloseable {
     final AgentIntegrationLinkMapper links;
     final UserMapper users;
     final ImIdentityMapper identityMapper;
+    final AgentIntegrationLinkService linkService;
     final ImBindingService bindingService;
     private int agentSeq;
 
@@ -185,8 +188,10 @@ final class ImServiceFixture implements AutoCloseable {
         client = new ImAgentClient(HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build(), Duration.ofSeconds(5));
 
+        // 关联服务不依赖绑定服务：先装配它，绑定服务接线时要注入它
+        linkService = new AgentIntegrationLinkService(links, agents, users, identities, crypto, db.transactions, JSON, clock);
         bindingService = new ImBindingService(bindings, tasks, agents, users, identities, workbench, models, access, client,
-                crypto, new ImAgentSettings(configs), notifications, permissionUsers, db.transactions, JSON, clock);
+                crypto, new ImAgentSettings(configs), notifications, permissionUsers, linkService, db.transactions, JSON, clock);
     }
 
     static ImServiceFixture start() {
@@ -195,6 +200,12 @@ final class ImServiceFixture implements AutoCloseable {
         } catch (Exception failure) {
             throw new IllegalStateException(failure);
         }
+    }
+
+    /** 换一个关联服务装配绑定服务（例如让关联写入时出错，看员工和绑定会不会跟着回滚）。其余装配与 {@link #bindingService} 相同。 */
+    ImBindingService bindingService(AgentIntegrationLinkService withLinkService) {
+        return new ImBindingService(bindings, tasks, agents, users, identities, workbench, models, access, client,
+                crypto, new ImAgentSettings(configs()), notifications, permissionUsers, withLinkService, db.transactions, JSON, clock);
     }
 
     /** 装配连接器服务；settings 用真实的（读 configValues），processor 按需再设。 */
@@ -208,9 +219,9 @@ final class ImServiceFixture implements AutoCloseable {
                 new ImAgentSettings(configs()), JSON, clock, "workhub-test-host");
     }
 
-    /** 装配关联服务（T-23a）：关联表用真实迁移建在 H2 上，员工表和审计是替身，账号是真实的 UserMapper。 */
+    /** 绑定服务里注入的那个关联服务（T-23a）：关联表用真实迁移建在 H2 上，员工表和审计是替身，账号是真实的 UserMapper。 */
     AgentIntegrationLinkService linkService() {
-        return new AgentIntegrationLinkService(links, agents, users, identities, crypto, db.transactions, JSON, clock);
+        return linkService;
     }
 
     /** 更短超时的出站客户端：连接 3 秒、请求 timeout。 */
@@ -286,6 +297,41 @@ final class ImServiceFixture implements AutoCloseable {
                 org.junit.jupiter.api.Assertions.assertFalse(audit.contains(secret), "审计里不能有明文密钥：" + audit);
             }
         }
+    }
+
+    /**
+     * 让审计真的写进库（默认 {@link #audits} 只是内存里的一个列表，回滚不了）：表照 V20261104_014200 的建表语句，
+     * 写入走同一个数据源，才看得出它和别的写入在不在同一个事务里。
+     */
+    void auditsToTheDatabase() {
+        auditsToTheDatabase(action -> false);
+    }
+
+    /**
+     * 同上，并且对 {@code failAfterWriting} 认可的动作，写完这一条就抛错：用来模拟「写库之后才失败」，
+     * 看同一个事务里前面的写入和这条审计会不会一起回滚。
+     */
+    void auditsToTheDatabase(Predicate<String> failAfterWriting) {
+        db.jdbc.execute("""
+                CREATE TABLE pm_agent_audit (
+                  id VARCHAR(36) NOT NULL PRIMARY KEY,
+                  object_type VARCHAR(32) NOT NULL,
+                  object_id VARCHAR(36) NOT NULL,
+                  action VARCHAR(32) NOT NULL,
+                  actor VARCHAR(100) NOT NULL,
+                  payload_json LONGTEXT NOT NULL,
+                  created_at DATETIME(6) NOT NULL
+                )
+                """);
+        doAnswer(call -> {
+            db.jdbc.update("INSERT INTO pm_agent_audit(id, object_type, object_id, action, actor, payload_json, created_at) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?)", call.getArgument(0), call.getArgument(1), call.getArgument(2),
+                    call.getArgument(3), call.getArgument(4), call.getArgument(5), call.getArgument(6));
+            if (failAfterWriting.test(call.getArgument(3))) {
+                throw new IllegalStateException("审计写入之后出错：" + call.getArgument(3));
+            }
+            return 1;
+        }).when(agents).insertAudit(any(), any(), any(), any(), any(), any(), any());
     }
 
     private static AgentDefinitionResponse response(AgentDefinitionEntity entity) {

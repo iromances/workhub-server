@@ -3,8 +3,10 @@ package cn.aslight.workhub.controller.im;
 import cn.aslight.workhub.common.exception.GlobalExceptionHandler;
 import cn.aslight.workhub.model.agent.AgentPage;
 import cn.aslight.workhub.model.im.ImAgentImView;
+import cn.aslight.workhub.model.im.ImAgentLinkView;
 import cn.aslight.workhub.model.im.ImBindingDetailView;
 import cn.aslight.workhub.model.im.ImGroupView;
+import cn.aslight.workhub.model.im.ImLinkRemovedResponse;
 import cn.aslight.workhub.model.im.ImManualBindRequest;
 import cn.aslight.workhub.model.im.ImSharedRequest;
 import cn.aslight.workhub.model.im.ImTaskView;
@@ -38,10 +40,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -199,10 +204,83 @@ class AgentImControllerTest {
                 .andExpect(jsonPath("$.data").doesNotExist());
     }
 
+    // ================= T-23a：关联（Design 3.12） =================
+
+    @Test
+    void linksReturnsTheAgentsLinksAndCarriesTheImErrorCodes() throws Exception {
+        LocalDateTime at = LocalDateTime.of(2026, 12, 25, 11, 30);
+        String url = "/api/agents/{agentId}/integration/links";
+        when(bindings.agentLinks("agent-1", "shihao")).thenReturn(List.of(new ImAgentLinkView(7L, "agent-1", "LOCAL", "peer-local-1",
+                "本地助手", "http://10.10.8.21:18080/agent/peer", "shihao", "ACTIVE", "workhub-agent-integration", at, at)));
+
+        mockMvc.perform(get(url, "agent-1").principal(new TestingAuthenticationToken("shihao", null)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data[0].linkId").value(7))
+                .andExpect(jsonPath("$.data[0].agentId").value("agent-1"))
+                .andExpect(jsonPath("$.data[0].peerType").value("LOCAL"))
+                .andExpect(jsonPath("$.data[0].peerAgentId").value("peer-local-1"))
+                .andExpect(jsonPath("$.data[0].peerAgentName").value("本地助手"))
+                .andExpect(jsonPath("$.data[0].peerUsername").value("shihao"))
+                .andExpect(jsonPath("$.data[0].status").value("ACTIVE"))
+                .andExpect(jsonPath("$.data[0].createdAt").isNotEmpty())
+                .andExpect(jsonPath("$.data[0].credentialHash").doesNotExist())
+                .andExpect(jsonPath("$.data[0].credential").doesNotExist());
+        verify(bindings).agentLinks("agent-1", "shihao");
+
+        // 没有关联时是空数组
+        when(bindings.agentLinks("agent-1", "shihao")).thenReturn(List.of());
+        mockMvc.perform(get(url, "agent-1").principal(new TestingAuthenticationToken("shihao", null)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // 不是归属人：沿用数字员工接口的 403，没有 errorCode（是不是归属人在服务里判断）
+        when(bindings.agentLinks("agent-1", "wangwu")).thenThrow(new AccessDeniedException("无权访问该数字员工"));
+        mockMvc.perform(get(url, "agent-1").principal(new TestingAuthenticationToken("wangwu", null)))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.data").doesNotExist());
+        // 员工不存在：400，带上 errorCode
+        when(bindings.agentLinks("no-such-agent", "shihao")).thenThrow(new IllegalArgumentException("数字员工不存在：no-such-agent"));
+        mockMvc.perform(get(url, "no-such-agent").principal(new TestingAuthenticationToken("shihao", null)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("数字员工不存在：no-such-agent"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+    }
+
+    @Test
+    void revokeLinkPassesTheAgentIdLinkIdAndOperatorAndReturnsWhetherItWasRemoved() throws Exception {
+        String url = "/api/agents/{agentId}/integration/links/{linkId}";
+        when(bindings.revokeLinkByAdmin("agent-1", 7L, "admin")).thenReturn(new ImLinkRemovedResponse(7L, true),
+                new ImLinkRemovedResponse(7L, false));
+
+        for (boolean removed : new boolean[]{true, false}) {
+            mockMvc.perform(delete(url, "agent-1", 7).principal(new TestingAuthenticationToken("admin", null)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(0))
+                    .andExpect(jsonPath("$.data.linkId").value(7))
+                    .andExpect(jsonPath("$.data.removed").value(removed));
+        }
+        verify(bindings, times(2)).revokeLinkByAdmin("agent-1", 7L, "admin");
+
+        // linkId 不是这个员工的关联：404，带上 errorCode
+        when(bindings.revokeLinkByAdmin("agent-1", 8L, "admin")).thenThrow(BindingException.agentNotFound("关联不存在：8"));
+        mockMvc.perform(delete(url, "agent-1", 8).principal(new TestingAuthenticationToken("admin", null)))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("关联不存在：8"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_NOT_FOUND"));
+        // linkId 不是数字：400
+        mockMvc.perform(delete(url, "agent-1", "x").principal(new TestingAuthenticationToken("admin", null)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("linkId 格式不正确"))
+                .andExpect(jsonPath("$.data.errorCode").value("AGENT_VALIDATION_FAILED"));
+    }
+
     @Test
     void endpointsCarryTheirOwnPermissionsAndEnforceThemAtRuntime() {
         Map<String, String> expected = Map.of("im", "hasAuthority('agent:view')", "shared", "hasAuthority('agent:view')",
-                "bindManual", "hasAuthority('agent:integration:manage')", "tasks", "hasAuthority('agent:task:view')");
+                "bindManual", "hasAuthority('agent:integration:manage')", "tasks", "hasAuthority('agent:task:view')",
+                "links", "hasAuthority('agent:view')", "revokeLink", "hasAuthority('agent:integration:manage')");
         int found = 0;
         for (Method method : AgentImController.class.getDeclaredMethods()) {
             String expression = expected.get(method.getName());
@@ -222,23 +300,29 @@ class AgentImControllerTest {
             var manager = new TestingAuthenticationToken("admin", "pw", "agent:view", "agent:integration:manage");
             var operator = new TestingAuthenticationToken("ops", "pw", "agent:task:view");
 
-            // 归属人只有 agent:view：能看状态、能改开放给接入平台；不能手工绑定，也看不到任务
+            // 归属人只有 agent:view：能看状态、能改开放给接入平台、能看关联；不能手工绑定、不能解除关联，也看不到任务
             SecurityContextHolder.getContext().setAuthentication(owner);
             when(bindingService.agentIm("agent-1", "shihao")).thenReturn(UNBOUND);
             assertEquals(UNBOUND, controller.im("agent-1", owner).data());
             when(bindingService.setShared("agent-1", true, "shihao")).thenReturn(BOUND);
             assertEquals(BOUND, controller.shared("agent-1", new ImSharedRequest(true), owner).data());
+            when(bindingService.agentLinks("agent-1", "shihao")).thenReturn(List.of());
+            assertEquals(List.of(), controller.links("agent-1", owner).data());
             assertThrows(AccessDeniedException.class, () -> controller.bindManual("agent-1",
                     new ImManualBindRequest("http://platform.test", "agt-secret"), owner));
             assertThrows(AccessDeniedException.class, () -> controller.tasks("agent-1", 1, 20, owner));
+            assertThrows(AccessDeniedException.class, () -> controller.revokeLink("agent-1", 7L, owner));
             verify(bindingService, never()).bindManual(any(), any(), any(), any());
+            verify(bindingService, never()).revokeLinkByAdmin(any(), anyLong(), any());
             verify(taskService, never()).listTasks(any(), any(), anyInt(), anyInt());
 
-            // 持 agent:integration:manage：能手工绑定
+            // 持 agent:integration:manage：能手工绑定、能解除关联
             SecurityContextHolder.getContext().setAuthentication(manager);
             when(bindingService.bindManual("agent-1", "http://platform.test", "agt-secret", "admin")).thenReturn(BOUND);
             assertEquals(BOUND,
                     controller.bindManual("agent-1", new ImManualBindRequest("http://platform.test", "agt-secret"), manager).data());
+            when(bindingService.revokeLinkByAdmin("agent-1", 7L, "admin")).thenReturn(new ImLinkRemovedResponse(7L, true));
+            assertEquals(new ImLinkRemovedResponse(7L, true), controller.revokeLink("agent-1", 7L, manager).data());
 
             // 只有 agent:task:view：能看任务，其余都不行
             SecurityContextHolder.getContext().setAuthentication(operator);
@@ -246,6 +330,8 @@ class AgentImControllerTest {
             assertEquals(0, controller.tasks("agent-1", 1, 20, operator).data().total());
             assertThrows(AccessDeniedException.class, () -> controller.im("agent-1", operator));
             assertThrows(AccessDeniedException.class, () -> controller.shared("agent-1", new ImSharedRequest(false), operator));
+            assertThrows(AccessDeniedException.class, () -> controller.links("agent-1", operator));
+            assertThrows(AccessDeniedException.class, () -> controller.revokeLink("agent-1", 7L, operator));
             assertThrows(AccessDeniedException.class, () -> controller.bindManual("agent-1",
                     new ImManualBindRequest("http://platform.test", "agt-secret"), operator));
         }

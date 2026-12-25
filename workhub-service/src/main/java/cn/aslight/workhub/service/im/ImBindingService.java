@@ -16,7 +16,11 @@ import cn.aslight.workhub.model.im.ImAccessUpdateRequest;
 import cn.aslight.workhub.model.im.ImAgentBindingResult;
 import cn.aslight.workhub.model.im.ImAgentBindRequest;
 import cn.aslight.workhub.model.im.ImAgentCreateRequest;
+import cn.aslight.workhub.model.im.ImAgentCreateResult;
 import cn.aslight.workhub.model.im.ImAgentImView;
+import cn.aslight.workhub.model.im.ImAgentLinkRequest;
+import cn.aslight.workhub.model.im.ImAgentLinkResult;
+import cn.aslight.workhub.model.im.ImAgentLinkView;
 import cn.aslight.workhub.model.im.ImAgentRenameResponse;
 import cn.aslight.workhub.model.im.ImAgentRenameRequest;
 import cn.aslight.workhub.model.im.ImAgentStatusResponse;
@@ -26,6 +30,9 @@ import cn.aslight.workhub.model.im.ImEmployeeView;
 import cn.aslight.workhub.model.im.ImEmployeesResponse;
 import cn.aslight.workhub.model.im.ImGroupView;
 import cn.aslight.workhub.model.im.ImIdentityEntity;
+import cn.aslight.workhub.model.im.ImLinkRemovedResponse;
+import cn.aslight.workhub.model.im.ImLinkRequest;
+import cn.aslight.workhub.model.im.ImLinkUpdateRequest;
 import cn.aslight.workhub.model.im.ImOwner;
 import cn.aslight.workhub.model.im.ImRemovedResponse;
 import cn.aslight.workhub.model.system.UserIdentity;
@@ -76,6 +83,9 @@ import java.util.concurrent.ConcurrentMap;
  * <p>用传来的密钥调平台 /me 核对一律在写库之前做：密钥被拒或编号对不上时，不会留下半截的数字员工或绑定，也不会换掉原有的密钥。
  * 写库只用短事务，不在事务里等平台响应。
  *
+ * <p>云端分身与其他 Agent 的关联（Design 3.12，T-23a）也在这里接线：规则都在 {@link AgentIntegrationLinkService}，本类按平台 Agent 编号
+ * 找到数字员工（页面接口按数字员工编号判断归属人）后转调。「创建并关联」时建员工、建绑定、建关联在同一个事务里；删除分身时它的关联一并解除。
+ *
  * <p>连接器（{@link ImTaskService}）从这里取网关和密钥、心跳间隔，密钥失效时也调这里收口。
  */
 @Service
@@ -90,6 +100,13 @@ public class ImBindingService {
     static final String CONNECTOR_ACTOR = "agent-integration-connector";
     static final String NOTIFICATION_TYPE = "AGENT_INTEGRATION_AGENT";
     static final String FAILURE_AGENT_REMOVED = "AGENT_REMOVED";
+    /** 「新建并绑定」的两种模式（Design 3.12）：CREATE 单纯创建；CREATE_AND_LINK 创建并关联请求里 link 描述的那个对方 Agent。 */
+    private static final String MODE_CREATE = "CREATE";
+    private static final String MODE_CREATE_AND_LINK = "CREATE_AND_LINK";
+    /** 解除关联的原因，写进关联的解除审计里：删除分身时一并解除、接入平台调接口解除、在接入管理页解除。 */
+    private static final String LINK_REVOKED_WITH_AGENT = "分身已删除";
+    private static final String LINK_REVOKED_BY_PLATFORM = "接入平台解除了关联";
+    private static final String LINK_REVOKED_BY_ADMIN = "在 Agent 接入管理页解除";
     /** 平台当前的心跳间隔与离线判定（/me 的 heartbeatIntervalSeconds、offlineAfterSeconds）。拿不到平台值时用它。 */
     static final long DEFAULT_HEARTBEAT_SECONDS = 15;
     static final long ONLINE_WINDOW_SECONDS = 45;
@@ -118,6 +135,7 @@ public class ImBindingService {
     private final ImAgentSettings settings;
     private final NotificationService notifications;
     private final ImPermissionUserMapper permissionUsers;
+    private final AgentIntegrationLinkService linkService;
     private final TransactionTemplate transaction;
     private final ObjectMapper json;
     private final Clock clock;
@@ -129,16 +147,18 @@ public class ImBindingService {
                             ImIdentityService identities, AgentWorkbenchService workbench,
                             AgentConfigurationModelService models, AgentAccessService access, ImAgentClient client,
                             McpCryptoService crypto, ImAgentSettings settings, NotificationService notifications,
-                            ImPermissionUserMapper permissionUsers, PlatformTransactionManager transactions, ObjectMapper json) {
+                            ImPermissionUserMapper permissionUsers, AgentIntegrationLinkService linkService,
+                            PlatformTransactionManager transactions, ObjectMapper json) {
         this(bindings, tasks, agents, users, identities, workbench, models, access, client, crypto, settings, notifications,
-                permissionUsers, transactions, json, Clock.systemUTC());
+                permissionUsers, linkService, transactions, json, Clock.systemUTC());
     }
 
     ImBindingService(AgentImBindingMapper bindings, AgentImTaskMapper tasks, AgentMapper agents, UserMapper users,
                      ImIdentityService identities, AgentWorkbenchService workbench, AgentConfigurationModelService models,
                      AgentAccessService access, ImAgentClient client, McpCryptoService crypto, ImAgentSettings settings,
                      NotificationService notifications, ImPermissionUserMapper permissionUsers,
-                     PlatformTransactionManager transactions, ObjectMapper json, Clock clock) {
+                     AgentIntegrationLinkService linkService, PlatformTransactionManager transactions, ObjectMapper json,
+                     Clock clock) {
         this.bindings = bindings;
         this.tasks = tasks;
         this.agents = agents;
@@ -152,6 +172,7 @@ public class ImBindingService {
         this.settings = settings;
         this.notifications = notifications;
         this.permissionUsers = permissionUsers;
+        this.linkService = linkService;
         this.transaction = new TransactionTemplate(transactions);
         this.json = json;
         this.clock = clock;
@@ -214,27 +235,37 @@ public class ImBindingService {
 
     /**
      * 新建并绑定。按 agentId 幂等：重复调用返回第一次的结果，不再建员工、不再调平台。
-     * 顺序是认出归属人、确认他有 agent:view、解析默认模型、用密钥调平台 /me 核对，全部通过才在一个短事务里
-     * 以归属人身份建数字员工（岗位说明用代答文案）、启用、存绑定；任何一步失败都不留下数据。
+     * 两种模式（Design 3.12）：mode 为 CREATE（默认）时单纯创建；CREATE_AND_LINK 时同时关联请求里 link 描述的那个对方 Agent，
+     * WorkHub 发给它的关联凭据随返回的 {@code link} 给出，只在这一次。
+     *
+     * <p>顺序是校验参数（含 mode 与 link 对不对得上、link 的字段）、认出归属人、确认他有 agent:view、认出对方 Agent 背后的人（创建并关联时）、
+     * 解析默认模型、用密钥调平台 /me 核对，全部通过才在一个短事务里以归属人身份建数字员工（岗位说明用代答文案）、启用、存绑定、建关联；
+     * 任何一步失败都不留下数据。
+     *
+     * <p>重复调用（这个平台 Agent 已有启用中的绑定）时不再建员工、不再调平台，带了 link 的对这个分身补做一次关联：关联自己幂等，
+     * 对方 Agent 已有启用中的关联时原样返回那一条，{@code credential} 为 null（丢了凭据只能用更新接口重发）。
      */
-    public ImAgentBindingResult createAndBind(ImAgentCreateRequest request) {
+    public ImAgentCreateResult createAndBind(ImAgentCreateRequest request) {
         if (request == null) throw new IllegalArgumentException("请求体不能为空");
         String imAgentId = requireText(request.agentId(), "agentId 不能为空", MAX_AGENT_ID_LENGTH);
         String imAgentName = requireText(request.agentName(), "agentName 不能为空", MAX_NAME_LENGTH);
         if (request.owner() == null) throw new IllegalArgumentException("owner 不能为空");
         ImAccess access = requireAccess(request.access());
+        ImAgentLinkRequest link = requestedLink(request.mode(), request.link());
 
         AgentImBindingEntity existing = bindings.findByImAgentId(imAgentId);
         if (existing != null) {
             if (AgentImBindingEntity.STATUS_REMOVED.equals(existing.getStatus())) {
                 throw BindingException.alreadyBound("平台 Agent " + imAgentId + " 已经删除同步过，不能重复新建；需要重新接入请新建分身");
             }
-            return result(existing);
+            return created(existing, link);
         }
         Settings config = settings.current();
         String runMode = runMode(request.runMode(), config);
         Resolution resolved = resolveOwner(request.owner());
         requireAgentView(resolved.user().userName(), "归属人");
+        // 创建并关联：对方 Agent 背后的人要在建员工之前认出来，认不出就不留下员工和绑定。没传他时按分身的归属人算
+        if (link != null) linkService.requirePeerUsername(link, resolved.user().userName());
         // 先解析一遍只为尽早给出明确的错误；真正入库的模型由 create 按同一组配置解析
         defaultModel(config);
         ImAgentInfo me = verify(access, imAgentId);
@@ -244,15 +275,44 @@ public class ImBindingService {
             return transaction.execute(status -> {
                 // 并发下另一个请求刚刚建好：返回它的结果，不再建第二个
                 AgentImBindingEntity raced = bindings.findByImAgentId(imAgentId);
-                if (raced != null) return result(raced);
+                if (raced != null) return created(raced, link);
                 AgentDefinitionResponse agent = createAgent(imAgentName, resolved.user(), config);
                 attach(agent.id(), false, imAgentId, imAgentName, runMode, access, me, INTEGRATION_ACTOR, "AGENT_INTEGRATION_BIND_CREATE");
-                return result(requireByImAgentId(imAgentId));
+                // 和员工、绑定在同一个事务里：关联建不起来时，前面的也一起回滚
+                ImAgentLinkResult linked = link == null ? null : linkService.create(agent.id(), link, INTEGRATION_ACTOR);
+                return created(result(requireByImAgentId(imAgentId)), linked);
             });
         } catch (DuplicateKeyException concurrent) {
             // 两个请求同时过了上面的检查，唯一索引只放一个过去
-            return result(requireByImAgentId(imAgentId));
+            return created(requireByImAgentId(imAgentId), link);
         }
+    }
+
+    /**
+     * 这次请求要不要建关联、建的话是哪一条，在建员工之前校验，不合法抛 IllegalArgumentException。
+     * mode 不传按 CREATE，不分大小写。带了 link 而 mode 不是 CREATE_AND_LINK（包括没传 mode）时直接报错，不悄悄忽略：
+     * 平台以为关联好了、对方却拿不到凭据，比报错糟得多。link 的字段复用关联服务的规则。不建关联时返回 null。
+     */
+    private ImAgentLinkRequest requestedLink(String mode, ImLinkRequest link) {
+        String requested = mode == null || mode.isBlank() ? MODE_CREATE : mode.strip().toUpperCase(Locale.ROOT);
+        if (!MODE_CREATE.equals(requested) && !MODE_CREATE_AND_LINK.equals(requested)) {
+            throw new IllegalArgumentException("mode 只能是 CREATE 或 CREATE_AND_LINK");
+        }
+        if (link == null) {
+            if (MODE_CREATE_AND_LINK.equals(requested)) throw new IllegalArgumentException("mode 是 CREATE_AND_LINK 时必须带 link");
+            return null;
+        }
+        if (!MODE_CREATE_AND_LINK.equals(requested)) throw new IllegalArgumentException("带了 link 时 mode 必须是 CREATE_AND_LINK");
+        return linkService.validate(link.toRequest());
+    }
+
+    /** 这个平台 Agent 的创建结果；带了 link 的一并做那条关联（重复调用、并发时用：关联自己幂等，事务跟着调用方走）。 */
+    private ImAgentCreateResult created(AgentImBindingEntity binding, ImAgentLinkRequest link) {
+        return created(result(binding), link == null ? null : linkService.link(binding.getAgentId(), link, INTEGRATION_ACTOR));
+    }
+
+    private static ImAgentCreateResult created(ImAgentBindingResult result, ImAgentLinkResult link) {
+        return new ImAgentCreateResult(result.workhubAgentId(), result.name(), result.model(), result.runMode(), result.status(), link);
     }
 
     /**
@@ -352,8 +412,9 @@ public class ImBindingService {
     }
 
     /**
-     * 删除同步：停心跳和轮询、停用数字员工、还没有交回到接入平台的任务一律收口为失败，其中还在处理中的先向接入平台报失败。
-     * 幂等：本来就没有绑定、或已经删除同步过，也返回 removed=true；重复调用时仍会补做还没做完的「停用数字员工」。
+     * 删除同步：停心跳和轮询、停用数字员工、还没有交回到接入平台的任务一律收口为失败，其中还在处理中的先向接入平台报失败；
+     * 分身的关联一并解除（Design 3.12），和绑定标成已删除在同一个事务里。
+     * 幂等：本来就没有绑定、或已经删除同步过，也返回 removed=true；重复调用时仍会补做还没做完的「停用数字员工」和「解除关联」。
      */
     public ImRemovedResponse remove(String imAgentId) {
         String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
@@ -366,10 +427,16 @@ public class ImBindingService {
                 if (bindings.markRemoved(binding.getId(), now) != 1) return List.of();
                 List<AgentImTaskEntity> pending = tasks.listInFlightByBinding(binding.getId());
                 tasks.abandonByBinding(binding.getId(), FAILURE_AGENT_REMOVED, "分身已删除，任务不再处理", now);
-                audit(binding.getAgentId(), "AGENT_INTEGRATION_REMOVE", Map.of("platformAgentId", id, "abandonedTasks", pending.size()), INTEGRATION_ACTOR);
+                int revokedLinks = linkService.revokeByAgent(binding.getAgentId(), LINK_REVOKED_WITH_AGENT, INTEGRATION_ACTOR);
+                audit(binding.getAgentId(), "AGENT_INTEGRATION_REMOVE",
+                        Map.of("platformAgentId", id, "abandonedTasks", pending.size(), "revokedLinks", revokedLinks), INTEGRATION_ACTOR);
                 return pending;
             });
             heartbeatIntervals.remove(binding.getId());
+        } else {
+            // 重复调用也补做一次解除（例如在关联功能上线之前删的）：本来就没有启用中的关联时它什么都不写
+            transaction.executeWithoutResult(status ->
+                    linkService.revokeByAgent(binding.getAgentId(), LINK_REVOKED_WITH_AGENT, INTEGRATION_ACTOR));
         }
         // 员工停用有自己的事务，放在绑定的事务之外：归属人账号不可用时要能退回直接停用，不能反过来让前面的收口回滚
         disable(binding.getAgentId());
@@ -425,6 +492,47 @@ public class ImBindingService {
                 List.copyOf(employees.values()));
     }
 
+    // ================= 面向接入平台：关联（Design 3.12） =================
+
+    /**
+     * 创建之后补关联。路径里的 agentId 是平台 Agent 编号：先找到它启用中的绑定（从来没有、或已随删除同步作废时 404），
+     * 再在它绑的数字员工上建关联。规则在关联服务：同一个对方 Agent 重复关联是幂等的，凭据只在建立的那一次返回。
+     * 参数不合法时不查库。
+     */
+    public ImAgentLinkResult link(String imAgentId, ImLinkRequest request) {
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
+        if (request == null) throw new IllegalArgumentException("link 不能为空");
+        ImAgentLinkRequest link = linkService.validate(request.toRequest());
+        return linkService.link(requireByImAgentId(id).getAgentId(), link, INTEGRATION_ACTOR);
+    }
+
+    /** 平台 Agent 的关联清单，含已解除的（带 status），新的在前。没有启用中的绑定时 404。 */
+    public List<ImAgentLinkView> links(String imAgentId) {
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
+        return linkService.listByAgent(requireByImAgentId(id).getAgentId());
+    }
+
+    /**
+     * 更新对方 Agent 的地址、它给的凭据，或重发关联凭据（旧的立即作废）。三样都不传时 400。
+     * linkId 不是这个分身的关联、或关联已解除时 404，两种情况按同一句话回，不透露别的分身有没有这条关联。
+     */
+    public ImAgentLinkResult updateLink(String imAgentId, long linkId, ImLinkUpdateRequest request) {
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
+        if (request == null) throw new IllegalArgumentException("请求体不能为空");
+        String agentId = requireByImAgentId(id).getAgentId();
+        linkService.requireActive(agentId, linkId);
+        return linkService.update(linkId, request.endpoint(), request.token(),
+                Boolean.TRUE.equals(request.rotateCredential()), INTEGRATION_ACTOR);
+    }
+
+    /** 解除关联，幂等：已经解除过时 removed 为 false。linkId 不是这个分身的关联时 404。 */
+    public ImLinkRemovedResponse revokeLink(String imAgentId, long linkId) {
+        String id = requireText(imAgentId, "agentId 不能为空", MAX_AGENT_ID_LENGTH);
+        String agentId = requireByImAgentId(id).getAgentId();
+        linkService.requireOwned(agentId, linkId);
+        return new ImLinkRemovedResponse(linkId, linkService.revoke(linkId, LINK_REVOKED_BY_PLATFORM, INTEGRATION_ACTOR));
+    }
+
     // ================= 登录态（Design 3.4） =================
 
     /** 数字员工的 Agent 接入状态。操作人须是归属人或持 agent:manage。没有绑定照常返回 bound=false。 */
@@ -459,6 +567,27 @@ public class ImBindingService {
                     agent != null && Boolean.TRUE.equals(agents.findImShared(agent.id())), binding.getUpdatedAt()));
         }
         return List.copyOf(items);
+    }
+
+    /** 数字员工的关联清单（含已解除的，带 status），新的在前，给设置页接入区的「已关联的对方 Agent」用。操作人须是归属人或持 agent:manage。 */
+    public List<ImAgentLinkView> agentLinks(String agentId, String user) {
+        return linkService.listByAgent(requireAccessibleAgent(agentId, user).id());
+    }
+
+    /** 全部启用中的关联，新的在前（Agent 接入管理页的关联清单；页面拿 agentId 去绑定列表里对名字）。 */
+    public List<ImAgentLinkView> activeLinks() {
+        return linkService.listActive();
+    }
+
+    /**
+     * 接入管理页解除关联。agentId 是 WorkHub 数字员工编号（页面接口都按数字员工走）；linkId 不是它的关联时 404；
+     * 幂等，已经解除过时 removed 为 false。审计的操作人是登录的用户。
+     */
+    public ImLinkRemovedResponse revokeLinkByAdmin(String agentId, long linkId, String user) {
+        String operator = requireText(user, "操作人不能为空", 100);
+        String id = requireText(agentId, "数字员工编号不能为空", MAX_AGENT_ID_LENGTH);
+        linkService.requireOwned(id, linkId);
+        return new ImLinkRemovedResponse(linkId, linkService.revoke(linkId, LINK_REVOKED_BY_ADMIN, operator));
     }
 
     /**
@@ -840,12 +969,14 @@ public class ImBindingService {
         return new ImAccess(gateway, token);
     }
 
-    /** runMode 不传时取配置 agent.integration.defaultRunMode（默认 SERVER）。 */
+    /**
+     * runMode 只接受 SERVER（不分大小写）：本地运行已不再提供，本地 Agent 改为关联后与云端分身直连（Design 3.12）。
+     * 不传时取配置 agent.integration.defaultRunMode，配置里的值不是 SERVER 时 {@link ImAgentSettings} 已回落成 SERVER。
+     */
     private static String runMode(String requested, Settings config) {
         String value = requested == null || requested.isBlank() ? config.defaultRunMode() : requested.strip();
-        if (!AgentImBindingEntity.RUN_MODE_SERVER.equalsIgnoreCase(value)
-                && !AgentImBindingEntity.RUN_MODE_LOCAL.equalsIgnoreCase(value)) {
-            throw new IllegalArgumentException("runMode 只能是 SERVER 或 LOCAL");
+        if (!AgentImBindingEntity.RUN_MODE_SERVER.equalsIgnoreCase(value)) {
+            throw new IllegalArgumentException("runMode 只能是 SERVER");
         }
         return value.toUpperCase(Locale.ROOT);
     }

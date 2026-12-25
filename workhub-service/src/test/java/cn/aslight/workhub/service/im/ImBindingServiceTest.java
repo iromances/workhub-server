@@ -10,6 +10,7 @@ import cn.aslight.workhub.model.im.ImAccess;
 import cn.aslight.workhub.model.im.ImAgentBindRequest;
 import cn.aslight.workhub.model.im.ImAgentBindingResult;
 import cn.aslight.workhub.model.im.ImAgentCreateRequest;
+import cn.aslight.workhub.model.im.ImAgentCreateResult;
 import cn.aslight.workhub.model.im.ImAgentImView;
 import cn.aslight.workhub.model.im.ImAgentRenameRequest;
 import cn.aslight.workhub.model.im.ImAgentRenameResponse;
@@ -121,7 +122,7 @@ class ImBindingServiceTest {
 
     @Test
     void createAndBindBuildsAnEnabledAgentForTheOwnerAndStoresOnlyTheEncryptedToken() {
-        ImAgentBindingResult result = service.createAndBind(create("agt_shihao_001", "shihao"));
+        ImAgentCreateResult result = service.createAndBind(create("agt_shihao_001", "shihao"));
 
         assertEquals("石浩分身", result.name());
         assertEquals(MODEL, result.model());
@@ -163,8 +164,8 @@ class ImBindingServiceTest {
 
     @Test
     void createAndBindIsIdempotentOnTheImAgentId() {
-        ImAgentBindingResult first = service.createAndBind(create("agt_shihao_001", "shihao"));
-        ImAgentBindingResult second = service.createAndBind(create("agt_shihao_001", "shihao"));
+        ImAgentCreateResult first = service.createAndBind(create("agt_shihao_001", "shihao"));
+        ImAgentCreateResult second = service.createAndBind(create("agt_shihao_001", "shihao"));
 
         assertEquals(first, second, "重复调用返回第一次的结果");
         assertEquals(1, agentStore.size(), "不产生第二个员工");
@@ -245,7 +246,7 @@ class ImBindingServiceTest {
                 () -> service.createAndBind(create("agt-1", "shihao"))).category());
 
         ImAgentCreateRequest unreachable = new ImAgentCreateRequest("agt-2", "石浩分身", null,
-                new ImOwner("shihao", "石浩", null), new ImAccess("http://127.0.0.1:9", TOKEN));
+                new ImOwner("shihao", "石浩", null), new ImAccess("http://127.0.0.1:9", TOKEN), null, null);
         assertEquals(Category.UNREACHABLE, assertThrows(ImAgentClientException.class,
                 () -> service.createAndBind(unreachable)).category(), "连不上平台");
 
@@ -254,32 +255,43 @@ class ImBindingServiceTest {
     }
 
     @Test
-    void createAndBindHonoursTheRequestedRunModeAndFallsBackToTheConfiguredDefault() {
+    void createAndBindRunsOnlyOnTheServerWhetherOrNotARunModeIsGiven() {
+        // 配置里还留着 LOCAL（迁移之前的值）：回落成 SERVER，不传 runMode 时新建的绑定就是 SERVER
         configValues.put("defaultRunMode", "LOCAL");
-        platform.me("agt-local", "本地分身");
-        assertEquals("LOCAL", service.createAndBind(create("agt-local", "shihao")).runMode(), "不传时取配置的默认值");
+        platform.me("agt-default", "默认分身");
+        assertEquals("SERVER", service.createAndBind(create("agt-default", "shihao")).runMode(), "不传时取配置的默认值，本地运行已不再提供");
 
+        // 传了：只接受 SERVER，不分大小写
         platform.me("agt-server", "服务器分身");
         assertEquals("SERVER", service.createAndBind(new ImAgentCreateRequest("agt-server", "石浩分身", "server",
-                new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN))).runMode());
+                new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN), null, null)).runMode());
 
-        assertEquals("runMode 只能是 SERVER 或 LOCAL", reason(() -> service.createAndBind(
+        // LOCAL 和别的值都拒绝，文案点明只能 SERVER；参数不合法时不调平台、不留数据
+        platform.forgetRequests();
+        assertEquals("runMode 只能是 SERVER", reason(() -> service.createAndBind(
+                new ImAgentCreateRequest("agt-local", "本地分身", "LOCAL",
+                        new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN), null, null))));
+        assertEquals("runMode 只能是 SERVER", reason(() -> service.createAndBind(
                 new ImAgentCreateRequest("agt-bad", "石浩分身", "REMOTE",
-                        new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN)))));
+                        new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN), null, null))));
         assertEquals(2, db.count("pm_agent_integration_binding"));
+        assertEquals(2, agentStore.size());
+        assertTrue(platform.requests.isEmpty(), "参数不合法时不调平台");
     }
 
     @Test
     void invalidRequestsAreRejectedBeforeAnythingIsWritten() {
         assertEquals("agentId 不能为空", reason(() -> service.createAndBind(
-                new ImAgentCreateRequest(" ", "石浩分身", null, new ImOwner("shihao", "石浩", null), new ImAccess(platform.base, TOKEN)))));
+                new ImAgentCreateRequest(" ", "石浩分身", null, new ImOwner("shihao", "石浩", null),
+                        new ImAccess(platform.base, TOKEN), null, null))));
         assertEquals("owner 不能为空", reason(() -> service.createAndBind(
-                new ImAgentCreateRequest("agt-1", "石浩分身", null, null, new ImAccess(platform.base, TOKEN)))));
+                new ImAgentCreateRequest("agt-1", "石浩分身", null, null, new ImAccess(platform.base, TOKEN), null, null))));
         assertEquals("平台网关地址必须以 http:// 或 https:// 开头", reason(() -> service.createAndBind(
-                new ImAgentCreateRequest("agt-1", "石浩分身", null, new ImOwner("shihao", "石浩", null), new ImAccess("10.0.0.1:11010", TOKEN)))));
+                new ImAgentCreateRequest("agt-1", "石浩分身", null, new ImOwner("shihao", "石浩", null),
+                        new ImAccess("10.0.0.1:11010", TOKEN), null, null))));
         IllegalArgumentException leaked = assertThrows(IllegalArgumentException.class, () -> service.createAndBind(
                 new ImAgentCreateRequest("agt-1", "石浩分身", null, new ImOwner("shihao", "石浩", null),
-                        new ImAccess(platform.base, "abc\ndef"))));
+                        new ImAccess(platform.base, "abc\ndef"), null, null)));
         assertEquals("分身接入密钥含有空白或非 ASCII 字符", leaked.getMessage());
 
         assertEquals(0, db.count("pm_agent_integration_binding"));
@@ -757,7 +769,7 @@ class ImBindingServiceTest {
 
     private ImAgentCreateRequest create(String imAgentId, String owner) {
         return new ImAgentCreateRequest(imAgentId, "石浩分身", null, new ImOwner(owner, "石浩", null),
-                new ImAccess(platform.base, TOKEN));
+                new ImAccess(platform.base, TOKEN), null, null);
     }
 
     /** 绑定已有的请求；同时让假平台用 imAgentId 应答 /me。 */

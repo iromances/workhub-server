@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
-import static cn.aslight.workhub.model.im.AgentImBindingEntity.RUN_MODE_LOCAL;
 import static cn.aslight.workhub.model.im.AgentImBindingEntity.RUN_MODE_SERVER;
 import static cn.aslight.workhub.model.im.AgentImBindingEntity.STATUS_ACTIVE;
 import static cn.aslight.workhub.model.im.AgentImBindingEntity.STATUS_REMOVED;
@@ -133,11 +132,12 @@ class ImAgentMappersTest {
         assertEquals(1, bindings.markOffline(binding.getId()));
         assertEquals(0, bindings.markOffline(binding.getId()), "已离线时不重复写");
 
-        // 连接器只拿启用且服务器运行的绑定；密钥失效的不再心跳
-        bindings.insert(binding("agent-2", "agt-2", RUN_MODE_LOCAL, T2));
+        // 连接器拿启用中的绑定，按 id 排（运行方式现在只有 SERVER，查询里的 run_mode='SERVER' 只是多留的一道条件）；密钥失效的不再心跳
+        AgentImBindingEntity second = binding("agent-2", "agt-2", RUN_MODE_SERVER, T2);
+        bindings.insert(second);
         AgentImBindingEntity broken = binding("agent-3", "agt-3", RUN_MODE_SERVER, T3);
         bindings.insert(broken);
-        assertEquals(List.of(binding.getId(), broken.getId()), bindingIds(bindings.listConnectorBindings()));
+        assertEquals(List.of(binding.getId(), second.getId(), broken.getId()), bindingIds(bindings.listConnectorBindings()));
         assertEquals(1, bindings.markTokenInvalid(broken.getId(), T3), "密钥失效只在启用时生效一次");
         assertEquals(0, bindings.markTokenInvalid(broken.getId(), T3));
         AgentImBindingEntity invalid = bindings.findById(broken.getId());
@@ -145,7 +145,7 @@ class ImAgentMappersTest {
         assertEquals(Boolean.FALSE, invalid.getImOnline());
         assertEquals(1L, invalid.getVersion());
         assertEquals(0, bindings.markOnline(broken.getId(), T3), "心跳只对仍启用的绑定生效");
-        assertEquals(List.of(binding.getId()), bindingIds(bindings.listConnectorBindings()));
+        assertEquals(List.of(binding.getId(), second.getId()), bindingIds(bindings.listConnectorBindings()));
         assertEquals(List.of("agt-3", "agt-2", "agt-1"),
                 bindings.findAll().stream().map(AgentImBindingEntity::getImAgentId).toList(), "全部绑定，新的在前");
 
