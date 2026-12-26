@@ -10,6 +10,7 @@ import cn.aslight.workhub.service.ai.AiPersonalKeyService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -68,6 +69,17 @@ public class AiPersonalKeyController {
                 request.providerConfigId(),
                 clientIp(httpRequest)
         ));
+    }
+
+    /**
+     * 验证已保存的公共 AI 密钥：库里那把直接发最小请求并返回状态码，页面上不用把明文再带回来。
+     * 与在「我的」里填写公共密钥是同一批人：能改系统配置的管理员。
+     */
+    @PostMapping("/public-key/test")
+    @PreAuthorize("hasAuthority('system:config:update') or hasAuthority('system:config:manage')")
+    public ApiResponse<AiPersonalKeyTestResponse> testPublicKey(Authentication authentication,
+                                                                HttpServletRequest httpRequest) {
+        return ApiResponse.success(aiPersonalKeyService.testPublicKey(authentication.getName(), clientIp(httpRequest)));
     }
 
     private String clientIp(HttpServletRequest request) {

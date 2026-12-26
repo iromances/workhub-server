@@ -126,6 +126,7 @@ class AiPersonalKeyServiceTest {
         assertEquals(List.of("OWNER", "OWNER"), registered.privateEmployees().stream()
                 .map(AiPersonalKeyResponse.PrivateKeyEmployee::aiKeySource).toList(), "名下私有员工改用这把密钥");
         assertTrue(registered.publicKeyConfigured());
+        assertEquals("**********P2w9", registered.publicKeyMask(), "已保存的公共密钥在页面上只回显掩码");
         String stored = table.get().getSecretEncrypted();
         assertTrue(stored != null && stored.startsWith("ai:v1:"), "库里是 ai:v1: 前缀的密文");
         assertFalse(stored.contains(PLAIN), "库里没有明文");
@@ -184,6 +185,7 @@ class AiPersonalKeyServiceTest {
         assertEquals(List.of("NONE", "PROVIDER", "PROVIDER"), service.context("shihao").privateEmployees().stream()
                 .map(AiPersonalKeyResponse.PrivateKeyEmployee::aiKeySource).toList(), "删除后：ZCode 通道无法执行，公共密钥填不填都不兜底");
         assertFalse(service.context("shihao").publicKeyConfigured());
+        assertNull(service.context("shihao").publicKeyMask(), "未填写时没有掩码");
 
         verify(mapper, never()).listPrivateAgents(argThat(name -> !"shihao".equals(name)));
         assertFalse(json.writeValueAsString(service.context("shihao")).contains(PLAIN));
@@ -239,6 +241,31 @@ class AiPersonalKeyServiceTest {
         assertNull(seenAuthorization, "没有发出请求");
         verify(audit).operation(eq("shihao"), eq("system:personal-config:view"), eq("TEST"), eq("AI_PERSONAL_KEY"),
                 isNull(), isNull(), anyString(), eq("FAILURE"), eq("AI_KEY_NOT_CONFIGURED"), eq("10.0.0.9"));
+    }
+
+    /** 已保存的公共密钥不用重新粘贴就能验证：发出去的是库里那把，响应与审计里只有掩码；未填写时回固定原因码。 */
+    @Test
+    void testPublicKeyVerifiesTheStoredKeyWithoutBringingItBack() {
+        when(providerMapper.findAll()).thenReturn(List.of(provider(9L, "API", null)));
+        upstreamStatus = "200";
+        AiPersonalKeyTestResponse ok = service.testPublicKey("shihao", "10.0.0.9");
+        assertTrue(ok.ok());
+        assertEquals("Bearer sk-public-synthetic-P2w9", seenAuthorization, "发出去的是库里保存的那把");
+        assertFalse(json.writeValueAsString(ok).contains("sk-public"), "响应里没有密钥");
+
+        upstreamStatus = "403";
+        AiPersonalKeyTestResponse rejected = service.testPublicKey("shihao", "10.0.0.9");
+        assertFalse(rejected.ok());
+        assertTrue(rejected.message().contains("密钥无效"), rejected.message());
+        verify(audit).operation(eq("shihao"), eq("system:personal-config:view"), eq("TEST"), eq("AI_PUBLIC_KEY"),
+                isNull(), isNull(), argThat((String text) -> text.contains("**********P2w9") && text.contains("http=403")
+                        && !text.contains("sk-public")), eq("FAILURE"), anyString(), eq("10.0.0.9"));
+
+        when(sysConfigs.findPlainValue("ai", "publicApiKey")).thenReturn(null);
+        var missing = assertThrows(IllegalArgumentException.class, () -> service.testPublicKey("shihao", "10.0.0.9"));
+        assertTrue(missing.getMessage().startsWith("AI_KEY_NOT_CONFIGURED"), missing.getMessage());
+        verify(mapper, never()).insert(any(AiPersonalKeyEntity.class));
+        verify(mapper, never()).replaceSecret(anyLong(), anyString(), anyString(), anyString());
     }
 
     @Test

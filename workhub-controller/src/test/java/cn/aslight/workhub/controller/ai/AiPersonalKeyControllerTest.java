@@ -39,7 +39,7 @@ class AiPersonalKeyControllerTest {
     @Test
     void savePassesTheKeyOnlyToTheServiceAndAnswersWithTheMask() throws Exception {
         AiPersonalKeyResponse saved = new AiPersonalKeyResponse(true, "**********AbCd",
-                LocalDateTime.of(2026, 12, 26, 9, 0), null, 1, true,
+                LocalDateTime.of(2026, 12, 26, 9, 0), null, 1, true, "**********P2w9",
                 List.of(new AiPersonalKeyResponse.PrivateKeyEmployee("agent-1", "巡检助手", true, "OWNER")));
         when(service.save("shihao", PLAIN, "10.0.0.1")).thenReturn(saved);
         when(service.context("shihao")).thenReturn(saved);
@@ -54,6 +54,7 @@ class AiPersonalKeyControllerTest {
                 .andExpect(jsonPath("$.data.mask").value("**********AbCd"))
                 .andExpect(jsonPath("$.data.version").value(1))
                 .andExpect(jsonPath("$.data.publicKeyConfigured").value(true))
+                .andExpect(jsonPath("$.data.publicKeyMask").value("**********P2w9"))
                 .andExpect(jsonPath("$.data.privateEmployees[0].id").value("agent-1"))
                 .andReturn().getResponse().getContentAsString();
         assertFalse(body.contains(PLAIN), "响应不回显明文");
@@ -106,6 +107,26 @@ class AiPersonalKeyControllerTest {
                 .andReturn().getResponse().getContentAsString();
         assertFalse(tooLong.contains("x".repeat(513)));
         verifyNoInteractions(service);
+    }
+
+    /** 验证已保存的公共密钥：不带请求体，由服务直接用库里那把；接口限定给能改系统配置的管理员。 */
+    @Test
+    void testPublicKeyVerifiesTheStoredKeyForConfigAdministratorsOnly() throws Exception {
+        when(service.testPublicKey("shihao", LOCAL)).thenReturn(
+                new AiPersonalKeyTestResponse(true, 200, "接入9", "glm-x", 40L, "密钥可用"));
+        mockMvc.perform(post("/api/ai/personal-key/public-key/test")
+                        .principal(new UsernamePasswordAuthenticationToken("shihao", "")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.ok").value(true))
+                .andExpect(jsonPath("$.data.statusCode").value(200));
+        verify(service).testPublicKey("shihao", LOCAL);
+
+        var guard = AiPersonalKeyController.class.getMethod("testPublicKey",
+                org.springframework.security.core.Authentication.class, jakarta.servlet.http.HttpServletRequest.class)
+                .getAnnotation(org.springframework.security.access.prepost.PreAuthorize.class);
+        assertFalse(guard == null || !guard.value().equals(
+                "hasAuthority('system:config:update') or hasAuthority('system:config:manage')"),
+                "与在「我的」里填写公共密钥是同一批人");
     }
 
     /** 服务给出的固定原因码（没有可用于验证密钥的接入配置）原样回到提示里，响应仍然不含密钥。 */

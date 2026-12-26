@@ -26,6 +26,8 @@ public class AiPersonalKeyService {
 
     private static final String AUDIT_PERMISSION = "system:personal-config:view";
     private static final String AUDIT_TARGET = "AI_PERSONAL_KEY";
+    /** 已保存的公共 AI 密钥的验证记录：对象类型与个人密钥分开，便于按对象回看。 */
+    private static final String PUBLIC_AUDIT_TARGET = "AI_PUBLIC_KEY";
 
     private final AiPersonalKeyStore store;
     private final AiCredentialCryptoService crypto;
@@ -49,19 +51,21 @@ public class AiPersonalKeyService {
         this.json = json;
     }
 
-    /** 本人密钥的当前状态、公共 AI 密钥是否已填写，以及名下私有员工与各自当前使用的密钥来源。 */
+    /** 本人密钥的当前状态、公共 AI 密钥是否已填写及其掩码，以及名下私有员工与各自当前使用的密钥来源。 */
     public AiPersonalKeyResponse context(String userName) {
         var user = permissions.requireActiveUser(userName);
         var row = store.rowOf(user.getId());
         boolean configured = configured(row);
-        boolean publicKeyConfigured = resolver.publicKeyConfigured();
+        String publicKey = resolver.publicKey();
+        boolean publicKeyConfigured = publicKey != null;
         List<AiPersonalKeyResponse.PrivateKeyEmployee> employees = store.privateAgentsOf(user.getUserName()).stream()
                 .map(agent -> new AiPersonalKeyResponse.PrivateKeyEmployee(agent.id(), agent.name(), agent.enabled(),
                         resolver.resolve(agent.agentType(), agent.ownerName(), channelOf(agent)).source()))
                 .toList();
         return new AiPersonalKeyResponse(configured, configured ? row.getSecretMask() : null,
                 configured ? row.getModifyTime() : null, row == null ? null : row.getLastUsedAt(),
-                row == null || row.getVersion() == null ? 0 : row.getVersion(), publicKeyConfigured, employees);
+                row == null || row.getVersion() == null ? 0 : row.getVersion(), publicKeyConfigured,
+                publicKeyConfigured ? crypto.mask(publicKey) : null, employees);
     }
 
     /** 登记或替换：同一行复用，版本加一。 */
@@ -103,17 +107,33 @@ public class AiPersonalKeyService {
     public AiPersonalKeyTestResponse test(String userName, String apiKey, Long providerConfigId, String ip) {
         String operator = permissions.requireActiveUser(userName).getUserName();
         String plain = normalize(apiKey);
-        String mask = crypto.mask(plain);
+        return verifyAndAudit(operator, AUDIT_TARGET, "验证个人 AI 密钥 " + crypto.mask(plain), plain, providerConfigId, ip);
+    }
+
+    /**
+     * 验证已保存的公共 AI 密钥（2026-12-26 用户要求「配置好的回显下」）：库里那把直接发最小请求，页面上不用重新粘贴，
+     * 明文仍不出接口。能否使用由接口层按系统配置的编辑权限校验。
+     */
+    public AiPersonalKeyTestResponse testPublicKey(String userName, String ip) {
+        String operator = permissions.requireActiveUser(userName).getUserName();
+        String plain = resolver.publicKey();
+        if (plain == null) throw new IllegalArgumentException(REASON_NOT_CONFIGURED + " 公共 AI 密钥尚未填写");
+        return verifyAndAudit(operator, PUBLIC_AUDIT_TARGET, "验证公共 AI 密钥 " + crypto.mask(plain), plain, null, ip);
+    }
+
+    /** 发最小请求并记审计。target 是审计对象类型，summaryPrefix 形如「验证个人 AI 密钥 **********AbCd」。 */
+    private AiPersonalKeyTestResponse verifyAndAudit(String operator, String target, String summaryPrefix, String plain,
+                                                     Long providerConfigId, String ip) {
         AiKeyVerifier.Verification result;
         try {
             result = verifier.verify(providerConfigId, plain);
         } catch (IllegalArgumentException noTarget) {
-            audit(operator, "TEST", null, null, "验证个人 AI 密钥 " + mask, "FAILURE", REASON_NOT_CONFIGURED, ip);
+            audit(operator, "TEST", target, null, null, summaryPrefix, "FAILURE", REASON_NOT_CONFIGURED, ip);
             throw new IllegalArgumentException(REASON_NOT_CONFIGURED + " " + noTarget.getMessage());
         }
-        String summary = "验证个人 AI 密钥 " + mask + " provider=" + result.providerConfigId() + ", model=" + result.model()
+        String summary = summaryPrefix + " provider=" + result.providerConfigId() + ", model=" + result.model()
                 + ", http=" + (result.statusCode() == null ? "unreachable" : result.statusCode());
-        audit(operator, "TEST", null, null, summary, result.ok() ? "SUCCESS" : "FAILURE",
+        audit(operator, "TEST", target, null, null, summary, result.ok() ? "SUCCESS" : "FAILURE",
                 result.ok() ? null : messageOf(result), ip);
         return new AiPersonalKeyTestResponse(result.ok(), result.statusCode(), result.providerName(), result.model(),
                 result.durationMs(), messageOf(result));
@@ -159,6 +179,11 @@ public class AiPersonalKeyService {
 
     private void audit(String operator, String action, String targetId, String before, String after,
                        String result, String error, String ip) {
-        audit.operation(operator, AUDIT_PERMISSION, action, AUDIT_TARGET, targetId, before, after, result, error, ip);
+        audit(operator, action, AUDIT_TARGET, targetId, before, after, result, error, ip);
+    }
+
+    private void audit(String operator, String action, String target, String targetId, String before, String after,
+                       String result, String error, String ip) {
+        audit.operation(operator, AUDIT_PERMISSION, action, target, targetId, before, after, result, error, ip);
     }
 }
