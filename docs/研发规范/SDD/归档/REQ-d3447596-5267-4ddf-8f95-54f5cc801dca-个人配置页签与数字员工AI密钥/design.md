@@ -585,3 +585,12 @@ Q-4 至 Q-10、Q-12、Q-13 是这些指示没有覆盖、需要用户补充决�
   3. 前端：管理员区显示「已保存：<掩码>」；输入框有草稿时「验证」验草稿，没有草稿而已保存时验库里那把，结果前缀「已保存的密钥：」。
 - 安全：明文只在服务端内存里用于发请求；响应、审计、日志里只有掩码。个人密钥的验证逻辑不变，只是与公共密钥共用 `verifyAndAudit`。
 - 回滚：回退提交即可，没有数据变更。
+
+## 12. v1.8：验证读取返回内容里的错误，轮次失败带出上游说明（2026-12-26）
+
+- 起因：排查平台数字员工「CLI 协议执行失败」时，旧的公共 AI 密钥点「验证」是 HTTP 200，而同一把密钥的正式轮次全部被 AIServer 以业务码 1210（「参数 thinking 非法」）拒绝。`AiKeyVerifier` 只看状态码，AIServer 会用 2xx 状态包着错误，于是被拒的密钥也显示「密钥可用」。用户指出「但是验证是成功的啊」。
+- 验证（`AiKeyVerifier`）：请求不变，仍是以接入配置的默认模型发 `max_tokens=1` 的最小请求；新增读取返回内容——`error` 对象里的 `code` 与 `message`（Anthropic、OpenAI 风格），或顶层的 `code` 加 `msg` / `message`（智谱风格；`code` 为 0、200、success 视为成功）。取到错误即 `Verification.upstreamError` 非空，`ok()` 为假，状态码是 2xx 也一样。错误说明去掉密钥、过 `ServerFileContentMasker`、压成一行并截断到 160 字；其余正文不保存。正常补全或不是 JSON 时与原来一样只看状态码。
+- 文案（`AiPersonalKeyService.messageOf`）：2xx 而内容是错误时为「AIServer 拒绝了这条最小请求（HTTP 200，错误码 1210：…）」；非 2xx 的原有文案后面追加「（AIServer：…）」。接口结构不变（仍是 `AiPersonalKeyTestResponse.message`），前端不用改；审计里的失败原因同步带上游说明。
+- 轮次失败（`ZCodeChatConversation`）：非成功的 `turn.completed` 与错误载荷，对外文案在「ZCode 对话执行失败；错误类型 X」后追加「：<说明>」（去掉令牌、过掩码器、压成一行、截断 160 字）；服务端日志的 `Agent CLI failure` 一行带 `reason=<异常类别> <脱敏后的说明>`（`AgentChatExecutionService.logCliFailure`，2026-12-26 已合入 main）。
+- 局限：验证只证明密钥能通过鉴权并以默认模型完成一条最小请求，不带推理参数；CLI 正式请求是否被上游接受仍以实际轮次为准。是否让验证请求模拟 CLI 的参数，本版不做，待用户决定。
+- 回滚：回退提交即可，没有数据与接口结构变更。
