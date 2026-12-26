@@ -34,6 +34,7 @@ class AiKeyVerifierTest {
     private String seenApiKeyHeader;
     private String seenBody;
     private String answer;
+    private String answerBody = "{}";
 
     @BeforeEach
     void setUp() throws Exception {
@@ -43,7 +44,7 @@ class AiKeyVerifierTest {
             seenAuthorization = exchange.getRequestHeaders().getFirst("Authorization");
             seenApiKeyHeader = exchange.getRequestHeaders().getFirst("x-api-key");
             seenBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+            byte[] body = answerBody.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(Integer.parseInt(answer), body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
@@ -87,6 +88,34 @@ class AiKeyVerifierTest {
         answer = "401";
         assertFalse(verifier.verify(1L, DRAFT).ok());
         assertEquals(401, verifier.verify(1L, DRAFT).statusCode());
+    }
+
+    /** AIServer 会用 2xx 状态包着错误：只看状态码会把被拒的密钥判成可用。返回内容里的错误码与说明要带出来（压成一行、去掉密钥、截断）。 */
+    @Test
+    void anErrorWrappedInASuccessStatusIsStillAFailure() {
+        when(providers.findById(1L)).thenReturn(provider(1L, "API", null, "OPENAI_COMPATIBLE"));
+        var verifier = new AiKeyVerifier(providers, json);
+
+        answerBody = "{\"error\":{\"code\":\"1210\",\"message\":\"参数 thinking 非法，\\n请检查文档 " + DRAFT + "\"}}";
+        var rejected = verifier.verify(1L, DRAFT);
+        assertFalse(rejected.ok(), "HTTP 200 但内容是错误");
+        assertEquals(200, rejected.statusCode());
+        assertEquals("错误码 1210：参数 thinking 非法， 请检查文档 [REDACTED]", rejected.upstreamError());
+
+        answerBody = "{\"code\":1210,\"msg\":\"参数非法\"}";
+        assertEquals("错误码 1210：参数非法", verifier.verify(1L, DRAFT).upstreamError(), "智谱风格：错误码与说明在顶层");
+
+        answerBody = "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}";
+        assertEquals("invalid x-api-key", verifier.verify(1L, DRAFT).upstreamError(), "没有错误码时只留说明");
+
+        answerBody = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"id\":\"resp-1\"}";
+        assertTrue(verifier.verify(1L, DRAFT).ok(), "正常的补全响应不受影响");
+
+        answerBody = "{\"code\":0,\"msg\":\"success\",\"data\":{\"id\":\"resp-2\"}}";
+        assertTrue(verifier.verify(1L, DRAFT).ok(), "把结果包在 code/msg/data 里且 code 表示成功的网关不受影响");
+
+        answerBody = "<html>login</html>";
+        assertTrue(verifier.verify(1L, DRAFT).ok(), "不是 JSON 时沿用只看状态码的结论");
     }
 
     /** 真实部署里的 ZCode 通道：接入配置没有 API 地址，地址在本机 ZCode 个人配置里；用的是草稿密钥，不是配置里的密钥。 */

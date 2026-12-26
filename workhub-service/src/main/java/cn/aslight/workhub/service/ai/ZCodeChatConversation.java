@@ -217,13 +217,13 @@ public final class ZCodeChatConversation implements ChatConversation {
         if ("turn.failed".equals(type)) {
             requireTurn(event);
             cancelBackgroundWatchdog();
-            throw invalid("对话执行失败；错误类型 " + safeCode(payload.path("error").path("code").asText()));
+            throw invalid("对话执行失败；错误类型 " + safeCode(payload.path("error").path("code").asText()) + errorDetail(payload.path("error")));
         }
         if ("turn.completed".equals(type)) {
             requireTurn(event);
             if (!"success".equals(payload.path("resultType").asText())) {
                 cancelBackgroundWatchdog();
-                throw invalid("对话未成功完成：" + safeCode(payload.path("resultType").asText()));
+                throw invalid("对话未成功完成：" + safeCode(payload.path("resultType").asText()) + errorDetail(payload.path("error")));
             }
             // 实际协议允许后台任务先结束，主轮完成后再由 CLI 另起一轮投递结果。
             int running = backgroundRunning();
@@ -524,4 +524,17 @@ public final class ZCodeChatConversation implements ChatConversation {
     private void send(Object value) throws IOException { input.write((json.writeValueAsString(value) + "\n").getBytes(StandardCharsets.UTF_8)); input.flush(); }
     private static String safeCode(String code) { return code != null && code.matches("[A-Za-z0-9_-]{1,80}") ? code : "unknown"; }
     private static IllegalArgumentException invalid(String reason) { return new IllegalArgumentException("ZCode " + reason); }
+
+    /**
+     * CLI 转述的上游错误说明，跟在错误类型后面，供服务端日志定位原因（执行器只把这段文字写进日志，不返回给使用者）。
+     * 与协议请求被拒绝时的处理一致：去掉本轮令牌，过掩码器，压成一行并截断；没有说明时返回空串。
+     */
+    private String errorDetail(JsonNode error) {
+        String detail = error.path("message").asText("");
+        if (detail.isBlank()) return "";
+        if (token != null && !token.isBlank()) detail = detail.replace(token, "[REDACTED]");
+        detail = new ServerFileContentMasker().mask(detail).replaceAll("\\s+", " ").trim();
+        if (detail.length() > 160) detail = detail.substring(0, 160) + "…";
+        return detail.isBlank() ? "" : "：" + detail;
+    }
 }

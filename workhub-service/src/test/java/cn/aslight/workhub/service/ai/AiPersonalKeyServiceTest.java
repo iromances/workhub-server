@@ -57,6 +57,7 @@ class AiPersonalKeyServiceTest {
     private AiPersonalKeyService service;
     private HttpServer upstream;
     private String upstreamStatus;
+    private String upstreamBody = "{\"status\":\"OK\"}";
     private String seenAuthorization;
     private String seenPath;
     private String seenBody;
@@ -98,7 +99,7 @@ class AiPersonalKeyServiceTest {
             seenPath = exchange.getRequestURI().getPath();
             seenAuthorization = exchange.getRequestHeaders().getFirst("Authorization");
             seenBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            byte[] body = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            byte[] body = upstreamBody.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(Integer.parseInt(upstreamStatus), body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
@@ -230,6 +231,28 @@ class AiPersonalKeyServiceTest {
         error.getAllValues().forEach(text -> assertTrue(text == null || !text.contains(DRAFT), "失败原因里没有密钥"));
         assertTrue(after.getAllValues().getFirst().contains("**********Key1"), "审计带掩码");
         assertTrue(after.getAllValues().getFirst().contains("http=200"));
+    }
+
+    /** AIServer 用 200 包着错误时，验证按未通过算，并把返回内容里的错误码与说明告诉使用者；审计与响应里没有密钥。 */
+    @Test
+    void anErrorWrappedInHttp200FailsTheVerificationWithTheUpstreamReason() {
+        when(providerMapper.findAll()).thenReturn(List.of(provider(9L, "API", null)));
+        upstreamStatus = "200";
+        upstreamBody = "{\"error\":{\"code\":\"1210\",\"message\":\"参数非法 " + DRAFT + "\"}}";
+
+        var rejected = service.test("shihao", DRAFT, null, "10.0.0.9");
+        assertFalse(rejected.ok());
+        assertEquals(200, rejected.statusCode());
+        assertTrue(rejected.message().contains("AIServer 拒绝了这条最小请求"), rejected.message());
+        assertTrue(rejected.message().contains("错误码 1210"), rejected.message());
+        assertFalse(rejected.message().contains(DRAFT), "说明里去掉了密钥");
+        var error = ArgumentCaptor.forClass(String.class);
+        verify(audit).operation(eq("shihao"), eq("system:personal-config:view"), eq("TEST"), eq("AI_PERSONAL_KEY"),
+                isNull(), isNull(), anyString(), eq("FAILURE"), error.capture(), eq("10.0.0.9"));
+        assertFalse(error.getValue().contains(DRAFT), "审计里没有密钥");
+
+        upstreamBody = "{\"status\":\"OK\"}";
+        assertTrue(service.test("shihao", DRAFT, null, "10.0.0.9").ok(), "正常的 200 仍是可用");
     }
 
     /** 没有可直达 AIServer 的接入配置时返回固定文案 AI_KEY_NOT_CONFIGURED，并记一条失败的审计。 */

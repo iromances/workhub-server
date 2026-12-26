@@ -9,7 +9,7 @@
 | 需求名称与编码 | 个人配置页签与数字员工 AI 密钥（REQ-d3447596-5267-4ddf-8f95-54f5cc801dca） |
 | 所属项目或业务线 | 工作台（BL000000） |
 | 涉及仓库与功能域 | `workhub-server`：数字员工定义、访问与工具准入、AI 密钥、执行与 CLI 中继、系统配置、菜单权限。`workhub-web`：数字员工创建、列表、配置与对话、系统配置页、MCP 页、轮次详情 |
-| 版本与状态 | v1.7（2026-12-26 追加 T-09：已保存公共密钥的回显与验证，见 §11）。v1.6。2026-12-26 用户指示「数字员工也开发好吧」，按九项默认做法开发完成；同日用户给出六条调整（文案改「我的」、令牌入口、菜单平级、超过 5 个再排队、身份创建后不能改、模型可以切换），已全部改完并通过本地验证。T-08 的真实环境验证尚未执行。2026-12-26 合入 main。规格随代码归档在仓库 `docs/研发规范/SDD/归档`；工作台文档库尚未写入 |
+| 版本与状态 | v1.8（2026-12-26 追加 T-10：验证读取返回内容里的错误，见 §12，待用户确认合入）。v1.7（2026-12-26 追加 T-09：已保存公共密钥的回显与验证，见 §11）。v1.6。2026-12-26 用户指示「数字员工也开发好吧」，按九项默认做法开发完成；同日用户给出六条调整（文案改「我的」、令牌入口、菜单平级、超过 5 个再排队、身份创建后不能改、模型可以切换），已全部改完并通过本地验证。T-08 的真实环境验证尚未执行。2026-12-26 合入 main。规格随代码归档在仓库 `docs/研发规范/SDD/归档`；工作台文档库尚未写入 |
 | 代码基线 | `workhub-server` 分支 `fix/patrol-polish-8537152e`（`b415084b` 之后）；`workhub-web` 同名分支（`688b4d6` 之后）。2026-12-26 合入 main，不代表部署版本 |
 | 研发分支 | 按用户要求在两个仓库原有的 `fix/patrol-polish-8537152e` 上继续开发，未切分支；2026-12-26 合入 main |
 | 负责人 | 待确认 |
@@ -332,3 +332,14 @@ Q-7 若要改成「工具按发起人本人的数据权限收紧」，或 Q-12 �
 - 验证（2026-12-26 17:28）：`AiPersonalKeyServiceTest` 6 个（新增 1）、`AiPersonalKeyControllerTest` 5 个（新增 1）、`AiKeyResolverTest` 3 个，全部通过；前端 `node --test` 368 个通过，`vue-tsc --noEmit` 无错误。
 - 状态：2026-12-26 需求发起人回复「合入」。`git fetch origin` 后两个仓库的 `main` 都与分支基线相同（`workhub-server` a6921a24、`workhub-web` ad26a35），没有前进。功能分支 `fix/public-key-verify-saved-d3447596`：`workhub-server` `da2dd1bd`、`workhub-web` `e85a338`。在主工作区用 `--no-ff` 合入并推送：`workhub-server` 合并提交 `c3afa0a8`（a6921a24..c3afa0a8），`workhub-web` 合并提交 `ec04233`（ad26a35..ec04233）。功能分支没有推送到远端。
 - 没有做的：部署（本机开发后端需重启，前端开发服务刷新页面即可；Windows 服务器待其更新 `main`）；在真实上游验证已保存的公共密钥，留给合入生效后点「验证」核对。
+
+## 12. T-10：验证读取返回内容里的错误，轮次失败带出上游说明（v1.8，2026-12-26）
+
+- 来源：用户 2026-12-26「但是验证是成功的啊」（Design §12）。分支：`workhub-server` `fix/cli-turn-failure-detail`，只涉及后端。
+- 改动：
+  - `AiKeyVerifier`：`Verification` 新增 `upstreamError`，`ok()` 同时要求没有上游错误；新增 `upstreamError(body, apiKey)` 解析返回内容。
+  - `AiPersonalKeyService.messageOf`：2xx 包着错误与非 2xx 的文案带上游错误。
+  - `ZCodeChatConversation`：失败文案追加错误说明；`AgentChatExecutionService.logCliFailure` 带 `reason=`（提交 68ea3f68，已合入 main）。
+- 验证（2026-12-26）：`AiKeyVerifierTest` 4 个（新增 1，覆盖 `error` 对象、顶层 `code`、仅 `type` 加 `message`、正常补全、`code=0`、非 JSON）、`AiPersonalKeyServiceTest` 7 个（新增 1）、`AiPersonalKeyControllerTest` 5 个、`ZCodeChatConversationTest` 19 个（扩展 1），全部通过。真实 AIServer 上的验证留给合入重启后在「我的」点「验证」核对。
+- 状态：已提交，待用户确认合入。提交 d07ebe04（轮次失败说明）、2dcdffd4（验证读取返回内容）。
+- 没有做的：验证请求不带推理参数，复现不了 1210 这类只在正式请求里出现的拒绝；是否让验证请求模拟 CLI 的参数，待用户决定。

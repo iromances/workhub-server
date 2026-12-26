@@ -168,12 +168,15 @@ public class AiPersonalKeyService {
     private static String messageOf(AiKeyVerifier.Verification result) {
         if (result.statusCode() == null) return "无法连接 AIServer，请稍后重试，或联系管理员检查接入配置";
         int status = result.statusCode();
+        // AIServer 可能用 2xx 状态包着错误：这时只有返回内容里的错误码与说明能说明原因
+        String upstream = result.upstreamError() == null ? "" : "（AIServer：" + result.upstreamError() + "）";
         if (result.ok()) return "密钥可用";
+        if (status >= 200 && status < 300) return "AIServer 拒绝了这条最小请求（HTTP " + status + "，" + result.upstreamError() + "）";
         return switch (status) {
-            case 401, 403 -> "密钥无效或无权使用模型 " + result.model();
-            case 404 -> "接入的地址或模型不存在，请联系管理员检查接入配置";
-            case 429 -> "请求过于频繁或额度不足";
-            default -> status >= 500 ? "AIServer 暂时不可用（HTTP " + status + "）" : "AIServer 返回 HTTP " + status;
+            case 401, 403 -> "密钥无效或无权使用模型 " + result.model() + upstream;
+            case 404 -> "接入的地址或模型不存在，请联系管理员检查接入配置" + upstream;
+            case 429 -> "请求过于频繁或额度不足" + upstream;
+            default -> status >= 500 ? "AIServer 暂时不可用（HTTP " + status + "）" + upstream : "AIServer 返回 HTTP " + status + upstream;
         };
     }
 

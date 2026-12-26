@@ -257,6 +257,23 @@ class ZCodeChatConversationTest {
         var failure = assertThrows(IllegalArgumentException.class, () ->
                 conversation.accept(event(2, "turn.failed", Map.of("error", Map.of("code", "PROVIDER_503"), "inputId", inputId))));
         assertTrue(failure.getMessage().contains("PROVIDER_503"));
+        assertEquals("ZCode 对话执行失败；错误类型 PROVIDER_503", failure.getMessage(), "上游没有给说明时只有错误类型");
+
+        // 上游给了说明时跟在类型后面（供服务端日志定位）：压成一行并截断，去掉两端的空白
+        var explained = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"),
+                null, selection(), "问题", null, null, new Recorded());
+        var explainedOut = new ByteArrayOutputStream();
+        explained.start(stub(explainedOut));
+        assertEquals("session/create", request(explainedOut).path("method").asText());
+        assertNull(explained.accept(parse(createResult())));
+        assertEquals("session/subscribe", request(explainedOut).path("method").asText());
+        assertNull(explained.accept(parse("{\"id\":\"wh-subscribe\",\"result\":{\"sessionId\":\"sess-1\",\"events\":[],\"eventSeq\":0}}")));
+        String explainedInput = request(explainedOut).path("params").path("inputId").asText();
+        assertNull(explained.accept(parse("{\"id\":\"wh-send\",\"result\":{\"sessionId\":\"sess-1\",\"accepted\":true}}")));
+        explained.accept(event(1, "turn.started", Map.of("inputId", explainedInput)));
+        var withDetail = assertThrows(IllegalArgumentException.class, () -> explained.accept(event(2, "turn.failed",
+                Map.of("error", Map.of("code", 1210, "message", "  参数 thinking 非法，\n请检查文档 "), "inputId", explainedInput))));
+        assertEquals("ZCode 对话执行失败；错误类型 1210：参数 thinking 非法， 请检查文档", withDetail.getMessage());
     }
 
     // ---- 后台子代理：主会话先结束本轮时不收口，等 CLI 发起的续接轮次（REQ-8537152e v1.5） ----
