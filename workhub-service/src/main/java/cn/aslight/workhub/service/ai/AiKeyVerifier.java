@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.ai;
 
 import cn.aslight.workhub.dao.ai.AiProviderConfigMapper;
+import cn.aslight.workhub.mcp.security.ServerFileContentMasker;
 import cn.aslight.workhub.model.ai.AiProviderConfigEntity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,14 +22,15 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * 验证一把 AI 密钥能不能在 AIServer 上使用（REQ-d3447596）：以接入配置的默认模型发一条 max_tokens=1 的最小请求，只看上游状态码。
+ * 验证一把 AI 密钥能不能在 AIServer 上使用（REQ-d3447596）：以接入配置的默认模型发一条 max_tokens=1 的最小请求，
+ * 看上游状态码，也看返回内容里有没有错误——AIServer 会用 2xx 状态包着错误（2026-12-26 实测错误码 1210），只看状态码会把被拒的密钥判成可用。
  * 请求目标与数字员工轮次实际走的通道一致：
  * <ul>
  *   <li>API 通道：接入配置的 API 地址与协议；</li>
  *   <li>ZCode 通道：服务器 ZCode 个人配置里，默认模型所在供应商的 api-key 接入，与中继转发的目标相同；</li>
  *   <li>Codex 通道：接入配置的 API 地址与 Responses 协议，没有地址时无法验证。</li>
  * </ul>
- * 不读取、不记录也不返回上游的响应正文，草稿密钥不落日志。
+ * 响应正文只用来取错误码与一句说明：去掉密钥、过掩码器、压成一行并截断，不保存其余内容；草稿密钥不落日志。
  */
 @Component
 public class AiKeyVerifier {
@@ -44,10 +46,20 @@ public class AiKeyVerifier {
         this.json = json;
     }
 
-    /** 验证结果：所用接入、模型、上游状态码与耗时。连接失败时 statusCode 为空。 */
-    public record Verification(Long providerConfigId, String providerName, String model, Integer statusCode, long durationMs) {
-        public boolean ok() { return statusCode != null && statusCode >= 200 && statusCode < 300; }
+    /**
+     * 验证结果：所用接入、模型、上游状态码与耗时。连接失败时 statusCode 为空。
+     * upstreamError 是返回内容里的错误（错误码与一句说明，已脱敏截断）；状态码是 2xx 而内容是错误时它非空，验证按失败算。
+     */
+    public record Verification(Long providerConfigId, String providerName, String model, Integer statusCode, long durationMs,
+                               String upstreamError) {
+        public Verification(Long providerConfigId, String providerName, String model, Integer statusCode, long durationMs) {
+            this(providerConfigId, providerName, model, statusCode, durationMs, null);
+        }
+        public boolean ok() { return statusCode != null && statusCode >= 200 && statusCode < 300 && upstreamError == null; }
     }
+
+    /** 这些顶层 code 表示成功（部分网关把结果包在 code/msg/data 里）。 */
+    private static final java.util.Set<String> SUCCESS_CODES = java.util.Set.of("0", "200", "success");
 
     /** 验证目标：AIServer 的基址、协议路由与模型。 */
     private record Endpoint(String url, String route, String model) { }
@@ -83,9 +95,11 @@ public class AiKeyVerifier {
             if (provider == null) throw new IllegalArgumentException("没有可用于验证密钥的接入配置");
         }
         Integer statusCode = null;
+        String upstreamError = null;
         try {
             HttpResponse<String> response = AiHttpExecutor.send(request(endpoint, apiKey), provider, TIMEOUT_SECONDS);
             statusCode = response.statusCode();
+            upstreamError = upstreamError(response.body(), apiKey);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception unreachable) {
@@ -93,7 +107,56 @@ public class AiKeyVerifier {
                     provider.getId(), unreachable.getClass().getSimpleName());
         }
         return new Verification(provider.getId(), provider.getProviderName(), endpoint.model(), statusCode,
-                (System.nanoTime() - startedAt) / 1_000_000);
+                (System.nanoTime() - startedAt) / 1_000_000, upstreamError);
+    }
+
+    /**
+     * 返回内容里的错误：Anthropic、OpenAI 风格在 error 对象里（code / type / message），智谱风格把 code 与 msg 放在顶层。
+     * 只取错误码与一句说明：去掉密钥、过掩码器、压成一行并截断。正常补全或不是 JSON 时返回 null。
+     */
+    String upstreamError(String body, String apiKey) {
+        if (body == null || body.isBlank()) return null;
+        tools.jackson.databind.JsonNode root;
+        try {
+            root = json.readTree(body);
+        } catch (RuntimeException notJson) {
+            return null;
+        }
+        if (!root.isObject()) return null;
+        String code = null;
+        String message = null;
+        var error = root.get("error");
+        if (error != null && !error.isNull()) {
+            if (error.isObject()) {
+                code = text(error.get("code"));
+                message = firstText(error.get("message"), error.get("msg"), error.get("type"));
+            } else {
+                message = error.asText();
+            }
+        } else if (root.get("code") != null && (root.get("msg") != null || root.get("message") != null)
+                && !SUCCESS_CODES.contains(text(root.get("code")))) {
+            code = text(root.get("code"));
+            message = firstText(root.get("msg"), root.get("message"));
+        }
+        if (code == null && (message == null || message.isBlank())) return null;
+        String detail = message == null ? "" : message;
+        if (code != null) detail = detail.isBlank() ? "错误码 " + code : "错误码 " + code + "：" + detail;
+        if (apiKey != null && !apiKey.isBlank()) detail = detail.replace(apiKey, "[REDACTED]");
+        detail = new ServerFileContentMasker().mask(detail).replaceAll("\\s+", " ").trim();
+        if (detail.length() > 160) detail = detail.substring(0, 160) + "…";
+        return detail.isBlank() ? null : detail;
+    }
+
+    private static String text(tools.jackson.databind.JsonNode node) {
+        return node == null || node.isNull() || node.isContainer() ? null : node.asText().trim();
+    }
+
+    private static String firstText(tools.jackson.databind.JsonNode... nodes) {
+        for (var node : nodes) {
+            String text = text(node);
+            if (text != null && !text.isEmpty()) return text;
+        }
+        return null;
     }
 
     private HttpRequest request(Endpoint endpoint, String apiKey) throws IOException {
