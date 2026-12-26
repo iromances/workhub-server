@@ -8,7 +8,7 @@
 | 涉及仓库与功能域 | 沿用 Proposal：`workhub-server` 的 `workhub-service`（模型解析 `AiCliType`、预检投影 `AgentCliIsolation`、配置表单可用性 `AgentConfigurationModelService`）及单测 |
 | 所属项目或业务线（适用时） | 工作台（BL000000） |
 | 对应 Proposal 版本 | v1.1 |
-| 状态 | v1.1 草案，需求发起人未作答方案选择；已在 `fix/` 分支实施并验证（见 Tasks），合入与推送待复核 |
+| 状态 | v1.1；2026-12-26 需求发起人回复「合入」，按 v1.1 合入 `main`（事实见 Tasks T-04）。未填写“已批准” |
 | 当前事实核对环境、分支、时间 | 本机 Mac 开发后端（IDEA 启动，pid 83430，代码为 123c2af5 之前的本地 `main`）；`workhub-server` `main`=`origin/main`=123c2af5；2026-12-26 12:40–12:52 |
 
 ## 1. 现状与证据
