@@ -98,11 +98,7 @@ public class McpPersonalTokenService {
             }
         }
 
-        McpRolePolicyService.EffectiveRoleGrant grant = rolePolicyService.evaluateForUser(
-                user.getId(), user.getUserName(), tier);
-        if (!grant.authorized()) {
-            throw new IllegalStateException("当前账号所属角色未获授外部 MCP 权限，无法创建令牌");
-        }
+        // 2026-12-26 用户结论：没有客户端授权也允许创建令牌，使用时才提示未授权（见 McpAuthorizationService 的调用提示）。
 
         String rawToken = McpCryptoSupport.randomToken(PAT_PREFIX, 32);
         McpPersonalTokenEntity entity = new McpPersonalTokenEntity();
