@@ -420,6 +420,92 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
         assertTrue(prompts.getLast().contains("用户亲自确认"));
     }
 
+    /** 与 2026-12-26 开发机的状态相同：正式存储的标识文件不在本机，库里的记忆头仍指向它。返回留作恢复的副本。 */
+    private Path loseStorage() throws Exception {
+        Path identity = memoryStore.root.resolve(".memory-store").resolve(".identity");
+        Path kept = Files.createTempFile(workspaceRoot, "identity-", ".keep");
+        Files.copy(identity, kept, StandardCopyOption.REPLACE_EXISTING);
+        Files.delete(identity);
+        return kept;
+    }
+
+    private String mode(AgentRunEntity run) {
+        return jdbc.queryForObject("SELECT memory_mode FROM pm_agent_memory_context WHERE run_id=?", String.class, run.id());
+    }
+
+    private int degradedAudits() {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_audit WHERE object_type='MEMORY' AND action='MEMORY_DEGRADED'",
+                Integer.class);
+    }
+
+    @Test void storageLossDegradesTheTurnToRunWithoutMemoryAndReadingResumesWhenStorageReturns() throws Exception {
+        String agent = multi().id();
+        write(agent, test, "item", "仅限测试环境的材料");
+        String conversation = chat(agent, test);
+        execute(send(agent, conversation, "带上记忆回答"), "首轮");
+        assertTrue(prompts.getLast().contains("仅限测试环境的材料"));
+
+        Path kept = loseStorage();
+        int degraded = degradedAudits();
+        var run = send(agent, conversation, "存储不可用后继续回答");
+        execute(run, "降级后的回复");
+        assertFalse(prompts.getLast().contains("仅限测试环境的材料"));
+        assertTrue(prompts.getLast().contains(AgentMemoryRuntime.DEGRADED_NOTICE));
+        assertEquals("NONE", mode(run));
+        assertEquals(degraded + 1, degradedAudits());
+        assertTrue(store.events(run.id()).stream().anyMatch(e -> e.kind().equals("MEMORY_DEGRADED")));
+        assertEquals(1, memoryStore.head(agent).generation());
+        // 记忆管理不降级：存储核验不过时照旧拒绝，不把丢失说成空记忆
+        assertEquals("MEMORY_STORE_UNAVAILABLE", assertThrows(AgentMemoryException.class,
+                () -> memory.list(agent, "owner", test)).code());
+
+        Files.copy(kept, memoryStore.root.resolve(".memory-store").resolve(".identity"));
+        Files.delete(kept);
+        execute(send(agent, conversation, "存储恢复后再读"), "已读");
+        assertTrue(prompts.getLast().contains("仅限测试环境的材料"));
+        assertFalse(prompts.getLast().contains(AgentMemoryRuntime.DEGRADED_NOTICE));
+        assertEquals(degraded + 1, degradedAudits());
+    }
+
+    @Test void degradedCliTurnGetsNoMemoryCopyAndRefusesMemoryToolsAsUnavailable() throws Exception {
+        useCliChannel();
+        String agent = multi().id();
+        write(agent, test, "item", "仅限测试环境的材料");
+        var run = send(agent, chat(agent, test), "存储不可用时执行");
+        Path kept = loseStorage();
+        try (var turn = begin(run)) {
+            assertFalse(turn.enabled());
+            assertTrue(Files.readString(turn.root().resolve("AGENTS.md")).contains(AgentMemoryRuntime.DEGRADED_NOTICE));
+            try (var files = Files.walk(turn.root())) {
+                assertTrue(files.noneMatch(path -> path.getFileName().toString().equals("item.md")));
+            }
+            assertEquals("MEMORY_STORE_UNAVAILABLE", assertThrows(AgentMemoryException.class,
+                    () -> memory.saveForChatRun("memo", "", null, "降级期间不能保存")).code());
+            commit(run, turn);
+        } finally {
+            Files.copy(kept, memoryStore.root.resolve(".memory-store").resolve(".identity"));
+            Files.delete(kept);
+        }
+        assertEquals("COMPLETED", store.get(run.id()).status());
+        assertEquals("NONE", mode(run));
+        assertEquals(1, memoryStore.head(agent).generation());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_memory_version WHERE agent_id=?", Integer.class, agent));
+    }
+
+    @Test void reasonsOtherThanStorageLossStillStopTheTurn() throws Exception {
+        String agent = multi().id();
+        write(agent, test, "item", "材料");
+        var run = send(agent, chat(agent, test), "迁移未完成时不能降级");
+        jdbc.update("UPDATE pm_agent_memory_head SET state='MIGRATING' WHERE agent_id=?", agent);
+        int degraded = degradedAudits();
+        var gateway = mock(AiGatewayClient.class);
+        // 只有存储核验不过才降级：迁移未完成等其余拒绝原因照旧中止本轮
+        assertEquals("MIGRATION_CONFLICT", assertThrows(AgentMemoryException.class,
+                () -> dispatcher(null, gateway, workspaces, memory).execute(run.id(), run.ownerToken())).code());
+        verifyNoInteractions(gateway);
+        assertEquals(degraded, degradedAudits());
+    }
+
     @Test void actualRequestKeepsTheWholeQuestionAtTheGlobalLimitAndSkipsOversizedCalls() {
         String id = multi().id();
         write(id, null, "a", "一条参考");

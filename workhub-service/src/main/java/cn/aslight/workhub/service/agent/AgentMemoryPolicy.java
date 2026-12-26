@@ -67,6 +67,7 @@ final class AgentMemoryPolicy {
                 scope == null ? null : scope.environmentCode(), null, null, 0, 0, "QUEUED", null, null));
     }
 
+    /** 模式只允许收窄：存储核验不过而降级的轮次按 NONE 执行，其余来源、发起人和范围仍须与入队时一致。 */
     static void validate(AgentAccessService access, AgentToolContext tools, AgentConversationEntity chat,
                          AgentDefinitionEntity agent, Context ctx, Binding binding) {
         if (ctx == null || agent == null || chat == null || binding == null
@@ -77,7 +78,8 @@ final class AgentMemoryPolicy {
                 || ctx.memoryMode() != Mode.NONE && !Objects.equals(binding.scope(), ctx.scope())
                 || !Objects.equals(chat.sourceRef(), ctx.sourceRef()) || !chat.source().equals(ctx.source())
                 || ctx.actorId() != access.accountId(tools.requestedBy())
-                || mode(chat, agent, tools.requestedBy(), ctx.scope()) != ctx.memoryMode()) {
+                || mode(chat, agent, tools.requestedBy(), ctx.scope()) != ctx.memoryMode()
+                && ctx.memoryMode() != Mode.NONE) {
             throw new AccessDeniedException("记忆授权上下文不再有效");
         }
         access.requireRunAuthorization(tools);
