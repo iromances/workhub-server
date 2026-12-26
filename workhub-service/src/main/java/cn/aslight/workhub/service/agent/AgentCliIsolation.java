@@ -144,7 +144,8 @@ final class AgentCliIsolation implements AgentCliLauncher {
             validateBuiltin(json.readTree(builtin));
             write(root, root.resolve("turn/builtin.json"), builtin);
         }
-        if (matches != 1) throw isolation();
+        // 到这里供应商标识在运行机器上没有可用的供应商规则。客户端仍只看到固定的隔离文案（见 prepare），日志里写明是哪个模型、哪个供应商。
+        if (matches != 1) throw new IllegalArgumentException(AiCliType.unregisteredReason(model, personal));
     }
 
     /** 只允许无认证材料的内置定义。个人供应商配置始终由上面的白名单重建。 */

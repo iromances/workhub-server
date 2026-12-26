@@ -51,25 +51,64 @@ public final class AiCliType {
         return java.util.Map.of("providerId", model.substring(0, split), "modelId", model.substring(split + 1), "options", java.util.Map.of("reasoningLevel", reasoning));
     }
 
-    /** 模型只写了模型名时，按运行机器的 ZCode 个人配置补全供应商标识。 */
+    /**
+     * 模型只写了模型名时，按运行机器的 ZCode 个人配置补全供应商标识；写全供应商标识时原样使用（显式指定不重新限定）。
+     * 例外只有一种：本机没有这个供应商，而本机恰好一个供应商提供该模型，这时改用它——供应商标识是各机器自己登记的
+     * （Mac 与 Windows 不同），员工配置与运行库却跨机器共用。其余情况保持原样，由后续预检说明原因。
+     */
     public static java.util.Map<String, Object> selection(String model, String reasoning, tools.jackson.databind.JsonNode personalConfig) {
         requireSelection(model, reasoning);
-        return model.indexOf('/') > 0 ? selection(model, reasoning) : selection(qualifiedModel(model, personalConfig), reasoning);
+        if (model.indexOf('/') <= 0) return selection(qualifiedModel(model, personalConfig), reasoning);
+        String local = localEquivalent(model, personalConfig);
+        return selection(local == null ? model : local, reasoning);
+    }
+
+    /** 写全的供应商标识不在本机、且本机恰好一个供应商提供该模型时，返回本机的「供应商标识/模型名」；其余返回 null。 */
+    static String localEquivalent(String model, tools.jackson.databind.JsonNode personalConfig) {
+        if (registered(model.substring(0, model.indexOf('/')), personalConfig)) return null;
+        var matches = localProviders(model.substring(model.indexOf('/') + 1), personalConfig);
+        return matches.size() == 1 ? matches.keySet().iterator().next() + "/" + matches.values().iterator().next() : null;
+    }
+
+    /** 运行机器的 ZCode 个人配置里是否登记了这个供应商标识。 */
+    static boolean registered(String providerId, tools.jackson.databind.JsonNode personalConfig) {
+        if (personalConfig == null) return false;
+        for (var rule : personalConfig.path("config").path("providerConfigRules").path("providerRules")) {
+            if (providerId.equals(rule.path("providerId").asText())) return true;
+        }
+        return false;
+    }
+
+    /** 写全的供应商标识在本机没有可用的供应商规则时的原因，只给日志用：只有供应商标识与模型名，不含密钥和路径。 */
+    public static String unregisteredReason(String model, tools.jackson.databind.JsonNode personalConfig) {
+        int split = model.indexOf('/');
+        String providerId = split > 0 ? model.substring(0, split) : "";
+        String modelId = split > 0 ? model.substring(split + 1) : model;
+        String providers = String.join("、", localProviders(modelId, personalConfig).keySet());
+        return "模型 " + model + " 指向的供应商 " + providerId + " 不在本机 ZCode 配置的供应商规则里"
+                + (providers.isEmpty() ? "，本机没有供应商提供 " + modelId
+                : "，本机提供 " + modelId + " 的供应商有（" + providers + "），无法确定用哪个");
     }
 
     /** 恰好一个供应商提供该模型才通过；模型名不分大小写，调用时使用本机登记的写法。 */
     static String qualifiedModel(String model, tools.jackson.databind.JsonNode personalConfig) {
-        java.util.List<OfferedModel> offered = offeredModels(personalConfig);
-        var matches = new java.util.LinkedHashMap<String, String>();
-        for (OfferedModel item : offered) {
-            if (item.modelId().equalsIgnoreCase(model)) matches.putIfAbsent(item.providerId(), item.modelId());
-        }
+        var matches = localProviders(model, personalConfig);
         if (matches.size() == 1) return matches.keySet().iterator().next() + "/" + matches.values().iterator().next();
+        java.util.List<OfferedModel> offered = offeredModels(personalConfig);
         String available = offered.stream().limit(12).map(OfferedModel::qualified).collect(java.util.stream.Collectors.joining("、"));
         if (offered.size() > 12) available += " 等 " + offered.size() + " 个";
         throw new IllegalArgumentException(matches.isEmpty()
                 ? "模型 " + model + " 不在本机 ZCode 配置中；本机可用：" + (available.isEmpty() ? "无" : available)
                 : "模型 " + model + " 由本机 ZCode 的多个供应商提供（" + String.join("、", matches.keySet()) + "），请写全 Provider/Model");
+    }
+
+    /** 按配置顺序列出本机提供该模型的供应商：供应商标识 → 本机登记的模型名写法。 */
+    private static java.util.LinkedHashMap<String, String> localProviders(String model, tools.jackson.databind.JsonNode personalConfig) {
+        var matches = new java.util.LinkedHashMap<String, String>();
+        for (OfferedModel item : offeredModels(personalConfig)) {
+            if (item.modelId().equalsIgnoreCase(model)) matches.putIfAbsent(item.providerId(), item.modelId());
+        }
+        return matches;
     }
 
     /** 本机 ZCode 个人配置声明的模型：供应商配置里的模型清单，以及未停用的模型规则。 */
