@@ -147,6 +147,9 @@ public class AgentMemoryStore implements AutoCloseable {
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 15_000)
     public void renewStorageProbe() { storage.renew(); }
 
+    /** 核验没通过时的存储状态，只含固定词和计数，供服务端日志区分原因。 */
+    String storageState() { return storage.state(); }
+
     /** 只建立新的版本链。旧工位留给管理员盘点和归属人归类，不能据此认定旧库为空或已迁移。 */
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 30_000)
     public void initializeWindowsMemory() {

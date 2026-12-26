@@ -37,6 +37,11 @@ public final class AgentMemoryData {
             return new Context(runId, conversationId, agentId, actorId, source, sourceRef, memoryMode, lineCode, envCode,
                     boundaryHash, refs, safeFromOrdinal, generation, status, executionId, leaseHash);
         }
+        /** 存储核验不过时降级：本轮不读不写记忆，其余授权依据不变。 */
+        public Context withoutMemory() {
+            return new Context(runId, conversationId, agentId, actorId, source, sourceRef, Mode.NONE, lineCode, envCode,
+                    boundaryHash, consumedRefs, 0, 0, status, executionId, leaseHash);
+        }
     }
 
     public record Operation(String operationId, String agentId, long actorId, String operation,

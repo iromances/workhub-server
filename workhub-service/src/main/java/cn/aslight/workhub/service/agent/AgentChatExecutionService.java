@@ -165,10 +165,12 @@ public class AgentChatExecutionService {
         String identity = api ? "API" : cliTypeOf(provider) + "/" + channel;
         try (var turn = memory.runtime().open(run, context, identity, guide)) {
             if (!conversation.isSystem() && progress != null) progress.begin(run, api);
+            // 存储核验不过时本轮降级为不带记忆，指引末尾带一句说明
+            String effective = turn.guide();
             if (api) {
-                apiTurn(run, owner, context, prompt(context, turn, guide, true), turn);
+                apiTurn(run, owner, context, prompt(context, turn, effective, true), turn);
             } else {
-                cliTurn(run, owner, provider, conversation, guide, context, turn);
+                cliTurn(run, owner, provider, conversation, effective, context, turn);
             }
         }
     }

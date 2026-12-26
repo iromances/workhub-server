@@ -119,9 +119,10 @@ public interface AgentMemoryMapper {
     @Select("SELECT " + CONTEXT + " FROM pm_agent_memory_context WHERE run_id=#{id}")
     Context memoryContext(String id);
 
+    /** 认领时写入本轮实际生效的模式：与入队时相同，或存储核验不过而降级为 NONE。 */
     @Update("""
-            UPDATE pm_agent_memory_context SET boundary_hash=#{boundaryHash}, consumed_refs=#{consumedRefs},
-            safe_from_ordinal=#{safeFromOrdinal}, generation=#{generation}, status='ACTIVE',
+            UPDATE pm_agent_memory_context SET memory_mode=#{memoryMode}, boundary_hash=#{boundaryHash},
+            consumed_refs=#{consumedRefs}, safe_from_ordinal=#{safeFromOrdinal}, generation=#{generation}, status='ACTIVE',
             execution_id=#{executionId}, lease_hash=#{leaseHash}
             WHERE run_id=#{runId} AND agent_id=#{agentId} AND status IN ('QUEUED','ACTIVE')
             """)
