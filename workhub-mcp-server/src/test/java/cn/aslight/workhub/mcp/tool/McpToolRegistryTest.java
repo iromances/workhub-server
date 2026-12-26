@@ -128,4 +128,62 @@ class McpToolRegistryTest {
         assertEquals("保费分期（BL000001）", result.at("/databaseTargets/0/businessLineLabels/0").asText());
         assertEquals("BL000002", result.at("/databaseTargets/0/businessLineLabels/1").asText(), "目录里没有名称的只写编码");
     }
+
+    /**
+     * 2026-12-25 的故障：report_test_case_results 的入参把 minItems 写成了数组 [1]，上游模型拒收整条请求（AIServer 返回 1210），
+     * 带平台工具的轮次全部失败，而平台这边没有任何报错。关键字类型写错时注册就要失败。
+     */
+    @Test
+    void register_rejectsSchemaWhoseKeywordHasTheWrongType() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        McpToolRegistry registry = McpToolRegistry.firstVersion(
+                new McpResourceCatalog(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of()), mapper);
+        var broken = mapper.readTree("""
+                {"type":"object","properties":{"results":{"type":"array","minItems":[1],"items":{"type":"object",
+                 "properties":{"caseId":{"type":"integer"},"result":{"type":"string","enum":["PASS","FAIL"]}},
+                 "required":["caseId","result"]}}},"required":["results"]}
+                """);
+
+        IllegalArgumentException rejected = org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> registry.register("report_test_case_results", "回写测试结果", broken, ToolAnnotations.readOnly(true), args -> null));
+
+        assertTrue(rejected.getMessage().contains("report_test_case_results"), rejected.getMessage());
+        assertTrue(rejected.getMessage().contains("/properties/results/minItems 应为数字，实际是数组"), rejected.getMessage());
+        assertFalse(registry.contains("report_test_case_results"));
+
+        for (Map.Entry<String, String> wrong : Map.of(
+                "{\"type\":1}", "/type 应为类型名或类型名数组，实际是数字",
+                "{\"required\":\"caseId\"}", "/required 应为字段名数组",
+                "{\"enum\":\"PASS\"}", "/enum 应为非空数组",
+                "{\"properties\":{\"a\":[\"string\"]}}", "/properties/a 必须是对象",
+                "{\"items\":{\"type\":\"object\",\"maxLength\":\"5\"}}", "/items/maxLength 应为数字，实际是字符串").entrySet()) {
+            JsonNode schema = mapper.readTree(wrong.getKey());
+            String problem = McpToolSchemas.problem(schema, "");
+            assertNotNull(problem, wrong.getKey());
+            assertEquals(wrong.getValue(), problem, wrong.getKey());
+        }
+    }
+
+    /** 注册表自己拼出来的入参（含数值、枚举、oneOf）都要能通过同一项检查。 */
+    @Test
+    void everyRegisteredSchema_passesTheStructuralCheck() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        McpToolRegistry registry = McpToolRegistry.firstVersion(
+                new McpResourceCatalog(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of()), mapper);
+        registry.register("typed", "带数值、枚举与 oneOf 的入参",
+                registry.typedSchema().requiredInteger("configId", 1, Integer.MAX_VALUE).optionalText("checkDate")
+                        .requiredEnum("result", "PASS", "FAIL").build(),
+                ToolAnnotations.readOnly(true), args -> null);
+        registry.register("nested", "嵌套数组的入参", mapper.readTree("""
+                {"type":"object","properties":{"results":{"type":"array","minItems":1,"items":{"type":"object",
+                 "properties":{"caseId":{"type":"integer"}}}}}}
+                """), ToolAnnotations.readOnly(false), args -> null);
+
+        List<String> checked = new java.util.ArrayList<>();
+        for (JsonNode tool : registry.listTools()) {
+            org.junit.jupiter.api.Assertions.assertNull(McpToolSchemas.problem(tool.get("inputSchema"), ""), tool.get("name").asText());
+            checked.add(tool.get("name").asText());
+        }
+        assertTrue(checked.containsAll(List.of("typed", "nested", "run_readonly_query")), checked.toString());
+    }
 }

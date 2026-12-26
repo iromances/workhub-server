@@ -489,3 +489,20 @@
 - 合并自查改掉一处误改：前端路由里旧地址 `agent-issues` 本来跳「工单中心」，写技能中心路由时被误改成跳「巡检中心」，已改回。
 - 合并时顺带核过、没有问题的：迁移版本号没有和别人撞；新增的 12 个权限码在别的迁移里没出现过；迁移里的 `${…}` 不受 Flyway 占位符替换影响（应用配置里是关着的）；五个迁移只有一处反斜杠（技能正文里的 `\n`，SQL 里写成 `\\n`，存库后还原）；新写的 SQL 没有跨表字符列比较，不会撞上开发库排序规则不一致的问题。
 - 过程上的教训：测试集里带着环境基线类时，Maven 在 service 模块一失败就把后面的模块整块跳过，容易误以为全工程都验证过。要另外跑一次全工程编译，或者加 `-Dmaven.test.failure.ignore=true` 再逐行看失败。
+
+### 5.7 缺陷修复记录（2026-12-26，v1.7）
+
+- 现象：2026-12-25 11:55 起，带平台工具的数字员工轮次（对话、定时巡检、信号核实）在第一条模型请求上失败，对外是「CLI 协议执行失败」，CLI 转述上游错误码 1210。库里此后「CLI 协议执行失败」90 轮、「CLI 未返回有效协议结果」19 轮都是这个现象（抽查 2 轮并回放确认）。期间怀疑过公共 AI 密钥，换了一把，结果相同。
+- 定位：
+  1. 服务端日志（REQ-d3447596 v1.8 的诊断）与 CLI 自己的模型 I/O 记录（轮次目录 `storage/cli/rollout/model-io-*.jsonl`）给出上游原话 `[1210][API 调用参数有误，请检查文档。]`。
+  2. 把这一条真实请求原样回放给 AIServer：公共 AI 密钥与本机 ZCode 配置里的密钥都返回 1210，排除密钥因素。
+  3. 逐项裁剪：去掉 `tools` 就通过；69 个工具逐个单独带，只有 `mcp__workhub_task__report_test_case_results` 触发。
+  4. 把它的 `minItems` 从 `[1]` 改成 `1`，原样请求两把密钥都返回 200。
+- 原因：`McpRuntimeService` 拼这个入参时写的是 `list.putArray("minItems").add(1)`，序列化成 `"minItems":[1]`。入参定义随 `tools/list` 原样进入每一条模型请求，上游校验到不合法的 Schema 就拒收整条请求。平台这边没有报错。单测没有覆盖：`McpRuntimeServiceTest.everyTool_shouldDeclareAnnotations…` 没有装测试结果、组织关系、组织任务三个服务，这个工具不在检查范围里；5.2 里的真实上游联调也没有执行。
+- 改动（分支 `fix/mcp-tool-schema-min-items-e28a2785`）：
+  - `McpRuntimeService`：`list.put("minItems", 1)`。
+  - `McpToolSchemas`（`workhub-mcp-server` 新增）：核对入参定义里 JSON Schema 关键字的取值类型——数值类关键字必须是数字，`type` 是类型名或类型名数组，`required` 是字符串数组，`enum` 是非空数组，`items`、`properties`、`oneOf` 等嵌套部分递归检查。`McpToolRegistry.register` 注册时调用，不合法即抛 `IllegalArgumentException`，消息带工具名和出错位置。
+  - 测试：`McpToolRegistryTest` 新增 2 个（错误的写法被拦下；注册表自己拼的入参能通过）。`McpRuntimeServiceTest` 新增 1 个：装上全部可选服务后逐个核对入参定义，并断言 `minItems` 是数字 1。把那一行临时改回错误写法时这个用例失败，其余 78 个通过。
+- 验证（2026-12-26）：定向 6 个测试类通过——`McpToolRegistryTest` 8、`McpRuntimeServiceTest` 79、`McpRuntimeServiceImTurnTest` 15、`AgentTestCaseResultToolServiceTest` 4、`PlatformAgentToolPolicyTest` 2、`McpOpenPlatformIntegrationTest` 17。真实上游：修正后的入参定义回放通过（公共密钥与本机密钥各一条，均 HTTP 200 正常补全）。全量回归（19:00，分支上）：服务层 2784 个、1 个失败（`ImAgentClientTest.unreachableGatewayIsOneCategoryWhetherRefusedOrTimingOut`，本机代理返回 502，与本次改动无关）；控制层 215、MCP 127（新增 2）、启动模块 124，全部通过。真实轮次见下面的状态行。
+- 状态：已提交到分支，待用户确认合入。合入并重启后在页面「重发」核对真实轮次。
+- 影响：合入并重启后带平台工具的轮次恢复；公共 AI 密钥不需要更换。REQ-d3447596 v1.8 的诊断改动保留，下次同类问题日志里直接有上游原话。

@@ -145,6 +145,8 @@ public class McpToolRegistry {
 
     public void register(String name, String description, JsonNode inputSchema, ToolAnnotations annotations,
                          Function<JsonNode, Object> handler) {
+        // 入参定义会原样交给模型：关键字类型写错时上游拒收整条请求，注册时就拦下
+        McpToolSchemas.requireValid(name, inputSchema);
         tools.put(name, new McpTool(name, description, inputSchema, annotations, handler));
     }
 

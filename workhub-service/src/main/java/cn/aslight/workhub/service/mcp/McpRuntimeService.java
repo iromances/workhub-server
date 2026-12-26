@@ -1481,7 +1481,7 @@ public class McpRuntimeService {
             ObjectNode schema = typedSchema().build();
             ObjectNode list = schema.putObject("properties").putObject("results");
             list.put("type", "array");
-            list.putArray("minItems").add(1);
+            list.put("minItems", 1);
             ObjectNode entry = list.putObject("items");
             entry.put("type", "object");
             ObjectNode fields = entry.putObject("properties");
