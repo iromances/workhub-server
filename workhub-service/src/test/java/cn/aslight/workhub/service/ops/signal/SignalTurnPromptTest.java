@@ -108,6 +108,21 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void xxlJobTaskFailuresSayTaskWhereOtherSourcesSayLogger() {
+        SignalIncidentEntity task = logIncident(3, null, null, null, 0);
+        task.setSourceCode("XXL_JOB_TASK");
+        task.setLoggerName("job#23 日终对账");
+        SignalIncidentEntity elk = logIncident(4, null, null, null, 0);
+        elk.setLoggerName("cn.aslight.pay.PayService");
+
+        String prompt = SignalTurnPrompt.build(batch(7), List.of(task, elk), true);
+
+        assertTrue(prompt.contains("- 任务：job#23 日终对账"), "xxl-job 任务失败的 logger 位是任务，按任务说");
+        assertFalse(prompt.contains("- logger：job#23"));
+        assertTrue(prompt.contains("- logger：cn.aslight.pay.PayService"), "其他来源照旧叫 logger");
+    }
+
+    @Test
     void theTitleNamesTheLineTheEnvironmentAndTheBatch() {
         assertEquals("信号核实 " + LINE + " " + ENV + " #7", SignalTurnPrompt.title(LINE, ENV, 7));
     }

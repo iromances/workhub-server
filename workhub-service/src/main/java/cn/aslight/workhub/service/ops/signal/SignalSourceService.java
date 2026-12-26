@@ -37,8 +37,8 @@ public class SignalSourceService {
      * 是否参与巡检由它自己的启用开关决定，默认停用。
      */
     public static final String ELK_SLOW_SQL = "ELK_SLOW_SQL";
-    /** 平台已有采集器登记的来源，不能删除。 */
-    static final Set<String> BUILT_IN = Set.of(ELK, ELK_SLOW_SQL, "XXL_JOB");
+    /** 平台已有采集器登记的来源，不能删除。XXL_JOB_TASK 是 xxl-job 任务失败的日志类来源（REQ-c7c6b289）。 */
+    static final Set<String> BUILT_IN = Set.of(ELK, ELK_SLOW_SQL, "XXL_JOB", SignalSupport.XXL_JOB_TASK);
 
     private final SignalSourceMapper sources;
     private final SystemAuditService audit;

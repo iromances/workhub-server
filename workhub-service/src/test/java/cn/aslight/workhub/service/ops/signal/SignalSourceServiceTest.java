@@ -92,6 +92,17 @@ class SignalSourceServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void xxlJobTaskFailuresAreABuiltInSourceThatCanOnlyBeDisabled() throws Exception {
+        applyXxlJobTaskSourceMigration();
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> sources.delete("XXL_JOB_TASK", "ops"));
+        assertTrue(ex.getMessage().contains("不能删除"));
+
+        sources.update("XXL_JOB_TASK", request("xxljob 任务失败", "LOG", "SCHEDULED", 60, false), "ops");
+        assertFalse(sources.enabledLogCodes().contains("XXL_JOB_TASK"), "停用后归并与采集都跳过它");
+        assertNotNull(source("XXL_JOB_TASK"));
+    }
+
+    @Test
     void aCustomSourceCanBeRegisteredUpdatedAndRemoved() {
         SignalSourceEntity created = sources.create(" sentry_web ", request("Sentry 网页端", "log", "push", null, true), "ops");
 

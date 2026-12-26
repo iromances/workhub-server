@@ -85,7 +85,11 @@ final class SignalTurnPrompt {
                     .append(" ｜ 次数 ").append(incident.getSignalCount()).append(" ｜ 每分钟峰值 ").append(incident.getPeakPerMinute()).append('\n');
             if (incident.getExceptionClass() != null) block.append("- 异常：").append(incident.getExceptionClass()).append('\n');
             if (incident.getAppFrame() != null) block.append("- 应用帧：").append(incident.getAppFrame()).append('\n');
-            if (incident.getLoggerName() != null) block.append("- logger：").append(incident.getLoggerName()).append('\n');
+            if (incident.getLoggerName() != null) {
+                // xxl-job 任务失败的 logger 位放的是任务（job#ID 中文名），按任务说
+                block.append(SignalSupport.XXL_JOB_TASK.equals(incident.getSourceCode()) ? "- 任务：" : "- logger：")
+                        .append(incident.getLoggerName()).append('\n');
+            }
             if (incident.getMessageTemplate() != null) block.append("- 消息模板：").append(cut(incident.getMessageTemplate(), 300)).append('\n');
             if (incident.getRepresentativeMessage() != null) {
                 block.append("- 代表性原始日志（截断）：").append(cut(oneLine(incident.getRepresentativeMessage()), LOG_BUDGET)).append('\n');

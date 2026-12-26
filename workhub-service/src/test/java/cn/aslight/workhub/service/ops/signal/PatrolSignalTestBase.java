@@ -303,6 +303,20 @@ public abstract class PatrolSignalTestBase {
         return insertSignal(line, ENV, service, "com.alibaba.druid.filter.stat.StatFilter", message, null, null, "ELK", createdAt, "SLOW_SQL");
     }
 
+    /** 写一行 xxl-job 任务失败信号（REQ-c7c6b289）：来源 XXL_JOB_TASK，标题是任务，分类 XXL_JOB_FAILURE。 */
+    protected long taskSignal(String service, String title, String message, String stack) {
+        LocalDateTime createdAt = clock.instant().atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
+        return insertSignal(LINE, ENV, service, title, message, stack, null, "XXL_JOB_TASK", createdAt, "XXL_JOB_FAILURE");
+    }
+
+    /**
+     * REQ-c7c6b289 的来源迁移：登记任务失败来源并停用整库状态来源。建表时默认不执行——状态类链路的既有用例要验证
+     * XXL_JOB 启用时的行为——用到的测试自己执行。
+     */
+    protected void applyXxlJobTaskSourceMigration() throws Exception {
+        for (String sql : migrationStatements("V20261226_180000__patrol_xxl_job_task_signal_source.sql")) jdbc.execute(sql);
+    }
+
     private long insertSignal(String line, String environment, String service, String title, String message, String stack, String errorType,
                               String sourceType, LocalDateTime createdAt, String eventCategory) {
         long id = nextId();

@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** 每分钟计数（REQ-8537152e）：归并时只留最近一个保留周期的分钟桶，结果要始终放得进事件表的 window_counts 列（TEXT）。 */
@@ -52,5 +53,19 @@ class SignalSupportTest {
         String daysLater = SignalSupport.mergeCounts(json, Map.of("202612220800", 1L), SignalSupport::minuteOf,
                 SignalSupport.MINUTE_COUNT_RETENTION);
         assertEquals(Map.of("202612220800", 1L), SignalSupport.parseCounts(daysLater), "按最新的桶往回算，三天前的桶已经不在保留周期内");
+    }
+
+    @Test
+    void taskTitleCarriesTheStableJobIdAndItsChineseName() {
+        assertEquals("job#23 日终对账", SignalSupport.taskTitle(23L, " 日终对账 "));
+        assertEquals("job#23", SignalSupport.taskTitle(23, "  "), "没有描述时只有编号");
+    }
+
+    @Test
+    void onlyTaskSourcesCarryASubject() {
+        assertEquals("job#23 日终对账", SignalSupport.subjectOf(SignalSupport.XXL_JOB_TASK, " job#23 日终对账 "));
+        assertNull(SignalSupport.subjectOf("ELK", "job#23 日终对账"), "其余来源不给任务成分，指纹不变");
+        assertNull(SignalSupport.subjectOf(SignalSupport.XXL_JOB_TASK, "  "), "空白标题按没有处理");
+        assertNull(SignalSupport.subjectOf(null, "job#23 日终对账"));
     }
 }

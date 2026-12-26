@@ -217,11 +217,13 @@ public class SignalMergeService {
         Map<String, List<SignalRowEntity>> groups = new LinkedHashMap<>();
         Map<String, SignalFingerprintEntity> templates = new HashMap<>();
         for (SignalRowEntity row : batch) {
-            if (!logSources.contains(sourceOf(row))) continue; // 来源已停用：不算指纹，只让水位越过它
+            String source = sourceOf(row);
+            if (!logSources.contains(source)) continue; // 来源已停用：不算指纹，只让水位越过它
             String line = row.getBusinessLineCode();
             String environment = row.getEnvironmentCode() == null ? "" : row.getEnvironmentCode();
             String service = row.getServiceName() == null ? "" : row.getServiceName();
-            Input input = new Input(service, environment, row.getErrorType(), row.getStackTrace(), row.getMessage(), row.getTitle());
+            Input input = new Input(service, environment, row.getErrorType(), row.getStackTrace(), row.getMessage(), row.getTitle(),
+                    SignalSupport.subjectOf(source, row.getTitle()));
             Parts parts = fingerprint.parts(input, context.mergeRules());
             String hash = fingerprint.of(parts);
             boolean degraded = false;
@@ -699,7 +701,8 @@ public class SignalMergeService {
             // 三个字段按列宽截断：一个超长的值写不进列就会让整轮归并回滚，所有业务线的信号一起停住
             entity.setExceptionClass(SignalSupport.abbreviate(parts.fromStack() ? parts.rootCause() : null, 255));
             entity.setAppFrame(SignalSupport.abbreviate(parts.appFrame(), 500));
-            entity.setLoggerName(SignalSupport.abbreviate(parts.logger(), 255));
+            // 按任务归并的来源把任务写在 logger 位，字典与事件都带着它，页面与核实任务上看得出是哪个任务（REQ-c7c6b289）
+            entity.setLoggerName(SignalSupport.abbreviate(parts.subject() != null ? parts.subject() : parts.logger(), 255));
             entity.setMessageTemplate(degraded ? null : parts.messageTemplate());
         }
         entity.setRepresentativeMessage(row == null || row.getMessage() == null ? null : SignalSupport.abbreviate(row.getMessage(), 2000));

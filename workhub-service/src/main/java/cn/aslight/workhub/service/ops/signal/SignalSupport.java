@@ -11,6 +11,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * REQ-8537152e 归并与分发共用的常量与小工具：状态与原因的取值、状态类信号的指纹、每日次数 JSON、时间格式。
@@ -50,6 +51,13 @@ final class SignalSupport {
     static final String CURSOR_ROWS = "SIGNAL_ROW";
     static final String CURSOR_TRANSITIONS = "MONITOR_TRANSITION";
 
+    /** xxl-job 任务失败的日志类来源（REQ-c7c6b289）：信号行的标题是任务，归并时按任务分开。 */
+    static final String XXL_JOB_TASK = "XXL_JOB_TASK";
+    /** xxl-job 任务失败信号行的事件分类。系统预警页固定只查另外两个分类，这些行只从信号事件详情的原始信号里看。 */
+    static final String EVENT_CATEGORY_XXL_JOB_FAILURE = "XXL_JOB_FAILURE";
+    /** 标题要进指纹的日志类来源：这些来源的信号按标题（任务）分开归并，其余来源的标题不进指纹。 */
+    private static final Set<String> SUBJECT_SOURCES = Set.of(XXL_JOB_TASK);
+
     /** 后台任务写审计时的操作人：现有调用方都是用户名，没有系统行为者的先例，这里统一定一个常量。 */
     static final String SYSTEM_ACTOR = "system";
 
@@ -86,6 +94,25 @@ final class SignalSupport {
     /** 状态类信号的指纹：监测类型加对象键，由采集端保证对象键稳定、不随部署变化。 */
     static String stateFingerprint(String monitorType, String objectKey) {
         return sha256("STATE\u0001" + monitorType + "\u0001" + objectKey);
+    }
+
+    /**
+     * 这一行信号的“任务”成分：来源在按任务归并的清单里时取标题，其余为空；空白标题按没有处理。
+     * 只有这里给值，所以其余来源的拼接串与以前逐字相同，指纹不变。
+     */
+    static String subjectOf(String source, String title) {
+        if (source == null || title == null || title.isBlank() || !SUBJECT_SOURCES.contains(source)) return null;
+        return title.strip();
+    }
+
+    /**
+     * xxl-job 任务的标题：{@code job#任务ID 任务描述}。任务 ID 在一个 xxl-job 库里稳定，描述改了不影响归类；
+     * 带上它，同一执行器下描述相同的两个任务也不会混在一起。它同时是指纹里的任务成分和事件上显示的任务。
+     */
+    static String taskTitle(Object jobId, String jobDesc) {
+        String id = jobId == null ? "" : jobId.toString().strip();
+        String desc = jobDesc == null ? "" : jobDesc.strip();
+        return desc.isEmpty() ? "job#" + id : "job#" + id + " " + desc;
     }
 
     static String sha256(String text) {
