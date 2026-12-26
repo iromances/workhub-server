@@ -2582,6 +2582,44 @@ class McpRuntimeServiceTest {
         assertAnnotation(annotations, "get_requirement_test_context", true, false, true, false);
     }
 
+    /**
+     * 2026-12-25 的故障：report_test_case_results 的入参把 minItems 写成了数组 [1]，上游模型拒收整条请求（AIServer 返回 1210），
+     * 带平台工具的轮次全部失败。上面那条用例没有装测试结果、组织关系与组织任务三个服务，这个工具漏在了检查之外。
+     * 这里装上全部可选服务，逐个核对入参定义的结构。
+     */
+    @Test
+    void everyToolSchema_shouldBeStructurallyValidWithEveryOptionalServiceInstalled() throws Exception {
+        McpRuntimeService runtime = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(),
+                new FakeGitlabRepositoryService(), null, mock(BusinessLogSearchService.class));
+        runtime.setAgentMemoryService(mock(cn.aslight.workhub.service.agent.AgentMemoryService.class));
+        runtime.setAgentChatBridgeService(mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class));
+        runtime.setAgentOrganizationService(mock(cn.aslight.workhub.service.agent.AgentOrganizationService.class));
+        runtime.setAgentOrgTasks(mock(cn.aslight.workhub.service.agent.AgentOrgTasks.class));
+        runtime.setAgentReportToolService(mock(cn.aslight.workhub.service.agent.AgentReportToolService.class));
+        runtime.setAgentTestCaseResultToolService(mock(cn.aslight.workhub.service.agent.AgentTestCaseResultToolService.class));
+        runtime.setAgentMonitorToolService(mock(cn.aslight.workhub.service.agent.AgentMonitorToolService.class));
+        runtime.setAgentDeliveryService(mock(cn.aslight.workhub.service.agent.AgentDeliveryVerificationService.class));
+        runtime.setAgentDeliverableService(mock(cn.aslight.workhub.service.agent.AgentDeliverableService.class));
+        runtime.setWecomRobotMessageSender(mock(WecomRobotMessageSender.class));
+        runtime.setRepositoryBlameService(mock(cn.aslight.workhub.service.intake.RepositoryBlameService.class));
+
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+                .at("/result/tools");
+        List<String> names = new java.util.ArrayList<>();
+        for (JsonNode tool : tools) {
+            names.add(tool.path("name").asText());
+            assertNull(cn.aslight.workhub.mcp.tool.McpToolSchemas.problem(tool.get("inputSchema"), ""), tool.path("name").asText());
+        }
+        assertTrue(names.containsAll(List.of("report_test_case_results", "assign_subordinate_task", "report_to_superior",
+                "list_org_tasks", "get_agent_organization")), names.toString());
+
+        JsonNode results = toolNamed(tools, "report_test_case_results").at("/inputSchema/properties/results");
+        assertEquals("array", results.path("type").asText());
+        assertTrue(results.path("minItems").isInt(), "minItems 必须是数字 1；写成数组 [1] 时上游拒收整条请求");
+        assertEquals(1, results.path("minItems").asInt());
+        assertEquals("integer", results.at("/items/properties/caseId/type").asText());
+    }
+
     @Test
     void repositoryBlameTool_shouldRenderTheResultAsJsonRatherThanNodeProperties() throws Exception {
         McpRuntimeService runtime = legacyRuntime();

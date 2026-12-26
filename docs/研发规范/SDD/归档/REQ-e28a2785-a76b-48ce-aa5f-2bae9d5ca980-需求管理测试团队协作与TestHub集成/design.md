@@ -255,7 +255,7 @@
   2. 只交给她还没出结果的用例（`PENDING`），已经在跑的员工运行不重复交。
   3. 用 `startPatrolTurn` 发起一轮，来源是新增的 `TEST_EXECUTE`，`sourceRef` 是轮次编号，发起人是点启动的人（要有 `agent:task:operate`，已授给 `TESTER` 角色）。消息里写清：需求是什么、环境、每条用例的编号和步骤、结果只能是通过 / 失败 / 执行出错、怎么调用回写工具、做不了就回写执行出错并写明原因。技能正文不进消息（受 12000 字符限制），走 ① 的写文件。
   4. 轮次记下 `execute_status = RUNNING` 和运行编号；事务提交后立即调一次 `drain()`。
-- 回写：新增平台工具 `report_test_case_results`，入参是一组 `{caseId, result, reason, evidencePath}`。
+- 回写：新增平台工具 `report_test_case_results`，入参是一组 `{caseId, result, reason, evidencePath}`。v1.7：这个入参的 `minItems` 一度写成数组 `[1]`，上游模型因此拒收整条请求；现在所有工具注册时都由 `McpToolSchemas` 核对入参定义里关键字的取值类型，写错即注册失败（Tasks 5.7）。
   1. 只有本次运行的来源是 `TEST_EXECUTE` 时可用，其他会话调用直接拒绝。
   2. `caseId` 必须属于这次运行对应的轮次；`result` 只认 `PASS`、`FAIL`、`ERROR`、`SKIPPED`；一条用例本轮只能回写一次。
   3. 写入 `result`、`result_source = AGENT`、`ai_reason`、`agent_run_id`；`evidencePath` 给了就把工作目录里的图片存成这条轮次用例的截图证据。
