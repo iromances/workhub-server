@@ -552,6 +552,9 @@ class ImAgentClientTest {
     /** 按给定的连接、请求超时建客户端，写法与生产客户端一致（HTTP/1.1、不跟随重定向）。 */
     private static ImAgentClient clientWith(Duration connect, Duration request) {
         return new ImAgentClient(HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+                // 显式直连：开发机常驻代理（http.proxyHost）的 nonProxyHosts 往往不含 127.0.0.1，
+                // 连本机已关闭端口会被代理转成超时，「连接被拒」用例就再也到不了 UNREACHABLE 分支
+                .proxy(HttpClient.Builder.NO_PROXY)
                 .connectTimeout(connect).followRedirects(HttpClient.Redirect.NEVER).build(), request);
     }
 
