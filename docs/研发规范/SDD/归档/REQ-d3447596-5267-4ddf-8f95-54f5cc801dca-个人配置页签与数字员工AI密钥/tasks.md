@@ -330,4 +330,5 @@ Q-7 若要改成「工具按发起人本人的数据权限收紧」，或 Q-12 �
   - 后端：`AiPersonalKeyResponse` 新增 `publicKeyMask`；`AiPersonalKeyService.context` 读一次公共密钥并给出掩码，新增 `testPublicKey`，验证与审计抽成 `verifyAndAudit`；`AiPersonalKeyController` 新增 `POST /public-key/test`（方法级 `@PreAuthorize`）。
   - 前端：`personal-ai-key.ts` 新增 `publicKeyMask` 与 `testSavedPublicKey`；`PersonalAiKeyCard.vue` 的管理员区显示已保存密钥的掩码，「验证」在已保存时直接可用。
 - 验证（2026-12-26 17:28）：`AiPersonalKeyServiceTest` 6 个（新增 1）、`AiPersonalKeyControllerTest` 5 个（新增 1）、`AiKeyResolverTest` 3 个，全部通过；前端 `node --test` 368 个通过，`vue-tsc --noEmit` 无错误。
-- 状态：分支上已提交，待用户指示合入；未部署，未在真实上游验证已保存的公共密钥。
+- 状态：2026-12-26 需求发起人回复「合入」。`git fetch origin` 后两个仓库的 `main` 都与分支基线相同（`workhub-server` a6921a24、`workhub-web` ad26a35），没有前进。功能分支 `fix/public-key-verify-saved-d3447596`：`workhub-server` `da2dd1bd`、`workhub-web` `e85a338`。在主工作区用 `--no-ff` 合入并推送：`workhub-server` 合并提交 `c3afa0a8`（a6921a24..c3afa0a8），`workhub-web` 合并提交 `ec04233`（ad26a35..ec04233）。功能分支没有推送到远端。
+- 没有做的：部署（本机开发后端需重启，前端开发服务刷新页面即可；Windows 服务器待其更新 `main`）；在真实上游验证已保存的公共密钥，留给合入生效后点「验证」核对。
