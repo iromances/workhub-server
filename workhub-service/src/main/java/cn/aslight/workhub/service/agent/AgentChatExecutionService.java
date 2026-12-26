@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.mcp.security.ServerFileContentMasker;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentProviderBinding;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
@@ -302,9 +303,23 @@ public class AgentChatExecutionService {
     private enum Outcome { DONE, RESUME_FALLBACK }
 
     private static void logCliFailure(ChatConversation chat, String cause, long started, Integer exit) {
+        logCliFailure(chat, cause, started, exit, null);
+    }
+
+    /** failure 是协议读写线程抛出的异常：只记异常类别和脱敏、截断后的说明，不记 CLI 原文。 */
+    private static void logCliFailure(ChatConversation chat, String cause, long started, Integer exit, Exception failure) {
         String phase = chat instanceof ZCodeChatConversation zcode ? zcode.protocolPhase() : "OTHER";
-        log.warn("Agent CLI failure cause={} phase={} exit={} elapsedMs={}", cause, phase, exit,
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        log.warn("Agent CLI failure cause={} phase={} exit={} elapsedMs={} reason={}", cause, phase, exit,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), failureReason(failure));
+    }
+
+    /** 说明是 WorkHub 自己的固定文案或 JSON 解析错误；仍过一遍掩码器并截断，避免带出临时凭据或整段输出。 */
+    private static String failureReason(Exception failure) {
+        if (failure == null) return "";
+        String detail = failure.getMessage() == null ? "" : failure.getMessage();
+        detail = new ServerFileContentMasker().mask(detail).replaceAll("\\s+", " ").trim();
+        if (detail.length() > 160) detail = detail.substring(0, 160) + "…";
+        return failure.getClass().getSimpleName() + (detail.isBlank() ? "" : "：" + detail);
     }
 
     /** 单次 CLI 轮次生命周期：beginNative→启动→读写循环→endNative→finishChat；resume 失败返回兜底信号。 */
@@ -362,7 +377,7 @@ public class AgentChatExecutionService {
                 process.descendants().forEach(child -> descendants.put(child.pid(), child));
                 turn.progress();
                 if (readerFailure.get() != null) {
-                    logCliFailure(conversation, "PROTOCOL", started, null);
+                    logCliFailure(conversation, "PROTOCOL", started, null, readerFailure.get());
                     if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
                     throw new IllegalStateException("CLI 协议执行失败");
                 }
@@ -373,7 +388,7 @@ public class AgentChatExecutionService {
             writer.join(1000);
             if (!processConfirmedStopped || reader.isAlive() || writer.isAlive()) throw new IllegalStateException("CLI 的停止结果尚未确认");
             if (readerFailure.get() != null) {
-                logCliFailure(conversation, "PROTOCOL", started, process.exitValue());
+                logCliFailure(conversation, "PROTOCOL", started, process.exitValue(), readerFailure.get());
                 if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
                 throw new IllegalStateException("CLI 未返回有效协议结果");
             }
