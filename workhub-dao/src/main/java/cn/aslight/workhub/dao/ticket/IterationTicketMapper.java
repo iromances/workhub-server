@@ -136,8 +136,9 @@ public interface IterationTicketMapper {
     @Select("SELECT MAX(ticket_no) FROM pm_iteration_ticket WHERE ticket_no LIKE CONCAT(#{prefix}, '%')")
     String findMaxTicketNoByPrefix(@Param("prefix") String prefix);
 
-    /** 概览、清单和页签计数都拼入这段条件，只有分页清单和总数额外应用选中状态。 */
+    /** 概览、清单和页签计数都拼入这段条件，只有分页清单和总数额外应用选中状态。ticketId 是信号事件等入口的精确跳转。 */
     String FILTER = """
+            <if test="ticketId != null"> AND id = #{ticketId}</if>
             <if test="filter.businessLineCode != null"> AND business_line_code = #{filter.businessLineCode}</if>
             <if test="filter.environmentCode != null"> AND environment_code = #{filter.environmentCode}</if>
             <if test="filter.systemName != null"> AND system_name = #{filter.systemName}</if>
@@ -179,7 +180,8 @@ public interface IterationTicketMapper {
     String PAGE_FILTER = "<where>" + FILTER + "<if test='status != null'> AND status = #{status}</if></where>";
 
     @Select("<script>SELECT COUNT(*) FROM pm_iteration_ticket " + PAGE_FILTER + "</script>")
-    long count(@Param("status") String status, @Param("filter") IterationTicketFilter filter);
+    long count(@Param("status") String status, @Param("filter") IterationTicketFilter filter,
+               @Param("ticketId") Long ticketId);
 
     @Select("<script>SELECT " + COLUMNS + " FROM pm_iteration_ticket " + PAGE_FILTER + """
              ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END, updated_at DESC, id DESC
@@ -187,14 +189,14 @@ public interface IterationTicketMapper {
             </script>
             """)
     List<IterationTicketEntity> list(@Param("status") String status, @Param("filter") IterationTicketFilter filter,
-                                     @Param("offset") long offset, @Param("limit") int limit);
+                                     @Param("ticketId") Long ticketId, @Param("offset") long offset, @Param("limit") int limit);
 
     /** 状态聚合统计行，避免 Map 键名在 H2/MySQL 间的大小写差异。 */
     record StatusCount(String status, long cnt) { }
 
     @Select("<script>SELECT status, COUNT(*) AS cnt FROM pm_iteration_ticket <where>" + FILTER
             + "</where> GROUP BY status</script>")
-    List<StatusCount> countByStatus(@Param("filter") IterationTicketFilter filter);
+    List<StatusCount> countByStatus(@Param("filter") IterationTicketFilter filter, @Param("ticketId") Long ticketId);
 
     @Select("<script>SELECT " + COLUMNS + """
              FROM pm_iteration_ticket
@@ -361,7 +363,8 @@ public interface IterationTicketMapper {
               FROM pm_iteration_ticket
             """ + "<where>" + FILTER + "</where> GROUP BY severity</script>")
     List<SeveritySlaCount> countOpenBySeverity(@Param("now") java.time.LocalDateTime now,
-                                               @Param("filter") IterationTicketFilter filter);
+                                               @Param("filter") IterationTicketFilter filter,
+                                               @Param("ticketId") Long ticketId);
 
     /** 工单变更按写入时间和日志 ID 排序。老单未记录快照时按建单、关闭和上线时间近似还原。 */
     record TrendRow(Long id, String severity, String status, String initialSeverity,
@@ -384,7 +387,8 @@ public interface IterationTicketMapper {
             """)
     List<TrendRow> listForTrend(@Param("since") java.time.LocalDateTime since,
                                 @Param("until") java.time.LocalDateTime until,
-                                @Param("filter") IterationTicketFilter filter);
+                                @Param("filter") IterationTicketFilter filter,
+                                @Param("ticketId") Long ticketId);
 
     @Select("SELECT MIN(created_at) FROM pm_iteration_ticket_log WHERE action_type = 'PATROL_BASELINE'")
     java.time.LocalDateTime historyCutover();

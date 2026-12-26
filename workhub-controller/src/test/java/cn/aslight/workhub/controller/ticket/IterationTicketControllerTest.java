@@ -44,7 +44,7 @@ class IterationTicketControllerTest {
     void listCreateAndTransitionEndpointsBindArgumentsAndReturnSuccess() throws Exception {
         var sample = sampleResponse(1L, "PENDING_DEV", "待开发");
         when(service.list("PENDING_DEV", new IterationTicketFilter("BL000000", null, "workhub-server", "P1",
-                null, null, "ELK", "dev1", true, false, false), 1, 20))
+                null, null, "ELK", "dev1", true, false, false), 7L, 1, 20))
                 .thenReturn(new IterationTicketPageResponse(1, 1, 20, List.of(sample), Map.of("ALL", 1L, "PENDING_DEV", 1L)));
         when(service.createManual(any(), eq("admin"))).thenReturn(sample);
         when(service.transition(eq(1L), any(), eq("admin"))).thenReturn(sampleResponse(1L, "DEVELOPING", "开发中"));
@@ -56,7 +56,8 @@ class IterationTicketControllerTest {
                         .param("severity", "P1")
                         .param("keyword", "ELK")
                         .param("devOwner", "dev1")
-                        .param("devUnassigned", "true"))
+                        .param("devUnassigned", "true")
+                        .param("ticketId", "7"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
                 .andExpect(jsonPath("$.data.total").value(1))
@@ -93,7 +94,7 @@ class IterationTicketControllerTest {
                         .param("severity", "p1").param("environmentCode", "prod").param("sourceType", "agent_patrol"))
                 .andExpect(status().isOk());
         verify(service).list(null, new IterationTicketFilter(null, "PROD", null, "P1", "AGENT_PATROL",
-                null, null, null, false, true, true), 1, 20);
+                null, null, null, false, true, true), null, 1, 20);
     }
 
     @Test
@@ -152,7 +153,7 @@ class IterationTicketControllerTest {
         assertPermission("list", "hasAuthority('demand:ticket:view')",
                 String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class,
                 Boolean.class, boolean.class, boolean.class, String.class, String.class, boolean.class, java.time.LocalDateTime.class,
-                int.class, int.class);
+                Long.class, int.class, int.class);
         assertPermission("options", "hasAuthority('demand:ticket:view')");
         assertPermission("detail", "hasAuthority('demand:ticket:view')", Long.class);
         assertPermission("create", "hasAuthority('demand:ticket:create')",

@@ -155,7 +155,7 @@ class PatrolGradingIntegrationTest extends PatrolClosedLoopTestBase {
         assertEquals(first.plusMinutes(10), current.getRespondDueAt());
         verify(sender, times(2)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
         var scope = new IterationTicketFilter("BL000012", "PROD", null, "P0", "AGENT_PATROL", null, null, null, false, true, false);
-        assertEquals(ticket.getId(), tickets.list(null, scope, 1, 10).items().getFirst().id());
+        assertEquals(ticket.getId(), tickets.list(null, scope, null, 1, 10).items().getFirst().id());
         assertEquals(1, new TicketDashboardService(ticketMapper, clock, ZoneOffset.UTC)
                 .overview("BL000012", "PROD", "AGENT_PATROL", false).respondOverdueTotal());
     }

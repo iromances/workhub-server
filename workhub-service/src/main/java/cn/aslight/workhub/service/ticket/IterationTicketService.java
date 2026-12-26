@@ -158,17 +158,18 @@ public class IterationTicketService {
                                             String devOwner, boolean devUnassigned,
                                             int page, int pageSize) {
         return list(status, new IterationTicketFilter(businessLineCode, environmentCode, systemName, severity,
-                sourceType, owner, keyword, devOwner, devUnassigned, false, false), page, pageSize);
+                sourceType, owner, keyword, devOwner, devUnassigned, false, false), null, page, pageSize);
     }
 
-    public IterationTicketPageResponse list(String status, IterationTicketFilter filter, int page, int pageSize) {
+    /** ticketId 是信号事件等入口带过来的精确跳转：清单、总数与状态计数都只算这一张工单。 */
+    public IterationTicketPageResponse list(String status, IterationTicketFilter filter, Long ticketId, int page, int pageSize) {
         int safePage = Math.max(page, 1);
         int safeSize = Math.min(Math.max(pageSize, 1), 100);
         String st = trimToNull(status);
         filter = filter.at(now());
-        long total = tickets.count(st, filter);
+        long total = tickets.count(st, filter, ticketId);
         List<IterationTicketEntity> rows = total == 0 ? List.of()
-                : tickets.list(st, filter, (long) (safePage - 1) * safeSize, safeSize);
+                : tickets.list(st, filter, ticketId, (long) (safePage - 1) * safeSize, safeSize);
         Map<String, String> lineNames = businessLineNameMap();
         var finished = finishedAssessments(rows);
         List<IterationTicketResponse> items = rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished)).toList();
@@ -178,7 +179,7 @@ public class IterationTicketService {
             statusCounts.put(code, 0L);
         }
         long allCount = 0L;
-        for (IterationTicketMapper.StatusCount entry : tickets.countByStatus(filter)) {
+        for (IterationTicketMapper.StatusCount entry : tickets.countByStatus(filter, ticketId)) {
             if (entry == null || entry.status() == null) continue;
             statusCounts.put(entry.status(), entry.cnt());
             allCount += entry.cnt();

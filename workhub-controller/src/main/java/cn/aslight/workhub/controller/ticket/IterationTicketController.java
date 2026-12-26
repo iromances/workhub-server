@@ -42,12 +42,13 @@ public class IterationTicketController {
             @RequestParam(required = false) String handlingStatus,
             @RequestParam(defaultValue = "false") boolean overdue,
             @RequestParam(required = false) java.time.LocalDateTime asOf,
+            @RequestParam(required = false) Long ticketId,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int pageSize) {
         var filter = new IterationTicketFilter(businessLineCode, environmentCode, systemName, severity, sourceType,
                 owner, keyword, devOwner, Boolean.TRUE.equals(devUnassigned), openOnly, includeReleased)
                 .withHandling(nature, handlingStatus, overdue, asOf);
-        return ApiResponse.success(service.list(status, filter, page, pageSize));
+        return ApiResponse.success(service.list(status, filter, ticketId, page, pageSize));
     }
 
     @GetMapping("/dashboard/options")
