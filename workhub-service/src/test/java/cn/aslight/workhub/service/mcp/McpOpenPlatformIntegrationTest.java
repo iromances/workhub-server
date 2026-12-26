@@ -689,7 +689,8 @@ class McpOpenPlatformIntegrationTest {
         setSecurityCaller(otherCaller);
         JsonNode unauthorized = callTool("get_intake_detail", Map.of("approvalCode", code));
         assertTrue(unauthorized.path("result").path("isError").asBoolean());
-        assertTrue(toolText(unauthorized).contains("未获授"));
+        // 3L 角色没有任何策略：提示未配置客户端授权（授权了但没授该工具的才提示「未获授」）
+        assertTrue(toolText(unauthorized).contains("未配置 MCP 客户端授权"));
         verify(wecomApprovals, times(6)).lookup(code);
 
         // 4. 平台内部调用：同样只查同步表，原文不脱敏
@@ -1033,7 +1034,8 @@ class McpOpenPlatformIntegrationTest {
         var cloud = new McpPersonalTokenCreateRequest("云端", 1, "EXTERNAL_CLOUD_AI");
         assertThrows(IllegalStateException.class, () -> patService.createToken("dev_li", cloud, "127.0.0.1"));
         enableExternalMcp(false, true);
-        assertThrows(IllegalStateException.class, () -> patService.createToken("dev_li", null, "127.0.0.1"));
+        // 开关都开：没有客户端授权也允许创建（2026-12-26 用户结论），默认内部客户端，使用时才提示未授权
+        assertEquals("INTERNAL_CLIENT", patService.createToken("dev_li", null, "127.0.0.1").meta().clientTier());
         assertEquals("EXTERNAL_CLOUD_AI", patService.createToken("dev_li", cloud, "127.0.0.1").meta().clientTier());
         grantPatTiers("EXTERNAL_CLOUD_AI", "INTERNAL_CLIENT");
         var both = patService.myContext("dev_li", request);
@@ -1044,14 +1046,15 @@ class McpOpenPlatformIntegrationTest {
         assertEquals("https://configured.example.test/api/mcp/runtime", both.mcpEndpoint());
 
         grantPatTiers("INTERNAL_CLIENT");
-        assertThrows(IllegalStateException.class, () -> patService.createToken("dev_li", cloud, "127.0.0.1"));
+        // 只授了内部客户端：云端等级的令牌仍能创建（2026-12-26 用户结论），使用时才提示未授权
+        assertEquals("EXTERNAL_CLOUD_AI", patService.createToken("dev_li", cloud, "127.0.0.1").meta().clientTier());
         assertThrows(IllegalArgumentException.class, () -> patService.createToken("dev_li",
                 new McpPersonalTokenCreateRequest("未知等级", 30, "UNKNOWN"), "127.0.0.1"));
         for (int days : List.of(0, 366)) {
             assertThrows(IllegalArgumentException.class, () -> patService.createToken("dev_li",
                     new McpPersonalTokenCreateRequest("无效期限", days, "INTERNAL_CLIENT"), "127.0.0.1"));
         }
-        assertEquals(1, patService.listMyTokens("dev_li").size());
+        assertEquals(3, patService.listMyTokens("dev_li").size());
     }
 
     @Test
@@ -1078,7 +1081,8 @@ class McpOpenPlatformIntegrationTest {
         var context = patService.myContext("renamed", null);
         assertTrue(context.clientTiers().isEmpty());
         assertTrue(context.hasTokens());
-        assertThrows(IllegalStateException.class, () -> patService.createToken("renamed", null, "127.0.0.1"));
+        // 没有客户端授权也允许创建（2026-12-26 用户结论），使用时才提示未授权
+        assertTrue(patService.createToken("renamed", null, "127.0.0.1").meta().active());
         enableExternalMcp(false, false);
         SystemAuditService audit = mock(SystemAuditService.class);
         var service = new McpPersonalTokenService(patMapper, sysUserMapper, sysRoleMapper,
@@ -1088,7 +1092,9 @@ class McpOpenPlatformIntegrationTest {
         verify(audit).operation(eq("renamed"), eq("mcp:pat:revoke"), eq("REVOKE"), eq("MCP_PERSONAL_TOKEN"),
                 eq(id.toString()), any(), any(), eq("SUCCESS"), any(), any());
         assertTrue(service.myContext("renamed", null).hasTokens());
-        assertFalse(service.listMyTokens("renamed").getFirst().active());
+        // 上面新建的令牌是有效的；最初那一枚在两次吊销后失效
+        assertFalse(service.listMyTokens("renamed").stream().filter(token -> token.id().equals(id))
+                .findFirst().orElseThrow().active());
     }
 
     @Test

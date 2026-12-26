@@ -201,8 +201,8 @@ class McpAuthorizationServiceImTurnTest {
         when(governance.getEntity()).thenReturn(config(true, false));
         when(roles.evaluateForUser(42L, "reader", McpCallerContext.ClientTier.INTERNAL_CLIENT)).thenReturn(EffectiveRoleGrant.empty());
 
-        // 外部调用方：总开关开着，但角色没获授 → 拒绝
-        assertDenied(() -> auth.authorizeToolCall(OUTSIDER, SEARCH, args("keyword", "对账"), resourceCatalog), "未获授");
+        // 外部调用方：总开关开着，但角色没有任何客户端授权 → 拒绝并提示去配置角色策略
+        assertDenied(() -> auth.authorizeToolCall(OUTSIDER, SEARCH, args("keyword", "对账"), resourceCatalog), "未配置 MCP 客户端授权");
         // 数字员工的普通轮次（内部调用方）不经角色校验，行为不变
         assertEquals(new AuthorizedScope("INTAKE_READ", LINE, "UAT"), auth.authorizeToolCall(
                 McpCallerContext.employee("run-1", "agent-1"), SEARCH,

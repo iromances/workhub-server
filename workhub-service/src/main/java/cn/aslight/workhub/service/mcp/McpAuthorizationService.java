@@ -100,7 +100,11 @@ public class McpAuthorizationService {
             throw new AccessDeniedException("当前已关闭外部 AI 写操作能力，禁止调用 " + toolName);
         }
         McpRolePolicyService.EffectiveRoleGrant grant = grantFor(caller);
-        if (grant == null || !grant.authorized() || !grant.allowedTools().contains(toolName)) {
+        if (grant == null || !grant.authorized()) {
+            // 2026-12-26 用户结论：令牌允许在没有客户端授权时创建，使用时的提示在这里给出
+            throw new AccessDeniedException("当前账号所属角色未配置 MCP 客户端授权，此令牌暂时无法调用工具；请联系管理员在 MCP 角色策略里为该角色授权");
+        }
+        if (!grant.allowedTools().contains(toolName)) {
             throw new AccessDeniedException("当前账号所属角色未获授 MCP 工具权限: " + toolName);
         }
         return authorizeGrantedToolCall(grant, toolName, arguments, catalog, meta);
