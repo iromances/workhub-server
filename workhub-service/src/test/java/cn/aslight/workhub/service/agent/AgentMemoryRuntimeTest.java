@@ -1,5 +1,8 @@
 package cn.aslight.workhub.service.agent;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.model.agent.AgentMemoryRequests.*;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
@@ -7,6 +10,7 @@ import cn.aslight.workhub.service.ai.*;
 import cn.aslight.workhub.service.ops.grading.PatrolGradingSettings;
 import cn.aslight.workhub.service.ops.grading.PatrolReportIntake;
 import org.junit.jupiter.api.*;
+import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -438,6 +442,22 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
                 Integer.class);
     }
 
+    /** 运行时在核验未通过时写的那条告警，取格式化后的文字便于断言。 */
+    private String loggedStorageState(Runnable action) {
+        var logger = (Logger) LoggerFactory.getLogger(AgentMemoryRuntime.class);
+        var capture = new ListAppender<ILoggingEvent>();
+        capture.start();
+        logger.addAppender(capture);
+        try {
+            action.run();
+        } finally {
+            logger.detachAppender(capture);
+            capture.stop();
+        }
+        return capture.list.stream().map(ILoggingEvent::getFormattedMessage)
+                .filter(message -> message.startsWith("记忆存储核验未通过")).collect(java.util.stream.Collectors.joining("\n"));
+    }
+
     @Test void storageLossDegradesTheTurnToRunWithoutMemoryAndReadingResumesWhenStorageReturns() throws Exception {
         String agent = multi().id();
         write(agent, test, "item", "仅限测试环境的材料");
@@ -448,7 +468,10 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
         Path kept = loseStorage();
         int degraded = degradedAudits();
         var run = send(agent, conversation, "存储不可用后继续回答");
-        execute(run, "降级后的回复");
+        String logged = loggedStorageState(() -> execute(run, "降级后的回复"));
+        assertTrue(logged.contains("runId=" + run.id() + ", state=标识=缺失，登记=续期中"), logged);
+        assertTrue(logged.contains("清单总数=1，缺失=0，不符=0"), logged);
+        assertFalse(logged.contains(workspaceRoot.toString()));
         assertFalse(prompts.getLast().contains("仅限测试环境的材料"));
         assertTrue(prompts.getLast().contains(AgentMemoryRuntime.DEGRADED_NOTICE));
         assertEquals("NONE", mode(run));

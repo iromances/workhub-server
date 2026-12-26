@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.*;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -20,7 +21,8 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 /**
  * 活动节点在共享目录持有一个随机校验文件的排他锁。其他节点须读到同一随机内容，
  * 并观察到持有者的文件锁。整盘复制可以复制文件，不能复制活锁。
- * 持有者定期续期。进程退出主动注销，崩溃后等待 90 秒且原校验文件仍匹配才能接管。
+ * 持有者定期续期。进程退出主动注销，崩溃后等待 90 秒且原校验文件仍匹配才能接管；
+ * 校验文件不在本存储时无法互读，登记超过 90 秒无人续期同样按过期回收，再走登记时的标识和清单校验。
  */
 final class AgentMemoryStorageProbe implements AutoCloseable {
     private static final int NONCE_LENGTH = 36;
@@ -79,8 +81,14 @@ final class AgentMemoryStorageProbe implements AutoCloseable {
                 }
                 if (!store.equals(probe.versionId())) throw unavailable();
                 Path file = checked(root, folder.resolve(".proof-" + key(probe.operationId())));
+                // 换到另一块磁盘后看不到原持有者的校验文件：登记 90 秒无人续期才算持有者已退出，按过期回收。
+                if (Files.notExists(file, NOFOLLOW_LINKS)) {
+                    if (renewedRecently(probe)) throw unavailable();
+                    mapper.expireStorageProbe(probe);
+                    continue;
+                }
                 if (!active(probe, file)) {
-                    if (mapper.memoryDatabaseTime().isBefore(probe.createdAt().plusSeconds(90))) throw unavailable();
+                    if (renewedRecently(probe)) throw unavailable();
                     if (mapper.expireStorageProbe(probe) == 1) Files.deleteIfExists(file);
                     continue;
                 }
@@ -90,6 +98,50 @@ final class AgentMemoryStorageProbe implements AutoCloseable {
             throw unavailable();
         }
         throw unavailable();
+    }
+
+    /** 持有者每 15 秒续期，数据库时间距上次续期不满 90 秒即认为它还在。 */
+    private boolean renewedRecently(Operation probe) {
+        return mapper.memoryDatabaseTime().isBefore(probe.createdAt().plusSeconds(90));
+    }
+
+    /**
+     * 核验没通过时的存储状态，只用来写服务端日志：只有固定词和计数，不含路径、条目名称和正文。
+     * 自身取不到时如实写出，不抛出。
+     */
+    String state() {
+        try {
+            StringBuilder state = new StringBuilder("标识=");
+            Path identity = checked(root, folder.resolve(".identity"));
+            state.append(Files.isRegularFile(identity, NOFOLLOW_LINKS) ? "存在"
+                    : Files.exists(identity, NOFOLLOW_LINKS) ? "异常" : "缺失");
+            Operation probe = mapper.storageProbe();
+            if (probe == null) {
+                state.append("，登记=无");
+            } else {
+                long age = Math.max(0, Duration.between(probe.createdAt(), mapper.memoryDatabaseTime()).getSeconds());
+                Path file = checked(root, folder.resolve(".proof-" + key(probe.operationId())));
+                state.append("，登记=").append(age < 90 ? "续期中" : "已过期").append('(').append(age).append("秒前)")
+                        .append("，凭证文件=").append(Files.isRegularFile(file, NOFOLLOW_LINKS) ? "在本机" : "不在本机");
+            }
+            var manifests = mapper.publishedMemoryManifests();
+            int missing = 0;
+            int mismatched = 0;
+            for (var manifest : manifests) {
+                Path file = folder.resolve(key(manifest.agentId())).resolve("versions")
+                        .resolve(key(manifest.versionId())).resolve("manifest.json");
+                try {
+                    if (!hash(read(root, file, AgentMemoryStore.MAX_MANIFEST)).equals(manifest.manifestSha256())) mismatched++;
+                } catch (RuntimeException absent) {
+                    missing++;
+                }
+            }
+            return state.append("，正式存储数=").append(mapper.committedMemoryStores().size())
+                    .append("，清单总数=").append(manifests.size())
+                    .append("，缺失=").append(missing).append("，不符=").append(mismatched).toString();
+        } catch (RuntimeException ex) {
+            return "未取到(" + ex.getClass().getSimpleName() + ")";
+        }
     }
 
     private static Object fileKey(Path file) throws IOException {

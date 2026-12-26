@@ -24,6 +24,7 @@ public class AgentMemoryRuntime {
     /** 写进降级轮次的指引：没有长期记忆可用，也不要尝试保存。 */
     static final String DEGRADED_NOTICE = "本轮记忆存储不可用：不读取也不保存长期记忆，依据任务材料完成本轮。";
     private static final String STORE_UNAVAILABLE = "MEMORY_STORE_UNAVAILABLE";
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(AgentMemoryRuntime.class);
     private final AgentMemoryStore store;
     private final AgentMapper mapper;
     private final AgentMemoryGrants grants;
@@ -109,6 +110,7 @@ public class AgentMemoryRuntime {
         try {
             return activate(run, tools, channel, guide);
         } catch (RuntimeException ex) {
+            if (storageUnavailable(ex)) storageState(run.id());
             // 激活事务已回滚，不把非法请求材料或授权凭证写进失败记录。
             try {
                 store.transaction(() -> {
@@ -126,9 +128,22 @@ public class AgentMemoryRuntime {
                     return null;
                 });
             } catch (RuntimeException ignored) {
-                org.slf4j.LoggerFactory.getLogger(getClass()).warn("记忆拒绝审计未提交，轮次={}", run.id());
+                log.warn("记忆拒绝审计未提交，轮次={}", run.id());
             }
             throw ex;
+        }
+    }
+
+    private static boolean storageUnavailable(RuntimeException error) {
+        return error instanceof AgentMemoryException memory && STORE_UNAVAILABLE.equals(memory.code());
+    }
+
+    /** 核验没通过时记一条存储状态：只有固定词和计数，用来区分标识缺失、登记未过期还是清单不符。 */
+    private void storageState(String runId) {
+        try {
+            log.warn("记忆存储核验未通过。runId={}, state={}", runId, store.storageState());
+        } catch (RuntimeException ex) {
+            log.warn("记忆存储核验未通过。runId={}, state=未取到({})", runId, ex.getClass().getSimpleName());
         }
     }
 
@@ -156,6 +171,7 @@ public class AgentMemoryRuntime {
             inputs = inputs(queued);
         } catch (AgentMemoryException unavailable) {
             if (!queued.canRead() || !STORE_UNAVAILABLE.equals(unavailable.code())) throw unavailable;
+            storageState(run.id());
             effective = queued.withoutMemory();
             inputs = inputs(effective);
             guide = guide + "\n\n" + DEGRADED_NOTICE;
@@ -304,6 +320,7 @@ public class AgentMemoryRuntime {
             try {
                 validateProgress();
             } catch (RuntimeException ex) {
+                if (storageUnavailable(ex)) storageState(ctx.runId());
                 rejected = failureCode(ex);
                 throw ex;
             }
