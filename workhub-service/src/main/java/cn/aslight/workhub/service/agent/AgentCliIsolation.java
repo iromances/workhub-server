@@ -78,8 +78,11 @@ final class AgentCliIsolation implements AgentCliLauncher {
             ready = true;
             return new Prepared(launch, relay::close);
         } catch (RuntimeException | IOException ex) {
-            org.slf4j.LoggerFactory.getLogger(getClass()).warn("CLI 隔离预检未通过，轮次={}，检查项={}，原因类型={}",
-                    context.runId(), step, ex.getClass().getSimpleName());
+            // 预检的拒绝文案是固定的，不给客户端区分原因；日志里记下具体异常与消息，供排查本机环境
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn("CLI 隔离预检未通过，轮次={}，检查项={}，原因={}（{}）",
+                    context.runId(), step,
+                    ex.getMessage() == null || ex.getMessage().isBlank() ? ex.getClass().getSimpleName() : ex.getMessage(),
+                    ex.getClass().getSimpleName());
             throw isolation();
         } finally {
             if (!ready) relay.close();
