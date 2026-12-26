@@ -177,6 +177,51 @@ class AgentCliIsolationTest {
         }
     }
 
+    /**
+     * REQ-f92878e9：员工在另一台机器上保存的模型带着那台机器的供应商标识。本机没有这个供应商时，
+     * 用本机唯一提供该模型的供应商；投影里只有本机的供应商标识、本轮中继凭据和选定的模型。密钥是合成的。
+     */
+    @Test void modelQualifiedOnAnotherMachineUsesTheOnlyLocalProvider() throws Exception {
+        Path turnRoot = Files.createDirectories(root.resolve("case-other-machine"));
+        var staging = Files.createDirectories(turnRoot.resolve("staging"));
+        Files.createDirectories(turnRoot.resolve("turn"));
+        Files.write(staging.resolve("provider.json"), json.writeValueAsBytes(Map.of("config",
+                Map.of("providerConfigRules", Map.of("providerRules", List.of(Map.of("providerId", "local-a", "config", Map.of(
+                        "access", Map.of("type", "api-key", "apiKey", "host-key-synthetic"),
+                        "api", Map.of("type", "anthropic-messages", "baseUrl", "https://aiserver.example.com"),
+                        "personalModelIds", List.of("mock")))))))));
+        Files.write(staging.resolve("builtin.json"), json.writeValueAsBytes(Map.of("schemaVersion", 1, "config", Map.of())));
+        try (var relay = new AgentCliRelay(json, () -> { }, null, null)) {
+            new AgentCliIsolation(json).prepareZCode(turnRoot, staging, relay, "remote-provider/Mock", "max",
+                    new cn.aslight.workhub.service.ai.ResolvedAiKey(
+                            cn.aslight.workhub.service.ai.ResolvedAiKey.PUBLIC, "public-key-synthetic", "**********", 0));
+            String projected = Files.readString(turnRoot.resolve("turn/provider.json"));
+            assertTrue(projected.contains("\"providerId\":\"local-a\""));
+            assertTrue(projected.contains("\"personalModelIds\":[\"mock\"]"));
+            assertTrue(projected.contains(relay.key()), "CLI 拿到的是本轮中继的临时凭据");
+            assertFalse(projected.contains("remote-provider") || projected.contains("host-key-synthetic")
+                    || projected.contains("public-key-synthetic") || projected.contains("aiserver.example.com"));
+        }
+
+        // 本机没有、或不止一个供应商提供该模型：显式标识原样进入预检并被拒绝，原因里写明是哪个供应商，不含密钥
+        Path unresolved = Files.createDirectories(root.resolve("case-unresolved"));
+        var other = Files.createDirectories(unresolved.resolve("staging"));
+        Files.createDirectories(unresolved.resolve("turn"));
+        Files.write(other.resolve("provider.json"), ("""
+                {"config":{"providerConfigRules":{"providerRules":[
+                  {"providerId":"vendor-a","config":{"access":{"type":"api-key","apiKey":"host-key-synthetic"},
+                    "api":{"type":"anthropic-messages","baseUrl":"https://aiserver.example.com"},"personalModelIds":["mock"]}},
+                  {"providerId":"vendor-b","config":{"access":{"type":"api-key","apiKey":"host-key-synthetic"},
+                    "api":{"type":"anthropic-messages","baseUrl":"https://aiserver.example.com"},"personalModelIds":["Mock"]}}]}}}
+                """).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        try (var relay = new AgentCliRelay(json, () -> { }, null, null)) {
+            var error = assertThrows(IllegalArgumentException.class, () -> new AgentCliIsolation(json).prepareZCode(
+                    unresolved, other, relay, "remote-provider/mock", "max", null));
+            assertEquals("模型 remote-provider/mock 指向的供应商 remote-provider 不在本机 ZCode 配置的供应商规则里，"
+                    + "本机提供 mock 的供应商有（vendor-a、vendor-b），无法确定用哪个", error.getMessage());
+        }
+    }
+
     private static String credentialSource(cn.aslight.workhub.service.ai.ResolvedAiKey credential) {
         return credential == null ? "none" : credential.source().toLowerCase();
     }

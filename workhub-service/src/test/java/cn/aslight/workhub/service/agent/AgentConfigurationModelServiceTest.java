@@ -119,6 +119,26 @@ class AgentConfigurationModelServiceTest {
         assertEquals(new Selection(5L, "glm", "high"), service.resolve("glm", "high", current));
     }
 
+    /** REQ-f92878e9：另一台机器保存的员工带着那台机器的供应商标识，在本机按模型名视为同一项；多个供应商提供时仍提示重选。 */
+    @Test
+    void treatsAModelSavedOnAnotherMachineAsAvailableWhenOnlyOneLocalProviderOffersIt() {
+        var cli = provider(20, "ZCODE", "private-a/glm", "low");
+        var current = employee(20, "other-machine/glm", "high");
+        when(providers.findAll()).thenReturn(List.of(cli));
+        when(zcode.query(any())).thenReturn(catalog(model("private-a/glm", "glm", "low", "high")));
+        var result = service.options("a1", false, "owner");
+        assertTrue(result.currentAvailable());
+        assertEquals("glm", result.currentModel());
+        assertEquals("high", result.currentReasoningLevel());
+        assertEquals(new Selection(20L, "private-a/glm", "high"), service.resolve("glm", "high", current));
+
+        // 目录有缓存，第二个场景要强制刷新
+        when(zcode.query(any())).thenReturn(catalog(
+                model("private-a/glm", "glm", "low", "high"),
+                model("private-b/glm", "glm", "max", "high")));
+        assertFalse(service.options("a1", true, "owner").currentAvailable());
+    }
+
     @Test
     void isolatesUnavailableDirectoriesAndNeverExposesPathsOrReplacesHistoricalValues() {
         var cli = provider(20, "ZCODE", "private-a/glm", "high");

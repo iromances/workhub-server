@@ -117,11 +117,18 @@ public class AgentConfigurationModelService {
                 continue;
             }
             int currentMatches = 0;
-            for (var candidate : result.resultNow()) {
+            var candidates = result.resultNow();
+            for (var candidate : candidates) {
                 groups.computeIfAbsent(candidate.name(), ignored -> new ArrayList<>()).add(candidate);
-                if (provider.getId().equals(currentId) && candidate.matches(key)) {
+            }
+            if (!provider.getId().equals(currentId)) continue;
+            // 本机目录里有完全相同的完整标识时只认它；没有（在另一台机器上保存的）才按模型名匹配。
+            String currentKey = key;
+            boolean registeredHere = currentKey != null && candidates.stream().anyMatch(candidate -> candidate.key().equals(currentKey));
+            for (var candidate : candidates) {
+                if (candidate.matches(key, registeredHere)) {
                     name = candidate.name();
-                    // 旧版 ZCode 只存模型名时，多个供应商均匹配会导致执行歧义，提示主动重选。
+                    // 只存模型名（旧版 ZCode）或另一台机器的标识，而多个供应商都提供这个模型时，运行无法确定用哪个，提示主动重选。
                     currentMatches++;
                     available = currentMatches == 1 && (candidate.levels().isEmpty()
                             || (level != null && candidate.levels().contains(level)));
@@ -194,9 +201,11 @@ public class AgentConfigurationModelService {
 
     private record Candidate(Long providerId, String key, String name, List<String> levels,
                              String defaultLevel, boolean zcode) {
-        boolean matches(String current) {
-            return key.equals(current) || (zcode && current != null && !current.contains("/")
-                    && key.substring(key.indexOf('/') + 1).equalsIgnoreCase(current));
+        /** registeredHere：本机目录里有与存储标识完全相同的候选，此时只认完全相同；否则 ZCode 按模型名（/ 之后，不分大小写）比较。 */
+        boolean matches(String current, boolean registeredHere) {
+            if (key.equals(current)) return true;
+            return !registeredHere && zcode && current != null
+                    && key.substring(key.indexOf('/') + 1).equalsIgnoreCase(current.substring(current.indexOf('/') + 1));
         }
     }
 }
