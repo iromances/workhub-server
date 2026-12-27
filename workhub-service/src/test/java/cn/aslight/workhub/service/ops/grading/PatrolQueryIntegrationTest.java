@@ -58,6 +58,39 @@ class PatrolQueryIntegrationTest extends PatrolWorkflowFixture {
         assertThrows(IllegalArgumentException.class, () -> page("primary", "INVALID", false));
     }
 
+    @Test void ticketShowsOnlyTheRulesThatSetTheEffectiveLevel() {
+        var finding = graded("original", "P0", "SEVERE");
+        var risk = (tools.jackson.databind.node.ObjectNode) finding.at("/findings/0/risk");
+        risk.put("potentialImpact", "MODERATE").put("likelihood30d", "HIGH");
+        accept(finding, PROD);
+        var a = active();
+        var ids = List.of(a.ticketId, a.ticketId);
+        var row = queries.ticketSeverities(ids, "primary").getFirst();
+        assertEquals("P1", row.severity());
+        assertEquals(1, row.severityBasis().hits().size());
+        assertEquals("A01", row.severityBasis().hits().getFirst().rule());
+        assertTrue(row.severityBasis().hits().getFirst().basis().contains("严重"));
+        assertNull(queries.ticketSeverities(ids, "visitor").getFirst().severityBasis());
+        assertThrows(IllegalArgumentException.class, () -> queries.ticketSeverities(List.of(0L), "primary"));
+        assertThrows(IllegalArgumentException.class, () -> queries.ticketSeverities(java.util.Collections.nCopies(101, 1L), "primary"));
+        accept(graded("lower", "P2", "MODERATE"), PROD);
+        var retained = queries.detail(a.id, Long.MAX_VALUE, "primary").severityBasis();
+        assertEquals(row.severityBasis().hits(), retained.hits());
+        assertEquals("P2", retained.latestSeverity());
+        assertEquals("P1", retained.severity());
+        accept(graded("raised", "P0", "CATASTROPHIC"), PROD);
+        var upgraded = queries.ticketSeverities(ids, "primary").getFirst();
+        assertEquals("P0", upgraded.severityBasis().hits().getFirst().severity());
+        jdbc.update("UPDATE pm_iteration_ticket SET severity='P2' WHERE id=?", a.ticketId);
+        assertNull(queries.ticketSeverities(ids, "primary").getFirst().severityBasis());
+        jdbc.update("UPDATE pm_iteration_ticket SET assessment_id=NULL,problem_summary='历史触发条件' WHERE id=?", a.ticketId);
+        var legacy = queries.ticketSeverities(ids, "primary").getFirst();
+        assertNull(legacy.severityBasis());
+        assertEquals("历史触发条件", legacy.problemSummary());
+        when(permissions.permissionCodes((long) "backup".hashCode())).thenReturn(List.of("agent:signal-incident:view"));
+        assertThrows(AccessDeniedException.class, () -> queries.ticketSeverities(ids, "backup"));
+    }
+
     @Test void healthMetricsSeparateReceiptsTicketsAndScopedAssessments() {
         accept(report("urgent", "P0"), PROD);
         accept(graded("later", "P3", null), TEST);
@@ -119,6 +152,12 @@ class PatrolQueryIntegrationTest extends PatrolWorkflowFixture {
         var target = new SignalBinding.Target(PROD, 27, "f1", "disk", observed.minusMinutes(18), observed, null);
         when(binding.targets(any())).thenReturn(Map.of("f1", target));
         acceptFrom(graded("bound", "P1", "SEVERE"), AgentConversationEntity.SIGNAL, PROD, TEST);
+        var query = new PatrolQueryService.Query(null, null, null, null, null, false, true, false,
+                null, null, 1, 100, null, List.of(27L));
+        var item = queries.page(query, "primary").items().getFirst();
+        assertEquals("A01", item.severityBasis().hits().getFirst().rule());
+        assertEquals(item.severityBasis(), queries.ticketSeverities(List.of(item.ticketId()), "primary").getFirst().severityBasis());
+        assertTrue(queries.page(query, "visitor").items().isEmpty());
         var a = active();
         when(binding.targets(any())).thenReturn(Map.of());
         var body = json.createObjectNode().put("runId", "bound").put("findingKey", "f1");

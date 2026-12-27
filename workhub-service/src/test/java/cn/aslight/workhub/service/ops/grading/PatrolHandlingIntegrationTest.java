@@ -133,6 +133,10 @@ class PatrolHandlingIntegrationTest extends PatrolWorkflowFixture {
         verify(audit).denied(eq("primary"), eq("APPROVE_DOWNGRADE"), eq(pending.id), any());
         var approved = act(pending, "lead", approve);
         assertEquals("P2", approved.currentSeverity);
+        var basis = queryService().ticketSeverities(List.of(first.ticketId), "primary").getFirst().severityBasis();
+        assertTrue(basis.downgraded());
+        assertEquals("确认损失范围", basis.approvalReason());
+        assertEquals("A01", basis.hits().getFirst().rule());
         assertEquals("P1", approved.peakSeverity);
         assertEquals("P1", approved.initialSeverity);
         assertEquals(first.timing.respondDueAt(), approved.timing.respondDueAt());

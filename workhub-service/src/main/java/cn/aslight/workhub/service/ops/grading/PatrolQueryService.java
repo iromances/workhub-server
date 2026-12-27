@@ -75,7 +75,7 @@ public class PatrolQueryService {
                        String nature, String verificationStatus, boolean needsVerification, String handlingStatus,
                        String currentSeverity, String alertSeverity, String owner, Instant detectedAt, Instant nextDueAt,
                        Instant latestStartAt, String nextAction, Long ticketId, Long incidentId, String reason,
-                       List<PatrolAction.Code> allowedActions) {}
+                       List<PatrolAction.Code> allowedActions, SeverityBasis severityBasis) {}
     public record Page(long total, List<Item> items, PatrolAssessmentMapper.Counts counts, Instant asOf,
                        String timeZone, String ruleVersion, String mode) {}
     public record History(long version, String actor, String action, String reason, Instant at, String levelBefore,
@@ -83,7 +83,65 @@ public class PatrolQueryService {
     public record Receipt(long id, String channel, String target, String kind, String status, int attemptCount,
                           String receipt, Instant sentAt, Instant nextAttemptAt) {}
     public record Detail(PatrolAssessment assessment, List<PatrolAction.Code> allowedActions, List<History> history,
-                         List<Receipt> deliveries, List<PatrolAttempt> attempts, String mode, boolean evidenceAvailable) {}
+                         List<Receipt> deliveries, List<PatrolAttempt> attempts, String mode, boolean evidenceAvailable, SeverityBasis severityBasis) {}
+
+    public record SeverityBasis(String severity, String ruleVersion, Instant assessedAt, List<PatrolGrade.RuleHit> hits,
+                                boolean downgraded, String approvalReason, String latestSeverity) {}
+    public record TicketSeverity(Long id, String businessLineCode, String environmentCode, String signature,
+                                 String severity, String sourceType, String initialSeverity, String problemSummary,
+                                 Long assessmentId, SeverityBasis severityBasis) {}
+
+    /** 工单中心与信号关联工单共用。旧单只返回工单自身已有的摘要，不回查数字员工会话。 */
+    public List<TicketSeverity> ticketSeverities(List<Long> ticketIds, String user) {
+        if (ticketIds == null || ticketIds.isEmpty() || ticketIds.size() > 100
+                || ticketIds.stream().anyMatch(id -> id == null || id <= 0)) {
+            throw new IllegalArgumentException("一次查询 1 至 100 个有效工单编号");
+        }
+        var viewer = access.viewer(user);
+        if (!viewer.has("demand:ticket:view")) throw new AccessDeniedException("无权读取工单级别");
+        var rows = store.ticketLevels(ticketIds.stream().distinct().toList());
+        var byTicket = new HashMap<Long, PatrolAssessment>();
+        for (var row : rows) {
+            if (row.stateJson() == null) continue;
+            var a = journal.read(row.stateJson());
+            // 同一处置可能有多张前后继工单，不能借用后继的判级。
+            if (viewer.visible(a) && row.id().equals(a.ticketId) && Objects.equals(row.assessmentId(), a.id)
+                    && Objects.equals(row.businessLineCode(), a.businessLineCode)
+                    && Objects.equals(row.environmentCode(), a.environmentCode)
+                    && Objects.equals(row.severity(), a.currentSeverity)) byTicket.put(row.id(), a);
+        }
+        var bases = severityBases(byTicket.values(), viewer);
+        return rows.stream().map(row -> new TicketSeverity(row.id(), row.businessLineCode(), row.environmentCode(),
+                row.signature(), row.severity(), row.sourceType(), row.initialSeverity(),
+                row.assessmentId() == null && "AGENT_PATROL".equals(row.sourceType()) ? row.problemSummary() : null,
+                row.assessmentId(), byTicket.containsKey(row.id()) ? bases.get(row.assessmentId()) : null)).toList();
+    }
+
+    private Map<Long, SeverityBasis> severityBases(Collection<PatrolAssessment> assessments, PatrolAccess.Viewer viewer) {
+        var current = assessments.stream().filter(a -> PatrolGrade.ranked(a.currentSeverity) && viewer.visible(a))
+                .collect(Collectors.toMap(a -> a.id, a -> a));
+        if (current.isEmpty()) return Map.of();
+        var result = new HashMap<Long, SeverityBasis>();
+        for (var row : store.levelOrigins(List.copyOf(current.keySet()))) {
+            var a = current.get(row.assessmentId());
+            var origin = journal.read(row.stateJson());
+            if (a == null || !viewer.visible(origin) || !a.id.equals(origin.id)
+                    || !Objects.equals(a.businessLineCode, origin.businessLineCode)
+                    || !Objects.equals(a.environmentCode, origin.environmentCode)
+                    || !a.currentSeverity.equals(origin.currentSeverity)) continue;
+            var grade = origin.grade;
+            boolean approved = "APPROVE_DOWNGRADE".equals(row.action());
+            var change = approved && row.beforeJson() != null ? journal.read(row.beforeJson()).pendingChange : null;
+            var hits = grade != null && a.currentSeverity.equals(grade.currentSeverity())
+                    ? grade.matchedRules().stream().filter(hit -> a.currentSeverity.equals(hit.severity())).toList()
+                    : List.<PatrolGrade.RuleHit>of();
+            if (hits.isEmpty() && !approved) continue;
+            result.put(a.id, new SeverityBasis(a.currentSeverity, grade == null ? null : grade.ruleVersion(),
+                    grade == null ? null : grade.assessedAt(), hits, approved, change == null ? null : change.reason(),
+                    a.grade == null ? null : a.grade.currentSeverity()));
+        }
+        return result;
+    }
 
     public List<PatrolMetrics> metrics(String line, String env, String user) {
         var viewer = access.viewer(user);
@@ -113,18 +171,19 @@ public class PatrolQueryService {
         var assessments = rows.stream().map(journal::read).toList();
         var linked = assessments.stream().filter(a -> a.ticketId != null).map(a -> a.id).toList();
         var delivered = linked.isEmpty() ? Set.<Long>of() : Set.copyOf(store.delivered(linked));
-        var items = assessments.stream().map(a -> item(a, viewer, delivered.contains(a.id))).toList();
+        var bases = bySignal || q.ticketId() != null ? severityBases(assessments, viewer) : Map.<Long, SeverityBasis>of();
+        var items = assessments.stream().map(a -> item(a, viewer, delivered.contains(a.id), bases.get(a.id))).toList();
         return new Page(total, items, counts, at, PatrolClockService.ZONE.getId(), PatrolGradingService.VERSION, settings.mode().name());
     }
 
-    private Item item(PatrolAssessment a, PatrolAccess.Viewer viewer, boolean delivered) {
+    private Item item(PatrolAssessment a, PatrolAccess.Viewer viewer, boolean delivered, SeverityBasis basis) {
         viewer.requireVisible(a);
         return new Item(a.id, a.version, a.businessLineCode, a.environmentCode, a.title,
                 a.nature == null ? null : a.nature.name(), a.verificationStatus, a.needsVerification, a.handlingStatus.name(),
                 a.currentSeverity, a.alertSeverity, a.owner, a.detectedAt, a.nextDueAt,
                 a.timing.startDueAt(), a.nextAction, a.ticketId,
                 viewer.allowed(a.businessLineCode, a.environmentCode, true) ? a.incidentId : null,
-                a.grade == null ? null : a.grade.reason(), actions.allowed(a, viewer, delivered));
+                a.grade == null ? null : a.grade.reason(), actions.allowed(a, viewer, delivered), basis);
     }
 
     public Detail detail(long id, long before, String user) {
@@ -151,7 +210,8 @@ public class PatrolQueryService {
                 row.status(), row.evidenceRefs(), row.resultSummary(), row.createdAt(), row.completedAt())).toList();
         boolean delivered = a.ticketId != null && !store.delivered(List.of(id)).isEmpty();
         return new Detail(a, actions.allowed(a, viewer, delivered), history, receipt, visibleAttempts,
-                settings.mode(a.businessLineCode, a.environmentCode).name(), source && reports.count(a.runId) > 0 || a.incidentId != null);
+                settings.mode(a.businessLineCode, a.environmentCode).name(), source && reports.count(a.runId) > 0 || a.incidentId != null,
+                severityBases(List.of(a), viewer).get(a.id));
     }
 
     public PatrolEvaluation.Preview preview(JsonNode body, String user) {

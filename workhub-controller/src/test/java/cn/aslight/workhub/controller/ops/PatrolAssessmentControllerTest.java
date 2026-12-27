@@ -52,6 +52,14 @@ class PatrolAssessmentControllerTest {
     }
 
     @Test
+    void ticketLevelsUseTheAuthenticatedViewerAndBatchIds() throws Exception {
+        mvc.perform(get(ROOT + "/ticket-severities").principal(user).param("ticketIds", "4,8"))
+                .andExpect(status().isOk());
+        verify(queries).ticketSeverities(List.of(4L, 8L), "primary");
+        verifyNoInteractions(actions);
+    }
+
+    @Test
     void acknowledgementUsesPrincipalAndRespondsWithOnlyTheUpdatedReferences() throws Exception {
         var a = new PatrolAssessment();
         a.id = 2L;
