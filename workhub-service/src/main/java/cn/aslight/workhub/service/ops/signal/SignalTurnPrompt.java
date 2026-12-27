@@ -66,7 +66,9 @@ final class SignalTurnPrompt {
         text.append("4. 结论口径：问题真实且仍未解决 → disposition=OPEN 或 PARTIAL；确认已不再发生或已修复 → RESOLVED；")
                 .append("无法确认 → verificationStatus=UNVERIFIED 并说明缺什么。级别按影响定，核实不了的不要拔高。\n");
         text.append("5. 每条发现附 FINDING 证据，targetKey 对应发现 key，注明来源、结果、环境和带时区的 observedAt。平台核对后按权限和策略处理。\n");
-        text.append("6. 工单正文用简短中文，分开写现象及影响、已证实原因与待核实项、按顺序执行的建议。每条证据的 result 只写支持结论的事实，")
+        text.append("6. 工单正文用简短中文。trigger 写异常现象和次数，impact 单列实际影响，写清已核实的业务后果、对象和范围。")
+                .append("证据不足写「待核实」，确认无影响时注明核实范围。不要用告警次数推算业务笔数或损失。")
+                .append("根因分开写已证实原因与待核实项，建议按执行顺序分条。每条证据的 result 只写支持结论的事实，")
                 .append("工具名、库表字段、查询语句和环境代号留在 source、locator、environment 等专用字段。\n\n");
         text.append("能定位到具体代码时，请用 repository_blame 核对引入提交，在对应发现的 introducer 中填写 repository、file、line、commit 和 basis。")
                 .append("无法核实时留空，不能用值班人或任务负责人代替提交作者。\n\n");

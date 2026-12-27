@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.agent;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentReportRows.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,6 +20,7 @@ import java.util.*;
 /** 正式报告存档与读取（REQ-c051a911）：对话内 submit_report 工具提交，每轮一份，重复提交内容不同则拒绝。 */
 @Service
 public class AgentReportService {
+    private static final Logger log = LoggerFactory.getLogger(AgentReportService.class);
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     @org.springframework.beans.factory.annotation.Autowired
@@ -120,6 +123,33 @@ public class AgentReportService {
         result.set("findings", items(mapper.listFinding(stored.id())));
         result.set("evidence", items(mapper.listEvidence(stored.id())));
         return result;
+    }
+
+    /** 工单详情只需要同一签名的发现和对应证据，不装载检查项、行动项或报告结论。 */
+    @Transactional(readOnly = true)
+    public JsonNode findingsForImpact(String runId, String reportId, String signature) {
+        var stored = mapper.find(runId);
+        if (stored == null || !stored.id().equals(reportId) || !"INSPECTION".equals(stored.reportType())) return null;
+        var findings = mapper.listFinding(reportId).stream()
+                .filter(row -> row.signature() != null && row.signature().strip().equals(signature))
+                .toList();
+        if (findings.isEmpty()) return null;
+        Set<String> keys = new HashSet<>();
+        for (var finding : findings) keys.add(finding.key());
+        var evidence = mapper.listEvidence(reportId).stream()
+                .filter(row -> "FINDING".equals(row.targetType()) && keys.contains(row.targetKey()))
+                .toList();
+        try {
+            var report = json.createObjectNode().put("schemaVersion", stored.schemaVersion()).put("reportType", stored.reportType());
+            report.set("scope", json.readTree(stored.scopeJson()));
+            report.set("findings", items(findings));
+            report.set("evidence", items(evidence));
+            return report;
+        } catch (tools.jackson.core.JacksonException ex) {
+            // 影响说明只供阅读。旧报告解析失败不能让同一事务中的工单编辑回滚。
+            log.warn("Cannot read patrol impact. reportId={}", reportId);
+            return null;
+        }
     }
 
     private JsonNode items(List<?> rows) {

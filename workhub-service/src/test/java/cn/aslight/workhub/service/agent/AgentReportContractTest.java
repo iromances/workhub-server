@@ -98,7 +98,10 @@ class AgentReportContractTest {
         for (String text : new String[]{AgentReportContract.SCHEMA, AgentReportContract.SCHEMA_V3}) {
             var fields = new ObjectMapper().readTree(text).at("/properties/report/properties");
             var finding = fields.at("/findings/items/properties");
-            assertTrue(finding.at("/trigger/description").asText().contains("影响"));
+            assertTrue(finding.at("/trigger/description").asText().contains("问题现象"));
+            String impact = finding.at("/impact/description").asText();
+            assertTrue(impact.contains("实际影响") && impact.contains("待核实") && impact.contains("无影响"));
+            assertTrue(impact.contains("异常次数") && impact.contains("损失") && impact.contains("不跨规则相加"));
             assertTrue(finding.at("/analysis/description").asText().contains("待核实"));
             assertTrue(finding.at("/recommendation/description").asText().contains("换行"));
             String result = fields.at("/evidence/items/properties/result/description").asText();
