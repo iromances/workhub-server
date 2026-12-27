@@ -65,6 +65,11 @@ final class SignalTurnPrompt {
                 .append("domain=SYSTEM_ALERT，每个事件恰好一条发现，key 用“e事件序号”，signature 原样照抄该事件的指纹（不要改写、不要截断）。\n");
         text.append("4. 结论口径：问题真实且仍未解决 → disposition=OPEN 或 PARTIAL；确认已不再发生或已修复 → RESOLVED；")
                 .append("无法确认 → verificationStatus=UNVERIFIED 并说明缺什么。级别按影响定，核实不了的不要拔高。\n");
+        if ("PROD".equalsIgnoreCase(environment)) {
+            text.append("生产判级按需用 read_workhub_guide 读取 docs/研发规范/生产巡检分级判定规则.md，本批复用。")
+                    .append("P0-04 仅限直接出账、结算、交易等关键业务作业该执行未执行、执行异常，或作业处理资金时已证实资金异常。")
+                    .append("首次确认即建议 P0，不等重试。核对当批计划、执行和产出。仅对账比对、监控、采集、统计、通知或 EAS 制证失败不触发本条。\n");
+        }
         text.append("5. 每条发现附 FINDING 证据，targetKey 对应发现 key，注明来源、结果、环境和带时区的 observedAt。平台核对后按权限和策略处理。\n\n");
         text.append("能定位到具体代码时，请用 repository_blame 核对引入提交，在对应发现的 introducer 中填写 repository、file、line、commit 和 basis。")
                 .append("无法核实时留空，不能用值班人或任务负责人代替提交作者。\n\n");

@@ -123,6 +123,25 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void productionGuideIsSharedPerBatchAndDoesNotChangeTheReportSchema() {
+        SignalBatchEntity batch = batch(7);
+        List<SignalIncidentEntity> incidents = List.of(stateIncident(1), logIncident(2, null, null, null, 0));
+        String guide = "docs/研发规范/生产巡检分级判定规则.md";
+        for (boolean graded : List.of(false, true)) {
+            String prompt = SignalTurnPrompt.build(batch, incidents, false, "", LINE, graded);
+            assertTrue(prompt.contains("read_workhub_guide") && prompt.contains(guide));
+            assertEquals(prompt.indexOf(guide), prompt.lastIndexOf(guide));
+            assertTrue(prompt.contains("P0-04") && prompt.contains("该执行未执行") && prompt.contains("已证实资金异常"));
+            assertTrue(prompt.contains("不等重试") && prompt.contains("EAS 制证"));
+            assertTrue(prompt.contains(graded ? "report-v3.schema.json" : "report-schema.json"));
+            assertTrue(prompt.contains("verificationStatus=UNVERIFIED"));
+        }
+        batch.setEnvironmentCode("TEST");
+        String nonProd = SignalTurnPrompt.build(batch, incidents, false);
+        assertFalse(nonProd.contains(guide) || nonProd.contains("P0-04"));
+    }
+
+    @Test
     void aChannelIncidentIsExplainedSoItIsNotVerifiedAsABusinessTaskFailure() {
         SignalIncidentEntity channel = logIncident(5, null, null, null, 0);
         channel.setSourceCode("XXL_JOB_TASK");

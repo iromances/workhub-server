@@ -355,6 +355,15 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(text.contains("## 工具清单"));
         assertTrue(text.contains("## 安全边界"));
         assertTrue(text.stripTrailing().endsWith(packaged.stripTrailing().lines().toList().getLast()));
+        String gradingPath = "docs/研发规范/生产巡检分级判定规则.md";
+        assertTrue(cn.aslight.workhub.mcp.runtime.WorkhubGuides.read("AGENTS.md").contains(gradingPath));
+        JsonNode grading = callTool("read_workhub_guide", Map.of("path", gradingPath)).path("result");
+        assertFalse(grading.path("isError").asBoolean());
+        String rules = grading.path("content").get(0).path("text").asText();
+        assertEquals(39, rules.lines().filter(line -> line.matches("\\| P[0-3]-[0-9]{2} \\|.*")).count());
+        assertTrue(rules.contains("P0-04") && rules.contains("该执行未执行") && rules.contains("不触发 P0-04"));
+        assertTrue(rules.contains("AI 巡检与复核") && rules.contains("存量工单复核"));
+
         String masked = outputMasker.maskExternalResult("<TOKEN>example-secret\ncontinued-value");
         assertFalse(masked.contains("example-secret") || masked.contains("continued-value"));
     }
