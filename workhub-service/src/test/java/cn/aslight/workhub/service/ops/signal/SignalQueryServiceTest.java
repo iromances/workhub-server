@@ -76,6 +76,71 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void trendIncludesLogRowsReceivedBeforeRegistrationAndKeepsResolutionBoundary() {
+        var received = nowUtc();
+        long first = distinctSignal(0, "订单 1 失败");
+        merge.ingest();
+        long old = incidentOf(first).getId();
+        clock.advance(125);
+        distinctSignal(0, "订单 2 失败");
+        merge.ingest();
+        // 早期任务用归并时间登记首见，首批日志在此之前已经入库。
+        jdbc.update("UPDATE ops_signal_incident SET first_seen_at = ? WHERE id = ?", nowUtc(), old);
+        var closed = queries.resolve(old, "人工确认", "ops");
+        clock.advance(120);
+        long next = distinctSignal(0, "订单 3 失败");
+        merge.ingest();
+
+        var prior = queries.trend(old);
+        assertEquals(received, prior.start());
+        assertEquals(closed.stoppedAt(), prior.end());
+        assertEquals(List.of(1L, 0L, 1L), prior.counts());
+        assertEquals(2L, prior.expectedCount());
+        var current = queries.trend(incidentOf(next).getId());
+        assertEquals(received, current.start());
+        assertEquals(nowUtc(), current.end());
+        assertEquals(List.of(1L, 0L, 1L, 0L, 1L), current.counts());
+        assertEquals(3L, current.expectedCount());
+    }
+
+    @Test
+    void laterRoundWithAnOlderTimestampCannotExtendTheSelectedRound() {
+        var firstTime = nowUtc();
+        long first = distinctSignal(0, "订单 1 失败");
+        merge.ingest();
+        long old = incidentOf(first).getId();
+        queries.resolve(old, "处理完成", "ops");
+        clock.advance(60);
+        long latest = distinctSignal(0, "订单 2 失败");
+        merge.ingest();
+        long next = incidentOf(latest).getId();
+        assertTrue(next > old);
+        // 之后归并的轮次首见时间更早时，原轮次不能读到后继轮次的时间和次数。
+        jdbc.update("UPDATE ops_signal_incident SET first_seen_at = ? WHERE id = ?", firstTime.minusHours(1), next);
+        var older = queries.trend(old);
+        assertEquals(firstTime, older.start());
+        assertEquals(1L, older.expectedCount());
+        assertEquals(List.of(1L), older.counts());
+        assertEquals(firstTime.minusHours(1), queries.trend(next).start());
+    }
+
+    @Test
+    void trendKeepsRecordedBoundsWhenNoMatchingDetailRemains() {
+        long first = distinctSignal(0, "单次异常");
+        merge.ingest();
+        long id = incidentOf(first).getId();
+        var recorded = nowUtc();
+        jdbc.update("UPDATE ops_system_alert_event SET incident_id = NULL WHERE id = ?", first);
+        jdbc.update("UPDATE ops_signal_incident SET status = 'STOPPED', stopped_at = NULL WHERE id = ?", id);
+        clock.advance(600);
+        var trend = queries.trend(id);
+        assertEquals(recorded, trend.start());
+        assertEquals(recorded, trend.end());
+        assertEquals(List.of(0L), trend.counts());
+        assertEquals(1L, trend.expectedCount());
+    }
+
+    @Test
     void trendIncludesEarlierRoundsAndZeroIntervalsButStopsAtSelectedRound() {
         long first = distinctSignal(0, "订单 1 失败");
         merge.ingest();

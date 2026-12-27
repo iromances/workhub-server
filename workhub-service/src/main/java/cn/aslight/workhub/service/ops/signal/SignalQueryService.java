@@ -135,8 +135,17 @@ public class SignalQueryService {
 
     @Transactional(readOnly = true)
     public SignalModels.IncidentTrend trend(long id) {
-        var event = eventMember(id);
-        var start = event.summary().firstSeenAt();
+        // 范围统计已限定到选定轮次，避免为单张趋势图再聚合全表事件摘要。
+        var event = incidents.findById(id);
+        if (event == null) throw new IllegalArgumentException("事件不存在: " + id);
+        var range = incidents.activityRange(event);
+        // 日志入库时间使用平台本地时间，状态流水和事件登记时间使用 UTC。
+        ZoneId zone = SignalSupport.STATE.equals(event.getSignalType()) ? ZoneOffset.UTC : ZoneId.systemDefault();
+        var start = range.firstSeenAt();
+        if (range.firstSampleAt() != null) {
+            var firstSample = range.firstSampleAt().atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
+            if (firstSample.isBefore(start)) start = firstSample;
+        }
         var end = SignalSupport.ACTIVE.equals(event.getStatus()) ? now() : event.getStoppedAt();
         if (end == null) end = event.getLastSeenAt();
         if (end.isBefore(start)) end = start;
@@ -149,14 +158,12 @@ public class SignalQueryService {
         if (seconds / step >= 240) step = (seconds / 240 / 86400 + 1) * 86400;
         int size = (int) (seconds / step) + 1;
         var counts = new ArrayList<>(java.util.Collections.nCopies(size, 0L));
-        // 日志入库时间沿用平台本地时间，状态流水和事件时间为 UTC。
-        ZoneId zone = SignalSupport.STATE.equals(event.getSignalType()) ? ZoneOffset.UTC : ZoneId.systemDefault();
         var from = start.atOffset(ZoneOffset.UTC).atZoneSameInstant(zone).toLocalDateTime();
         var to = end.atOffset(ZoneOffset.UTC).atZoneSameInstant(zone).toLocalDateTime();
         for (var bucket : incidents.activityCounts(event, from, to, step)) {
             if (bucket.slot() >= 0 && bucket.slot() < size) counts.set(bucket.slot(), bucket.hits());
         }
-        return new SignalModels.IncidentTrend(start, end, step, counts, incidents.countThroughRound(event));
+        return new SignalModels.IncidentTrend(start, end, step, counts, range.expectedCount());
     }
 
     private SignalEventView eventMember(long id) {

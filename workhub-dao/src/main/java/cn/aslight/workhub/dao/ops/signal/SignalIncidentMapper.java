@@ -335,18 +335,18 @@ public interface SignalIncidentMapper {
              </where>
             """;
 
+    record ActivityRange(LocalDateTime firstSeenAt, LocalDateTime firstSampleAt, long expectedCount) {}
     record ActivityCount(int slot, long hits) {}
 
     // 和事件列表使用同一业务线、环境、指纹。先按事件编号限定轮次，再汇总完整明细。
-    String TREND_SCOPE = """
-              JOIN ops_signal_incident i ON i.id = s.incident_id
+    String TREND_ROUNDS = """
              WHERE i.business_line_code = #{event.businessLineCode} AND i.environment_code = #{event.environmentCode}
                AND i.fingerprint = #{event.fingerprint} AND i.id &lt;= #{event.id}
             """;
+    String TREND_SCOPE = " JOIN ops_signal_incident i ON i.id = s.incident_id " + TREND_ROUNDS;
 
-    @Select("<script>" + """
-            SELECT FLOOR(TIMESTAMPDIFF(SECOND, CAST(#{start} AS DATETIME), sampled_at) / #{step}) AS slot, COUNT(*) AS hits
-              FROM (
+    // 与分段统计共用样本，避免早期登记滞后漏掉第一批信号，恢复翻转不算异常。
+    String TREND_SAMPLES = """
                <choose>
                 <when test="event.signalType == 'STATE'">
                   SELECT LEAST(s.created_at, s.processed_at) AS sampled_at FROM ops_monitor_status_transition s
@@ -362,6 +362,17 @@ public interface SignalIncidentMapper {
             """ + TREND_SCOPE + """
                 </otherwise>
                </choose>
+            """;
+
+    @Select("<script>SELECT MIN(i.first_seen_at) AS first_seen_at, "
+            + "(SELECT MIN(sampled_at) FROM (" + TREND_SAMPLES + ") samples) AS first_sample_at, "
+            + "SUM(i.signal_count) AS expected_count FROM ops_signal_incident i " + TREND_ROUNDS + "</script>")
+    ActivityRange activityRange(@Param("event") SignalIncidentEntity event);
+
+    @Select("<script>" + """
+            SELECT FLOOR(TIMESTAMPDIFF(SECOND, CAST(#{start} AS DATETIME), sampled_at) / #{step}) AS slot, COUNT(*) AS hits
+              FROM (
+            """ + TREND_SAMPLES + """
               ) samples
              WHERE sampled_at BETWEEN #{start} AND #{end}
              GROUP BY slot ORDER BY slot
@@ -369,13 +380,6 @@ public interface SignalIncidentMapper {
             """)
     List<ActivityCount> activityCounts(@Param("event") SignalIncidentEntity event, @Param("start") LocalDateTime start,
                                        @Param("end") LocalDateTime end, @Param("step") long step);
-
-    @Select("""
-            SELECT COALESCE(SUM(signal_count), 0) FROM ops_signal_incident
-             WHERE business_line_code = #{businessLineCode} AND environment_code = #{environmentCode}
-               AND fingerprint = #{fingerprint} AND id <= #{id}
-            """)
-    long countThroughRound(SignalIncidentEntity event);
 
     // 按事件分组，先取当前轮次，再做状态、原因、关键词筛选与分页。旧轮不能把已复现的事件带回“已停止”中。
     // 仅按轮次自增编号确定先后，补采日志可能改变旧轮的 last_seen_at。

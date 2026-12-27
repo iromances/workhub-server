@@ -49,6 +49,23 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void trendIncludesEarlyErrorButDoesNotCountARecoverySample() {
+        flip("ERROR", "首次异常");
+        merge.ingest();
+        long id = hardIncident().getId();
+        var received = nowUtc().minusSeconds(75);
+        jdbc.update("UPDATE ops_monitor_status_transition SET created_at = ? WHERE incident_id = ?", received, id);
+        flip("UP", "已恢复");
+        flip("UP", "再次确认恢复");
+        merge.ingest();
+
+        var trend = queries.trend(id);
+        assertEquals(received, trend.start());
+        assertEquals(1L, trend.expectedCount());
+        assertEquals(List.of(1L, 0L), trend.counts());
+    }
+
+    @Test
     void failedDeliveryCannotBeRecordedAsSentOrTriggerRecovery() {
         org.mockito.Mockito.doThrow(new IllegalStateException("模拟投递失败")).when(notifications)
                 .createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
