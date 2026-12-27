@@ -27,7 +27,7 @@ import java.util.Set;
 /**
  * 技能中心（REQ-e28a2785，Design 3.4「技能」）。
  *
- * <p>谁能看、谁能改：私人技能只有作者能看能改；公司技能全员能看，只有作者和有「管理全部技能」权限的人能改、能停用。
+ * <p>谁能看、谁能改：私人技能只有作者能看能改；公开技能全员能看，只有作者和有「管理全部技能」权限的人能改、能停用。
  * 不做物理删除，只停用。每次改正文都生成一个新版本；只改名称或「什么时候用」不升版本。</p>
  */
 @Service
@@ -40,7 +40,7 @@ public class SkillService {
     private static final int MAX_COPIES = 50;
     private static final String STALE = "这个技能刚被别人改过，请刷新后重试";
     private static final String NOT_VISIBLE = "技能不存在，或者你无权查看";
-    private static final String CODE_TAKEN_BY_COMPANY = "公司里已经有目录名叫「%s」的技能。复制一份、换个目录名再发布";
+    private static final String CODE_TAKEN_BY_COMPANY = "公开技能里已经有目录名叫「%s」的技能。复制一份、换个目录名再发布";
 
     private final SkillMapper skills;
     private final SkillVersionMapper versions;
@@ -63,7 +63,7 @@ public class SkillService {
     }
 
     /**
-     * 列表。不传归属时返回「公司技能 + 这个人的私人技能」；{@code pageSize} 不传或不是正数时一次给完（最多一千条）。
+     * 列表。不传归属时返回「公开技能 + 这个人的私人技能」；{@code pageSize} 不传或不是正数时一次给完（最多一千条）。
      */
     @Transactional(readOnly = true)
     public Page page(String scope, String keyword, String status, Integer page, Integer pageSize, String operator) {
@@ -198,13 +198,13 @@ public class SkillService {
         return detail(id, operator);
     }
 
-    /** 私人技能发布为公司技能：全员可用。公司里已经有同目录名的技能时不让发，提示复制一份换目录名。 */
+    /** 私人技能发布为公开技能：全员可用。公开技能里已经有同目录名的技能时不让发，提示复制一份换目录名。 */
     @Transactional
     public SkillModels.Detail publish(Long id, Long expectedVersion, String operator) {
         permissions.requireActiveUser(operator);
         SkillEntity skill = requireVisible(id, operator);
         if (skill.company()) {
-            throw new IllegalArgumentException("这个技能已经是公司技能");
+            throw new IllegalArgumentException("这个技能已经是公开技能");
         }
         requireCodeFree(SkillEntity.SCOPE_COMPANY, operator, skill.getSkillCode());
         requireUpdated(skills.publish(id, expectedVersion));
@@ -263,14 +263,14 @@ public class SkillService {
         return detail(id, operator);
     }
 
-    /** 给公司技能加一个引用：绑定给一个 AI 场景或一个数字员工。私人技能要先发布，才能绑给别人用。 */
+    /** 给公开技能加一个引用：绑定给一个 AI 场景或一个数字员工。私人技能要先发布，才能绑给别人用。 */
     @Transactional
     public List<SkillModels.RefResponse> addRef(Long id, SkillModels.RefRequest request, String operator) {
         SysUserEntity user = permissions.requireActiveUser(operator);
         requireManager(user);
         SkillEntity skill = requireSkill(id);
         if (!skill.company()) {
-            throw new IllegalArgumentException("私人技能不能绑定给 AI 场景或数字员工，先发布为公司技能");
+            throw new IllegalArgumentException("私人技能不能绑定给 AI 场景或数字员工，先发布为公开技能");
         }
         String refType = request.refType() == null ? "" : request.refType().trim();
         String refKey = request.refKey() == null ? "" : request.refKey().trim();
@@ -384,7 +384,7 @@ public class SkillService {
 
     private void requireEditable(SkillEntity skill, String operator, boolean manager) {
         if (!editableBy(skill, operator, manager)) {
-            throw new AccessDeniedException("公司技能只有作者本人或有「管理全部技能」权限的人能改");
+            throw new AccessDeniedException("公开技能只有作者本人或有「管理全部技能」权限的人能改");
         }
     }
 
@@ -407,7 +407,7 @@ public class SkillService {
     private static String requireScope(String scope) {
         String normalized = scope.trim().toUpperCase(Locale.ROOT);
         if (!SkillEntity.SCOPE_COMPANY.equals(normalized) && !SkillEntity.SCOPE_PERSONAL.equals(normalized)) {
-            throw new IllegalArgumentException("归属只能是公司技能或私人技能");
+            throw new IllegalArgumentException("归属只能是公开技能或私人技能");
         }
         return normalized;
     }
@@ -426,7 +426,7 @@ public class SkillService {
         return code;
     }
 
-    /** 同一个归属下目录名不能重复：公司技能全局唯一，私人技能每个人各自唯一。 */
+    /** 同一个归属下目录名不能重复：公开技能全局唯一，私人技能每个人各自唯一。 */
     private void requireCodeFree(String scope, String operator, String code) {
         SkillEntity taken = SkillEntity.SCOPE_COMPANY.equals(scope)
                 ? skills.findCompanyByCode(code) : skills.findPersonalByCode(operator, code);

@@ -11,8 +11,8 @@ import org.apache.ibatis.annotations.Update;
 import java.util.List;
 
 /**
- * 技能（REQ-e28a2785）。公司技能的 {@code owner_key} 是空串，私人技能的 {@code owner_key} 是作者账号。
- * 公司技能按「scope + owner_key + skill_code」全局唯一，所以同一个目录名在运行目录里不会撞。
+ * 技能（REQ-e28a2785）。公开技能的 {@code owner_key} 是空串，私人技能的 {@code owner_key} 是作者账号。
+ * 公开技能按「scope + owner_key + skill_code」全局唯一，所以同一个目录名在运行目录里不会撞。
  */
 @Mapper
 public interface SkillMapper {
@@ -23,8 +23,8 @@ public interface SkillMapper {
             """;
 
     /**
-     * 列表的可见范围：传 PERSONAL 只看自己的私人技能，传 COMPANY 只看公司技能，
-     * 不传就看「公司技能 + 这个人的私人技能」。别人的私人技能在任何情况下都查不到。
+     * 列表的可见范围：传 PERSONAL 只看自己的私人技能，传 COMPANY 只看公开技能，
+     * 不传就看「公开技能 + 这个人的私人技能」。别人的私人技能在任何情况下都查不到。
      */
     String VISIBILITY = """
             <choose>
@@ -51,7 +51,7 @@ public interface SkillMapper {
     @Select("SELECT " + COLUMNS + " FROM pm_skill WHERE scope = 'PERSONAL' AND owner_key = #{ownerKey} AND skill_code = #{skillCode}")
     SkillEntity findPersonalByCode(@Param("ownerKey") String ownerKey, @Param("skillCode") String skillCode);
 
-    /** 某个人（或公司）已经占用的目录名，复制时给新目录名加后缀用。 */
+    /** 公开技能里或某个人已经占用的目录名，复制时给新目录名加后缀用。 */
     @Select("""
             <script>
             SELECT skill_code FROM pm_skill
@@ -132,7 +132,7 @@ public interface SkillMapper {
     @Update("UPDATE pm_skill SET status = #{status}, version = version + 1 WHERE id = #{id} AND version = #{expectedVersion}")
     int updateStatus(@Param("id") Long id, @Param("status") String status, @Param("expectedVersion") Long expectedVersion);
 
-    /** 私人技能发布为公司技能：归属改掉，作者不变。 */
+    /** 私人技能发布为公开技能：归属改掉，作者不变。 */
     @Update("UPDATE pm_skill SET scope = 'COMPANY', owner_key = '', version = version + 1"
             + " WHERE id = #{id} AND version = #{expectedVersion}")
     int publish(@Param("id") Long id, @Param("expectedVersion") Long expectedVersion);

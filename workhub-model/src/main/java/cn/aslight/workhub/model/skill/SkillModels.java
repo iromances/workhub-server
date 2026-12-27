@@ -102,7 +102,7 @@ public final class SkillModels {
                                 @NotNull Long expectedVersion) {
     }
 
-    /** 发布为公司技能、带版本。 */
+    /** 发布为公开技能、带版本。 */
     public record VersionRequest(@NotNull Long expectedVersion) {
     }
 
@@ -119,7 +119,7 @@ public final class SkillModels {
 
     /**
      * 复制成自己的私人技能。两个都可以不填：{@code skillCode} 不填就沿用原目录名，被占用时自动加 {@code -copy} 后缀。
-     * 想发布一个公司里已经有人用过的目录名，就在这里换一个。
+     * 想发布一个公开技能里已经有人用过的目录名，就在这里换一个。
      */
     public record CopyRequest(@Size(max = 64) String skillCode,
                               @Size(max = 128) String name) {

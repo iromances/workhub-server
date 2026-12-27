@@ -88,7 +88,7 @@ public class TestGenerationMigrationTest {
         List<String> refs = jdbc.queryForList("SELECT s.skill_code || '->' || r.ref_key FROM pm_skill_ref r JOIN pm_skill s ON s.id = r.skill_id"
                 + " ORDER BY r.ref_key", String.class);
         assertEquals(List.of("test-case-writing->intake.test-case.generate",
-                "requirement-analysis-and-test-points->intake.test-point.generate"), refs, "两个场景各默认绑定一个公司技能");
+                "requirement-analysis-and-test-points->intake.test-point.generate"), refs, "两个场景各默认绑定一个公开技能");
 
         // 重跑场景和引用部分：不重复插、版本不变
         TestMigrationTestSupport.applySql(jdbc, executable.substring(executable.indexOf(FIRST_SCENE)));

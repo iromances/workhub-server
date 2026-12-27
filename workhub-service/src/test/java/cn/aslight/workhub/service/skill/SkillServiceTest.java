@@ -156,7 +156,7 @@ class SkillServiceTest {
         assertTrue(failsCreate("testing-expert", "名称", "COMPANY", "# 正文").contains("复制一份、换个目录名"));
         assertTrue(failsCreate("mine", "名称", "COMPANY", "   ").contains("请填写技能正文"));
         assertTrue(failsCreate("mine", "  ", "COMPANY", "# 正文").contains("请填写技能名称"));
-        assertTrue(failsCreate("mine", "名称", "TEAM", "# 正文").contains("公司技能或私人技能"));
+        assertTrue(failsCreate("mine", "名称", "TEAM", "# 正文").contains("公开技能或私人技能"));
         assertEquals(1, skillRows.size(), "校验不过的一个都没建出来");
     }
 
@@ -185,7 +185,7 @@ class SkillServiceTest {
         SkillService.Page page = service.page("  ", " 对账 ", "", null, null, OTHER);
 
         assertEquals(2L, page.total());
-        assertFalse(page.items().get(0).editable(), "别人的公司技能，没有管理权限不能改");
+        assertFalse(page.items().get(0).editable(), "别人的公开技能，没有管理权限不能改");
         assertEquals(3L, page.items().get(0).refCount());
         assertTrue(page.items().get(1).editable());
     }
@@ -275,7 +275,7 @@ class SkillServiceTest {
         assertEquals("COMPANY", published.scope());
         assertEquals("", skillRows.get(3L).getOwnerKey());
         assertEquals(TESTER, published.createdBy(), "作者不变");
-        assertTrue(fails(() -> service.publish(3L, 2L, TESTER)).contains("已经是公司技能"));
+        assertTrue(fails(() -> service.publish(3L, 2L, TESTER)).contains("已经是公开技能"));
     }
 
     @Test
@@ -306,7 +306,7 @@ class SkillServiceTest {
         when(agents.findAgent("agent-1")).thenReturn(new AgentDefinitionEntity("agent-1", "巡检员", "{}", true, "owner", 0L, null, null));
         login(TESTER, "skill:view", "skill:manage");
 
-        assertTrue(fails(() -> service.addRef(2L, new SkillModels.RefRequest("AI_SCENE", "intake.test-case.generate"), TESTER)).contains("先发布为公司技能"));
+        assertTrue(fails(() -> service.addRef(2L, new SkillModels.RefRequest("AI_SCENE", "intake.test-case.generate"), TESTER)).contains("先发布为公开技能"));
 
         List<SkillModels.RefResponse> links = service.addRef(1L, new SkillModels.RefRequest("AI_SCENE", "intake.test-case.generate"), TESTER);
         assertEquals(List.of("intake.test-case.generate"), links.stream().map(SkillModels.RefResponse::refKey).toList());

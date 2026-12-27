@@ -6,7 +6,7 @@ import java.time.LocalDateTime;
  * 技能（REQ-e28a2785）。格式和 ZCode 的技能一致：目录名（{@code skillCode}）加一份 SKILL.md。
  *
  * <p>文件头里的 {@code name}、{@code description} 由 {@code skillCode}、{@code name}、{@code description} 三列生成，
- * 正文在版本表里。公司技能的 {@code ownerKey} 是空串，私人技能的 {@code ownerKey} 是作者账号。</p>
+ * 正文在版本表里。公开技能的 {@code ownerKey} 是空串，私人技能的 {@code ownerKey} 是作者账号。</p>
  */
 public class SkillEntity {
     public static final String SCOPE_COMPANY = "COMPANY";

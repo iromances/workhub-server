@@ -82,12 +82,12 @@ class SkillMapperOnH2Test {
         Long foreign = insertSkill("PERSONAL", "other", "secret-notes");
         insertSkill("COMPANY", "", "test-case-writing");
 
-        // 不传归属：公司技能 + 这个人的私人技能
+        // 不传归属：公开技能 + 这个人的私人技能
         assertEquals(3, skills.count(null, "tester", null, null));
         assertEquals(3, skills.count(null, "other", null, null));
         assertEquals(List.of(mine), ids(skills.findPage("PERSONAL", "tester", null, null, 10, 0)));
         assertEquals(List.of(foreign), ids(skills.findPage("PERSONAL", "other", null, null, 10, 0)));
-        assertEquals(2, skills.count("COMPANY", "tester", null, null), "公司技能和谁在查无关");
+        assertEquals(2, skills.count("COMPANY", "tester", null, null), "公开技能和谁在查无关");
         // 关键字只在自己看得到的范围里找
         assertEquals(1, skills.count(null, "tester", "notes", null));
         assertEquals(List.of(mine), ids(skills.findPage(null, "tester", "notes", null, 10, 0)));
@@ -139,7 +139,7 @@ class SkillMapperOnH2Test {
         assertNull(skills.findCompanyByCode("my-notes"));
 
         assertEquals(1, skills.publish(id, 1L));
-        assertEquals("", skills.findById(id).getOwnerKey(), "公司技能的归属是空串");
+        assertEquals("", skills.findById(id).getOwnerKey(), "公开技能的归属是空串");
         assertNotNull(skills.findCompanyByCode("my-notes"));
         assertNull(skills.findPersonalByCode("tester", "my-notes"));
         assertEquals(List.of("my-notes"), skills.findTakenCodes("COMPANY", "", List.of("my-notes", "free-code")));

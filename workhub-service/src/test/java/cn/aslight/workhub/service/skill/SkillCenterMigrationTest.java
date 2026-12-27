@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * REQ-e28a2785 T-11：技能中心的建表迁移在 H2 上可执行、可重跑，权限码与授权符合 Design 3.2。
  * 标记 TESTHUB_SKILL_SEED_BEGIN 之后是四个技能的长文本（用户变量写法 H2 不支持），这里只执行标记之前的部分；
  * 初始技能的内容另有脚本和 TestHub 原文逐字比对。
+ * V20261227_200000 把这三个权限点备注里的「公司技能」改叫「公开技能」，也在这里验证。
  */
 class SkillCenterMigrationTest {
     private static final String MIGRATION = "V20261225_010200__skill_center.sql";
@@ -64,12 +65,12 @@ class SkillCenterMigrationTest {
 
             jdbc.update("INSERT INTO pm_skill (skill_code, name, description, scope, created_by) VALUES ('testing-expert', '测试专家', '', 'COMPANY', 'tester')");
             var skill = jdbc.queryForMap("SELECT owner_key, status, current_version_no, source, version FROM pm_skill WHERE skill_code = 'testing-expert'");
-            assertEquals("", skill.get("OWNER_KEY"), "公司技能的归属是空串");
+            assertEquals("", skill.get("OWNER_KEY"), "公开技能的归属是空串");
             assertEquals("ENABLED", skill.get("STATUS"));
             assertEquals(1, ((Number) skill.get("CURRENT_VERSION_NO")).intValue());
             assertEquals("MANUAL", skill.get("SOURCE"));
             assertEquals(0L, ((Number) skill.get("VERSION")).longValue());
-            // 公司技能同目录名全局唯一；同一个人也不能有两个同目录名的私人技能
+            // 公开技能同目录名全局唯一；同一个人也不能有两个同目录名的私人技能
             assertThrows(Exception.class, () -> jdbc.update("INSERT INTO pm_skill (skill_code, name, description, scope, created_by) VALUES ('testing-expert', '重复', '', 'COMPANY', 'other')"));
             jdbc.update("INSERT INTO pm_skill (skill_code, name, description, scope, owner_key, created_by) VALUES ('testing-expert', '我的', '', 'PERSONAL', 'tester', 'tester')");
             assertThrows(Exception.class, () -> jdbc.update("INSERT INTO pm_skill (skill_code, name, description, scope, owner_key, created_by) VALUES ('testing-expert', '又一份', '', 'PERSONAL', 'tester', 'tester')"));
@@ -82,6 +83,29 @@ class SkillCenterMigrationTest {
             // 一个技能可以同时绑给 AI 场景和数字员工
             jdbc.update("INSERT INTO pm_skill_ref (skill_id, ref_type, ref_key, created_by) VALUES (1, 'AGENT', 'agent-1', 'tester')");
             assertEquals(2, count(jdbc, "SELECT COUNT(*) FROM pm_skill_ref"));
+        }
+    }
+
+    @Test
+    void permissionRemarksSayPublicSkillAndNothingElseChanges() throws Exception {
+        String rename = "V20261227_200000__rename_company_skill_to_public.sql";
+        JdbcTemplate jdbc = freshDatabase();
+        try (var connection = jdbc.getDataSource().getConnection()) {
+            TestMigrationTestSupport.applySql(jdbc, TestMigrationTestSupport.beforeLine(TestMigrationTestSupport.migrationSql(MIGRATION), SEED_MARKER));
+            jdbc.update("INSERT INTO sys_permission (permission_code, permission_name, permission_type, remark) VALUES ('demand:view', '需求', 'MENU', '别的权限点的备注')");
+
+            TestMigrationTestSupport.apply(jdbc, rename);
+            TestMigrationTestSupport.apply(jdbc, rename);
+
+            // 按权限码排序：skill:edit、skill:manage、skill:view
+            assertEquals(List.of("新建、修改自己的技能，发布为公开技能，复制",
+                    "修改和停用别人的公开技能，回退版本，维护 AI 场景和数字员工的技能引用",
+                    "公开技能和我的私人技能；AI 场景和数字员工引用技能"), jdbc.queryForList(
+                    "SELECT remark FROM sys_permission WHERE permission_code LIKE 'skill:%' ORDER BY permission_code", String.class), "重跑结果不变");
+            assertEquals(List.of("维护自己的技能", "管理全部技能", "技能中心"), jdbc.queryForList(
+                    "SELECT permission_name FROM sys_permission WHERE permission_code LIKE 'skill:%' ORDER BY permission_code", String.class), "只改备注，权限名称不变");
+            assertEquals("别的权限点的备注", jdbc.queryForObject(
+                    "SELECT remark FROM sys_permission WHERE permission_code = 'demand:view'", String.class), "别的权限点不动");
         }
     }
 

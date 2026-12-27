@@ -129,7 +129,7 @@ class TestDomainMappersOnH2Test {
         for (String migration : MIGRATIONS) {
             if (SKILL_MIGRATION.equals(migration)) {
                 // 技能种子用 MySQL 的用户变量写法（SET @skill_body := …），H2 不认：只执行种子之前的部分，
-                // 再手工放进两个被 AI 场景引用的公司技能
+                // 再手工放进两个被 AI 场景引用的公开技能
                 TestMigrationTestSupport.applySql(schema, TestMigrationTestSupport.beforeLine(
                         TestMigrationTestSupport.migrationSql(SKILL_MIGRATION), SKILL_SEED_MARKER));
                 for (String code : List.of("requirement-analysis-and-test-points", "test-case-writing")) {

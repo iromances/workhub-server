@@ -518,7 +518,7 @@ public class TestGenerationService {
         }
         if (unique.size() > MAX_SKILLS) throw new IllegalArgumentException("一次最多加选 " + MAX_SKILLS + " 个技能");
         for (Long skillId : unique) {
-            // 公司技能和自己的私人技能才看得见；别人的私人技能在这里就被拒
+            // 公开技能和自己的私人技能才看得见；别人的私人技能在这里就被拒
             SkillModels.Detail skill = skillService.detail(skillId, operator);
             if (!SkillEntity.ENABLED.equals(skill.status())) {
                 throw new IllegalArgumentException("技能「" + skill.name() + "」没有启用，不能加选");
