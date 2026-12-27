@@ -52,16 +52,16 @@ public class McpServerConnectionTestService {
         boolean useBastion = Boolean.TRUE.equals(request.getSshBastionEnabled());
         McpServerConnectionTester.Bastion bastion = null;
         if (useBastion) {
-            String bastionHost = requireValue(request.getSshBastionHost(), "堡垒机主机不能为空");
-            String bastionUser = requireValue(request.getSshBastionUser(), "堡垒机用户不能为空");
-            int bastionPort = requirePort(request.getSshBastionPort(), "堡垒机端口必须在 1-65535 之间");
+            String bastionHost = requireValue(request.getSshBastionHost(), "SSH 隧道主机不能为空");
+            String bastionUser = requireValue(request.getSshBastionUser(), "SSH 隧道用户不能为空");
+            int bastionPort = requirePort(request.getSshBastionPort(), "SSH 隧道端口必须在 1-65535 之间");
             String bastionPassword = passwordOrNull(request.getSshBastionPassword());
             if (bastionPassword == null && existing != null
                     && Boolean.TRUE.equals(existing.getSshBastionEnabled())) {
                 bastionPassword = decrypt(existing.getSshBastionPasswordEncrypted());
             }
             if (bastionPassword == null && identityFile == null) {
-                throw new IllegalArgumentException("堡垒机密码或私钥文件不能为空");
+                throw new IllegalArgumentException("SSH 隧道密码或私钥文件不能为空");
             }
             bastion = new McpServerConnectionTester.Bastion(
                     bastionHost, bastionPort, bastionUser, bastionPassword, identityFile

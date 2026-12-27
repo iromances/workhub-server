@@ -90,6 +90,11 @@ final class SignalTurnPrompt {
                 block.append(SignalSupport.XXL_JOB_TASK.equals(incident.getSourceCode()) ? "- 任务：" : "- logger：")
                         .append(incident.getLoggerName()).append('\n');
             }
+            if (SignalSupport.isTaskChannelIncident(incident)) {
+                // 采集通道不可用不是业务任务失败：不说明的话，核实会去找一个并不存在的业务异常
+                block.append("- 说明：这是平台自己采集 xxl-job 任务失败的通道不可用，不是业务系统的任务失败。")
+                        .append("核实方法：查服务监测里 XXL-JOB 监测的上次检查结果和消息（SSH 隧道、数据库查询），确认通道现在是否仍然失败、哪些库受影响。\n");
+            }
             if (incident.getMessageTemplate() != null) block.append("- 消息模板：").append(cut(incident.getMessageTemplate(), 300)).append('\n');
             if (incident.getRepresentativeMessage() != null) {
                 block.append("- 代表性原始日志（截断）：").append(cut(oneLine(incident.getRepresentativeMessage()), LOG_BUDGET)).append('\n');

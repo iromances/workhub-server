@@ -62,7 +62,7 @@ public class AgentRunNotifier {
                 return;
             } catch (RuntimeException ex) {
                 if (attempt == 3) {
-                    String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                    String reason = AgentFailureReason.describe(ex);
                     log.warn("Agent run notification failed. runId={}, reason={}", runId, reason);
                     auditQuietly(runId, "NOTIFY_FAILED", Map.of("reason", abbreviate(reason, 1500)));
                 }
@@ -165,7 +165,7 @@ public class AgentRunNotifier {
             if (result.inboxRecipients() > 0) patrolEvidence.receipt(runId, key, "INBOX", "SENT", null);
             patrolEvidence.receipt(runId, key, "WECOM", result.wecom(), null);
         } catch (RuntimeException ex) {
-            String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+            String reason = AgentFailureReason.describe(ex);
             log.warn("Patrol alert routing failed. runId={}, key={}, reason={}", runId, key, reason);
             auditQuietly(runId, "PATROL_ROUTE_FAILED", Map.of("key", key, "reason", abbreviate(reason, 500)));
         }

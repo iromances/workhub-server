@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -67,5 +68,17 @@ class SignalSupportTest {
         assertNull(SignalSupport.subjectOf("ELK", "job#23 日终对账"), "其余来源不给任务成分，指纹不变");
         assertNull(SignalSupport.subjectOf(SignalSupport.XXL_JOB_TASK, "  "), "空白标题按没有处理");
         assertNull(SignalSupport.subjectOf(null, "job#23 日终对账"));
+    }
+
+    @Test
+    void channelSignalsShareOneFixedTemplateWhateverTheReason() {
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_TITLE, SignalSupport.fingerprintMessage(SignalSupport.XXL_JOB_TASK,
+                SignalSupport.XXL_TASK_CHANNEL_TITLE, "数据库查询失败：SSH 隧道认证失败"), "通道不可用的信号换成标题本身，不按原因分指纹");
+        assertEquals("又失败", SignalSupport.fingerprintMessage(SignalSupport.XXL_JOB_TASK, "job#23 日终对账", "又失败"),
+                "任务失败的信号仍按异常归并");
+        assertEquals("订单 123 扣款失败", SignalSupport.fingerprintMessage("ELK", "订单 123 扣款失败", "订单 123 扣款失败"),
+                "其余来源的消息原样参与指纹");
+        assertTrue(SignalSupport.isChannelSignal(SignalSupport.XXL_JOB_TASK, SignalSupport.XXL_TASK_CHANNEL_TITLE));
+        assertFalse(SignalSupport.isChannelSignal(SignalSupport.XXL_JOB_TASK, "job#23 日终对账"));
     }
 }

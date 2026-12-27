@@ -243,7 +243,7 @@ class McpResourceServiceTest {
         AtomicReference<McpResourceEntity> saved = new AtomicReference<>();
         McpBastionEntity bastion = new McpBastionEntity();
         bastion.setId(8L);
-        bastion.setName("生产堡垒机");
+        bastion.setName("生产 SSH 隧道");
         bastion.setHost("10.10.0.8");
         bastion.setPort(22);
         bastion.setUsername("workhub");
@@ -266,7 +266,7 @@ class McpResourceServiceTest {
 
         assertEquals(8L, saved.get().getBastionId());
         assertEquals(8L, response.bastionId());
-        assertEquals("生产堡垒机", response.bastionName());
+        assertEquals("生产 SSH 隧道", response.bastionName());
     }
 
     @Test
@@ -435,7 +435,7 @@ class McpResourceServiceTest {
         entity.setEnabled(true);
         McpBastionEntity bastion = new McpBastionEntity();
         bastion.setId(8L);
-        bastion.setName("生产堡垒机");
+        bastion.setName("生产 SSH 隧道");
         bastion.setHost("10.10.0.8");
         bastion.setPort(22);
         bastion.setUsername("workhub");

@@ -56,7 +56,7 @@ public class DatabaseDiagnosticService {
         this.secretResolver = secretResolver;
         this.auditLogger = auditLogger;
         this.sensitiveDataMasker = new SensitiveDataMasker();
-        // 没有替换时走堡垒机隧道加只读连接，与 run_readonly_query 相同。
+        // 没有替换时走 SSH 隧道加只读连接，与 run_readonly_query 相同。
         this.metadataSessionFactory = metadataSessionFactory == null ? this::jdbcMetadataSession : metadataSessionFactory;
         this.clock = clock;
     }
@@ -292,7 +292,7 @@ public class DatabaseDiagnosticService {
     record TableDetail(Instant fetchedAt, List<Map<String, Object>> columns, List<Map<String, Object>> foreignKeys) {
     }
 
-    /** 一次调用内的元数据会话：生产环境是堡垒机隧道加只读连接，测试里换成脚本化的结果。 */
+    /** 一次调用内的元数据会话：生产环境是 SSH 隧道加只读连接，测试里换成脚本化的结果。 */
     @FunctionalInterface
     interface MetadataSessionFactory {
         MetadataSession open(DatabaseTarget target, DatabaseProfile profile) throws Exception;

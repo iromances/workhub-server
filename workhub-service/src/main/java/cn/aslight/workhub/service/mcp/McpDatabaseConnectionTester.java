@@ -34,7 +34,7 @@ public class McpDatabaseConnectionTester {
             probeExecutor.execute(input);
             String message = input.bastion() == null
                     ? "直连数据库成功"
-                    : "经堡垒机连接数据库成功";
+                    : "经 SSH 隧道连接数据库成功";
             return new Result(true, input.bastion() == null ? "DIRECT" : "BASTION", null,
                     elapsedMillis(startedAt), message);
         } catch (ProbeException ex) {
@@ -102,14 +102,15 @@ public class McpDatabaseConnectionTester {
 
     private static String classifyBastionFailure(Exception exception) {
         String message = allMessages(exception);
-        if (message.contains("permission denied") || message.contains("authentication failed")) {
-            return "堡垒机认证失败";
+        // 隧道层已经把认证失败归好类（“SSH 隧道认证失败”），这里认它的结论，不退成笼统的“SSH 隧道建立失败”
+        if (message.contains("permission denied") || message.contains("authentication failed") || message.contains("认证失败")) {
+            return "SSH 隧道认证失败";
         }
         if (message.contains("timed out") || message.contains("连接超时")) {
             return "SSH 隧道建立超时";
         }
         if (message.contains("sshpass")) {
-            return "服务环境未安装 sshpass，无法使用堡垒机密码";
+            return "服务环境未安装 sshpass，无法使用 SSH 隧道密码";
         }
         return "SSH 隧道建立失败";
     }

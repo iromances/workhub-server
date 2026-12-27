@@ -222,7 +222,8 @@ public class SignalMergeService {
             String line = row.getBusinessLineCode();
             String environment = row.getEnvironmentCode() == null ? "" : row.getEnvironmentCode();
             String service = row.getServiceName() == null ? "" : row.getServiceName();
-            Input input = new Input(service, environment, row.getErrorType(), row.getStackTrace(), row.getMessage(), row.getTitle(),
+            Input input = new Input(service, environment, row.getErrorType(), row.getStackTrace(),
+                    SignalSupport.fingerprintMessage(source, row.getTitle(), row.getMessage()), row.getTitle(),
                     SignalSupport.subjectOf(source, row.getTitle()));
             Parts parts = fingerprint.parts(input, context.mergeRules());
             String hash = fingerprint.of(parts);

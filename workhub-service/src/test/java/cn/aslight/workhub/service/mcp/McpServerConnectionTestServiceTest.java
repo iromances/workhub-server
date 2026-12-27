@@ -49,7 +49,7 @@ class McpServerConnectionTestServiceTest {
         existing.setSshBastionPasswordEncrypted(cryptoService.encrypt("saved-bastion-password"));
         when(mapper.findById(9L)).thenReturn(existing);
         when(tester.test(any())).thenReturn(new McpServerConnectionTester.Result(
-                true, "BASTION", null, 70L, "经堡垒机连接服务器成功"
+                true, "BASTION", null, 70L, "经 SSH 隧道连接服务器成功"
         ));
         McpServerConnectionTestService service = new McpServerConnectionTestService(
                 mapper, cryptoService, tester, null

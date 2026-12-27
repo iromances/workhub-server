@@ -299,6 +299,7 @@ public class AgentChatExecutionService {
      * 平台不重试、消息不能重发，定时巡检的任务会一直排队（2026-12-20 保费分期 08:00 的轮次）。
      */
     private void preflightFailed(String runId, String owner, String reason) {
+        log.warn("Agent chat turn failed before the CLI started. runId={}, reason={}", runId, reason);
         store.finish(runId, owner, "FAILED", null, reason);
     }
 
@@ -310,9 +311,13 @@ public class AgentChatExecutionService {
 
     /** failure 是协议读写线程抛出的异常：只记异常类别和脱敏、截断后的说明，不记 CLI 原文。 */
     private static void logCliFailure(ChatConversation chat, String cause, long started, Integer exit, Exception failure) {
-        String phase = chat instanceof ZCodeChatConversation zcode ? zcode.protocolPhase() : "OTHER";
-        log.warn("Agent CLI failure cause={} phase={} exit={} elapsedMs={} reason={}", cause, phase, exit,
+        log.warn("Agent CLI failure cause={} phase={} exit={} elapsedMs={} reason={}", cause, protocolPhase(chat), exit,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), failureReason(failure));
+    }
+
+    /** 协议走到哪一步失败的：建会话、发消息还是运行中。 */
+    private static String protocolPhase(ChatConversation chat) {
+        return chat instanceof ZCodeChatConversation zcode ? zcode.protocolPhase() : "OTHER";
     }
 
     /** 说明是 WorkHub 自己的固定文案或 JSON 解析错误；仍过一遍掩码器并截断，避免带出临时凭据或整段输出。 */
@@ -344,8 +349,9 @@ public class AgentChatExecutionService {
                         mcpUrl(run.toolToken()), AgentMcpAuthentication.issue(mcpToken(), run), events);
             } catch (IOException | IllegalArgumentException ex) {
                 turn.reject(ex instanceof AgentMemoryException memoryError ? memoryError.code() : "CLI_PREFLIGHT");
-                preflightFailed(runId, owner, ex instanceof AgentMemoryException ? ex.getMessage()
-                        : "CLI 预检失败，未启动本轮进程");
+                // 预检异常里是真实原因（例如 Node 版本不满足、Provider 定义缺失），要写进失败原因，不能只剩一句“预检失败”
+                preflightFailed(runId, owner, ex instanceof AgentMemoryException memoryError ? memoryError.getMessage()
+                        : AgentFailureReason.describe("CLI 预检失败，未启动本轮进程", ex));
                 return Outcome.DONE;
             }
             CliTaskLaunch launch = prepared.launch();
@@ -381,7 +387,8 @@ public class AgentChatExecutionService {
                 if (readerFailure.get() != null) {
                     logCliFailure(conversation, "PROTOCOL", started, null, readerFailure.get());
                     if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
-                    throw new IllegalStateException("CLI 协议执行失败");
+                    // 读协议线程的异常才是真实原因（例如上游限流），挂在 cause 上，由最外层写进轮次的失败原因
+                    throw new IllegalStateException("CLI 协议执行失败", readerFailure.get());
                 }
                 process.waitFor(200, TimeUnit.MILLISECONDS);
             }
@@ -389,15 +396,15 @@ public class AgentChatExecutionService {
             reader.join(1000);
             writer.join(1000);
             if (!processConfirmedStopped || reader.isAlive() || writer.isAlive()) throw new IllegalStateException("CLI 的停止结果尚未确认");
-            if (readerFailure.get() != null) {
-                logCliFailure(conversation, "PROTOCOL", started, process.exitValue(), readerFailure.get());
-                if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
-                throw new IllegalStateException("CLI 未返回有效协议结果");
-            }
-            if (process.exitValue() != 0) {
-                logCliFailure(conversation, "EXIT", started, process.exitValue());
-                throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue());
-            }
+                if (readerFailure.get() != null) {
+                    logCliFailure(conversation, "PROTOCOL", started, process.exitValue(), readerFailure.get());
+                    if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
+                    throw new IllegalStateException("CLI 未返回有效协议结果", readerFailure.get());
+                }
+                if (process.exitValue() != 0) {
+                    logCliFailure(conversation, "EXIT", started, process.exitValue());
+                    throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue() + "（阶段 " + protocolPhase(conversation) + "）");
+                }
             String text = conversation.resultText();
             turn.stopped(true);
             prepared.close();

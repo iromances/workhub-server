@@ -113,8 +113,8 @@ class McpResourceControllerTest {
         McpDatabaseConnectionTestService databaseTestService = mock(McpDatabaseConnectionTestService.class);
         when(databaseTestService.test(any(McpDatabaseConnectionTestRequest.class), isNull(), any()))
                 .thenReturn(new McpDatabaseConnectionTestResponse(
-                        true, "BASTION", null, "生产堡垒机", 76L,
-                        "经“生产堡垒机”连接数据库成功", LocalDateTime.of(2026, 7, 21, 12, 0)
+                        true, "BASTION", null, "生产 SSH 隧道", 76L,
+                        "经“生产 SSH 隧道”连接数据库成功", LocalDateTime.of(2026, 7, 21, 12, 0)
                 ));
         MockMvc mockMvc = MockMvcBuilders.standaloneSetup(
                 new McpResourceController(resourceService, bastionService, databaseTestService,
@@ -137,7 +137,7 @@ class McpResourceControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.success").value(true))
                 .andExpect(jsonPath("$.data.connectionMode").value("BASTION"))
-                .andExpect(jsonPath("$.data.bastionName").value("生产堡垒机"))
+                .andExpect(jsonPath("$.data.bastionName").value("生产 SSH 隧道"))
                 .andExpect(jsonPath("$.data.password").doesNotExist());
     }
 
@@ -149,7 +149,7 @@ class McpResourceControllerTest {
         when(serverTestService.test(any(McpServerConnectionTestRequest.class), isNull(), any()))
                 .thenReturn(new McpServerConnectionTestResponse(
                         true, "BASTION", null, 65L,
-                        "经堡垒机连接服务器成功", LocalDateTime.of(2026, 7, 21, 16, 0)
+                        "经 SSH 隧道连接服务器成功", LocalDateTime.of(2026, 7, 21, 16, 0)
                 ));
         MockMvc mockMvc = MockMvcBuilders.standaloneSetup(
                 new McpResourceController(resourceService, bastionService,
@@ -174,7 +174,7 @@ class McpResourceControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.success").value(true))
                 .andExpect(jsonPath("$.data.connectionMode").value("BASTION"))
-                .andExpect(jsonPath("$.data.message").value("经堡垒机连接服务器成功"))
+                .andExpect(jsonPath("$.data.message").value("经 SSH 隧道连接服务器成功"))
                 .andExpect(jsonPath("$.data.sshPassword").doesNotExist())
                 .andExpect(jsonPath("$.data.sshBastionPassword").doesNotExist());
     }

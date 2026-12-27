@@ -123,6 +123,25 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void aChannelIncidentIsExplainedSoItIsNotVerifiedAsABusinessTaskFailure() {
+        SignalIncidentEntity channel = logIncident(5, null, null, null, 0);
+        channel.setSourceCode("XXL_JOB_TASK");
+        channel.setLoggerName(SignalSupport.XXL_TASK_CHANNEL_TITLE);
+        SignalIncidentEntity task = logIncident(6, null, null, null, 0);
+        task.setSourceCode("XXL_JOB_TASK");
+        task.setLoggerName("job#23 日终对账");
+
+        String prompt = SignalTurnPrompt.build(batch(7), List.of(channel, task), true);
+
+        assertTrue(prompt.contains("- 任务：采集通道不可用"));
+        assertTrue(prompt.contains("- 说明：这是平台自己采集 xxl-job 任务失败的通道不可用，不是业务系统的任务失败。"),
+                "说明这是平台的采集通道，不是业务任务失败，并告诉它怎么核实");
+        assertTrue(prompt.contains("查服务监测里 XXL-JOB 监测的上次检查结果和消息"));
+        assertEquals(1, prompt.split("不是业务系统的任务失败", -1).length - 1, "说明只跟在通道事件后面，业务任务失败没有");
+        assertTrue(prompt.contains("- 任务：job#23 日终对账"));
+    }
+
+    @Test
     void theTitleNamesTheLineTheEnvironmentAndTheBatch() {
         assertEquals("信号核实 " + LINE + " " + ENV + " #7", SignalTurnPrompt.title(LINE, ENV, 7));
     }

@@ -4,7 +4,7 @@ import cn.aslight.workhub.mcp.config.McpResourceCatalog.DatabaseTarget;
 
 import java.io.IOException;
 
-/** 目标转发租约；关闭本对象不会关闭共享堡垒机连接。 */
+/** 目标转发租约；关闭本对象不会关闭共享的 SSH 隧道主连接。 */
 public final class SshTunnel implements AutoCloseable {
     private final String host;
     private final int port;

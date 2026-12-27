@@ -7,6 +7,7 @@ import cn.aslight.workhub.service.ops.SeedFunctionCalls;
 import cn.aslight.workhub.service.ops.XxlJobDatabaseQueryClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -222,6 +223,133 @@ class XxlJobTaskSignalCollectorTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void aDatabaseThatKeepsFailingIsAuditedWhenItStartsAndThenEveryTenthRound() {
+        monitors(monitor(7, "broken", null), monitor(8, "xxl_job", null));
+        client.failForDatabase = "broken";
+
+        collector.collect();
+
+        assertEquals(1, failureAudits("7"), "刚开始失败：记一条");
+        for (int round = 2; round < XxlJobTaskSignalCollector.FAILURE_REPEAT_ROUNDS; round++) collector.collect();
+        assertEquals(1, failureAudits("7"), "连续失败期间不再记");
+        assertEquals(0, failureAudits("8"), "读得通的库不记");
+
+        collector.collect();
+
+        assertEquals(2, failureAudits("7"), "到间隔轮数再记一条");
+        verify(audit).operation(eq(SignalSupport.SYSTEM_ACTOR), any(), eq("SIGNAL_XXL_TASK_COLLECT_FAILED"), eq("OPS_MONITOR"), eq("7"),
+                isNull(), isNull(), eq("FAILURE"),
+                eq("连续 " + XxlJobTaskSignalCollector.FAILURE_REPEAT_ROUNDS + " 轮失败：IllegalStateException: 目标库不可达"), isNull());
+    }
+
+    @Test
+    void aRoundThatReadsWellMakesTheNextFailureCountFromOneAgain() {
+        monitors(monitor(7, "broken", null), monitor(8, "xxl_job", null));
+        client.failForDatabase = "broken";
+        collector.collect();
+        collector.collect();
+
+        client.failForDatabase = null;
+        collector.collect();
+        client.failForDatabase = "broken";
+        collector.collect();
+
+        assertEquals(2, failureAudits("7"), "中间读成了一轮，再失败按新的失败记");
+        verify(audit, Mockito.times(2)).operation(eq(SignalSupport.SYSTEM_ACTOR), any(), eq("SIGNAL_XXL_TASK_COLLECT_FAILED"), eq("OPS_MONITOR"), eq("7"),
+                isNull(), isNull(), eq("FAILURE"), eq("IllegalStateException: 目标库不可达"), isNull());
+    }
+
+    @Test
+    void eachMonitorCountsItsOwnConsecutiveRounds() {
+        monitors(monitor(7, "broken", null), monitor(8, "xxl_job", null));
+        client.failForDatabase = "broken";
+        for (int round = 1; round <= XxlJobTaskSignalCollector.FAILURE_REPEAT_ROUNDS; round++) collector.collect();
+
+        client.failForDatabase = "xxl_job";
+        collector.collect();
+
+        assertEquals(2, failureAudits("7"));
+        assertEquals(1, failureAudits("8"), "另一个库刚开始失败，照常记一条");
+        verify(audit).operation(eq(SignalSupport.SYSTEM_ACTOR), any(), eq("SIGNAL_XXL_TASK_COLLECT_FAILED"), eq("OPS_MONITOR"), eq("8"),
+                isNull(), isNull(), eq("FAILURE"), eq("IllegalStateException: 目标库不可达"), isNull());
+    }
+
+    // ---- 采集通道不可用 ----
+
+    @Test
+    void aDatabaseThatCannotBeReadAlsoRaisesAChannelEvent() {
+        monitors(monitor(7, "broken", null), monitor(8, "xxl_job", null));
+        client.failForDatabase = "broken";
+
+        collector.collect();
+
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ops_system_alert_event");
+        assertEquals(1, rows.size(), "读得通的库没有新失败，这一轮只有通道事件");
+        var row = rows.getFirst();
+        assertEquals("XXL_JOB_TASK", row.get("source_type"));
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_TITLE, row.get("title"));
+        assertEquals("目标库不可达", row.get("message"), "消息是失败原因：归并按它分开，事件列也显示它");
+        assertEquals("IllegalStateException", row.get("error_type"));
+        assertNull(row.get("stack_trace"), "通道事件没有堆栈，不会被当成业务异常解析");
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_SERVICE, row.get("service_name"));
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_LINE, row.get("business_line_code"), "通道是平台自己的事，记在工作台名下");
+        assertEquals(ENV, row.get("environment_code"), "环境沿用监测配置的");
+        assertEquals("XXL_JOB_FAILURE", row.get("event_category"));
+        assertTrue(String.valueOf(row.get("source_event_id")).startsWith("channel:"), String.valueOf(row.get("source_event_id")));
+        assertEquals(NOW, occurredAt(row), "发生时间是记录时的本机时间");
+    }
+
+    @Test
+    void theChannelEventFollowsTheFailureCadenceAndRestartsAfterTheDatabaseReadsAgain() {
+        monitors(monitor(7, "broken", null), monitor(8, "xxl_job", null));
+        client.failForDatabase = "broken";
+        collector.collect();
+        for (int round = 2; round < XxlJobTaskSignalCollector.FAILURE_REPEAT_ROUNDS; round++) {
+            clock.advance(60);
+            collector.collect();
+        }
+        assertEquals(1, count("ops_system_alert_event"), "连续失败期间不每轮都写");
+
+        clock.advance(60);
+        collector.collect();
+        assertEquals(2, count("ops_system_alert_event"), "到间隔轮数再写一行，事件靠它保持活跃");
+
+        client.failForDatabase = null;
+        collector.collect();
+        assertEquals(2, count("ops_system_alert_event"), "读通了就没有新行，事件按停止时间转已停止");
+
+        client.failForDatabase = "broken";
+        clock.advance(60);
+        collector.collect();
+        assertEquals(3, count("ops_system_alert_event"), "读成一轮之后再失败，按新的失败写");
+    }
+
+    @Test
+    void monitorsFailingForTheSameReasonInOneRoundShareOneChannelEvent() {
+        monitors(monitor(7, "broken", null), monitor(8, "xxl_job", null));
+        client.failure = new IllegalStateException("MCP 目标不可用");
+
+        assertThrows(IllegalStateException.class, () -> collector.collect(), "一个库都没读成时任务记为失败");
+
+        assertEquals(1, count("ops_system_alert_event"), "同一轮里同一条原因只留一行（归并成一条事件，不按库也不按原因拆）");
+        assertEquals("MCP 目标不可用", jdbc.queryForObject("SELECT message FROM ops_system_alert_event", String.class));
+        assertEquals(2, failureAudits("7") + failureAudits("8"), "每条监测配置的失败审计照旧各记各的");
+    }
+
+    @Test
+    void aChannelEventThatCannotBeWrittenDoesNotHideTheCollectionFailure() {
+        OpsMonitorEntity envless = monitor(9, "xxl_job", null);
+        envless.setEnvironmentCode("");
+        monitors(envless);
+        client.failure = new IllegalStateException("MCP 目标不可用");
+
+        assertThrows(IllegalStateException.class, () -> collector.collect());
+
+        assertEquals(0, count("ops_system_alert_event"), "没有环境的监测配置写不进通道事件");
+        assertEquals(1, failureAudits("9"), "失败审计和日志照常记下");
+    }
+
+    @Test
     void theExceptionLineIsSplitFromItsChinesePrefixOnly() {
         assertEquals("任务执行异常：\njava.lang.RuntimeException: 超时\n\tat a.B.c(B.java:1)",
                 XxlJobTaskSignalCollector.splitExceptionLine("任务执行异常：java.lang.RuntimeException: 超时\n\tat a.B.c(B.java:1)"));
@@ -319,6 +447,13 @@ class XxlJobTaskSignalCollectorTest extends PatrolSignalTestBase {
     }
 
     // ---- 测试数据 ----
+
+    /** 某条监测配置到目前为止写了几条采集失败审计。 */
+    private int failureAudits(String monitorId) {
+        return (int) Mockito.mockingDetails(audit).getInvocations().stream()
+                .filter(call -> "SIGNAL_XXL_TASK_COLLECT_FAILED".equals(call.getArgument(2)) && monitorId.equals(call.getArgument(4)))
+                .count();
+    }
 
     private static OpsMonitorEntity monitor(long id, String database, String executor) {
         OpsMonitorEntity entity = new OpsMonitorEntity();

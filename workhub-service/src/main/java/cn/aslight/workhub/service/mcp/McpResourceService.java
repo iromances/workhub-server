@@ -856,10 +856,10 @@ public class McpResourceService {
         if (!Boolean.TRUE.equals(request.getSshBastionEnabled())) {
             return;
         }
-        requireValue(request.getSshBastionHost(), "堡垒机主机不能为空");
-        requireValue(request.getSshBastionUser(), "堡垒机用户不能为空");
+        requireValue(request.getSshBastionHost(), "SSH 隧道主机不能为空");
+        requireValue(request.getSshBastionUser(), "SSH 隧道用户不能为空");
         if (!hasAnySecret(request.getSshBastionPassword(), existing.getSshBastionPasswordEncrypted(), request.getSshIdentityFile(), existing.getSshIdentityFile())) {
-            throw new IllegalArgumentException("堡垒机密码或私钥文件不能为空");
+            throw new IllegalArgumentException("SSH 隧道密码或私钥文件不能为空");
         }
     }
 

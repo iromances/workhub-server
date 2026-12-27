@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongSupplier;
 
-/** 进程内共享堡垒机主连接；租约关闭只归还使用权。 */
+/** 进程内共享 SSH 隧道主连接；租约关闭只归还使用权。 */
 public final class SshConnectionManager implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(SshConnectionManager.class.getName());
     static final long IDLE_NANOS = Duration.ofHours(4).toNanos();
@@ -40,7 +40,7 @@ public final class SshConnectionManager implements AutoCloseable {
 
     public static synchronized SshConnectionManager shared() {
         if (sharedClosed) {
-            throw new IllegalStateException("堡垒机连接管理器已关闭");
+            throw new IllegalStateException("SSH 连接管理器已关闭");
         }
         if (shared == null) {
             shared = new SshConnectionManager(JavaSshConnection.windows() ? JavaSshConnection::open : OpenSshConnection::open, System::nanoTime, true);
@@ -60,7 +60,7 @@ public final class SshConnectionManager implements AutoCloseable {
         }
     }
 
-    /** 不因更新配置而初始化连接管理器，更不会主动登录堡垒机。 */
+    /** 不因更新配置而初始化连接管理器，更不会主动建立 SSH 隧道。 */
     public static void invalidateShared(long bastionId) {
         SshConnectionManager manager = shared;
         if (manager != null) {
@@ -89,7 +89,7 @@ public final class SshConnectionManager implements AutoCloseable {
         lifecycle.readLock().lock();
         try {
             if (closed) {
-                throw new IOException("堡垒机连接管理器已关闭");
+                throw new IOException("SSH 连接管理器已关闭");
             }
             ConnectionKey key = new ConnectionKey(config.bastionId(), credentials.endpoint);
             Slot slot = slots.computeIfAbsent(key, ignored -> new Slot());
@@ -100,15 +100,16 @@ public final class SshConnectionManager implements AutoCloseable {
                     entry = null;
                 }
                 if (entry == null) {
-                    // 合并同一批失败请求，避免认证错误时排队请求连续冲击堡垒机。
+                    // 合并同一批失败请求，避免认证错误时排队请求接连重试连接。
+                    // 这句话会被拼进“数据库查询失败：…”进入信号事件和工单。
                     if (version.equals(slot.failedVersion) && clock.getAsLong() - slot.failedAt < TimeUnit.SECONDS.toNanos(8)) {
-                        throw new IOException("堡垒机连接刚刚失败，请稍后重试");
+                        throw new IOException("SSH 隧道连接刚刚失败，请稍后重试");
                     }
                     try {
                         entry = new Entry(version, connector.open(credentials), clock.getAsLong());
                         slot.current = entry;
                         slot.failedVersion = null;
-                        LOG.log(System.Logger.Level.INFO, "堡垒机共享连接已建立");
+                        LOG.log(System.Logger.Level.INFO, "SSH 隧道共享连接已建立");
                     } catch (IOException ex) {
                         slot.failedVersion = version;
                         slot.failedAt = clock.getAsLong();
@@ -138,7 +139,7 @@ public final class SshConnectionManager implements AutoCloseable {
             synchronized (slot) {
                 if (slot.current != null) {
                     retire(slot, slot.current);
-                    LOG.log(System.Logger.Level.INFO, "堡垒机共享连接因配置更新失效");
+                    LOG.log(System.Logger.Level.INFO, "SSH 隧道共享连接因配置更新失效");
                 }
                 slot.failedVersion = null;
             }
@@ -151,7 +152,7 @@ public final class SshConnectionManager implements AutoCloseable {
                 Entry entry = slot.current;
                 if (entry != null && expired(entry)) {
                     retire(slot, entry);
-                    LOG.log(System.Logger.Level.INFO, "堡垒机共享连接空闲超过四小时，已回收");
+                    LOG.log(System.Logger.Level.INFO, "SSH 隧道共享连接空闲超过四小时，已回收");
                 }
             }
         }
@@ -165,7 +166,7 @@ public final class SshConnectionManager implements AutoCloseable {
         try {
             reapIdle();
         } catch (RuntimeException ex) {
-            LOG.log(System.Logger.Level.WARNING, "堡垒机空闲连接清理异常，将在下次扫描继续");
+            LOG.log(System.Logger.Level.WARNING, "SSH 隧道空闲连接清理异常，将在下次扫描继续");
         }
     }
 
@@ -198,7 +199,7 @@ public final class SshConnectionManager implements AutoCloseable {
             try {
                 entry.connection.close();
             } catch (RuntimeException ex) {
-                LOG.log(System.Logger.Level.WARNING, "堡垒机共享连接资源清理失败");
+                LOG.log(System.Logger.Level.WARNING, "SSH 隧道共享连接资源清理失败");
             } finally {
                 entry.forwards.clear();
             }
@@ -253,7 +254,7 @@ public final class SshConnectionManager implements AutoCloseable {
                         digest.update(bytes, 0, count);
                     }
                 } catch (IOException ex) {
-                    throw new IOException("堡垒机私钥文件不可用");
+                    throw new IOException("SSH 隧道私钥文件不可用");
                 }
             }
             return HexFormat.of().formatHex(digest.digest());

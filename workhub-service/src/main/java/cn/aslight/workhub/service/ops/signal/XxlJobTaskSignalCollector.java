@@ -20,6 +20,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -31,9 +32,12 @@ import java.util.stream.Collectors;
  *   <li>{@link #collect()}：新失败。由 OPS_XXL_JOB_SIGNAL_COLLECT 每 60 秒调用，按日志 ID 水位增量读，每条监测配置一个水位。</li>
  *   <li>{@link #ingestStuck}：卡死。由「XXL-JOB失败巡检」每 30 分钟调用，按时间窗口另查——卡死的日志刚写入时还是“执行中”，按 ID 增量读不到。</li>
  *   <li>{@link #ingestSilent}：静默任务（启用中但调度停摆，该跑没跑）。与卡死同一处调用；它没有执行日志，每轮按任务各写一行，
- *       不再静默后没有新行，事件按停止时间自然转已停止。</li>
+     *   不再静默后没有新行，事件按停止时间自然转已停止。</li>
+ *   <li>采集通道不可用：某个库查不了时，除了日志和审计，还按同样的节奏写一行“采集通道不可用”的信号（noteChannelUnavailable），
+ *       让通道失明这件事自己出现在事件里。</li>
  * </ul>
- * 都经统一入口 {@link SignalIngestService} 写入，重复由唯一键挡住。某个库失败只影响它自己的水位，下一轮重读。
+ * 都经统一入口 {@link SignalIngestService} 写入，重复由唯一键挡住。某个库失败只影响它自己的水位，下一轮重读；
+ * 连续失败时日志与审计只在开头和之后每隔若干轮记一次（{@link #FAILURE_REPEAT_ROUNDS}）。
  * 任务失败不直通通报：日志类事件本来就不走硬信号。
  */
 @Service
@@ -53,6 +57,11 @@ public class XxlJobTaskSignalCollector {
     static final int SILENT_AGGREGATE_ABOVE = 20;
     static final String AGGREGATE_TITLE = "整库任务";
     static final int DEFAULT_STALE_THRESHOLD_MINUTES = 120;
+    /**
+     * 某个库连续失败时，日志和失败审计隔多少轮再记一次。一轮一分钟，所以通道长时间不通时大约十分钟记一条：
+     * 每轮都记的话，SSH 隧道一断就是每分钟一批日志和审计行，而操作审计没有清理任务。
+     */
+    static final int FAILURE_REPEAT_ROUNDS = 10;
     private static final DateTimeFormatter SQL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter ROUND_KEY = DateTimeFormatter.ofPattern("yyyyMMddHHmm");
     /** xxl-job 把执行失败写成“任务执行异常：java.lang.XxxException: 消息”。前缀里没有英文字母时才断行，免得把普通消息里的类名也切开。 */
@@ -68,6 +77,8 @@ public class XxlJobTaskSignalCollector {
     private final SignalCursorMapper cursors;
     private final SignalNotifier notifier;
     private final Clock clock;
+    /** 每条监测配置连续失败的轮数（键是监测配置的 ID）；读成一轮就清掉，监测配置删掉后也不再留。 */
+    private final Map<String, Integer> failureStreaks = new ConcurrentHashMap<>();
 
     @Autowired
     public XxlJobTaskSignalCollector(OpsMonitorMapper monitors, OpsMonitorSchemaInitializer schemaInitializer, FunctionCallService functionCall,
@@ -107,6 +118,7 @@ public class XxlJobTaskSignalCollector {
         if (!enabled()) return new Scan(0, 0, 0, 0, 0); // 来源停用：整轮跳过，水位不动
         schemaInitializer.ensureInitialized();
         List<OpsMonitorEntity> list = monitors.findAll(MONITOR_TYPE, null, null, null, true, null, null);
+        failureStreaks.keySet().removeIf(id -> list.stream().noneMatch(monitor -> id.equals(String.valueOf(monitor.getId()))));
         int rows = 0;
         int written = 0;
         int duplicates = 0;
@@ -115,6 +127,7 @@ public class XxlJobTaskSignalCollector {
         for (OpsMonitorEntity monitor : list) {
             try {
                 int[] result = collect(monitor);
+                failureStreaks.remove(String.valueOf(monitor.getId()));
                 rows += result[0];
                 written += result[1];
                 duplicates += result[2];
@@ -126,10 +139,7 @@ public class XxlJobTaskSignalCollector {
             } catch (RuntimeException ex) {
                 // 某个库失败只影响它：水位不动，下一轮重读；已写入的行由唯一键挡住重复
                 failed++;
-                log.warn("XXL-JOB task signal collection failed. monitorId={}, database={}, errorType={}, reason={}", monitor.getId(),
-                        monitor.getXxlJobDatabaseName(), ex.getClass().getSimpleName(), ex.getMessage());
-                notifier.auditFailure("SIGNAL_XXL_TASK_COLLECT_FAILED", "OPS_MONITOR", String.valueOf(monitor.getId()),
-                        ex.getClass().getSimpleName() + ": " + ex.getMessage());
+                noteFailure(monitor, ex);
             }
         }
         if (rows > 0) {
@@ -141,6 +151,49 @@ public class XxlJobTaskSignalCollector {
             throw new IllegalStateException("全部 " + list.size() + " 条 XXL-JOB 监测的任务失败采集都失败，本轮没有读到任何数据");
         }
         return new Scan(list.size(), rows, written, duplicates, rejected);
+    }
+
+    /**
+     * 记一次采集失败：刚开始失败的那一轮记告警日志和审计，之后连续失败期间每隔 {@link #FAILURE_REPEAT_ROUNDS} 轮再记一次，
+     * 带上已经连续失败了多少轮；读成一轮就从头算。不记的轮次什么都不留，所以日志里两条告警之间可能隔着 {@link #FAILURE_REPEAT_ROUNDS} 轮。
+     */
+    private void noteFailure(OpsMonitorEntity monitor, RuntimeException ex) {
+        int streak = failureStreaks.merge(String.valueOf(monitor.getId()), 1, Integer::sum);
+        if (streak != 1 && streak % FAILURE_REPEAT_ROUNDS != 0) return;
+        String reason = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+        if (streak == 1) {
+            log.warn("XXL-JOB task signal collection failed. monitorId={}, database={}, errorType={}, reason={}", monitor.getId(),
+                    monitor.getXxlJobDatabaseName(), ex.getClass().getSimpleName(), ex.getMessage());
+        } else {
+            log.warn("XXL-JOB task signal collection is still failing. monitorId={}, database={}, consecutiveRounds={}, errorType={}, reason={}",
+                    monitor.getId(), monitor.getXxlJobDatabaseName(), streak, ex.getClass().getSimpleName(), ex.getMessage());
+            reason = "连续 " + streak + " 轮失败：" + reason;
+        }
+        notifier.auditFailure("SIGNAL_XXL_TASK_COLLECT_FAILED", "OPS_MONITOR", String.valueOf(monitor.getId()), reason);
+        noteChannelUnavailable(monitor, ex);
+    }
+
+    /**
+     * 采集通道不可用的事件：和日志、审计同一个节奏写一行信号。标题固定、消息是失败原因；归并后是一条事件，不按库拆也不按原因拆
+     * （{@link SignalSupport#fingerprintMessage}），原因留在事件的代表性消息里。同一轮里同一条原因只留第一行，后面的由唯一键挡住。
+     * 通道恢复后没有新行，事件按停止时间转已停止。
+     * 这一行写不进去只记日志：它不能反过来影响正在处理的采集失败。
+     */
+    private void noteChannelUnavailable(OpsMonitorEntity monitor, RuntimeException ex) {
+        String message = ex.getMessage() == null || ex.getMessage().isBlank() ? ex.getClass().getSimpleName() : ex.getMessage();
+        try {
+            write(new SignalIngestService.LogInput(SignalSupport.XXL_JOB_TASK, channelEventId(message), SignalSupport.XXL_TASK_CHANNEL_LINE,
+                    monitor.getEnvironmentCode(), SignalSupport.XXL_TASK_CHANNEL_SERVICE, null, SignalSupport.XXL_TASK_CHANNEL_TITLE, message, "ERROR",
+                    SignalSupport.EVENT_CATEGORY_XXL_JOB_FAILURE, ex.getClass().getSimpleName(), null, null, null, localNow()));
+        } catch (RuntimeException channelEx) {
+            log.warn("XXL-JOB task signal channel event was not written. monitorId={}, errorType={}, reason={}", monitor.getId(),
+                    channelEx.getClass().getSimpleName(), channelEx.getMessage());
+        }
+    }
+
+    /** 通道信号的源内唯一 ID：记录时的分钟加原因的摘要。同一轮里同一条原因的几条监测配置共用一个，只留第一行。 */
+    private String channelEventId(String message) {
+        return "channel:" + localNow().format(ROUND_KEY) + ":" + SignalSupport.sha256(message).substring(0, 16);
     }
 
     private boolean enabled() {

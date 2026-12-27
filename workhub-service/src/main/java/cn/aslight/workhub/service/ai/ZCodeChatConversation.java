@@ -526,8 +526,9 @@ public final class ZCodeChatConversation implements ChatConversation {
     private static IllegalArgumentException invalid(String reason) { return new IllegalArgumentException("ZCode " + reason); }
 
     /**
-     * CLI 转述的上游错误说明，跟在错误类型后面，供服务端日志定位原因（执行器只把这段文字写进日志，不返回给使用者）。
-     * 与协议请求被拒绝时的处理一致：去掉本轮令牌，过掩码器，压成一行并截断；没有说明时返回空串。
+     * CLI 转述的上游错误说明，跟在错误类型后面：服务端日志记它，执行器也把它经 cause 链带进轮次的失败原因，
+     * 批次和事件页上才看得出是限流还是别的问题。与协议请求被拒绝时的处理一致：去掉本轮令牌，过掩码器，压成一行并截断；
+     * 没有说明时返回空串。
      */
     private String errorDetail(JsonNode error) {
         String detail = error.path("message").asText("");

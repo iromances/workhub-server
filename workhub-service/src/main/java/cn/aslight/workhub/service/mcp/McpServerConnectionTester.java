@@ -42,7 +42,7 @@ public class McpServerConnectionTester {
             }
             String message = input.bastion() == null
                     ? "服务器 SSH 连接成功"
-                    : "经堡垒机连接服务器成功";
+                    : "经 SSH 隧道连接服务器成功";
             return new Result(true, mode, null, elapsedMillis(startedAt), message);
         } catch (Exception ex) {
             String stage = input.bastion() == null ? "SERVER" : "BASTION";
@@ -76,8 +76,8 @@ public class McpServerConnectionTester {
             return "服务器 SSH 连接失败";
         }
         return switch (message) {
-            case "堡垒机地址无法解析" -> "服务器地址无法解析";
-            case "堡垒机网络不可达" -> "服务器网络不可达";
+            case "SSH 隧道地址无法解析" -> "服务器地址无法解析";
+            case "SSH 隧道网络不可达" -> "服务器网络不可达";
             default -> "服务器 SSH " + message;
         };
     }
@@ -85,19 +85,19 @@ public class McpServerConnectionTester {
     private static String bastionMessage(Exception exception) {
         String messages = allMessages(exception);
         if (messages.contains("认证失败") || messages.contains("permission denied")) {
-            return "堡垒机认证失败";
+            return "SSH 隧道认证失败";
         }
         if (messages.contains("超时") || messages.contains("timed out")) {
             return "SSH 隧道建立超时";
         }
         if (messages.contains("连接被拒绝") || messages.contains("connection refused")) {
-            return "堡垒机连接被拒绝";
+            return "SSH 隧道连接被拒绝";
         }
         if (messages.contains("地址无法解析") || messages.contains("could not resolve")) {
-            return "堡垒机地址无法解析";
+            return "SSH 隧道地址无法解析";
         }
         if (messages.contains("sshpass")) {
-            return "服务环境未安装 sshpass，无法使用堡垒机密码";
+            return "服务环境未安装 sshpass，无法使用 SSH 隧道密码";
         }
         return "SSH 隧道建立失败";
     }

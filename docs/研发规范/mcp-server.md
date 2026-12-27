@@ -4,7 +4,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 模块入口：
 
-- `workhub-mcp-server`：[McpToolRegistry](../../workhub-mcp-server/src/main/java/cn/aslight/workhub/mcp/tool/McpToolRegistry.java)（工具注册）、`security/`（SQL、命令与文件策略及脱敏）、`db/`（数据库诊断与连接复用）、`ssh/`（连接与堡垒机隧道）、`audit/`（审计）
+- `workhub-mcp-server`：[McpToolRegistry](../../workhub-mcp-server/src/main/java/cn/aslight/workhub/mcp/tool/McpToolRegistry.java)（工具注册）、`security/`（SQL、命令与文件策略及脱敏）、`db/`（数据库诊断与连接复用）、`ssh/`（连接与 SSH 隧道）、`audit/`（审计）
 - `workhub-controller`：[McpRuntimeController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/mcp/McpRuntimeController.java)（运行时端点）、[McpResourceController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/mcp/McpResourceController.java)（资源维护）、[McpAccessTokenAuthenticationFilter](../../workhub-controller/src/main/java/cn/aslight/workhub/security/McpAccessTokenAuthenticationFilter.java)
 - `workhub-service`：`McpRuntimeService`（协议处理）、`McpResourceService`（资源与审计查询）、`McpAccessService`（接入信息）；开放治理相关类见下文[开放认证、授权与风控](#开放认证授权与风控)
 - `plugins/workhub-mcp-marketplace`：[私有插件市场壳](../../plugins/workhub-mcp-marketplace/README.md)（不含密钥，只指向统一远程 MCP 地址）
@@ -223,7 +223,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 REQ-a365eca5。三个入口都是为了减少往返：一次调用拿到原来要分几步拼出来的信息。都不改变现有工具的入参、返回和默认行为。
 
 - `get_troubleshooting_context`：目录过滤、业务线匹配和共用信息与 `get_business_line_context` 走同一段代码，业务线范围和环境限制一致；环境须是调用方可见目录里已启用的环境；仓库段还要求环境在该业务线配置的支持范围里，否则报错并列出支持的环境。仓库段沿用仓库读取的判定：最多 8 个仓库同时解析，整体最多等待 20 秒，到上限时已完成的仓库照常返回，没完成的标 `TIMEOUT`；只查远端提交，不做本地快照。所有仓库因同一个原因没解析出分支时（测试环境不指定需求时常见），仓库段 `available=false`，`reason` 写这一次原因并注明涉及几个仓库，`items` 只列 `projectPath`；有仓库解析成功或原因不全相同时仍 `available=true`，失败逐个写在各项的 `error` 里。外部调用的结果仍经过外部脱敏，其中两类字段原样放行：各仓库的 `commitSha`、`deploymentSha`；访问地址里的登录凭据，且只在调用方同时获授对应工具时放行（业务线的看 `get_business_line_context`，需求段的看 `get_requirement_test_context`）。新工具不扩大登录凭据的可见范围。存在多个启用的日志范围或一个都没有时，`logScopeNote` 说明 `search_business_logs` 会拒绝查询。
-- `describe_business_schema`：目标只从调用方可见的目录里选，参数校验先于目标选择，服务里再核一遍目标属于所传的业务线与环境。数字员工访问 `DATABASE_VIEW` 时只返回批准的视图与列清单，不读取普通元数据缓存。其余目标使用只读 profile 和配置的堡垒机隧道。数字员工的普通字典单独缓存，清除表列注释。三条元数据语句的文本由服务端固定，条件按参数绑定，语句仍经过只读校验并沿用 profile 的查询超时。两层缓存在进程内、跨服务实例共享，24 小时过期，每层最多 20 项，缓存键带连接位置、账号及调用通道。不限定库名时跳过 `information_schema`、`mysql`、`performance_schema`、`sys`。表清单超过 5,000 张且没有关键词时报错；传了关键词时在库里过滤并按关键词单独缓存。响应按估算超过 200,000 字符时报错，不静默截断。MCP 审计记录目标、profile、状态和 `cached`，不记元数据内容。
+- `describe_business_schema`：目标只从调用方可见的目录里选，参数校验先于目标选择，服务里再核一遍目标属于所传的业务线与环境。数字员工访问 `DATABASE_VIEW` 时只返回批准的视图与列清单，不读取普通元数据缓存。其余目标使用只读 profile 和配置的 SSH 隧道。数字员工的普通字典单独缓存，清除表列注释。三条元数据语句的文本由服务端固定，条件按参数绑定，语句仍经过只读校验并沿用 profile 的查询超时。两层缓存在进程内、跨服务实例共享，24 小时过期，每层最多 20 项，缓存键带连接位置、账号及调用通道。不限定库名时跳过 `information_schema`、`mysql`、`performance_schema`、`sys`。表清单超过 5,000 张且没有关键词时报错；传了关键词时在库里过滤并按关键词单独缓存。响应按估算超过 200,000 字符时报错，不静默截断。MCP 审计记录目标、profile、状态和 `cached`，不记元数据内容。
 - `search_business_logs` 的 `view=clustered`：恒为两次请求（计数聚合、样本），不开 PIT，不产生查询回执。样本数不少于总命中数时 `countKind=EXACT`，各类条数是精确值；否则 `SAMPLE`，各类条数只是样本内的条数，`coverage` 给出样本覆盖比例；聚合被拒绝时没有总数，`note` 写明原因。调用方应核对响应里的 `view` 字段：回滚到没有这个功能的版本时，`view` 会被忽略并返回原始视图。
 
 ## 需求读取与企微审批回退
@@ -393,7 +393,7 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 - 业务线的展示文字：`list_mcp_targets` 的数据库与服务器目标除 `businessLineCode`、`businessLineCodes` 外，另带 `businessLineLabel`、`businessLineLabels`，写法是「业务线名称（编码）」（全角括号、中间没有空格，例如「保费分期（BL000001）」）；目录里查不到名称时只写编码，公共资源是空串与空列表。`get_agent_organization` 的关系与任务条目、`create_issue` 与 `list_issues` 的工单条目也带 `businessLineLabel`（不限业务线的关系为 `null`）。这些键只给人看：入参匹配、鉴权、审计仍按编码，调用方不要拿它当标识用。写法与后端 `BusinessLineLabels.format` 是同一条规则（独立进程里的实现在 `McpResourceCatalog.businessLineLabel`），由 `workhub-service` 的一则单测核对两边一致（REQ-a4dda753）。
 - SERVER 资源的 `allowedServices` 控制按服务名的状态与 journalctl 查询，`allowedLogPaths` 控制按路径的日志尾读、检索、目录浏览与文件读取；两份白名单相互独立。
 - 环境编码统一大写；非公共资源的环境必须在所属业务线支持环境内（见[现状 · 环境编码](<../../../workhub-cache/docs/BL000000-工作台/现状.md>)）。
-- 连接复用：SSH 连接由 `SshConnectionManager` 管理并支持堡垒机隧道（`SshTunnel`）；数据库连接经 `JdbcConnectionLeaseCache` 复用，超时与上限取 profile 配置。
+- 连接复用：SSH 连接由 `SshConnectionManager` 管理并支持 SSH 隧道（`SshTunnel`）；数据库连接经 `JdbcConnectionLeaseCache` 复用，超时与上限取 profile 配置。
 
 ## 安全边界
 
@@ -492,12 +492,12 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 
 配置变更不通过 MCP 工具开放，仅由具备 MCP 资源维护权限的登录用户经页面接口操作：
 
-- 堡垒机：`GET/POST /api/mcp/bastions`、`PUT /api/mcp/bastions/{id}`、`POST /api/mcp/bastions/test-connection`
+- SSH 隧道：`GET/POST /api/mcp/bastions`、`PUT /api/mcp/bastions/{id}`、`POST /api/mcp/bastions/test-connection`
 - 资源：`GET/POST /api/mcp/resources`、`PUT/DELETE /api/mcp/resources/{id}`、`POST /api/mcp/resources/test-database-connection`、`POST /api/mcp/resources/test-server-connection`
 - 目录与审计：`GET /api/mcp/catalog`、`GET /api/mcp/audits`
 - 接入信息：`GET /api/mcp/access`，语义见上文「接入方式」
 
-资源目录在进程内缓存。本服务的资源新增、修改、删除在事务提交后立即清除缓存。在别处修改业务线、系统配置、堡垒机时最迟 60 秒收敛。工具注册表随目录实例复用。员工仓库读取仍逐次核对分支和远端提交，不受该时间窗口影响。
+资源目录在进程内缓存。本服务的资源新增、修改、删除在事务提交后立即清除缓存。在别处修改业务线、系统配置、SSH 隧道时最迟 60 秒收敛。工具注册表随目录实例复用。员工仓库读取仍逐次核对分支和远端提交，不受该时间窗口影响。
 
 ## 配置项
 

@@ -83,13 +83,12 @@ public class AgentScheduleDispatcher {
             recordPatrolTask(agent, turn.run().id());
         } catch (RuntimeException ex) {
             // 发起失败（如归属人权限变化）：下次执行时间已推进，不在同一到期点反复重试；留审计供排查。
-            log.warn("Agent scheduled turn was not enqueued. agentId={}, errorType={}, reason={}",
-                    agentId, ex.getClass().getSimpleName(), ex.getMessage());
+            String reason = AgentFailureReason.describe(ex);
+            log.warn("Agent scheduled turn was not enqueued. agentId={}, errorType={}, reason={}", agentId, ex.getClass().getSimpleName(), reason);
             // 这个到期点没有真正执行，不算“上次执行”：下次成功发起仍以上次实际执行时间为基线，这段时间的数据不会被跳过。
             mapper.restoreScheduleBaseline(agentId, agent.scheduleVersion() + 1, agent.lastScheduledAt(), now());
             mapper.insertAudit(UUID.randomUUID().toString(), "AGENT", agentId, "SCHEDULE_TURN_FAILED", "scheduler",
-                    json.writeValueAsString(Map.of("scheduledFor", String.valueOf(agent.nextRunAt()),
-                            "reason", abbreviate(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage()))), now());
+                    json.writeValueAsString(Map.of("scheduledFor", String.valueOf(agent.nextRunAt()), "reason", abbreviate(reason))), now());
         }
     }
 

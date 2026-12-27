@@ -10,7 +10,7 @@ import java.util.Map;
 
 /**
  * REQ-5e0a9e11 T-04 测试桩：以真子进程说 ZCode app-server 协议的最小对话 CLI。
- * args: {mode} {transcriptFile}——mode=create/resume-ok/resume-fail/hang；收到的 session/send content 全文写入
+ * args: {mode} {transcriptFile}——mode=create/resume-ok/resume-fail/hang/public/turn-failed；收到的 session/send content 全文写入
  * transcriptFile 供断言（resume 与回放兜底的提示词组装）。不连接任何 AI 与外部服务。
  */
 public final class FakeZCodeChatCliProcess {
@@ -62,6 +62,13 @@ public final class FakeZCodeChatCliProcess {
                         turnId = "turn-1";
                         if ("hang".equals(mode)) { continue; }
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "turn.started", Map.of("inputId", inputId)));
+                        if ("turn-failed".equals(mode)) {
+                            // 上游限流：CLI 报 turn.failed 后进程不退出，模拟读协议线程先于进程发现错误
+                            out.write(event(++seq, SESSION_ID, turnId, inputId, "turn.failed", Map.of("inputId", inputId, "error", Map.of(
+                                    "code", "rate_limit_error", "message", "Upstream rate limit exceeded, please retry later"))));
+                            out.flush();
+                            continue;
+                        }
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",
                                 Map.of("assistantMessageId", "m1", "delta", "", "done", false, "kind", "reasoning_start")));
                         out.write(event(++seq, SESSION_ID, turnId, inputId, "model.streaming",

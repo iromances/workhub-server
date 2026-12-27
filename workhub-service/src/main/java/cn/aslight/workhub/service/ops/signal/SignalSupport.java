@@ -57,6 +57,16 @@ final class SignalSupport {
     static final String EVENT_CATEGORY_XXL_JOB_FAILURE = "XXL_JOB_FAILURE";
     /** 标题要进指纹的日志类来源：这些来源的信号按标题（任务）分开归并，其余来源的标题不进指纹。 */
     private static final Set<String> SUBJECT_SOURCES = Set.of(XXL_JOB_TASK);
+    /**
+     * 采集通道不可用的事件：平台自己查不了 xxl-job 库时也要出事件，否则任务失败的监测“失明”了也没人知道。
+     * 标题固定、消息是失败原因；归并后是一条事件，不按库拆，也不按失败原因拆（需求发起人 2026-12-27 看过运行结果后选定）。
+     * 事件列只显示这一句，具体的失败原因在详情的代表性日志与原始信号里。
+     */
+    static final String XXL_TASK_CHANNEL_TITLE = "采集通道不可用";
+    /** 采集通道事件的服务名：它不属于任何业务系统。 */
+    static final String XXL_TASK_CHANNEL_SERVICE = "xxljob-collect";
+    /** 采集通道是平台自己的事，事件记在工作台名下，不记到受影响的业务线上。 */
+    static final String XXL_TASK_CHANNEL_LINE = "BL000000";
 
     /** 后台任务写审计时的操作人：现有调用方都是用户名，没有系统行为者的先例，这里统一定一个常量。 */
     static final String SYSTEM_ACTOR = "system";
@@ -121,6 +131,25 @@ final class SignalSupport {
         } catch (NoSuchAlgorithmException ex) {
             throw new IllegalStateException("SHA-256 不可用", ex);
         }
+    }
+
+    /** 这一行信号是不是 xxl-job 采集通道不可用（而不是某个业务任务失败）：来源是任务失败，标题是固定的那一句。 */
+    static boolean isChannelSignal(String source, String title) {
+        return XXL_JOB_TASK.equals(source) && XXL_TASK_CHANNEL_TITLE.equals(title);
+    }
+
+    /** 这个事件是不是 xxl-job 采集通道不可用（而不是某个业务任务失败）。 */
+    static boolean isTaskChannelIncident(SignalIncidentEntity incident) {
+        return incident != null && isChannelSignal(incident.getSourceCode(), incident.getLoggerName());
+    }
+
+    /**
+     * 参与指纹与消息模板的消息：采集通道不可用的信号换成标题本身，所以不管什么原因都归进同一条事件；
+     * 消息模板与任务位相同，事件列就只显示「采集通道不可用」（页面对相同的描述不重复），原因仍在信号行上，
+     * 归并时写进事件的代表性消息。其余来源原样返回。
+     */
+    static String fingerprintMessage(String source, String title, String message) {
+        return isChannelSignal(source, title) ? XXL_TASK_CHANNEL_TITLE : message;
     }
 
     /** 把一批新的计数并入 JSON 计数表，只保留最新一个键之前 retention 个分钟内的键。 */

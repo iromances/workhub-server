@@ -5,6 +5,8 @@ import cn.aslight.workhub.service.ops.signal.SignalFingerprint.MergeRule;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 
@@ -95,6 +97,40 @@ class XxlJobTaskSignalMergeTest extends PatrolSignalTestBase {
 
         assertEquals(1, dispatched.batches(), "攒批窗口到了就进批次派给巡检员工");
         assertEquals(1L, jdbc.queryForObject("SELECT dispatch_count FROM ops_signal_incident", Long.class));
+    }
+
+    @Test
+    void channelEventsFormOneIncidentWhateverTheFailureReasonUnderTheWorkbenchLine() {
+        enableLine(SignalSupport.XXL_TASK_CHANNEL_LINE, ENV, "agent-1", false);
+        channelSignal("数据库查询失败：SSH 隧道认证失败", "a");
+        channelSignal("数据库查询失败：SSH 隧道连接刚刚失败，请稍后重试", "b");
+        channelSignal("数据库查询失败：SSH 隧道认证失败", "c");
+
+        merge.ingest();
+
+        var incidents = jdbc.queryForList("SELECT business_line_code, service_name, logger_name, exception_class, signal_count, reason, "
+                + "message_template, representative_message, source_code, direct_notified_at FROM ops_signal_incident ORDER BY id");
+        assertEquals(1, incidents.size(), "不按库拆，也不按失败原因拆：通道不可用就是一条事件");
+        var incident = incidents.getFirst();
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_LINE, incident.get("business_line_code"), "记在工作台名下，不记到受影响的业务线上");
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_SERVICE, incident.get("service_name"));
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_TITLE, incident.get("logger_name"), "事件的任务位是“采集通道不可用”");
+        assertNull(incident.get("exception_class"), "通道事件没有堆栈，不会被解析出业务异常");
+        assertEquals(3L, incident.get("signal_count"), "两种原因的三行都归进同一个事件");
+        assertEquals(SignalSupport.XXL_TASK_CHANNEL_TITLE, incident.get("message_template"), "消息模板就是“采集通道不可用”本身：事件列只显示这一句，不随原因变");
+        assertEquals("数据库查询失败：SSH 隧道认证失败", incident.get("representative_message"), "失败原因留在代表性消息里");
+        assertEquals(SignalSupport.REASON_NEW, incident.get("reason"), "走“新指纹”，派给巡检员工核实");
+        assertEquals("XXL_JOB_TASK", incident.get("source_code"));
+        assertNull(incident.get("direct_notified_at"), "通道不可用不直通通报");
+        assertEquals(1L, jdbc.queryForObject("SELECT COUNT(*) FROM ops_signal_fingerprint", Long.class), "字典里也只记一条");
+    }
+
+    /** 采集器记录失败时写的那一行：标题固定，消息是失败原因（XxlJobTaskSignalCollectorTest 核对采集器怎么写，这里只管归并）。 */
+    private void channelSignal(String reason, String id) {
+        ingest.ingestLog(new SignalIngestService.LogInput(SignalSupport.XXL_JOB_TASK, "channel:" + id, SignalSupport.XXL_TASK_CHANNEL_LINE,
+                ENV, SignalSupport.XXL_TASK_CHANNEL_SERVICE, null, SignalSupport.XXL_TASK_CHANNEL_TITLE, reason, "ERROR",
+                SignalSupport.EVENT_CATEGORY_XXL_JOB_FAILURE, "IllegalArgumentException", null, null, null,
+                LocalDateTime.ofInstant(clock.instant(), ZoneId.systemDefault())));
     }
 
     @Test

@@ -123,14 +123,14 @@ public class AgentExecutionCoordinator {
             log.info("Agent worker lost ownership. runId={}", claim.id());
         } catch (RuntimeException ex) {
             Thread.interrupted();
+            // 轮次的失败原因带着 cause 链最里层的真实原因：批次、事件页和日志都从这一句看问题出在哪
+            String reason = AgentFailureReason.describe(ex);
             // 先把原因记进日志：下面收尾若再失败，异常信息就只剩这一处
-            log.warn("Agent execution failed. runId={}, errorType={}, reason={}", claim.id(), ex.getClass().getSimpleName(),
-                    ex.getMessage());
+            log.warn("Agent execution failed. runId={}, errorType={}, reason={}", claim.id(), ex.getClass().getSimpleName(), reason);
             try {
                 var current = store.get(claim.id());
                 if (current.externalHandle() == null) {
-                    store.finish(claim.id(), claim.ownerToken(), "FAILED", null,
-                            ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+                    store.finish(claim.id(), claim.ownerToken(), "FAILED", null, reason);
                 }
                 // 有外部句柄时不推断调用已停止。心跳停止后，由恢复流程探测进程并收尾。
             } catch (RuntimeException failure) {
