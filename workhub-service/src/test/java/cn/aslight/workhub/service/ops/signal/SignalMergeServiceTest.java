@@ -348,6 +348,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         merge.ingest();
         var next = incidentMapper.findById(rowMapper.findById(second).getIncidentId());
         assertEquals("RECURRENT", next.getPhase());
+        assertEquals(1, queries.incidents(LINE, ENV, "RECURRENT", null, null, null, 1, 20).total());
         assertEquals(firstId, next.getPreviousIncidentId());
         assertEquals(firstId, incidentMapper.findById(firstId).getActiveKey());
         assertEquals(1, next.getRecurrenceCount());
@@ -355,6 +356,8 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
         assertEquals("ACTIVE", queries.incident(next.getId()).incident().phase());
+        assertEquals(0, queries.incidents(LINE, ENV, "RECURRENT", null, null, null, 1, 20).total());
+        assertEquals(1, queries.incidents(LINE, ENV, "LIVE", null, null, null, 1, 20).total());
         queries.resolve(next.getId(), "已修复", "dev");
         clock.advance(3);
         long third = signal(LINE, SERVICE, "log", "同一错误", STACK, null);
@@ -403,6 +406,8 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
         assertEquals(51, incidentMapper.findById(id).getPeakPerMinute());
+        assertEquals(0, queries.incidents(LINE, ENV, "LIVE", null, null, null, 1, 20).total());
+        assertEquals(1, queries.incidents(LINE, ENV, "ACTIVE", null, null, null, 1, 20).total());
         assertEquals("SPIKE", queries.incident(id).incident().phase());
         clock.advance(10 * 60);
         merge.ingest();
@@ -418,6 +423,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         merge.ingest();
         var falling = queries.incident(id).incident();
         assertEquals("FALLING", falling.phase());
+        assertEquals(0, queries.incidents(LINE, ENV, "LIVE", null, null, null, 1, 20).total());
         assertEquals("ACTIVE", falling.status());
         assertEquals(nowUtc(), falling.fellAt());
         assertEquals(1, queries.incidents(LINE, ENV, "FALLING", null, null, null, 1, 20).total());

@@ -316,9 +316,9 @@ public interface SignalIncidentMapper {
                   AND (verification_result = 'UNVERIFIED' OR pending_dispatch = 1 OR current_batch_id IS NOT NULL)
                 </when>
                 <when test="status == 'DISCOVERED'"> AND status = 'ACTIVE' AND signal_count = 1 AND recurrence_count = 0</when>
-                <when test="status == 'RECURRENT'"> AND status = 'ACTIVE' AND recurrence_count > 0</when>
+                <when test="status == 'RECURRENT'"> AND status = 'ACTIVE' AND signal_count = 1 AND recurrence_count > 0</when>
                 <when test="status == 'SPIKE' or status == 'FALLING'"> AND status = 'ACTIVE' AND activity = #{status}</when>
-                <when test="status == 'LIVE'"> AND status = 'ACTIVE' AND signal_count > 1</when>
+                <when test="status == 'LIVE'"> AND status = 'ACTIVE' AND signal_count > 1 AND activity = 'NORMAL'</when>
                 <when test="status != null and status != ''"> AND status = #{status}</when>
               </choose>
               <if test="reason != null and reason != ''"> AND reason = #{reason}</if>
