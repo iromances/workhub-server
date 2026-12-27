@@ -178,7 +178,7 @@ class WecomContactClientTest {
     void directoryCallsFetchDepartmentsAndMembersWithOneToken() {
         json(TOKEN);
         json("""
-                {"errcode":0,"errmsg":"ok","department_id":[
+                {"errcode":0,"errmsg":"ok","department":[
                   {"id":1,"name":"总部","parentid":0,"order":10},
                   {"id":2,"name":"研发","parentid":1,"order":1}]}
                 """);
@@ -201,7 +201,7 @@ class WecomContactClientTest {
         assertNull(members.get(1).position(), "空串的职务归一成 null");
         assertNull(members.get(1).mainDepartmentId());
         assertEquals(3, requests.size(), "取令牌一次，拉部门和成员各一次");
-        assertEquals("/cgi-bin/department/simplelist", requests.get(1).uri().getPath());
+        assertEquals("/cgi-bin/department/list", requests.get(1).uri().getPath());
         assertEquals("access_token=token%2B%2F%3D&id=1", requests.get(1).uri().getRawQuery());
         assertEquals("/cgi-bin/user/list", requests.get(2).uri().getPath());
         assertEquals("access_token=token%2B%2F%3D&department_id=1&fetch_child=1", requests.get(2).uri().getRawQuery());
@@ -230,6 +230,19 @@ class WecomContactClientTest {
 
         assertTrue(error.getMessage().contains("通讯录查看权限"));
         assertFalse(error.getMessage().contains("secret"));
+    }
+
+    @Test
+    void departmentIdsAloneOrEmptyNamesMustNotOverwriteTheDirectory() {
+        json(TOKEN);
+        for (String data : List.of(
+                "{\"errcode\":0,\"department_id\":[{\"id\":2,\"parentid\":1}]}",
+                "{\"errcode\":0,\"department\":[]}",
+                "{\"errcode\":0,\"department\":[{\"id\":2,\"parentid\":1}]}",
+                "{\"errcode\":0,\"department\":[{\"id\":0,\"name\":\"研发\"}]}")) {
+            json(data);
+            assertThrows(IllegalArgumentException.class, () -> client.departments("corp", "s"));
+        }
     }
 
     @Test

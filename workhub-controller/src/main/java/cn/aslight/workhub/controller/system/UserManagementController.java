@@ -66,6 +66,13 @@ public class UserManagementController {
         return ApiResponse.success(toPage(userManagementService.list(keyword, status, wecomUnlinked, page, pageSize)));
     }
 
+    /** 只补当前页已关联、尚未同步到本地的在职成员资料，不执行通讯录同步。 */
+    @GetMapping("/wecom-profiles")
+    @PreAuthorize("hasAuthority('system:user:view') or hasAuthority('system:user:manage')")
+    public ApiResponse<List<WecomCandidateResponse>> wecomProfiles(@RequestParam List<Long> ids) {
+        return ApiResponse.success(wecomUserLinkService.linkedProfiles(ids));
+    }
+
     /** 手动同步企微通讯录。dryRun=true 只返回计划（将建号、将停用、建议关联），不写库、不写审计。 */
     @PostMapping("/wecom-sync")
     @PreAuthorize("hasAuthority('system:user:manage')")

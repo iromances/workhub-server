@@ -84,6 +84,19 @@ public interface SysUserMapper {
             """)
     List<SysUserEntity> findByWecomUserids(@Param("userids") List<String> userids);
 
+    /** 当前页已绑定且没有通讯录镜像的账号。由本地账号反查，不能用任意企微 ID 查询人员。 */
+    @Select("""
+            <script>
+            SELECT u.wecom_userid FROM sys_user u
+            WHERE u.deleted = 0 AND u.status = 'ACTIVE' AND u.wecom_userid IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM sys_wecom_member m WHERE m.wecom_userid = u.wecom_userid)
+              AND u.id IN
+              <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            ORDER BY u.id
+            </script>
+            """)
+    List<String> findLinkedUseridsWithoutMirror(@Param("ids") List<Long> ids);
+
     /** 还没有关联企微的账号，不含内置管理员；供同步服务寻找可关联的候选账号。 */
     @Select("SELECT " + COLUMNS + " FROM sys_user WHERE deleted = 0 AND wecom_userid IS NULL AND user_name != 'admin'")
     List<SysUserEntity> findUnlinked();

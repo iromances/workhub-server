@@ -71,16 +71,21 @@ public class WecomContactClient {
         return userid(corpId, secret, "user/get_userid_by_email", Map.of("email", email, "email_type", emailType));
     }
 
-    /** 应用可见范围内的全部部门，含根部门及其子部门。 */
+    /** 需要用部门名称展示关联账号的组织。simplelist 只返回 ID 和层级，不能作为有名称的通讯录使用。 */
     public List<Department> departments(String corpId, String secret) {
-        JsonNode result = getChecked(corpId, secret, "department/simplelist?access_token={token}&id=1");
-        JsonNode items = result.path("department_id");
-        if (!items.isArray()) {
+        JsonNode result = getChecked(corpId, secret, "department/list?access_token={token}&id=1");
+        JsonNode items = result.path("department");
+        if (!items.isArray() || items.isEmpty()) {
             throw new IllegalArgumentException(INVALID_RESPONSE);
         }
         List<Department> departments = new ArrayList<>();
         for (JsonNode item : items) {
-            departments.add(new Department(item.path("id").asLong(), item.path("name").asString(""),
+            long id = item.path("id").asLong();
+            String name = item.path("name").asString("");
+            if (id <= 0 || name.isBlank()) {
+                throw new IllegalArgumentException(INVALID_RESPONSE);
+            }
+            departments.add(new Department(id, name,
                     positiveOrNull(item.path("parentid").asLong()), item.path("order").asInt()));
         }
         return departments;
@@ -172,17 +177,21 @@ public class WecomContactClient {
         }
     }
 
+    /** 缓存只保留凭据指纹，应用或密钥变化时不能继续复用之前的资料。 */
+    public static byte[] credentialFingerprint(String corpId, String secret) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest((corpId + "\0" + secret).getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("无法校验企微通讯录凭据", ex);
+        }
+    }
+
     /** 令牌按凭据缓存，凭据变化即失效；并发收到旧令牌错误时复用其他线程已刷新的令牌。 */
     private synchronized String accessToken(String corpId, String secret, String rejectedToken) {
         if (corpId == null || corpId.isBlank() || secret == null || secret.isBlank()) {
             throw new IllegalArgumentException("企微通讯录凭据未配置");
         }
-        byte[] key;
-        try {
-            key = MessageDigest.getInstance("SHA-256").digest((corpId + "\0" + secret).getBytes(StandardCharsets.UTF_8));
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("无法校验企微通讯录凭据", ex);
-        }
+        byte[] key = credentialFingerprint(corpId, secret);
         Instant now = Instant.now();
         if (cachedToken != null && MessageDigest.isEqual(key, credentialHash)
                 && !cachedToken.equals(rejectedToken) && now.isBefore(validUntil)) {

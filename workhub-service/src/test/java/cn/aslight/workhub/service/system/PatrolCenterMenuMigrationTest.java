@@ -196,6 +196,36 @@ class PatrolCenterMenuMigrationTest {
     }
 
     /** 迁移后启用的目录与菜单节点，排序同 SysPermissionMapper.findMenuNodes。 */
+    @Test
+    void movePatrolMenusToOpsOnlyAddsTheDirectoryToRolesAlreadyHoldingAPatrolPage() {
+        PermissionTestSchema.statements(MIGRATION).forEach(jdbc::execute);
+        String move = "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261227_190000__move_patrol_menus_to_ops.sql";
+        List<String> patrol = List.of("agent:oncall:view", "agent:notify-policy:view", "agent:signal-incident:view",
+                "agent:signal-config:view", CENTER);
+        var oldOps = new ArrayList<>(childrenOf(jdbc, "ops:view"));
+        var oldPaths = jdbc.queryForList("SELECT permission_code, route_path FROM sys_permission ORDER BY id");
+        // 仅持有巡检中心和仅持有工单的角色，不能通过运维目录相互放大权限。
+        jdbc.update("INSERT INTO sys_role_permission (role_id, permission_code) VALUES (900, ?), (901, ?)",
+                CENTER, "demand:ticket:view");
+        var expected = PermissionTestSchema.grantsByRole(jdbc);
+        expected.values().stream().filter(codes -> codes.stream().anyMatch(patrol::contains))
+                .forEach(codes -> codes.add("ops:view"));
+
+        PermissionTestSchema.statements(move).forEach(jdbc::execute);
+        oldOps.addAll(patrol);
+        assertEquals(oldOps, childrenOf(jdbc, "ops:view"));
+        assertEquals(List.of("agent:view", "agent:org:view"), childrenOf(jdbc, "agent-team:view"));
+        assertEquals(oldPaths, jdbc.queryForList("SELECT permission_code, route_path FROM sys_permission ORDER BY id"));
+        assertEquals(expected, PermissionTestSchema.grantsByRole(jdbc));
+        List<MenuNodeResponse> menus = PermissionRules.buildMenus(menuNodes(jdbc), new LinkedHashSet<>(patrol));
+        assertEquals(List.of("ops:view"), keys(menus));
+        assertEquals(patrol, keys(menus.getFirst().children()));
+        assertTrue(PermissionRules.buildMenus(menuNodes(jdbc), Set.of("ops:view")).isEmpty());
+        var state = PermissionTestSchema.fullState(jdbc);
+        PermissionTestSchema.statements(move).forEach(jdbc::execute);
+        assertEquals(state, PermissionTestSchema.fullState(jdbc));
+    }
+
     private static List<SysPermissionEntity> menuNodes(JdbcTemplate template) {
         return template.query("SELECT * FROM sys_permission WHERE permission_type IN ('DIR', 'MENU') AND enabled = 1 ORDER BY sort_order, id",
                 (row, index) -> {

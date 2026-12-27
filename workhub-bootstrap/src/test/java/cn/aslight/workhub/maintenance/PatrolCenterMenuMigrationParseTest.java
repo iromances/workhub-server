@@ -50,6 +50,17 @@ class PatrolCenterMenuMigrationParseTest {
         }
     }
 
+    @Test
+    void moveToOpsChangesOnlyMenuPlacementAndDirectoryGrants() throws Exception {
+        var sql = MigrationScripts.statements("/db/schema/mysql/V20261227_190000__move_patrol_menus_to_ops.sql")
+                .stream().map(PatrolCenterMenuMigrationParseTest::normalized).toList();
+        assertEquals(2, sql.size());
+        assertTrue(sql.getFirst().startsWith("UPDATE sys_permission SET parent_code = 'ops:view'"));
+        assertTrue(sql.getFirst().contains("WHERE permission_type = 'MENU' AND parent_code = 'agent-team:view'"));
+        assertTrue(sql.getLast().startsWith("INSERT INTO sys_role_permission"));
+        assertTrue(sql.getLast().contains("AND NOT EXISTS"));
+    }
+
     /** 去掉注释，把换行与缩进压成单个空格：解析器会把前置的行注释并入语句。 */
     private static String normalized(String statement) {
         return statement.replaceAll("--[^\\n]*", "").replaceAll("\\s+", " ").strip();
