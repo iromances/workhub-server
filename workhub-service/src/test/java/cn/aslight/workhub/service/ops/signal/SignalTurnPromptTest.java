@@ -126,13 +126,14 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     void productionGuideIsSharedPerBatchAndDoesNotChangeTheReportSchema() {
         SignalBatchEntity batch = batch(7);
         List<SignalIncidentEntity> incidents = List.of(stateIncident(1), logIncident(2, null, null, null, 0));
-        String guide = "docs/研发规范/生产巡检分级判定规则.md";
+        String guide = "patrol/severity-standard";
         for (boolean graded : List.of(false, true)) {
             String prompt = SignalTurnPrompt.build(batch, incidents, false, "", LINE, graded);
             assertTrue(prompt.contains("read_workhub_guide") && prompt.contains(guide));
             assertEquals(prompt.indexOf(guide), prompt.lastIndexOf(guide));
-            assertTrue(prompt.contains("P0-04") && prompt.contains("该执行未执行") && prompt.contains("已证实资金异常"));
-            assertTrue(prompt.contains("不等重试") && prompt.contains("EAS 制证"));
+            assertTrue(prompt.contains("本批只读一次") && prompt.contains("版本、命中条款和本批证据"));
+            assertTrue(prompt.contains("只能命中各级 rules 中列出的条款"));
+            assertFalse(prompt.contains("P0-04") || prompt.contains("docs/"), "当前条款来自标准服务，不能在提示词里写死");
             assertTrue(prompt.contains(graded ? "report-v3.schema.json" : "report-schema.json"));
             assertTrue(prompt.contains("verificationStatus=UNVERIFIED"));
         }

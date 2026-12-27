@@ -8,6 +8,7 @@ import cn.aslight.workhub.dao.mcp.McpOAuthMapper;
 import cn.aslight.workhub.dao.mcp.McpPersonalTokenMapper;
 import cn.aslight.workhub.dao.mcp.McpRiskRuleMapper;
 import cn.aslight.workhub.dao.mcp.McpRolePolicyMapper;
+import cn.aslight.workhub.dao.ops.PatrolSeverityStandardMapper;
 import cn.aslight.workhub.dao.project.BusinessLineAccessConfigMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
@@ -16,6 +17,10 @@ import cn.aslight.workhub.dao.system.SysRoleMapper;
 import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.dao.system.SysUserRoleMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
+import cn.aslight.workhub.model.ops.PatrolSeverityStandard;
+import cn.aslight.workhub.service.ops.PatrolClosedLoopSchema;
+import cn.aslight.workhub.service.ops.PatrolConfigAudit;
+import cn.aslight.workhub.service.ops.PatrolSeverityStandardService;
 import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
@@ -355,17 +360,43 @@ class McpOpenPlatformIntegrationTest {
         assertTrue(text.contains("## 工具清单"));
         assertTrue(text.contains("## 安全边界"));
         assertTrue(text.stripTrailing().endsWith(packaged.stripTrailing().lines().toList().getLast()));
-        String gradingPath = "docs/研发规范/生产巡检分级判定规则.md";
-        assertTrue(cn.aslight.workhub.mcp.runtime.WorkhubGuides.read("AGENTS.md").contains(gradingPath));
-        JsonNode grading = callTool("read_workhub_guide", Map.of("path", gradingPath)).path("result");
-        assertFalse(grading.path("isError").asBoolean());
-        String rules = grading.path("content").get(0).path("text").asText();
-        assertEquals(39, rules.lines().filter(line -> line.matches("\\| P[0-3]-[0-9]{2} \\|.*")).count());
-        assertTrue(rules.contains("P0-04") && rules.contains("该执行未执行") && rules.contains("不触发 P0-04"));
-        assertTrue(rules.contains("AI 巡检与复核") && rules.contains("存量工单复核"));
 
         String masked = outputMasker.maskExternalResult("<TOKEN>example-secret\ncontinued-value");
         assertFalse(masked.contains("example-secret") || masked.contains("continued-value"));
+    }
+
+    @Test
+    void severityGuideReadsCurrentVersionWithoutRebuildingToolRegistry() throws Exception {
+        for (String sql : PatrolClosedLoopSchema.migrationStatements("V20261228_070000__patrol_severity_standard.sql")) {
+            jdbcTemplate.execute(sql);
+        }
+        sqlSession.getConfiguration().addMapper(PatrolSeverityStandardMapper.class);
+        var standards = new PatrolSeverityStandardService(sqlSession.getMapper(PatrolSeverityStandardMapper.class),
+                mock(PatrolConfigAudit.class), new tools.jackson.databind.ObjectMapper());
+        runtimeService.setSeverityStandards(standards);
+        enableExternalMcp(false, false);
+        rolePolicyService.saveRolePolicy(2L, new McpRolePolicySaveRequest(
+                true, List.of("DISCOVERY"), List.of(), List.of(), "MEMBER_ONLY", List.of(), false, true,
+                List.of("EXTERNAL_CLOUD_AI"), "研发"), "admin", "127.0.0.1");
+        setSecurityCaller(new McpCallerContext(
+                McpCallerContext.CallerType.EXTERNAL_OAUTH, McpCallerContext.ClientTier.EXTERNAL_CLOUD_AI,
+                2L, "dev_li", "李四", List.of(2L), List.of("DEV_ROLE"), "workhub-zcode", "ZCode", 10L));
+
+        String path = "patrol/severity-standard";
+        assertTrue(cn.aslight.workhub.mcp.runtime.WorkhubGuides.read("AGENTS.md").contains(path));
+        JsonNode first = callTool("read_workhub_guide", Map.of("path", path)).path("result");
+        assertFalse(first.path("isError").asBoolean(), first.toString());
+        String rules = first.path("content").get(0).path("text").asText();
+        assertTrue(rules.contains("P0-04") && rules.contains("该执行未执行") && rules.contains("P3-06"));
+        var current = standards.current();
+        var content = current.content();
+        standards.save(new PatrolSeverityStandard(current.revision(),
+                new PatrolSeverityStandard.Content("本次更新后的复核说明", content.riskGuidance(), content.levels())), "tester");
+        String updated = callTool("read_workhub_guide", Map.of("path", path)).path("result")
+                .path("content").get(0).path("text").asText();
+        assertTrue(updated.contains("本次更新后的复核说明") && !updated.contains(content.guidance()));
+        assertFalse(updated.contains("tester"));
+        assertTrue(callTool("read_workhub_guide", Map.of("path", "../secrets")).path("result").path("isError").asBoolean());
     }
 
     @Test

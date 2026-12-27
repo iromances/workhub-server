@@ -168,7 +168,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | `search_repository_text` | path、keyword、员工代码上下文 | maxMatches | 检索该版本文本，返回相对路径和行号 |
 | `read_repository_text_file` | path、员工代码上下文 | maxBytes | 读取该版本的 UTF-8 文件 |
 | `get_knowledge_context` | businessLine | 无 | 返回服务端实际路径：代码仓库根、规范根、WorkHub 文档缓存根、协作仓库根、材料根及当前业务线文档位置 |
-| `read_workhub_guide` | path | 无 | 读取随包发布的 AGENTS.md、业务线指引或 docs/研发规范/ 下的 Markdown |
+| `read_workhub_guide` | path | 无 | 读取随包发布的 AGENTS.md、业务线指引或 docs/研发规范/ 下的 Markdown。WorkHub 服务内传 `patrol/severity-standard` 可读取通报策略当前启用的生产复核标准 |
 | `get_intake_attachment` | attachmentId | intakeId、entryIndex、offset、limit、expectedFileSha256 | 读取完整可提取正文、ZIP 目录或指定成员正文 |
 | `download_intake_attachment` | intakeId、attachmentId | entryIndex、offset、limit、expectedFileSha256 | 独立授权，分块获取原件或 ZIP 成员，返回 Base64 与 SHA-256 |
 | `list_workhub_documents` | 无 | prefix、offset、limit | 分页列出数据库登记的工作台资料，相对路径相对于 BL000000-工作台/ |

@@ -55,6 +55,18 @@ class PatrolGradingMigrationTest {
         assertTrue(sql.get(8).contains("idx_patrol_intake_scan (status, next_attempt_at, run_id)"));
     }
 
+    @Test
+    void severityStandardMigrationOnlyCreatesAndSeedsItsOwnVersionTable() throws Exception {
+        var sql = statements("V20261228_070000__patrol_severity_standard.sql");
+        assertEquals(2, sql.size());
+        assertTrue(sql.getFirst().contains("CREATE TABLE ops_patrol_severity_standard"));
+        assertTrue(sql.getFirst().contains("revision INT NOT NULL PRIMARY KEY"));
+        assertTrue(sql.getLast().contains("INSERT INTO ops_patrol_severity_standard"));
+        assertTrue(sql.getLast().contains("VALUES (1, '"));
+        assertTrue(sql.getLast().contains("P0-01") && sql.getLast().contains("P3-06"));
+        assertFalse(sql.getLast().contains("\\"), "避免 MySQL 字符串转义改变初始 JSON");
+    }
+
     private List<String> statements(String migration) throws Exception {
         String sql;
         try (var input = getClass().getResourceAsStream("/db/schema/mysql/" + migration)) {

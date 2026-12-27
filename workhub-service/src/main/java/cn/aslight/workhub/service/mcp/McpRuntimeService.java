@@ -11,6 +11,7 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.mcp.db.AgentQueryException;
 import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
+import cn.aslight.workhub.mcp.runtime.WorkhubGuides;
 import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
 import cn.aslight.workhub.mcp.tool.ToolAnnotations;
@@ -36,6 +37,7 @@ import cn.aslight.workhub.service.im.ImTurnToolPolicy;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.ops.BusinessLogSearchService;
+import cn.aslight.workhub.service.ops.PatrolSeverityStandardService;
 import cn.aslight.workhub.model.project.BusinessLineLabels;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -323,6 +325,13 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setRepositoryBlameService(cn.aslight.workhub.service.intake.RepositoryBlameService repositoryBlameService) {
         this.repositoryBlameService = repositoryBlameService;
+    }
+
+    private PatrolSeverityStandardService severityStandards;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setSeverityStandards(PatrolSeverityStandardService severityStandards) {
+        this.severityStandards = severityStandards;
     }
 
     private TroubleshootingContextService troubleshootingContextService;
@@ -1260,6 +1269,15 @@ public class McpRuntimeService {
 
     private McpToolRegistry buildRegistry(McpResourceCatalog catalog) {
         McpToolRegistry registry = McpToolRegistry.firstVersion(catalog, objectMapper);
+        // 缓存工具注册表，不缓存可在线更新的生产分级标准。其他路径仍走原只读白名单。
+        if (severityStandards != null) {
+            registry.register("read_workhub_guide", "读取 AGENTS.md、研发规范，或传 patrol/severity-standard 读取通报策略中当前启用的生产复核标准。",
+                    objectSchema(List.of("path")), ToolAnnotations.readOnly(false), args -> {
+                        String path = requireText(args, "path");
+                        return PatrolSeverityStandardService.GUIDE_PATH.equals(path)
+                                ? severityStandards.guide() : WorkhubGuides.read(path);
+                    });
+        }
         registry.register("list_mcp_targets", "List business lines, environments, database targets and server targets.",
                 objectSchema(List.of()), ToolAnnotations.readOnly(false),
                 args -> listTargetsForCurrentCaller(catalog));
