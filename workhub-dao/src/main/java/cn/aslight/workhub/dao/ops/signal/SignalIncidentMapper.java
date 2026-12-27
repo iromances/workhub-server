@@ -1,5 +1,6 @@
 package cn.aslight.workhub.dao.ops.signal;
 
+import cn.aslight.workhub.model.ops.signal.SignalEventView;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
@@ -285,7 +286,7 @@ public interface SignalIncidentMapper {
     @Select("SELECT " + COLUMNS + """
               FROM ops_signal_incident
              WHERE business_line_code = #{line} AND environment_code = #{environment}
-               AND fingerprint = #{fingerprint} AND id < #{exceptId}
+               AND fingerprint = #{fingerprint} AND id < #{exceptId} AND status != 'MERGED'
              ORDER BY id DESC LIMIT #{limit}
             """)
     List<SignalIncidentEntity> listRelated(@Param("line") String line, @Param("environment") String environment,
@@ -329,6 +330,61 @@ public interface SignalIncidentMapper {
               </if>
              </where>
             """;
+
+    // 按事件分组，先取当前轮次，再做状态、原因、关键词筛选与分页。旧轮不能把已复现的事件带回“已停止”中。
+    // 仅按轮次自增编号确定先后，补采日志可能改变旧轮的 last_seen_at。
+    String EVENT_GROUPS = """
+            FROM ops_signal_incident i
+            JOIN (
+                SELECT business_line_code AS group_line, environment_code AS group_env, fingerprint AS group_fp,
+                       MIN(id) AS event_id,
+                       COALESCE(MAX(CASE WHEN status = 'ACTIVE' THEN id END),
+                                MAX(CASE WHEN status != 'MERGED' THEN id END)) AS latest_incident_id,
+                       COUNT(CASE WHEN status != 'MERGED' THEN 1 END) AS round_count,
+                       COUNT(CASE WHEN status = 'MERGED' THEN 1 END) AS merged_count,
+                       SUM(signal_count) AS total_signal_count, COUNT(DISTINCT related_ticket_id) AS ticket_count,
+                       MIN(first_seen_at) AS event_first_seen_at
+                  FROM ops_signal_incident
+                 GROUP BY business_line_code, environment_code, fingerprint
+            ) g
+            """;
+
+    String EVENT_HEADS = EVENT_GROUPS + " ON i.id = g.latest_incident_id ";
+
+    @Select("<script>SELECT i.*, g.* " + EVENT_HEADS + FILTERS + """
+             ORDER BY i.last_seen_at DESC, i.id DESC LIMIT #{limit} OFFSET #{offset}
+            </script>
+            """)
+    List<SignalEventView> listEvents(@Param("businessLineCode") String businessLineCode, @Param("environmentCode") String environmentCode,
+                                     @Param("status") String status, @Param("reason") String reason, @Param("serviceName") String serviceName,
+                                     @Param("keyword") String keyword, @Param("limit") int limit, @Param("offset") long offset);
+
+    @Select("<script>SELECT COUNT(*) " + EVENT_HEADS + FILTERS + "</script>")
+    long countEvents(@Param("businessLineCode") String businessLineCode, @Param("environmentCode") String environmentCode,
+                     @Param("status") String status, @Param("reason") String reason, @Param("serviceName") String serviceName,
+                     @Param("keyword") String keyword);
+
+    /** 旧链接仍打开原轮次，摘要指向同一事件的最新轮次。 */
+    @Select("""
+            SELECT i.*, g.*,
+                   (SELECT COUNT(*) FROM ops_signal_incident h
+                     WHERE h.business_line_code = i.business_line_code AND h.environment_code = i.environment_code
+                       AND h.fingerprint = i.fingerprint AND h.id < i.id) AS history_total
+            """ + EVENT_GROUPS + """
+                ON i.business_line_code = g.group_line AND i.environment_code = g.group_env AND i.fingerprint = g.group_fp
+             WHERE i.id = #{id}
+            """)
+    SignalEventView findEventMember(@Param("id") long id);
+
+    @Select("SELECT " + COLUMNS + """
+              FROM ops_signal_incident
+             WHERE business_line_code = #{line} AND environment_code = #{environment}
+               AND fingerprint = #{fingerprint} AND id < #{exceptId}
+             ORDER BY id DESC LIMIT #{limit} OFFSET #{offset}
+            """)
+    List<SignalIncidentEntity> listHistory(@Param("line") String line, @Param("environment") String environment,
+                                            @Param("fingerprint") String fingerprint, @Param("exceptId") long exceptId,
+                                            @Param("limit") int limit, @Param("offset") long offset);
 
     @Select("<script>SELECT " + COLUMNS + """
               FROM ops_signal_incident

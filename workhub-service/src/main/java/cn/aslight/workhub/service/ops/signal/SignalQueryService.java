@@ -13,6 +13,7 @@ import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.PatrolTaskResponse;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchItemEntity;
+import cn.aslight.workhub.model.ops.signal.SignalEventView;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
@@ -89,23 +90,45 @@ public class SignalQueryService {
 
     // ---- 事件 ----
 
+    static final int HISTORY_SIZE = 20;
+
+    @Transactional(readOnly = true)
     public SignalModels.Page<SignalModels.SignalIncidentResponse> incidents(String line, String environment, String status, String reason,
                                                                            String service, String keyword, int page, int pageSize) {
         int size = size(pageSize);
-        int offset = Math.max(page - 1, 0) * size;
-        return new SignalModels.Page<>(incidents.count(line, environment, status, reason, service, keyword),
-                incidents.list(line, environment, status, reason, service, keyword, size, offset).stream().map(SignalQueryService::toResponse).toList());
+        long offset = Math.max(page - 1L, 0) * size;
+        return new SignalModels.Page<>(incidents.countEvents(line, environment, status, reason, service, keyword),
+                incidents.listEvents(line, environment, status, reason, service, keyword, size, offset).stream()
+                        .map(SignalQueryService::toResponse).toList());
     }
 
+    @Transactional(readOnly = true)
     public SignalModels.SignalIncidentDetail incident(long id) {
-        SignalIncidentEntity entity = requireIncident(id);
+        SignalEventView entity = eventMember(id);
         List<SignalModels.SignalRow> signals = rows.findByIncident(id, 50).stream().map(SignalQueryService::toRow).toList();
-        List<SignalModels.SignalIncidentResponse> history = incidents.listRelated(entity.getBusinessLineCode(), entity.getEnvironmentCode(),
-                entity.getFingerprint(), entity.getId(), 20).stream().map(SignalQueryService::toResponse).toList();
+        List<SignalModels.SignalIncidentResponse> history = historyRows(entity, 1);
         List<SignalModels.SignalIncidentResponse> otherLines = incidents.listOtherLines(entity.getFingerprint(), entity.getBusinessLineCode(), 10)
                 .stream().map(SignalQueryService::toResponse).toList();
         SignalModels.SignalBatchResponse current = entity.getCurrentBatchId() == null ? null : batch(entity.getCurrentBatchId());
-        return new SignalModels.SignalIncidentDetail(toResponse(entity), signals, history, otherLines, current);
+        return new SignalModels.SignalIncidentDetail(toResponse(entity), signals, history, otherLines, current, entity.getHistoryTotal());
+    }
+
+    @Transactional(readOnly = true)
+    public SignalModels.Page<SignalModels.SignalIncidentResponse> history(long id, int page) {
+        var entity = eventMember(id);
+        return new SignalModels.Page<>(entity.getHistoryTotal(), historyRows(entity, page));
+    }
+
+    private List<SignalModels.SignalIncidentResponse> historyRows(SignalIncidentEntity entity, int page) {
+        return incidents.listHistory(entity.getBusinessLineCode(), entity.getEnvironmentCode(), entity.getFingerprint(),
+                        entity.getId(), HISTORY_SIZE, Math.max(0, page - 1L) * HISTORY_SIZE).stream()
+                .map(SignalQueryService::toResponse).toList();
+    }
+
+    private SignalEventView eventMember(long id) {
+        SignalEventView member = incidents.findEventMember(id);
+        if (member == null) throw new IllegalArgumentException("事件不存在: " + id);
+        return member;
     }
 
     @Transactional
@@ -147,6 +170,9 @@ public class SignalQueryService {
         SignalIncidentEntity entity = requireIncident(id);
         if (feedback.action() == null || feedback.targetIncidentId() == null) throw new IllegalArgumentException("请选择反馈类型与对照的事件");
         SignalIncidentEntity target = requireIncident(feedback.targetIncidentId());
+        if ("MERGED".equals(entity.getStatus()) || "MERGED".equals(target.getStatus())) {
+            throw new IllegalArgumentException("已并入的记录仅供回看，请选择当前轮次");
+        }
         if (!Objects.equals(entity.getBusinessLineCode(), target.getBusinessLineCode())
                 || !Objects.equals(entity.getEnvironmentCode(), target.getEnvironmentCode())) {
             throw new IllegalArgumentException("只能对同一业务线、同一环境的事件提交归并反馈");
@@ -163,6 +189,9 @@ public class SignalQueryService {
         rule.setUpdatedAt(now);
         switch (feedback.action().toUpperCase(java.util.Locale.ROOT)) {
             case "MERGE" -> {
+                if (Objects.equals(entity.getFingerprint(), target.getFingerprint())) {
+                    throw new IllegalArgumentException("两条记录已属于同一事件，无需重复生成归并特例");
+                }
                 if (target.getMessageTemplate() == null) throw new IllegalArgumentException("对照事件没有消息模板，无法生成合并特例");
                 if (!Objects.equals(entity.getExceptionClass(), target.getExceptionClass())
                         || !Objects.equals(entity.getAppFrame(), target.getAppFrame()) || !Objects.equals(entity.getServiceName(), target.getServiceName())) {
@@ -379,7 +408,8 @@ public class SignalQueryService {
     }
 
     static SignalModels.SignalIncidentResponse toResponse(SignalIncidentEntity e) {
-        return new SignalModels.SignalIncidentResponse(e.getId(), e.getSignalType(), e.getSourceCode(), e.getMonitorType(), e.getObjectKey(),
+        return new SignalModels.SignalIncidentResponse(e.getId(), e instanceof SignalEventView event ? event.summary() : null,
+                e.getSignalType(), e.getSourceCode(), e.getMonitorType(), e.getObjectKey(),
                 e.getFingerprint(), e.getBusinessLineCode(), e.getEnvironmentCode(), e.getServiceName(), e.getStatus(), e.getReason(),
                 e.getFirstSeenAt(), e.getLastSeenAt(), e.getSignalCount(), e.getPeakPerMinute(), e.getRepresentativeSignalId(),
                 e.getRepresentativeMessage(), e.getExceptionClass(), e.getAppFrame(), e.getLoggerName(), e.getMessageTemplate(),

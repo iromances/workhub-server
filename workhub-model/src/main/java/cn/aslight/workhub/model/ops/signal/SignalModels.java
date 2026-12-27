@@ -66,7 +66,13 @@ public final class SignalModels {
         }
     }
 
-    public record SignalIncidentResponse(Long id, String signalType, String sourceCode, String monitorType, String objectKey,
+    /** eventId 固定，latestIncidentId 指向可操作的最新轮次。历史并入的副本保留证据，不增加发生轮数。 */
+    public record SignalEventSummary(Long eventId, Long latestIncidentId, Long roundCount, Long mergedCount,
+                                     Long totalSignalCount, Long ticketCount, LocalDateTime firstSeenAt) {
+    }
+
+    public record SignalIncidentResponse(Long id, SignalEventSummary summary, String signalType, String sourceCode,
+                                         String monitorType, String objectKey,
                                          String fingerprint, String businessLineCode, String environmentCode, String serviceName,
                                          String status, String reason, LocalDateTime firstSeenAt, LocalDateTime lastSeenAt,
                                          Long signalCount, Integer peakPerMinute, Long representativeSignalId, String representativeMessage,
@@ -80,10 +86,10 @@ public final class SignalModels {
                                          LocalDateTime fellAt, LocalDateTime stoppedAt, String stoppedBy, String stopReason) {
     }
 
-    /** 事件详情：原始信号行、同指纹的前序事件、同指纹在其他业务线的出现、当前批次。 */
+    /** 事件详情：原始信号行、同指纹的前序轮次与并入记录、同指纹在其他业务线的出现、当前批次。 */
     public record SignalIncidentDetail(SignalIncidentResponse incident, List<SignalRow> signals,
                                        List<SignalIncidentResponse> history, List<SignalIncidentResponse> otherLines,
-                                       SignalBatchResponse currentBatch) {
+                                       SignalBatchResponse currentBatch, Long historyTotal) {
     }
 
     public record SignalRow(Long id, String sourceType, String serviceName, String title, String message, String errorType,

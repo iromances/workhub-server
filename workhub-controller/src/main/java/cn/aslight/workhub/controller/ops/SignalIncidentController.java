@@ -58,6 +58,13 @@ public class SignalIncidentController {
         return ApiResponse.success(service.incident(id));
     }
 
+    @GetMapping("/{id}/history")
+    @PreAuthorize("hasAuthority('ops:system-alert:view') or hasAuthority('ops:system-alert:manage') or hasAuthority('agent:signal-incident:view')")
+    public ApiResponse<PageResponse<SignalModels.SignalIncidentResponse>> history(@PathVariable long id,
+                                                                                  @RequestParam(defaultValue = "1") int page) {
+        return ApiResponse.success(page(service.history(id, page)));
+    }
+
     @PostMapping("/{id}/resolve")
     @PreAuthorize("hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')")
     public ApiResponse<SignalModels.SignalIncidentResponse> resolve(@PathVariable long id,
