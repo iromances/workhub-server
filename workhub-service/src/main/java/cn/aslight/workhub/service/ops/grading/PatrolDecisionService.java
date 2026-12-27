@@ -60,7 +60,7 @@ public class PatrolDecisionService {
         if (!restricted && !settings.managed(line, env)) throw PatrolException.conflict("当前范围未启用分级受理");
         if (source.incidentId() != null && !restricted) {
             var incident = incidents.lockById(source.incidentId());
-            if (incident == null || !Objects.equals(incident.getActiveKey(), 0L)
+            if (incident == null || !"ACTIVE".equals(incident.getStatus()) || !Objects.equals(incident.getActiveKey(), 0L)
                     || !signature.equals(incident.getFingerprint()) || !line.equals(incident.getBusinessLineCode())
                     || !env.equals(incident.getEnvironmentCode())) {
                 // 单个批次目标失效，交回调用方记录受限审计。其余合法发现仍能在本事务中受理。
@@ -317,7 +317,34 @@ public class PatrolDecisionService {
                 null, null, incident.getId()), settings.live(a.businessLineCode, a.environmentCode) ? "BACKUP" : null);
     }
 
-    /** 人工核实前仅保留信号事实。物理停止不通过验收，也不自动关闭待核实。 */
+    /** 恢复只结束同一轮未分级的核实。已确认整改的独立验收仍由处置流程完成。 */
+    @Transactional
+    public void recover(SignalIncidentEntity incident, String reason, Instant now) {
+        String line = incident.getBusinessLineCode();
+        String env = incident.getEnvironmentCode();
+        if (!settings.managed(line, env)) return;
+        String key = "recovery:" + incident.getId();
+        var row = store.lockLatest(line, env, incident.getFingerprint());
+        if (row == null || store.lockEvent(key) != null) return;
+        var a = journal.read(row);
+        if (!a.active() || !Objects.equals(a.incidentId, incident.getId()) || a.restricted()) return;
+        a.resolvedAt = now;
+        a.updatedAt = now;
+        a.needsVerification = false;
+        a.verifyDueAt = null;
+        a.alertSeverity = null;
+        a.nextEvaluateAt = null;
+        a.scheduledRisk = null;
+        a.nextAction = "监测已恢复，整改仍需独立复核";
+        if (a.currentSeverity == null && a.ticketId == null) {
+            finish(a, OBSERVED, now);
+            a.nextAction = "信号已停止";
+        }
+        journal.save(a, row.stateJson(), new Entry(key, "RESTORE_SIGNAL", "system", null, null, reason,
+                null, null, incident.getId()), settings.live(line, env) && a.alertAllowed ? "RECOVERY" : null);
+    }
+
+    /** 人工核实前仅保留信号事实。 */
     @Transactional
     public void signal(SignalIncidentEntity incident, String sourceKey, boolean direct, Instant now) {
         String line = incident.getBusinessLineCode();

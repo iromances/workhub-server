@@ -66,6 +66,8 @@ final class SignalTurnPrompt {
         text.append("4. 结论口径：问题真实且仍未解决 → disposition=OPEN 或 PARTIAL；确认已不再发生或已修复 → RESOLVED；")
                 .append("无法确认 → verificationStatus=UNVERIFIED 并说明缺什么。级别按影响定，核实不了的不要拔高。\n");
         text.append("5. 每条发现附 FINDING 证据，targetKey 对应发现 key，注明来源、结果、环境和带时区的 observedAt。平台核对后按权限和策略处理。\n\n");
+        text.append("能定位到具体代码时，请用 repository_blame 核对引入提交，在对应发现的 introducer 中填写 repository、file、line、commit 和 basis。")
+                .append("无法核实时留空，不能用值班人或任务负责人代替提交作者。\n\n");
         text.append("事件清单（时间均为 UTC）：\n");
 
         int reserved = checklist == null ? 0 : Math.min(checklist.length(), MAX_CONTENT / 3);

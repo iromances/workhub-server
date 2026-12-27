@@ -57,7 +57,7 @@ class SignalIncidentControllerTest {
         return new SignalModels.SignalIncidentResponse(id, "LOG", "ELK", null, null, "fp-" + id, "BL000012", "PROD", "demo-pay",
                 "ACTIVE", "NEW", T0, T0, 3L, 2, 10L, "订单 123 扣款失败", "java.lang.IllegalStateException", "com.demo.pay.PayService.deduct",
                 "cn.demo.PayService", "订单 <N> 扣款失败", null, 99L, null, null, null, null, true, 1, null, null, null, null,
-                null, null, null, T0);
+                null, null, null, T0, "ACTIVE", 0, 0, null, null, null, null, null);
     }
 
     @Test
@@ -88,6 +88,15 @@ class SignalIncidentControllerTest {
                 .andExpect(jsonPath("$.data.incident.id").value(5))
                 .andExpect(jsonPath("$.data.history[0].id").value(4))
                 .andExpect(jsonPath("$.data.currentBatch").doesNotExist());
+    }
+
+    @Test
+    void resolvePassesCurrentOperatorAndReason() throws Exception {
+        when(service.resolve(5L, "已修复", "ops")).thenReturn(incident(5));
+        mockMvc.perform(post("/api/ops/signal-incidents/5/resolve").principal(new TestingAuthenticationToken("ops", null))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"已修复\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.phase").value("ACTIVE"));
+        verify(service).resolve(5L, "已修复", "ops");
     }
 
     @Test
@@ -187,7 +196,7 @@ class SignalIncidentControllerTest {
     private static SignalModels.SignalBatchResponse batch(Long id) {
         return new SignalModels.SignalBatchResponse(id, "BL000012", "PROD", "agent-1", "巡检员工甲", "conv-1",
                 "SIGNAL:BL000012:PROD:1:1", 1, "QUEUED", false, T0, null, null, "run-1", null, null, null, null, null,
-                List.of(new SignalModels.SignalBatchResponse.SignalBatchItem(1L, 5L, 1, "e1", "fp-5", "demo-pay", "ACTIVE", null, null)));
+                List.of(new SignalModels.SignalBatchResponse.SignalBatchItem(1L, 5L, 1, "e1", "fp-5", "demo-pay", "ACTIVE", null, null, "ACTIVE")));
     }
 
     @Test

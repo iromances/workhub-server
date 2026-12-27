@@ -79,7 +79,7 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
         SignalModels.SignalIncidentDetail detail = queries.incident(current.getId());
 
         assertNotNull(detail.incident().representativeMessage());
-        assertEquals(3, detail.signals().size(), "同指纹的原始信号行");
+        assertEquals(2, detail.signals().size(), "只展示本轮的原始信号行");
         assertEquals("ELK", detail.signals().getFirst().sourceType());
         assertEquals(1, detail.history().size(), "前序事件");
         assertEquals(SignalSupport.STOPPED, detail.history().getFirst().status());
@@ -87,6 +87,50 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
         assertEquals(OTHER_LINE, detail.otherLines().getFirst().businessLineCode());
         assertNull(detail.currentBatch());
         assertThrows(IllegalArgumentException.class, () -> queries.incident(99999L));
+    }
+
+    @Test
+    void resolvingRequiresElkEvidenceAndDoesNotMuteTheFingerprint() throws Exception {
+        long id = distinctSignal(0, "订单 1 扣款失败");
+        merge.ingest();
+        var elk = incidentOf(id);
+        assertThrows(IllegalArgumentException.class, () -> queries.resolve(elk.getId(), "  ", "ops"));
+        assertThrows(IllegalArgumentException.class, () -> queries.resolve(elk.getId(), "a".repeat(1001), "ops"));
+        assertEquals("STOPPED", queries.resolve(elk.getId(), "修复后验证", "ops").status());
+        var stored = incidentMapper.findById(elk.getId());
+        assertNull(stored.getNextDispatchAt());
+        assertNull(stored.getPendingSince());
+        assertFalse(stored.getPendingDispatch());
+        assertEquals("UNKNOWN", dictionaryMapper.find(LINE, ENV, SERVICE, elk.getFingerprint()).getCategory());
+        clock.advance(60);
+        var recurring = distinctSignal(0, "订单 1 扣款失败");
+        merge.ingest();
+        assertThrows(IllegalArgumentException.class, () -> queries.dismiss(elk.getId(), "过期操作", "ops"));
+        assertEquals("RECURRENT", incidentOf(recurring).getPhase());
+        applyXxlJobTaskSourceMigration();
+        var task = taskSignal("demo", "job#1 核对", "执行异常", null);
+        merge.ingest();
+        var job = incidentOf(task);
+        assertThrows(IllegalArgumentException.class, () -> queries.resolve(job.getId(), "手工停止", "ops"));
+        assertEquals("ACTIVE", incidentMapper.findById(job.getId()).getStatus());
+    }
+
+    @Test
+    void ticketResolutionCannotCloseANewerOrDifferentIncident() {
+        long id = distinctSignal(0, "订单 1 扣款失败");
+        merge.ingest();
+        var first = incidentOf(id);
+        var ticket = ticket(LINE, first.getFingerprint(), "PENDING_DEV");
+        incidentMapper.updateTicket(first.getId(), ticket.getId(), nowUtc());
+        lifecycle.ticketResolved(ticket, "ops", "旧证明", nowUtc().minusSeconds(1), nowUtc());
+        assertEquals("ACTIVE", incidentOf(id).getStatus());
+        ticket.setEnvironmentCode("TEST");
+        lifecycle.ticketResolved(ticket, "ops", "不同环境", nowUtc(), nowUtc());
+        assertEquals("ACTIVE", incidentOf(id).getStatus());
+        ticket.setEnvironmentCode(ENV);
+        lifecycle.ticketResolved(ticket, "ops", "已处理", nowUtc(), nowUtc());
+        assertEquals("STOPPED", incidentOf(id).getStatus());
+        assertTrue(incidentOf(id).getStopReason().contains(ticket.getTicketNo()));
     }
 
     @Test

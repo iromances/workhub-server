@@ -27,6 +27,7 @@ import cn.aslight.workhub.service.notification.NotificationService;
 import cn.aslight.workhub.service.system.DeveloperAccountMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import cn.aslight.workhub.service.ops.signal.SignalLifecycleService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -52,6 +53,8 @@ import java.util.*;
  */
 @Service
 public class IterationTicketService {
+    @Autowired
+    private SignalLifecycleService signalLifecycle;
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.TicketBaselineGuard baselineGuard;
     @org.springframework.beans.factory.annotation.Autowired
@@ -84,8 +87,7 @@ public class IterationTicketService {
     private final AgentMapper agents;
     private final AgentReportMapper reports;
     private final AgentReportService reportService;
-    private final RepositoryBlameService blame;
-    private final DeveloperAccountMatcher accountMatcher;
+    private final PatrolTicketAttribution attribution;
     private final AgentJenkinsPolicy jenkinsPolicy;
     private final IterationTicketAutomationService automation;
     private final NotificationService notifications;
@@ -143,8 +145,7 @@ public class IterationTicketService {
         this.agents = agents;
         this.reports = reports;
         this.reportService = reportService;
-        this.blame = blame;
-        this.accountMatcher = accountMatcher;
+        this.attribution = new PatrolTicketAttribution(blame, accountMatcher, reports, json);
         this.jenkinsPolicy = jenkinsPolicy;
         this.automation = automation;
         this.notifications = notifications;
@@ -448,6 +449,10 @@ public class IterationTicketService {
                 if (alert) actions.add(candidate.action(null));
                 continue;
             }
+            if (candidate.signal() != null && !signalBinding.lockActive(candidate.signal())) {
+                ignored++;
+                continue;
+            }
             if (!lineLocked) {
                 businessLines.lockIdByCode(scope.businessLineCode());
                 lineLocked = true;
@@ -458,7 +463,10 @@ public class IterationTicketService {
                 ignored++;
                 continue;
             }
-            if (latest != null && IterationTicketStateRules.CLOSED.equals(latest.getStatus())) {
+            boolean closed = latest != null && IterationTicketStateRules.CLOSED.equals(latest.getStatus());
+            // 只有关闭之后新观测到的同一问题才可开后继单。旧证据、缺少关闭时间的历史单不重建。
+            if (closed && (latest.getClosedAt() == null || candidate.decision().lastObservation() == null
+                    || !candidate.decision().lastObservation().isAfter(latest.getClosedAt()))) {
                 receipt(runId, candidate, "CLOSED", latest.getId());
                 skipped++;
                 if (alert) actions.add(candidate.action(null));
@@ -469,14 +477,16 @@ public class IterationTicketService {
                 ignored++;
                 continue;
             }
-            if (latest != null && !IterationTicketStateRules.RELEASED.equals(latest.getStatus())) {
+            if (latest != null && !closed && !IterationTicketStateRules.RELEASED.equals(latest.getStatus())) {
                 mergePatrol(latest, candidate, report, runId, reportId, now);
+                if (candidate.signal() != null) signalBinding.linkTicket(candidate.signal(), latest.getId(), now);
                 receipt(runId, candidate, "MERGED", latest.getId());
                 merged++;
                 if (alert && latest.getSeverity().equals(candidate.severity())) actions.add(candidate.action(latest.getId()));
                 continue;
             }
-            var ticket = createPatrolTicket(run, line, report, reportId, candidate, agentName, latest != null, now);
+            var ticket = createPatrolTicket(run, line, report, reportId, candidate, agentName, latest, now);
+            if (candidate.signal() != null) signalBinding.linkTicket(candidate.signal(), ticket.getId(), now);
             receipt(runId, candidate, "CREATED", ticket.getId());
             if (alert) actions.add(candidate.action(ticket.getId()));
             created++;
@@ -544,10 +554,17 @@ public class IterationTicketService {
         ticket.setLastSeenAt(candidate.lastSeenAt());
         ticket.setEvidenceSummary(abbreviate(evidenceOf(report, candidate.key()), 12000));
         ticket.setUpdatedAt(now);
+        var author = attribution.fill(ticket, candidate.finding().path("introducer"));
         // 信号入库时已关联并计数，核实报告只能补证。
         boolean counted = candidate.signal() != null && ticket.getId().equals(candidate.signal().relatedTicketId());
         if (tickets.mergePatrolFinding(ticket, counted ? 0 : 1) != 1) {
             throw new IllegalStateException("巡检工单已被更新，请重试");
+        }
+        if (author != null && author.matchedUserName() != null) {
+            recordLog(ticket.getId(), "ASSIGN", ticket.getStatus(), ticket.getStatus(), "system",
+                    "巡检补充提交依据" + attributionNote(author), now);
+            afterCommit(() -> notifyAssignee(author.matchedUserName(), "system", ticket, "巡检工单已指派给你",
+                    "巡检核实了相关代码提交，请跟进。"));
         }
         if (upgraded) {
             if (baselineGuard != null) baselineGuard.invalidate(ticket);
@@ -571,12 +588,11 @@ public class IterationTicketService {
 
     private IterationTicketEntity createPatrolTicket(AgentRunEntity run, BusinessLineEntity line, JsonNode report,
                                                        String reportId, Candidate candidate, String agentName,
-                                                       boolean seenAfterRelease, LocalDateTime now) {
+                                                       IterationTicketEntity previous, LocalDateTime now) {
         JsonNode finding = candidate.finding();
         String runId = run.id();
         String signature = candidate.signature();
         String environment = candidate.scope().environmentCode();
-        IterationTicketIntroducerResponse introducer = resolveAttribution(line.getBusinessLineCode(), finding.path("introducer"));
 
         IterationTicketEntity entity = new IterationTicketEntity();
         entity.setTitle(requireTitle(finding.path("title").asText()));
@@ -601,9 +617,7 @@ public class IterationTicketService {
         entity.setInitialSeverity(entity.getSeverity());
         entity.setPeakSeverity(entity.getSeverity());
         entity.setLastSeenAt(candidate.lastSeenAt());
-        entity.setIntroducerJson(introducer == null ? null : json.writeValueAsString(introducer));
-        entity.setDevOwner(introducer == null ? null : introducer.matchedUserName());
-        entity.setRepoName(abbreviate(introducer == null ? null : introducer.repository(), 200));
+        var introducer = attribution.fill(entity, finding.path("introducer"));
         entity.setSystemName(resolveChatSystemName(null, entity.getRepoName(), line.getBusinessLineCode()));
         entity.setCreatedBy(run.requestedBy());
         entity.setVersion(0L);
@@ -612,64 +626,14 @@ public class IterationTicketService {
 
         insertWithGeneratedTicketNo(entity);
         recordLog(entity.getId(), "CREATE", null, entity.getStatus(), run.requestedBy(),
-                "数字员工「" + agentName + "」巡检报告自动建单" + (seenAfterRelease ? "（上线后再次发现）" : "")
+                "数字员工「" + agentName + "」巡检报告自动建单" + (previous == null ? ""
+                        : IterationTicketStateRules.CLOSED.equals(previous.getStatus()) ? "（关闭后复现，前序工单 #" + previous.getId() + "）" : "（上线后再次发现）")
                         + attributionNote(introducer), now);
         if (introducer != null && introducer.matchedUserName() != null) {
             afterCommit(() -> notifyAssignee(introducer.matchedUserName(), run.requestedBy(), entity, "巡检自动建单并指派给你",
                     "数字员工「" + agentName + "」巡检发现的问题已自动建单，疑似由你提交的代码引入，请及时跟进。"));
         }
         return entity;
-    }
-
-    /**
-     * 问题引入人：线索带提交时经 GitLab 复核真实作者与提交时间（复核成功记 VERIFIED，否则保留报告值记 REPORTED），
-     * 再按作者对 WorkHub 账号；对上则带出账号名。没有线索返回 null。GitLab 故障不影响建单，只降级为「待确认」。
-     */
-    private IterationTicketIntroducerResponse resolveAttribution(String businessLineCode, JsonNode introducer) {
-        if (introducer == null || !introducer.isObject()) return null;
-        String repository = abbreviate(trimToNull(text(introducer, "repository")), 200);
-        String commit = trimToNull(text(introducer, "commit"));
-        String committedAt = abbreviate(trimToNull(text(introducer, "committedAt")), 40);
-        String authorName = abbreviate(trimToNull(text(introducer, "authorName")), 128);
-        String authorEmail = abbreviate(trimToNull(text(introducer, "authorEmail")), 128);
-        String status = "REPORTED";
-        if (commit != null && blame != null) {
-            try {
-                var verified = blame.commitAuthor(businessLineCode, repository, commit);
-                if (verified.isPresent()) {
-                    commit = verified.get().id();
-                    committedAt = abbreviate(verified.get().committedAt(), 40);
-                    authorName = abbreviate(verified.get().authorName(), 128);
-                    authorEmail = abbreviate(verified.get().authorEmail(), 128);
-                    status = "VERIFIED";
-                }
-            } catch (RuntimeException ex) {
-                log.warn("Commit verification failed; keep the author reported by the employee. businessLineCode={}, repository={}, reason={}",
-                        businessLineCode, repository, ex.getMessage());
-            }
-        }
-        if (commit == null && authorName == null && authorEmail == null) status = "NONE";
-
-        String matchedUserName = null;
-        String matchedDisplayName = null;
-        if ((authorName != null || authorEmail != null) && accountMatcher != null) {
-            try {
-                var matched = accountMatcher.match(authorName, authorEmail, businessLineCode);
-                if (matched.isPresent()) {
-                    matchedUserName = matched.get().userName();
-                    matchedDisplayName = matched.get().displayName();
-                }
-            } catch (RuntimeException ex) {
-                log.warn("Developer account match failed; ticket stays unassigned. businessLineCode={}, author={}, reason={}",
-                        businessLineCode, authorName, ex.getMessage());
-            }
-        }
-        return new IterationTicketIntroducerResponse(repository,
-                abbreviate(trimToNull(text(introducer, "file")), 500),
-                introducer.path("line").isIntegralNumber() ? introducer.path("line").asInt() : null,
-                commit, committedAt, authorName, authorEmail,
-                abbreviate(trimToNull(text(introducer, "relatedRequirement")), 200),
-                trimToNull(text(introducer, "basis")), status, matchedUserName, matchedDisplayName);
     }
 
     /** 挂在该问题上的证据（source：result 逐条）。 */
@@ -693,11 +657,6 @@ public class IterationTicketService {
             return "；疑似引入人 " + author + "，已指派给 " + display;
         }
         return "；疑似引入人 " + author + "（未对上账号，待人工指派）";
-    }
-
-    private static String text(JsonNode node, String field) {
-        JsonNode value = node.path(field);
-        return value.isString() && !value.asText().isBlank() ? value.asText().trim() : null;
     }
 
     /** 数字员工会话内只读列出相关迭代工单（list_issues）。 */
@@ -982,7 +941,7 @@ public class IterationTicketService {
                 ticket.setClosedReason(reason);
                 ticket.setClosedAt(now);
                 logAction = "CLOSE";
-                logNote.append("终止关闭：").append(reason);
+                logNote.append(Boolean.TRUE.equals(req.resolveSignal()) ? "确认已解决并关闭：" : "终止关闭：").append(reason);
             }
             case IterationTicketStateRules.ACTION_REOPEN -> {
                 ticket.setClosedReason(null);
@@ -1009,6 +968,9 @@ public class IterationTicketService {
         ticket.setStatus(nextStatus);
         ticket.setUpdatedAt(now);
         persistUpdated(ticket);
+        if (IterationTicketStateRules.ACTION_CLOSE.equals(action) && Boolean.TRUE.equals(req.resolveSignal()) && ticket.trackedPatrol()) {
+            signalLifecycle.ticketResolved(ticket, operator, "确认解决，" + ticket.getClosedReason(), now, now);
+        }
         if (IterationTicketStateRules.ACTION_REOPEN.equals(action) && !ticket.trackedPatrol()) tickets.resetEscalation(ticket.getId());
         recordLog(ticket.getId(), logAction, fromStatus, nextStatus, operator, logNote.toString(), now);
         notifyStageTransition(ticket, action, nextStatus, operator);

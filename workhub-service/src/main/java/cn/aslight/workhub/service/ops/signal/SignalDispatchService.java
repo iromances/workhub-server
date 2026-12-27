@@ -219,7 +219,11 @@ public class SignalDispatchService {
                 item.setIncidentId(incident.getId());
                 item.setPosition(position);
                 batches.insertItem(item);
-                incidents.markDispatched(incident.getId(), batch.getId(), now);
+                if (incidents.markDispatched(incident.getId(), batch.getId(), now) != 1) {
+                    // 候选查询之后可能已恢复或被另一执行器领取，整批退回下一轮重选。
+                    status.setRollbackOnly();
+                    return null;
+                }
             }
             // 巡检任务记录：带这条业务线的应检清单快照；报告提交后按快照逐项核对缺项
             patrolTasks.create(PatrolTaskService.SIGNAL, line, environment, agentId, batch.getId(), null, null, null,

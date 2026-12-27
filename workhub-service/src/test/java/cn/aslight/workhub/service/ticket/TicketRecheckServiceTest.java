@@ -87,6 +87,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         TicketRecheckService created = new TicketRecheckService(ticketMapper, ticketLogMapper, recheckMapper, agentMapper, reportService,
                 relationMapper, org.mockito.Mockito.mock(BusinessLineMapper.class), configs, checks,
                 new ClosedLoopSwitches(false, false, false, recheckEnabled, "platform-owner", 24), notifications, json, manager, clock);
+        org.springframework.test.util.ReflectionTestUtils.setField(created, "signalLifecycle", lifecycle);
         created.wire(conversations, coordinator);
         return created;
     }
@@ -348,6 +349,24 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
     }
 
     // ---- 回写 ----
+
+    @Test
+    void productionRecheckPassStopsOnlyTheBoundElkRound() {
+        merge.ingest();
+        var rowId = distinctSignal(0, "订单 1 扣款失败");
+        merge.ingest();
+        long id = rowMapper.findById(rowId).getIncidentId();
+        var event = incidentMapper.findById(id);
+        var ticket = patrolTicket(IterationTicketStateRules.RELEASED, event.getFingerprint());
+        setTicket(ticket.getId(), "released_at", nowUtc());
+        incidentMapper.updateTicket(id, ticket.getId(), nowUtc());
+        service.trigger(ticket.getId(), IterationTicketStateRules.RELEASED, false);
+        when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
+        when(reportService.findings("run-1")).thenReturn(findings(event.getFingerprint(), "RESOLVED", "VERIFIED"));
+        service.afterTurn("run-1");
+        assertEquals("STOPPED", incidentMapper.findById(id).getStatus());
+        assertTrue(incidentMapper.findById(id).getStopReason().contains("上线后原环境复查通过"));
+    }
 
     @Test
     void releaseRequiresDirectEvidenceFromTheTargetEnvironmentAfterTheRecheckStarted() {

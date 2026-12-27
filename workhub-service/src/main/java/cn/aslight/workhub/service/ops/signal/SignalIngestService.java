@@ -102,16 +102,29 @@ public class SignalIngestService {
             require(input.objectKey(), "对象键");
             require(input.toStatus(), "新状态");
             String toStatus = input.toStatus().strip().toUpperCase(Locale.ROOT);
+            if ("SERVICE".equals(code)) {
+                // 区分目标明确不可用与采集器未能完成检查。未知、超时和缺测都不能当作健康。
+                toStatus = switch (toStatus) {
+                    case "DOWN", "UNAVAILABLE" -> "ERROR";
+                    case "AVAILABLE" -> "UP";
+                    default -> toStatus;
+                };
+            }
             LocalDateTime occurredAt = input.occurredAt() == null ? LocalDateTime.now(java.time.ZoneOffset.UTC) : input.occurredAt();
-            // 只在状态变化时写一行：与这个对象上一次翻转相同的状态不重复写
+            occurredAt = occurredAt.truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            // 相同状态保留第二次检查的时间，不重复写翻转行。
             MonitorStatusTransitionEntity latest = transitions.findLatest(
                     abbreviate(input.businessLineCode().strip(), 32), abbreviate(input.environmentCode().strip().toUpperCase(Locale.ROOT), 64),
                     abbreviate(input.monitorType().strip(), 32), abbreviate(input.objectKey().strip(), 200));
-            if (latest != null && latest.getOccurredAt() != null && occurredAt.isBefore(latest.getOccurredAt())) {
+            if (latest != null && latest.getOccurredAt() != null && occurredAt.isBefore(
+                    latest.getConfirmedAt() == null ? latest.getOccurredAt() : latest.getConfirmedAt())) {
                 sources.countDuplicate(code);
                 return new Result(Outcome.DUPLICATE, latest.getId(), "早于当前状态的历史翻转，已忽略");
             }
             if (latest != null && toStatus.equals(latest.getToStatus())) {
+                if (latest.getConfirmedAt() == null && !MonitorStatusService.CHECK_FAILED.equals(toStatus)) {
+                    transitions.confirm(latest.getId(), occurredAt);
+                }
                 sources.countDuplicate(code);
                 return new Result(Outcome.DUPLICATE, latest.getId(), "状态没有变化，不写翻转流水");
             }

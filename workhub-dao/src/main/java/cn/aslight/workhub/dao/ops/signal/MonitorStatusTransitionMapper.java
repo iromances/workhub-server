@@ -16,7 +16,7 @@ import java.util.List;
 public interface MonitorStatusTransitionMapper {
     String COLUMNS = """
             id, monitor_type, monitor_id, object_key, business_line_code, environment_code, from_status, to_status,
-            message, occurred_at, incident_id, processed_at, created_at
+            message, occurred_at, confirmed_at, incident_id, processed_at, created_at
             """;
 
     @Insert("""
@@ -38,6 +38,27 @@ public interface MonitorStatusTransitionMapper {
              WHERE id = #{id}
             """)
     int markProcessed(@Param("id") long id, @Param("processedAt") LocalDateTime processedAt, @Param("incidentId") Long incidentId);
+
+    /** 相同时间的重放不能充当恢复样本，每次状态变化最多确认一次。 */
+    @Update("""
+            UPDATE ops_monitor_status_transition SET confirmed_at = #{at}
+             WHERE id = #{id} AND confirmed_at IS NULL AND occurred_at < #{at}
+            """)
+    int confirm(@Param("id") long id, @Param("at") LocalDateTime at);
+
+    @Select("SELECT " + COLUMNS + """
+              FROM ops_monitor_status_transition
+             WHERE confirmation_processed_at IS NULL AND confirmed_at IS NOT NULL AND incident_id IS NOT NULL
+               AND processed_at IS NOT NULL
+             ORDER BY id
+            """)
+    List<MonitorStatusTransitionEntity> awaitingConfirmation();
+
+    @Update("""
+            UPDATE ops_monitor_status_transition SET confirmation_processed_at = #{now}
+             WHERE id = #{id} AND confirmed_at IS NOT NULL AND confirmation_processed_at IS NULL
+            """)
+    int markConfirmed(@Param("id") long id, @Param("now") LocalDateTime now);
 
     @Select("SELECT COALESCE(MAX(id), 0) FROM ops_monitor_status_transition")
     long findMaxId();

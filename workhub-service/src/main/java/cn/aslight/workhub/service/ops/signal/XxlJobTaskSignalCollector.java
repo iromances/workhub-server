@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.ops.signal;
 
 import cn.aslight.workhub.dao.ops.OpsMonitorMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalCursorMapper;
+import cn.aslight.workhub.dao.ops.signal.SignalIncidentMapper;
 import cn.aslight.workhub.model.ops.OpsMonitorEntity;
 import cn.aslight.workhub.service.ops.FunctionCallService;
 import cn.aslight.workhub.service.ops.OpsMonitorSchemaInitializer;
@@ -17,8 +18,12 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
@@ -27,12 +32,12 @@ import java.util.stream.Collectors;
 
 /**
  * xxl-job 任务失败采集（REQ-c7c6b289，Design 2.2、3.2）：把 xxl-job 库里每条失败的执行日志写成一行日志类信号，
- * 归并任务再按「系统 × 任务 × 异常」归成事件。三件事：
+ * 归并任务再按「系统 × 任务 × 异常」归成事件。采集内容如下。
  * <ul>
  *   <li>{@link #collect()}：新失败。由 OPS_XXL_JOB_SIGNAL_COLLECT 每 60 秒调用，按日志 ID 水位增量读，每条监测配置一个水位。</li>
  *   <li>{@link #ingestStuck}：卡死。由「XXL-JOB失败巡检」每 30 分钟调用，按时间窗口另查——卡死的日志刚写入时还是“执行中”，按 ID 增量读不到。</li>
  *   <li>{@link #ingestSilent}：静默任务（启用中但调度停摆，该跑没跑）。与卡死同一处调用；它没有执行日志，每轮按任务各写一行，
-     *   不再静默后没有新行，事件按停止时间自然转已停止。</li>
+ *       检测到重新触发后停止。</li>
  *   <li>采集通道不可用：某个库查不了时，除了日志和审计，还按同样的节奏写一行“采集通道不可用”的信号（noteChannelUnavailable），
  *       让通道失明这件事自己出现在事件里。</li>
  * </ul>
@@ -47,7 +52,7 @@ public class XxlJobTaskSignalCollector {
     static final String MONITOR_TYPE = "XXL_JOB";
     /** 每条监测配置一个水位（按监测配置的 ID）：两条配置指向同一个库时各读各的，不会越过对方要读的任务。 */
     static final String CURSOR_PREFIX = "XXL_JOB_TASK_LOG:M";
-    /** 单轮单库最多处理的失败日志行数，超出部分留给下一轮。 */
+    /** 单轮单库最多处理的增量日志行数，超出部分留给下一轮。 */
     static final int MAX_ROWS = 5000;
     /** 卡死回看的小时数：超过阈值这么久以内的日志每轮都会再查到，重复由唯一键挡住。 */
     static final int STUCK_LOOKBACK_HOURS = 6;
@@ -62,7 +67,7 @@ public class XxlJobTaskSignalCollector {
      * 每轮都记的话，SSH 隧道一断就是每分钟一批日志和审计行，而操作审计没有清理任务。
      */
     static final int FAILURE_REPEAT_ROUNDS = 10;
-    private static final DateTimeFormatter SQL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    static final DateTimeFormatter SQL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter ROUND_KEY = DateTimeFormatter.ofPattern("yyyyMMddHHmm");
     /** xxl-job 把执行失败写成“任务执行异常：java.lang.XxxException: 消息”。前缀里没有英文字母时才断行，免得把普通消息里的类名也切开。 */
     private static final Pattern PREFIXED_EXCEPTION = Pattern.compile("^([^\\n:：A-Za-z]*[：:])\\s*((?:[a-z][A-Za-z0-9_]*\\.)+[A-Z][A-Za-z0-9_]*)");
@@ -77,19 +82,23 @@ public class XxlJobTaskSignalCollector {
     private final SignalCursorMapper cursors;
     private final SignalNotifier notifier;
     private final Clock clock;
+    private final SignalLifecycleService lifecycle;
+    private final XxlJobTaskRecovery recovery;
     /** 每条监测配置连续失败的轮数（键是监测配置的 ID）；读成一轮就清掉，监测配置删掉后也不再留。 */
     private final Map<String, Integer> failureStreaks = new ConcurrentHashMap<>();
 
     @Autowired
     public XxlJobTaskSignalCollector(OpsMonitorMapper monitors, OpsMonitorSchemaInitializer schemaInitializer, FunctionCallService functionCall,
                                      SignalSourceService sources, SignalIngestService ingest, SignalCursorMapper cursors,
-                                     SignalNotifier notifier) {
-        this(monitors, schemaInitializer, functionCall, sources, ingest, cursors, notifier, Clock.systemDefaultZone());
+                                     SignalNotifier notifier, SignalIncidentMapper incidents, SignalLifecycleService lifecycle) {
+        this(monitors, schemaInitializer, functionCall, sources, ingest, cursors, notifier, incidents, lifecycle, Clock.systemDefaultZone());
     }
 
     XxlJobTaskSignalCollector(OpsMonitorMapper monitors, OpsMonitorSchemaInitializer schemaInitializer, FunctionCallService functionCall,
                               SignalSourceService sources, SignalIngestService ingest, SignalCursorMapper cursors, SignalNotifier notifier,
-                              Clock clock) {
+                              SignalIncidentMapper incidents, SignalLifecycleService lifecycle, Clock clock) {
+        this.lifecycle = lifecycle;
+        this.recovery = new XxlJobTaskRecovery(incidents, lifecycle);
         this.monitors = monitors;
         this.schemaInitializer = schemaInitializer;
         this.functionCall = functionCall;
@@ -124,24 +133,34 @@ public class XxlJobTaskSignalCollector {
         int duplicates = 0;
         int rejected = 0;
         int failed = 0;
+        Map<String, Set<Long>> success = new HashMap<>();
+        Map<String, Set<Long>> failures = new HashMap<>();
         for (OpsMonitorEntity monitor : list) {
+            String env = java.util.Objects.toString(monitor.getEnvironmentCode(), "").strip().toUpperCase(java.util.Locale.ROOT);
+            var ok = success.computeIfAbsent(env, key -> new HashSet<>());
+            var bad = failures.computeIfAbsent(env, key -> new HashSet<>());
             try {
-                int[] result = collect(monitor);
+                MonitorScan result = collect(monitor);
                 failureStreaks.remove(String.valueOf(monitor.getId()));
-                rows += result[0];
-                written += result[1];
-                duplicates += result[2];
-                rejected += result[3];
+                rows += result.rows();
+                written += result.written();
+                duplicates += result.duplicates();
+                rejected += result.rejected();
+                if (result.rejected() > 0) bad.add(monitor.getId());
+                else if (result.checked()) ok.add(monitor.getId());
             } catch (SourceUnavailable ex) {
                 // 采到一半来源被停用：从这条起都不读，已读的那条水位不动
                 log.info("XXL-JOB task signal source was disabled during the scan, the rest is skipped. monitorId={}", monitor.getId());
-                break;
+                return new Scan(list.size(), rows, written, duplicates, rejected);
             } catch (RuntimeException ex) {
                 // 某个库失败只影响它：水位不动，下一轮重读；已写入的行由唯一键挡住重复
                 failed++;
+                bad.add(monitor.getId());
                 noteFailure(monitor, ex);
             }
         }
+        var completedAt = utcNow();
+        success.forEach((env, ids) -> lifecycle.channelRound(env, ids, failures.get(env), completedAt));
         if (rows > 0) {
             log.info("XXL-JOB task signal scan: monitors={}, rows={}, written={}, duplicates={}, rejected={}, failedMonitors={}",
                     list.size(), rows, written, duplicates, rejected, failed);
@@ -176,7 +195,7 @@ public class XxlJobTaskSignalCollector {
     /**
      * 采集通道不可用的事件：和日志、审计同一个节奏写一行信号。标题固定、消息是失败原因；归并后是一条事件，不按库拆也不按原因拆
      * （{@link SignalSupport#fingerprintMessage}），原因留在事件的代表性消息里。同一轮里同一条原因只留第一行，后面的由唯一键挡住。
-     * 通道恢复后没有新行，事件按停止时间转已停止。
+     * 同一环境的受影响目标连续两轮采集成功后停止。
      * 这一行写不进去只记日志：它不能反过来影响正在处理的采集失败。
      */
     private void noteChannelUnavailable(OpsMonitorEntity monitor, RuntimeException ex) {
@@ -200,14 +219,16 @@ public class XxlJobTaskSignalCollector {
         return sources.enabledLogCodes().contains(SignalSupport.XXL_JOB_TASK);
     }
 
-    /** @return {读到的行数, 写入数, 重复数, 校验不通过数} */
-    private int[] collect(OpsMonitorEntity monitor) {
+    /** 建立初始水位时只查过最大日志编号，不能当作完整的恢复轮次。 */
+    private record MonitorScan(int rows, int written, int duplicates, int rejected, boolean checked) { }
+
+    private MonitorScan collect(OpsMonitorEntity monitor) {
         String name = cursorName(monitor);
         Long cursor = cursors.find(name);
         long maxId = maxLogId(monitor);
         if (cursor == null) {
             initialize(monitor, name, maxId);
-            return new int[]{0, 0, 0, 0};
+            return new MonitorScan(0, 0, 0, 0, false);
         }
         String database = monitor.getXxlJobDatabaseName();
         List<Map<String, Object>> rows = query(monitor, "OPS_XXL_TASK_SIGNAL_PAGE", FunctionCallService.params(
@@ -216,24 +237,68 @@ public class XxlJobTaskSignalCollector {
                 "maxId", String.valueOf(maxId),
                 "executorFilter", executorFilter(monitor.getExecutorAppName()),
                 "limit", String.valueOf(MAX_ROWS)));
+        // 水位可以越过运行中的任务，但先把它们的编号持久化。后续回调与增量共用原始信号唯一键。
+        var callbacks = callbacks(monitor);
+        var pending = new ArrayList<Long>();
+        var completed = new ArrayList<Long>();
         int written = 0;
         int duplicates = 0;
         int rejected = 0;
-        for (Map<String, Object> row : rows) {
+        var results = new ArrayList<>(rows);
+        results.addAll(callbacks);
+        for (Map<String, Object> row : results) {
+            Long id = number(value(row, "logId"));
+            Integer trigger = integer(value(row, "triggerCode"));
+            Integer handle = integer(value(row, "handleCode"));
+            if (id != null && (trigger == null || trigger == 0 || trigger == 200 && (handle == null || handle == 0))) {
+                pending.add(id);
+                continue;
+            }
+            if (id != null && Integer.valueOf(200).equals(trigger) && Integer.valueOf(200).equals(handle)) {
+                completed.add(id);
+                continue;
+            }
             SignalIngestService.LogInput input = failure(monitor, row);
             Outcome outcome = input == null ? Outcome.REJECTED : write(input);
             if (outcome == Outcome.ACCEPTED) written++;
             else if (outcome == Outcome.DUPLICATE) duplicates++;
             else rejected++;
+            if (outcome != Outcome.REJECTED && id != null && id <= cursor) completed.add(id);
         }
+        if (!pending.isEmpty()) cursors.trackExecutions(monitor.getId(), database.strip(), pending, utcNow());
+        if (!completed.isEmpty()) cursors.finishExecutions(monitor.getId(), database.strip(), completed);
         // 读到上限时只推进到最后一行，其余留给下一轮；否则推进到本轮开始时的最大 ID，之后写入的留给下一轮
         Long lastRead = rows.size() >= MAX_ROWS ? number(value(rows.getLast(), "logId")) : null;
         long upper = lastRead == null ? maxId : lastRead;
+        if (rejected == 0) {
+            recovery.check(monitor, upper, localNow(), (code, params) -> query(monitor, code, params),
+                    result -> write(failure(monitor, result)) != Outcome.REJECTED);
+        }
         if (cursors.advance(name, cursor, upper, utcNow()) != 1) {
             // 别的执行器先推进了：本轮放弃，下一轮按新水位重读，重复的行由唯一键挡住
             log.info("XXL-JOB task signal cursor was advanced by another executor, this round is dropped. monitorId={}", monitor.getId());
         }
-        return new int[]{rows.size(), written, duplicates, rejected};
+        return new MonitorScan(results.size(), written, duplicates, rejected, true);
+    }
+
+    /** 按最久未核对的顺序轮转。缺行和读取失败均不生成信号，也不推断执行成功。 */
+    private List<Map<String, Object>> callbacks(OpsMonitorEntity monitor) {
+        String db = monitor.getXxlJobDatabaseName().strip();
+        List<Long> waiting = cursors.pendingExecutions(monitor.getId(), db, MAX_ROWS);
+        var results = new ArrayList<Map<String, Object>>();
+        int pageSize = 200;
+        for (int start = 0; start < waiting.size(); start += pageSize) {
+            var ids = waiting.subList(start, Math.min(waiting.size(), start + pageSize));
+            var rows = query(monitor, "OPS_XXL_TASK_CALLBACK_PAGE", FunctionCallService.params(
+                    "databaseName", database(db), "executorFilter", executorFilter(monitor.getExecutorAppName()),
+                    "logIds", ids.stream().map(String::valueOf).collect(Collectors.joining(",")), "limit", ids.size()));
+            var missing = new HashSet<>(ids);
+            for (var row : rows) {
+                if (missing.remove(number(value(row, "logId")))) results.add(row);
+            }
+            if (!missing.isEmpty()) cursors.trackExecutions(monitor.getId(), db, List.copyOf(missing), utcNow());
+        }
+        return results;
     }
 
     /** 第一次运行：以当前最大日志 ID 为基线，历史失败不回填。别的执行器先建了水位就按它的读。 */
@@ -251,7 +316,8 @@ public class XxlJobTaskSignalCollector {
         List<Map<String, Object>> rows = query(monitor, "OPS_XXL_TASK_SIGNAL_MAX_ID",
                 FunctionCallService.params("databaseName", database(monitor.getXxlJobDatabaseName())));
         Long maxId = rows.isEmpty() ? null : number(value(rows.getFirst(), "maxLogId"));
-        return maxId == null ? 0L : maxId;
+        if (maxId == null) throw new IllegalStateException("未收到 XXL-JOB 日志上界，不能确认采集成功");
+        return maxId;
     }
 
     /**
@@ -291,7 +357,7 @@ public class XxlJobTaskSignalCollector {
 
     /**
      * 静默任务：启用中但调度停摆（该跑没跑）。它没有执行日志，所以每轮巡检按任务各写一行（来源内唯一 ID 带本轮的时间键），
-     * 事件靠这些行保持活跃并累计次数；不再静默后没有新行，事件按停止时间自然转已停止，不需要另外记恢复。
+     * 事件靠这些行保持活跃并累计次数；检测到重新触发后停止，不需要另外记恢复。
      * 超过 {@link #SILENT_AGGREGATE_ABOVE} 个时多半是调度器本身异常，只写一条整库事件。
      *
      * @return 新写入的行数（重复的不算）。
@@ -362,7 +428,7 @@ public class XxlJobTaskSignalCollector {
         }
         return new SignalIngestService.LogInput(SignalSupport.XXL_JOB_TASK, sourceEventId(monitor, logId.toString()),
                 monitor.getBusinessLineCode(), monitor.getEnvironmentCode(), service(monitor, row), null, taskTitle(row), message, "ERROR",
-                SignalSupport.EVENT_CATEGORY_XXL_JOB_FAILURE, null, stack, null, null,
+                SignalSupport.EVENT_CATEGORY_XXL_JOB_FAILURE, triggerFailed ? "TRIGGER_FAILED" : null, stack, null, null,
                 occurredAt == null ? localNow() : occurredAt);
     }
 
@@ -392,7 +458,8 @@ public class XxlJobTaskSignalCollector {
         String sql = functionCall.render(code, params);
         List<List<Map<String, Object>>> results = functionCall.executeStatements(monitor.getBusinessLineCode(),
                 monitor.getEnvironmentCode(), List.of(FunctionCallService.Statement.of(code, sql)));
-        return results.isEmpty() || results.getFirst() == null ? List.of() : results.getFirst();
+        if (results.isEmpty() || results.getFirst() == null) throw new IllegalStateException("缺少 XXL-JOB 查询结果 " + code);
+        return results.getFirst();
     }
 
     private static String cursorName(OpsMonitorEntity monitor) {
@@ -400,7 +467,7 @@ public class XxlJobTaskSignalCollector {
     }
 
     private static String sourceEventId(OpsMonitorEntity monitor, String suffix) {
-        return monitor.getXxlJobDatabaseName() + ":" + suffix;
+        return monitor.getXxlJobDatabaseName().strip() + ":" + suffix;
     }
 
     private static String taskTitle(Map<String, Object> row) {
@@ -408,13 +475,13 @@ public class XxlJobTaskSignalCollector {
     }
 
     /** 服务名是执行器的 app 名（系统）；关联不到执行器组时退到监测对象，保证这一行写得进去。 */
-    private static String service(OpsMonitorEntity monitor, Map<String, Object> row) {
+    static String service(OpsMonitorEntity monitor, Map<String, Object> row) {
         String executor = blankToNull(value(row, "executorAppName"));
         return executor == null ? monitor.getMonitorKey() : executor;
     }
 
     /** 与 XxlJobMonitorCollector 同一规则：库名只允许字母、数字和下划线。 */
-    private static String database(String name) {
+    static String database(String name) {
         String normalized = name == null ? "" : name.strip();
         if (normalized.isEmpty()) throw new IllegalArgumentException("XXL-JOB 数据库名不能为空");
         if (!DATABASE_NAME.matcher(normalized).matches()) throw new IllegalArgumentException("XXL-JOB 数据库名只允许字母、数字和下划线");
@@ -434,7 +501,7 @@ public class XxlJobTaskSignalCollector {
     }
 
     /** 字段名不分大小写地取值；回执里没有这个字段时返回 null，这一行随后按校验不通过处理。 */
-    private static Object value(Map<String, Object> row, String key) {
+    static Object value(Map<String, Object> row, String key) {
         if (row.containsKey(key)) return row.get(key);
         for (Map.Entry<String, Object> entry : row.entrySet()) {
             if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key)) return entry.getValue();
@@ -442,7 +509,7 @@ public class XxlJobTaskSignalCollector {
         return null;
     }
 
-    private static Long number(Object value) {
+    static Long number(Object value) {
         if (value instanceof Number number) return number.longValue();
         try {
             return value == null || String.valueOf(value).isBlank() ? null : new BigDecimal(String.valueOf(value).strip()).longValueExact();
@@ -451,13 +518,13 @@ public class XxlJobTaskSignalCollector {
         }
     }
 
-    private static Integer integer(Object value) {
+    static Integer integer(Object value) {
         Long parsed = number(value);
         return parsed == null || parsed > Integer.MAX_VALUE || parsed < Integer.MIN_VALUE ? null : parsed.intValue();
     }
 
     /** 库端本地时间；解析不了返回 null，由调用方兜底。 */
-    private static LocalDateTime time(Object value) {
+    static LocalDateTime time(Object value) {
         if (value == null || String.valueOf(value).isBlank()) return null;
         if (value instanceof java.sql.Timestamp timestamp) return timestamp.toLocalDateTime();
         if (value instanceof LocalDateTime time) return time;

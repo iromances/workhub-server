@@ -44,5 +44,7 @@ public record IterationTicketTransitionRequest(
         Boolean autoPostReleaseCheck,
         @Size(max = 36) String releaseCheckAgentId,
         @Size(max = 128) String releaseVersion,
-        @Size(max = 4000) String releaseSummary) {
+        @Size(max = 4000) String releaseSummary,
+        // 仅关闭巡检单时显式确认，普通终止、重复单等不停止 ELK。
+        Boolean resolveSignal) {
 }

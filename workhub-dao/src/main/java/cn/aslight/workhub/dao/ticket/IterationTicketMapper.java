@@ -99,6 +99,8 @@ public interface IterationTicketMapper {
                    peak_severity = #{peakSeverity}, first_seen_at = #{firstSeenAt}, first_seen_source = #{firstSeenSource},
                    occurrence_count = #{occurrenceCount}, last_seen_at = #{lastSeenAt},
                    source_run_id = #{sourceRunId}, source_report_id = #{sourceReportId},
+                   dev_owner = COALESCE(dev_owner, #{devOwner}), introducer_json = #{introducerJson},
+                   repo_name = COALESCE(repo_name, #{repoName}),
                    evidence_summary = #{evidenceSummary}, acknowledged_at = #{acknowledgedAt},
                    acknowledged_by = #{acknowledgedBy}, respond_due_at = #{respondDueAt}, resolve_due_at = #{resolveDueAt},
                    updated_at = #{updatedAt}, version = version + 1
@@ -114,6 +116,8 @@ public interface IterationTicketMapper {
                    first_seen_at = #{ticket.firstSeenAt}, first_seen_source = #{ticket.firstSeenSource},
                    source_run_id = #{ticket.sourceRunId}, source_report_id = #{ticket.sourceReportId},
                    severity = #{ticket.severity}, peak_severity = #{ticket.peakSeverity},
+                   dev_owner = COALESCE(dev_owner, #{ticket.devOwner}), introducer_json = #{ticket.introducerJson},
+                   repo_name = COALESCE(repo_name, #{ticket.repoName}),
                    evidence_summary = #{ticket.evidenceSummary}, respond_due_at = #{ticket.respondDueAt},
                    resolve_due_at = #{ticket.resolveDueAt}, updated_at = #{ticket.updatedAt},
                    version = version + 1

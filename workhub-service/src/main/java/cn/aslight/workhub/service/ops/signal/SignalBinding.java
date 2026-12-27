@@ -51,8 +51,21 @@ public class SignalBinding {
         return targets;
     }
 
+    /** 普通巡检受理报告时锁住目标，避免与自动恢复交错建出孤立工单。 */
+    public boolean lockActive(Target target) {
+        var row = incidents.lockById(target.incidentId());
+        return row != null && SignalSupport.ACTIVE.equals(row.getStatus()) && Objects.equals(row.getActiveKey(), 0L)
+                && Objects.equals(row.getLastSeenAt(), target.lastSeenAt()) && Objects.equals(row.getFingerprint(), target.signature())
+                && Objects.equals(row.getBusinessLineCode(), target.scope().businessLineCode())
+                && Objects.equals(row.getEnvironmentCode(), target.scope().environmentCode());
+    }
+
+    public void linkTicket(Target target, Long ticketId, LocalDateTime now) {
+        incidents.updateTicket(target.incidentId(), ticketId, now);
+    }
+
     static Target bind(SignalBatchEntity batch, SignalBatchItemEntity item, SignalIncidentEntity incident) {
-        if (incident == null || !Objects.equals(item.getBatchId(), batch.getId())
+        if (incident == null || !SignalSupport.ACTIVE.equals(incident.getStatus()) || !Objects.equals(item.getBatchId(), batch.getId())
                 || !Objects.equals(item.getIncidentId(), incident.getId())
                 || !Objects.equals(incident.getLastBatchId(), batch.getId())
                 || !Objects.equals(incident.getActiveKey(), 0L)

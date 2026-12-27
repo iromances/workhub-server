@@ -52,7 +52,7 @@ class XxlJobTaskSignalCollectorTest extends PatrolSignalTestBase {
         applyXxlJobTaskSourceMigration();
         monitorLookup = mock(OpsMonitorMapper.class);
         collector = new XxlJobTaskSignalCollector(monitorLookup, mock(OpsMonitorSchemaInitializer.class), SeedFunctionCalls.with(client),
-                sources, ingest, cursorMapper, notifier, clock);
+                sources, ingest, cursorMapper, notifier, incidentMapper, lifecycle, clock);
         monitors(monitor(7, "xxl_job", null));
     }
 
@@ -316,7 +316,7 @@ class XxlJobTaskSignalCollectorTest extends PatrolSignalTestBase {
 
         client.failForDatabase = null;
         collector.collect();
-        assertEquals(2, count("ops_system_alert_event"), "读通了就没有新行，事件按停止时间转已停止");
+        assertEquals(2, count("ops_system_alert_event"), "读通了就没有新行，两轮都成功后处理通道事件");
 
         client.failForDatabase = "broken";
         clock.advance(60);
@@ -446,6 +446,318 @@ class XxlJobTaskSignalCollectorTest extends PatrolSignalTestBase {
         assertEquals("调度停摆（该跑没跑）：这个 xxl-job 库里有超过 20 个启用的任务没有按时触发，多半是调度器本身异常", row.get("message"));
     }
 
+    private void collectFailure(boolean dispatch) {
+        merge.ingest();
+        client.maxId = 500;
+        collector.collect();
+        client.maxId = 501;
+        client.failures.add(taskFailure(501, dispatch, NOW.minusMinutes(2)));
+        collector.collect();
+        client.failures.clear();
+        merge.ingest();
+    }
+
+    private Map<String, Object> taskFailure(long logId, boolean dispatch, LocalDateTime at) {
+        return row("logId", logId, "jobId", 23L, "jobDesc", "日终对账", "executorAppName", "scf-pay",
+                "triggerTime", at, "triggerCode", dispatch ? 500 : 200, "triggerMsg", "timeout",
+                "handleTime", at, "handleCode", dispatch ? 0 : 500, "handleMsg", "java.lang.IllegalStateException: 日终失败");
+    }
+
+    private cn.aslight.workhub.model.ops.signal.SignalIncidentEntity latest() {
+        return incidentMapper.list(LINE, ENV, null, null, null, null, 1, 0).getFirst();
+    }
+
+    @Test
+    void onlySubsequentExecutionSuccessStopsExecutionFailureAndClosesItsTicket() {
+        collectFailure(false);
+        var event = latest();
+        var linked = ticket(LINE, event.getFingerprint(), "PENDING_DEV");
+        incidentMapper.updateTicket(event.getId(), linked.getId(), nowUtc());
+        client.maxId = 502;
+        clock.advance(60);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus(), "没有数据不算恢复");
+        var success = row("jobId", 23L, "executorAppName", "scf-pay", "dispatchId", 502L, "dispatchedAt", NOW);
+        client.recovery.add(success);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus(), "仅调度成功不能停止执行失败");
+        success.put("executionId", 500L);
+        success.put("executedAt", NOW);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus(), "更早的一次任务晚到的成功回调无效");
+        success.put("executionId", 502L);
+        success.put("executedAt", NOW.minusMinutes(3));
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus());
+        success.put("executedAt", NOW);
+        collector.collect();
+        assertEquals("STOPPED", latest().getStatus());
+        assertEquals("CLOSED", ticketMapper.findById(linked.getId()).getStatus());
+        assertEquals(nowUtc(), ticketMapper.findById(linked.getId()).getClosedAt());
+        assertTrue(latest().getStopReason().contains("执行成功"));
+        assertTrue(client.sqls.getLast().contains("i.id IN (23)"));
+        clock.advance(60);
+        client.maxId = 503;
+        client.failures.add(taskFailure(503, false, NOW.plusMinutes(1)));
+        collector.collect();
+        merge.ingest();
+        assertEquals("RECURRENT", latest().getPhase());
+        assertEquals(event.getId(), latest().getPreviousIncidentId());
+        assertNull(latest().getRelatedTicketId());
+        assertEquals(1, latest().getRecurrenceCount());
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus(), "先前的成功不能覆盖复现");
+    }
+
+    @Test
+    void dispatchSuccessCanStopADispatchFailureButLeavesDevelopmentAndExecutionFailureAlone() {
+        collectFailure(true);
+        var event = latest();
+        var linked = ticket(LINE, event.getFingerprint(), "DEVELOPING");
+        incidentMapper.updateTicket(event.getId(), linked.getId(), nowUtc());
+        client.maxId = 502;
+        clock.advance(60);
+        client.recovery.add(row("jobId", 23L, "executorAppName", "scf-pay", "dispatchId", 502L, "dispatchedAt", NOW));
+        client.failures.add(taskFailure(502, false, NOW.plusSeconds(30)));
+        collector.collect();
+        merge.ingest();
+        assertEquals("STOPPED", incidentMapper.findById(event.getId()).getStatus());
+        assertEquals("DEVELOPING", ticketMapper.findById(linked.getId()).getStatus());
+        assertEquals("ACTIVE", latest().getStatus());
+        assertTrue(!latest().getId().equals(event.getId()));
+        client.failures.clear();
+        client.maxId = 503;
+        client.failures.add(taskFailure(503, true, NOW.plusSeconds(50)));
+        collector.collect();
+        merge.ingest();
+        assertEquals(1, incidentMapper.count(LINE, ENV, "RECURRENT", null, null, null));
+    }
+
+    @Test
+    void stuckRequiresTheOriginalLogsAndFailureIsForwardedDespiteTheCursor() {
+        merge.ingest();
+        collector.collect();
+        var monitor = monitor(7, "xxl_job", null);
+        client.stuck.add(taskFailure(901, false, NOW.minusHours(3)));
+        client.stuck.add(taskFailure(902, false, NOW.minusHours(3)));
+        assertEquals(2, collector.ingestStuck(monitor));
+        merge.ingest();
+        var event = latest();
+        var one = taskFailure(901, false, NOW);
+        one.put("stillStuck", true);
+        client.callbacks.add(one);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus());
+        one.put("stillStuck", false);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus(), "另一条原日志没有回执");
+        var two = taskFailure(902, false, NOW);
+        two.put("handleCode", 200);
+        two.put("stillStuck", false);
+        client.callbacks.add(two);
+        collector.collect();
+        assertEquals("STOPPED", latest().getStatus());
+        assertTrue(latest().getStopReason().contains("转为执行失败"));
+        merge.ingest();
+        assertEquals("ACTIVE", latest().getStatus());
+        assertEquals(1, latest().getSignalCount());
+        client.stuck.clear();
+        clock.advance(3600);
+        client.stuck.add(taskFailure(903, false, NOW.minusMinutes(90)));
+        collector.ingestStuck(monitor);
+        merge.ingest();
+        assertEquals(event.getId(), latest().getPreviousIncidentId());
+        assertEquals("RECURRENT", latest().getPhase());
+    }
+
+    @Test
+    void silentTaskMustRemainEnabledAndActuallyTriggerAgain() {
+        merge.ingest();
+        collector.collect();
+        var monitor = monitor(7, "xxl_job", null);
+        var task = row("jobId", 23L, "jobDesc", "日终对账", "executorAppName", "scf-pay", "triggerNextTime", NOW.minusHours(1));
+        client.silent.add(task);
+        collector.ingestSilent(monitor);
+        merge.ingest();
+        var original = latest();
+        clock.advance(60);
+        task.put("enabled", 0);
+        task.put("triggerNextTime", NOW.plusHours(1));
+        task.put("lastTrigger", NOW);
+        client.recovery.add(task);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus());
+        task.put("enabled", 1);
+        task.remove("lastTrigger");
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus());
+        task.put("lastTrigger", NOW);
+        collector.collect();
+        assertEquals("STOPPED", latest().getStatus());
+        clock.advance(3600);
+        task.put("triggerNextTime", NOW.plusMinutes(5));
+        collector.ingestSilent(monitor);
+        merge.ingest();
+        assertEquals(original.getId(), latest().getPreviousIncidentId());
+        assertEquals("RECURRENT", latest().getPhase());
+    }
+
+    @Test
+    void channelNeedsTwoCompleteRoundsAndRemovedMonitorsDoNotCountAsRecovered() {
+        merge.ingest();
+        var a = monitor(7, "broken", null);
+        var b = monitor(8, "other", null);
+        monitors(a, b);
+        client.failForDatabase = "broken";
+        collector.collect();
+        merge.ingest();
+        long id = incidentMapper.channelIncidents(ENV).getFirst();
+        monitors(b);
+        clock.advance(60);
+        collector.collect();
+        clock.advance(60);
+        collector.collect();
+        assertEquals("ACTIVE", incidentMapper.findById(id).getStatus());
+        client.failForDatabase = null;
+        monitors(a, b);
+        clock.advance(60);
+        collector.collect();
+        collector.collect();
+        assertEquals("ACTIVE", incidentMapper.findById(id).getStatus(), "同一分钟重复调用只计一轮");
+        client.failForDatabase = "other";
+        clock.advance(60);
+        collector.collect();
+        client.failForDatabase = null;
+        clock.advance(60);
+        collector.collect();
+        assertEquals("ACTIVE", incidentMapper.findById(id).getStatus());
+        clock.advance(60);
+        collector.collect();
+        assertEquals("STOPPED", incidentMapper.findById(id).getStatus());
+        assertEquals(0, count("ops_signal_failed_monitor"));
+    }
+
+    /** 让真实只读模板跑在本地模拟调度库中，覆盖先写调度、下一轮才补回调的水位边界。 */
+    private void useLocalJobDatabase() {
+        jdbc.execute("CREATE SCHEMA xxl_job");
+        jdbc.execute("CREATE TABLE xxl_job.xxl_job_group(id BIGINT, app_name VARCHAR(64))");
+        jdbc.execute("CREATE TABLE xxl_job.xxl_job_info(id BIGINT, job_group BIGINT, job_desc VARCHAR(64), "
+                + "trigger_status INT, trigger_next_time DATETIME)");
+        jdbc.execute("CREATE TABLE xxl_job.xxl_job_log(id BIGINT PRIMARY KEY, job_id BIGINT, executor_param VARCHAR(64), "
+                + "trigger_time DATETIME, trigger_code INT, trigger_msg VARCHAR(64), handle_time DATETIME, "
+                + "handle_code INT, handle_msg VARCHAR(128))");
+        jdbc.update("INSERT INTO xxl_job.xxl_job_group VALUES (1, 'scf-pay')");
+        jdbc.update("INSERT INTO xxl_job.xxl_job_info VALUES (23, 1, '日终对账', 1, ?)", NOW.plusHours(1));
+        collector = new XxlJobTaskSignalCollector(monitorLookup, mock(OpsMonitorSchemaInitializer.class),
+                SeedFunctionCalls.with((line, env, sql) -> jdbc.queryForList(sql)),
+                sources, ingest, cursorMapper, notifier, incidentMapper, lifecycle, clock);
+        merge.ingest();
+        collector.collect();
+    }
+
+    private void execution(long logId, LocalDateTime at, int code) {
+        jdbc.update("INSERT INTO xxl_job.xxl_job_log VALUES (?, 23, NULL, ?, 200, NULL, ?, ?, 'java.lang.IllegalStateException: 日终失败')",
+                logId, at, code == 0 ? null : at, code);
+    }
+
+    @Test
+    void callbackAfterCursorAdvancesIsFollowedThroughFailureSuccessAndRecurrence() {
+        useLocalJobDatabase();
+        execution(501, NOW.minusMinutes(3), 0);
+        assertEquals(0, collector.collect().written());
+        assertEquals(501L, cursorMapper.find(CURSOR));
+        assertEquals(1, count("ops_signal_pending_execution"));
+        assertEquals(0, collector.collect().written(), "执行中不能算失败");
+        jdbc.update("UPDATE xxl_job.xxl_job_log SET handle_code=500, handle_time=? WHERE id=501", NOW.minusMinutes(2));
+        assertEquals(1, collector.collect().written());
+        assertEquals(0, count("ops_signal_pending_execution"));
+        merge.ingest();
+        var original = latest();
+        assertEquals("DISCOVERED", original.getPhase());
+        execution(502, NOW.minusMinutes(1), 0);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus());
+        jdbc.update("UPDATE xxl_job.xxl_job_log SET handle_code=200, handle_time=? WHERE id=502", NOW);
+        collector.collect();
+        assertEquals("STOPPED", latest().getPhase());
+        assertEquals(0, count("ops_signal_pending_execution"));
+        clock.advance(60);
+        execution(503, NOW.plusSeconds(1), 0);
+        collector.collect();
+        jdbc.update("UPDATE xxl_job.xxl_job_log SET handle_code=500, handle_time=? WHERE id=503", NOW.plusSeconds(30));
+        assertEquals(1, collector.collect().written());
+        assertEquals(0, collector.collect().written(), "失败回调只入库一次");
+        merge.ingest();
+        assertEquals(original.getId(), latest().getPreviousIncidentId());
+        assertEquals("RECURRENT", latest().getPhase());
+        assertEquals(2, count("ops_system_alert_event"));
+    }
+
+    @Test
+    void aPendingTriggerThatFailsThenSucceedsMayRecurEvenWithDifferentErrorText() {
+        useLocalJobDatabase();
+        jdbc.update("INSERT INTO xxl_job.xxl_job_log VALUES (501, 23, NULL, ?, 0, NULL, NULL, 0, NULL)", NOW.minusMinutes(3));
+        assertEquals(0, collector.collect().written());
+        assertEquals(1, count("ops_signal_pending_execution"));
+        jdbc.update("UPDATE xxl_job.xxl_job_log SET trigger_code=500, trigger_msg='连接失败' WHERE id=501");
+        assertEquals(1, collector.collect().written());
+        merge.ingest();
+        var original = latest();
+        assertEquals(0, count("ops_signal_pending_execution"));
+        execution(502, NOW.minusMinutes(2), 0);
+        collector.collect();
+        assertEquals("STOPPED", latest().getPhase(), "调度可以先于执行恢复");
+        jdbc.update("INSERT INTO xxl_job.xxl_job_log VALUES (503, 23, NULL, ?, 500, '路由失败', NULL, 0, NULL)", NOW.minusMinutes(1));
+        collector.collect();
+        merge.ingest();
+        assertEquals("RECURRENT", latest().getPhase());
+        assertEquals(original.getId(), latest().getPreviousIncidentId());
+        assertEquals(1, count("ops_signal_pending_execution"));
+    }
+
+    @Test
+    void poolSilenceNeedsActualTriggersAndNoRemainingSilentTask() {
+        useLocalJobDatabase();
+        var monitor = monitor(7, "xxl_job", null);
+        for (long id = 24; id <= 43; id++) {
+            jdbc.update("INSERT INTO xxl_job.xxl_job_info VALUES (?, 1, '日终处理', 1, NULL)", id);
+        }
+        jdbc.update("UPDATE xxl_job.xxl_job_info SET trigger_next_time=?", NOW.minusHours(1));
+        assertEquals(1, collector.ingestSilent(monitor));
+        merge.ingest();
+        assertEquals("整库任务", latest().getLoggerName());
+        jdbc.update("UPDATE xxl_job.xxl_job_info SET trigger_next_time=? WHERE id<>43", NOW.plusMinutes(30));
+        for (long id = 23; id <= 43; id++) {
+            jdbc.update("INSERT INTO xxl_job.xxl_job_log VALUES (?, ?, NULL, ?, 200, NULL, ?, 200, NULL)",
+                    id, id, NOW.plusSeconds(10), NOW.plusSeconds(11));
+        }
+        clock.advance(60);
+        collector.collect();
+        assertEquals("ACTIVE", latest().getStatus(), "仍有一个未恢复的任务");
+        jdbc.update("UPDATE xxl_job.xxl_job_info SET trigger_next_time=? WHERE id=43", NOW.plusMinutes(30));
+        collector.collect();
+        assertEquals("STOPPED", latest().getPhase());
+        assertTrue(latest().getStopReason().contains("整库调度已恢复"));
+    }
+
+    @Test
+    void confirmedStuckCompletionAndCallbackDoNotDoubleCountTheSameFailure() {
+        useLocalJobDatabase();
+        execution(501, NOW.minusHours(3), 0);
+        collector.collect();
+        assertEquals(1, collector.ingestStuck(monitor(7, "xxl_job", null)));
+        merge.ingest();
+        var stuck = latest();
+        jdbc.update("UPDATE xxl_job.xxl_job_log SET handle_code=500, handle_time=? WHERE id=501", NOW);
+        collector.collect();
+        assertEquals("STOPPED", incidentMapper.findById(stuck.getId()).getStatus());
+        merge.ingest();
+        assertEquals("DISCOVERED", latest().getPhase());
+        assertEquals(1, latest().getSignalCount());
+        assertEquals(2, count("ops_system_alert_event"));
+        assertEquals(0, count("ops_signal_pending_execution"));
+    }
+
     // ---- 测试数据 ----
 
     /** 某条监测配置到目前为止写了几条采集失败审计。 */
@@ -490,6 +802,9 @@ class XxlJobTaskSignalCollectorTest extends PatrolSignalTestBase {
     private static final class ScriptedXxlJob implements XxlJobDatabaseQueryClient {
         long maxId = 1000;
         final List<Map<String, Object>> failures = new ArrayList<>();
+        final List<Map<String, Object>> recovery = new ArrayList<>();
+        final List<Map<String, Object>> callbacks = new ArrayList<>();
+        final List<Map<String, Object>> pool = new ArrayList<>();
         final List<Map<String, Object>> stuck = new ArrayList<>();
         final List<Map<String, Object>> silent = new ArrayList<>();
         final List<String> sqls = new ArrayList<>();
@@ -503,6 +818,9 @@ class XxlJobTaskSignalCollectorTest extends PatrolSignalTestBase {
             scopes.add(businessLineCode + "/" + environmentCode);
             if (failure != null) throw failure;
             if (failForDatabase != null && sql.contains("`" + failForDatabase + "`.")) throw new IllegalStateException("目标库不可达");
+            if (sql.contains("AS executionId")) return List.copyOf(recovery);
+            if (sql.contains("AS stillStuck")) return List.copyOf(callbacks);
+            if (sql.contains("AS resumed")) return List.copyOf(pool);
             if (sql.contains("MAX(l.id)")) return List.of(row("maxLogId", maxId));
             if (sql.contains("trigger_status = 1")) return List.copyOf(silent);
             if (sql.contains("l.handle_code = 0")) return List.copyOf(stuck);

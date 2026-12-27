@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.ops.signal;
 
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
+import cn.aslight.workhub.model.ops.signal.SignalRowEntity;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -12,6 +13,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * REQ-8537152e 归并与分发共用的常量与小工具：状态与原因的取值、状态类信号的指纹、每日次数 JSON、时间格式。
@@ -56,6 +58,7 @@ final class SignalSupport {
     /** xxl-job 任务失败信号行的事件分类。系统预警页固定只查另外两个分类，这些行只从信号事件详情的原始信号里看。 */
     static final String EVENT_CATEGORY_XXL_JOB_FAILURE = "XXL_JOB_FAILURE";
     /** 标题要进指纹的日志类来源：这些来源的信号按标题（任务）分开归并，其余来源的标题不进指纹。 */
+    static final Pattern JOB_TITLE = Pattern.compile("^job#([0-9]+)(?:\\s|$)");
     private static final Set<String> SUBJECT_SOURCES = Set.of(XXL_JOB_TASK);
     /**
      * 采集通道不可用的事件：平台自己查不了 xxl-job 库时也要出事件，否则任务失败的监测“失明”了也没人知道。
@@ -115,9 +118,23 @@ final class SignalSupport {
         return title.strip();
     }
 
+    /** 任务编号只在调度库内唯一。标题中的描述可变，只用于展示，不参与新版任务身份。 */
+    static String taskSubject(SignalRowEntity row) {
+        if (row == null || !XXL_JOB_TASK.equals(row.getSourceType()) || row.getTitle() == null || row.getSourceEventId() == null) return null;
+        int separator = row.getSourceEventId().indexOf(':');
+        if (separator <= 0 || isChannelSignal(XXL_JOB_TASK, row.getTitle())) return null;
+        String db = row.getSourceEventId().substring(0, separator);
+        if (XxlJobTaskSignalCollector.AGGREGATE_TITLE.equals(row.getTitle())) return db + ":pool";
+        var task = JOB_TITLE.matcher(row.getTitle());
+        if (!task.find()) return null;
+        String kind = row.getErrorType();
+        if (kind == null) kind = row.getMessage() != null && row.getMessage().startsWith("调度失败：") ? "TRIGGER_FAILED" : "EXECUTION";
+        return db + ":job#" + task.group(1) + ":" + kind;
+    }
+
     /**
      * xxl-job 任务的标题：{@code job#任务ID 任务描述}。任务 ID 在一个 xxl-job 库里稳定，描述改了不影响归类；
-     * 带上它，同一执行器下描述相同的两个任务也不会混在一起。它同时是指纹里的任务成分和事件上显示的任务。
+     * 带上它，同一执行器下描述相同的两个任务也不会混在一起。事件上显示原始标题。
      */
     static String taskTitle(Object jobId, String jobDesc) {
         String id = jobId == null ? "" : jobId.toString().strip();

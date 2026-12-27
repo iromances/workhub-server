@@ -301,7 +301,7 @@ class IterationTicketServiceTest {
                 null, "qa1", null, null,
                 false, null, "workhub-server", "fix/elk-running", null, "http://mr/1", "补充 finally 兜底",
                 "TEST", false, false, false, null, false, null, null,
-                false, null, null, false, null, null, null), "dev1");
+                false, null, null, false, null, null, null, null), "dev1");
         assertEquals("TESTING", testing.status());
         assertEquals("TEST", testing.testEnvCode());
         verifyNoInteractions(automationMock);
@@ -312,7 +312,7 @@ class IterationTicketServiceTest {
                 null, null, "pm1", null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, "回归 3 轮无滞留",
-                false, null, null, null, null, null, null), "qa1");
+                false, null, null, null, null, null, null, null), "qa1");
         assertEquals("PENDING_ACCEPTANCE", accept.status());
         assertEquals("PASS", accept.testResult());
 
@@ -322,7 +322,7 @@ class IterationTicketServiceTest {
                 null, null, null, "ops1",
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, "验收通过", null, null, null, null), "pm1");
+                null, null, "验收通过", null, null, null, null, null), "pm1");
         assertEquals("PENDING_RELEASE", release.status());
 
         // 5. 确认上线 → 已上线（默认手工）
@@ -331,7 +331,7 @@ class IterationTicketServiceTest {
                 null, null, null, null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, false, null, "v2026.12.14", "生产发布平稳"), "ops1");
+                null, null, null, false, null, "v2026.12.14", "生产发布平稳", null), "ops1");
         assertEquals("RELEASED", done.status());
         assertEquals("v2026.12.14", done.releaseVersion());
         assertNotNull(done.releasedAt());
@@ -419,7 +419,7 @@ class IterationTicketServiceTest {
                 "dev1", null, null, null,
                 true, "agent-dev", null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null), "admin");
+                null, null, null, null, null, null, null, null), "admin");
         assertTrue(developing.autoDevEnabled());
         assertEquals("conv-dev-1", developing.devConversationId());
         assertEquals("RUNNING", developing.devAiStatus());
@@ -437,7 +437,7 @@ class IterationTicketServiceTest {
                 null, "qa1", null, null,
                 null, null, null, "fix/mcp-param", "0123456789abcdef0123456789abcdef01234567", null, "已修",
                 "TEST", true, false, true, null, true, "jk-1", null,
-                null, null, null, null, null, null, null), "dev1");
+                null, null, null, null, null, null, null, null), "dev1");
         assertEquals("TESTING", testing.status());
         assertEquals("PASSED", testing.aiReviewStatus());
         assertEquals("ZT-999", testing.zentaoTestTaskNo());
@@ -451,7 +451,7 @@ class IterationTicketServiceTest {
                 null, null, "pm1", null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, "通过",
-                true, "agent-qa", null, null, null, null, null), "qa1");
+                true, "agent-qa", null, null, null, null, null, null), "qa1");
         assertTrue(accept.autoAcceptanceEnabled());
         assertEquals("conv-acc-1", accept.acceptanceConversationId());
 
@@ -465,7 +465,7 @@ class IterationTicketServiceTest {
                 null, null, null, null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, true, "agent-ops", "v1.2.3", "上线完成"), "ops1");
+                null, null, null, true, "agent-ops", "v1.2.3", "上线完成", null), "ops1");
         assertTrue(done.autoReleaseCheckEnabled());
         assertEquals("conv-ver-1", done.releaseCheckConversationId());
     }
@@ -817,18 +817,75 @@ class IterationTicketServiceTest {
         assertEquals("202610190007 订单限额", t3.introducer().relatedRequirement());
         assertEquals("数字员工「agent-patrol」巡检报告自动建单", t3.logs().getFirst().note());
 
-        verify(accountMatcher, times(2)).match(any(), any(), any());
+        verify(accountMatcher, never()).match(any(), any(), any());
         verify(notifications, never()).createSystemNotification(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void unassignedTicketUsesTheVerifiedCommitForItsExactLineAndKeepsAManualOwner() {
+        String hint = """
+                {"repository":"scf-order","file":"src/Order.java","line":88,"authorName":"report-user"}
+                """;
+        var withHint = report(finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-line", hint));
+        when(reportService.findings("initial")).thenReturn(report(
+                finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-line", null)));
+        when(reportService.findings("follow")).thenReturn(withHint);
+        when(reportService.findings("manual")).thenReturn(withHint);
+        for (var run : List.of("initial", "follow", "manual")) patrolRun(run, "COMPLETED", "BL000001", "conv-" + run);
+        var ranges = json.createObjectNode();
+        ranges.putArray("ranges").addObject().put("startLine", 88).put("endLine", 88).put("commit", SHA);
+        when(blame.blame("BL000001", "scf-order", "src/Order.java", 88, 88, null)).thenReturn(ranges);
+        when(blame.commitAuthor("BL000001", "scf-order", SHA)).thenReturn(Optional.of(
+                new RepositoryBlameService.CommitAuthor(SHA, "real-author", "dev@workhub.example", null, null)));
+        when(accountMatcher.match("real-author", "dev@workhub.example", "BL000001"))
+                .thenReturn(Optional.of(new UserIdentity("dev1", "研发", "dev@workhub.example")));
+        assertEquals(1, service.ingestReport("initial").created());
+        assertNull(ticketBySignature("sig-line").getDevOwner());
+        assertEquals(1, service.ingestReport("follow").merged());
+        var assigned = ticketBySignature("sig-line");
+        assertEquals("dev1", assigned.getDevOwner());
+        assertEquals(SHA, service.detail(assigned.getId()).introducer().commit());
+        assigned.setDevOwner("manual-owner");
+        ticketMapper.updateWithVersion(assigned);
+        assertEquals(1, service.ingestReport("manual").merged());
+        assertEquals("manual-owner", ticketBySignature("sig-line").getDevOwner());
+        verify(blame, times(1)).commitAuthor(any(), any(), any());
+    }
+
+    @Test
+    void confirmedClosureStopsTheSignalAndNewerEvidenceStartsASuccessor() {
+        var hook = mock(cn.aslight.workhub.service.ops.signal.SignalLifecycleService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "signalLifecycle", hook);
+        var issue = finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-recur", null);
+        when(reportService.findings("first")).thenReturn(report(issue));
+        patrolRun("first", "COMPLETED", "BL000001", "conv-first");
+        service.ingestReport("first");
+        var first = ticketBySignature("sig-recur");
+        var request = json.createObjectNode().put("expectedVersion", first.getVersion()).put("action", "CLOSE")
+                .put("note", "线上已验证").put("resolveSignal", true);
+        service.transition(first.getId(), json.treeToValue(request, IterationTicketTransitionRequest.class), "ops");
+        verify(hook).ticketResolved(any(), eq("ops"), contains("线上已验证"), any(), any());
+        var later = Clock.offset(clock, Duration.ofMinutes(1));
+        var fresh = report(issue);
+        ((tools.jackson.databind.node.ObjectNode) fresh.at("/evidence/0")).put("observedAt", later.instant().toString())
+                .put("environment", "PROD");
+        when(reportService.findings("next")).thenReturn(fresh);
+        patrolRun("next", "COMPLETED", "BL000001", "conv-next");
+        assertEquals(1, newService(later).ingestReport("next").created());
+        assertNotEquals(first.getId(), ticketBySignature("sig-recur").getId());
+        assertEquals("CLOSED", ticketMapper.findById(first.getId()).getStatus());
     }
 
     @Test
     void listFiltersByDeveloperAndUnassigned() {
         when(reportService.findings(anyString())).thenReturn(report(
                 finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-assigned", """
-                        {"repository": "scf-order", "authorName": "cairui", "basis": "blame 结果"}
-                        """),
+                        {"repository": "scf-order", "commit": "%s", "authorName": "不可信姓名", "basis": "blame 结果"}
+                        """.formatted(SHA)),
                 finding("F2", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-unassigned", null)));
         patrolRun("run-1", "COMPLETED", "BL000001", "conv-1");
+        when(blame.commitAuthor("BL000001", "scf-order", SHA)).thenReturn(Optional.of(
+                new RepositoryBlameService.CommitAuthor(SHA, "cairui", null, null, null)));
         when(accountMatcher.match("cairui", null, "BL000001")).thenReturn(Optional.of(new UserIdentity("cairui", "蔡锐", null)));
         service.ingestReport("run-1");
         service.createManual(new IterationTicketCreateRequest(
@@ -1122,7 +1179,7 @@ class IterationTicketServiceTest {
                 devOwner, testOwner, acceptanceOwner, releaseOwner,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null);
     }
 
     private static IterationTicketTransitionRequest txWithNote(long version, String action, String note) {
@@ -1131,6 +1188,6 @@ class IterationTicketServiceTest {
                 null, null, null, null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null);
     }
 }

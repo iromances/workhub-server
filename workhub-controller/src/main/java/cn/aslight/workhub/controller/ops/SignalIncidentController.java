@@ -58,6 +58,14 @@ public class SignalIncidentController {
         return ApiResponse.success(service.incident(id));
     }
 
+    @PostMapping("/{id}/resolve")
+    @PreAuthorize("hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')")
+    public ApiResponse<SignalModels.SignalIncidentResponse> resolve(@PathVariable long id,
+                                                                    @RequestBody SignalModels.SignalResolveRequest request,
+                                                                    Authentication auth) {
+        return ApiResponse.success(service.resolve(id, request.reason(), auth.getName()));
+    }
+
     /** 标为噪声：同一指纹的新信号不再生成事件。 */
     @PostMapping("/{id}/dismiss")
     @PreAuthorize("hasAuthority('ops:system-alert:update') or hasAuthority('ops:system-alert:manage')")

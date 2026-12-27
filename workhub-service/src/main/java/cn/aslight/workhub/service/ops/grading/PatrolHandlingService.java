@@ -6,6 +6,7 @@ import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.ops.grading.PatrolAssessment;
 import cn.aslight.workhub.model.ops.grading.PatrolRisk;
 import cn.aslight.workhub.service.ticket.PatrolTicketProjection;
+import cn.aslight.workhub.service.ops.signal.SignalLifecycleService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
@@ -25,6 +26,8 @@ import static cn.aslight.workhub.service.ops.grading.PatrolJournal.*;
 /** 写入口。幂等查找先于版本检查，授权基于当前登录人和当前有效值班表。 */
 @Service
 public class PatrolHandlingService {
+    @Autowired
+    private SignalLifecycleService signalLifecycle;
     private final PatrolAssessmentMapper store;
     private final PatrolDeliveryMapper deliveries;
     private final IterationTicketMapper tickets;
@@ -123,7 +126,13 @@ public class PatrolHandlingService {
             }
             journal.save(a, row.stateJson(), new Entry(key, command.action().name(), actor, command.requestId(), hash,
                     reason, null, null, a.incidentId), notice);
-            if (a.handlingStatus == CLOSED && (command.action() == REVIEW || command.action() == CONFIRM)) rechecks.propose(a, actor);
+            if (a.handlingStatus == CLOSED && (command.action() == REVIEW || command.action() == CONFIRM)) {
+                if (a.ticketId != null && a.incidentId != null) {
+                    var time = java.time.LocalDateTime.ofInstant(now, java.time.ZoneOffset.UTC);
+                    signalLifecycle.ticketResolved(tickets.findById(a.ticketId), actor, "分级处置验收结案", time, time);
+                }
+                rechecks.propose(a, actor);
+            }
             return a;
         } catch (AccessDeniedException ex) {
             audit.denied(actor, command.action().name(), id, a.ticketId == null ? "ops:system-alert:update" : "demand:ticket:operate");

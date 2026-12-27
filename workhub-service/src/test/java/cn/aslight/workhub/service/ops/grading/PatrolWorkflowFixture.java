@@ -67,6 +67,8 @@ public abstract class PatrolWorkflowFixture extends PatrolClosedLoopTestBase {
     protected OncallRosterService roster;
     protected SqlSessionTemplate sessions;
     protected final AgentReportService reports = mock(AgentReportService.class);
+    protected final cn.aslight.workhub.dao.agent.AgentReportMapper reportRows = mock(cn.aslight.workhub.dao.agent.AgentReportMapper.class);
+    protected final cn.aslight.workhub.service.intake.RepositoryBlameService blame = mock(cn.aslight.workhub.service.intake.RepositoryBlameService.class);
     protected final AgentAccessService agentAccess = mock(AgentAccessService.class);
     protected final PermissionContextService permissions = mock(PermissionContextService.class);
     protected final PatrolSecurityAudit audit = mock(PatrolSecurityAudit.class);
@@ -133,7 +135,9 @@ public abstract class PatrolWorkflowFixture extends PatrolClosedLoopTestBase {
         evaluation = new PatrolEvaluation(new PatrolGradingService(), new PatrolClockService(new ChinaWorkdayCalendar()),
                 policies, roster, users, switches(true, true), configs);
         journal = new PatrolJournal(store, deliveries, json, gates);
-        projection = new PatrolTicketProjection(ticketMapper, ticketLogMapper, guard);
+        projection = new PatrolTicketProjection(ticketMapper, ticketLogMapper, guard,
+                new cn.aslight.workhub.service.ticket.PatrolTicketAttribution(blame,
+                        new cn.aslight.workhub.service.system.DeveloperAccountMatcher(users), reportRows, json));
         when(agentAccess.allEnabledScopes()).thenReturn(List.of(PROD, TEST));
         when(permissions.requireActiveUser(anyString())).thenAnswer(call -> {
             var user = new SysUserEntity();

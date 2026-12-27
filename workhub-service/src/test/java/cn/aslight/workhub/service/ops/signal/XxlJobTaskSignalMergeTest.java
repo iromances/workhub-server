@@ -61,6 +61,43 @@ class XxlJobTaskSignalMergeTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void aRenameKeepsTheSameIncidentAndTheSameJobNumberInAnotherDatabaseIsIndependent() {
+        long initial = taskSignal(SERVICE, TASK, "失败", NPE);
+        long other = taskSignal(SERVICE, TASK, "失败", NPE);
+        jdbc.update("UPDATE ops_system_alert_event SET source_event_id='alpha:17' WHERE id=?", initial);
+        jdbc.update("UPDATE ops_system_alert_event SET source_event_id='beta:17' WHERE id=?", other);
+        merge.ingest();
+        long renamed = taskSignal(SERVICE, "job#23 新版日终对账", "失败", NPE);
+        jdbc.update("UPDATE ops_system_alert_event SET source_event_id='alpha:18' WHERE id=?", renamed);
+        merge.ingest();
+        var events = incidents();
+        assertEquals(2, events.size());
+        assertEquals(2L, events.get(0).get("signal_count"));
+        assertEquals(1L, events.get(1).get("signal_count"));
+        assertNotEquals(events.get(0).get("fingerprint"), events.get(1).get("fingerprint"));
+        assertEquals(1, incidentMapper.taskWatches(LINE, ENV, "alpha").size());
+        assertEquals(1, incidentMapper.taskWatches(LINE, ENV, "beta").size());
+    }
+
+    @Test
+    void aLegacyFingerprintIsReusedOnlyForItsOriginalDatabase() {
+        long initial = taskSignal(SERVICE, TASK, "失败", NPE);
+        merge.ingest();
+        String hash = incidents().getFirst().get("fingerprint").toString();
+        jdbc.update("UPDATE ops_system_alert_event SET source_event_id='alpha:17' WHERE id=?", initial);
+        long other = taskSignal(SERVICE, TASK, "失败", NPE);
+        long same = taskSignal(SERVICE, TASK, "失败", NPE);
+        jdbc.update("UPDATE ops_system_alert_event SET source_event_id='beta:18' WHERE id=?", other);
+        jdbc.update("UPDATE ops_system_alert_event SET source_event_id='alpha:19' WHERE id=?", same);
+        merge.ingest();
+        var events = incidents();
+        assertEquals(2, events.size());
+        assertEquals(hash, events.getFirst().get("fingerprint"));
+        assertEquals(2L, events.getFirst().get("signal_count"));
+        assertNotEquals(hash, events.getLast().get("fingerprint"));
+    }
+
+    @Test
     void oneTaskSplitsByExceptionAndTheSameExceptionAccumulates() {
         taskSignal(SERVICE, TASK, "失败", NPE);
         taskSignal(SERVICE, TASK, "又失败", NPE);

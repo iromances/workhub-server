@@ -123,6 +123,7 @@ public abstract class PatrolSignalTestBase {
     protected SignalIngestService ingest;
     protected MonitorStatusService monitorStatus;
     protected SignalNotifier notifier;
+    protected SignalLifecycleService lifecycle;
     protected SignalMergeService merge;
     protected SignalBatchService batchService;
     protected PatrolTaskService patrolTasks;
@@ -175,6 +176,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : slowSqlSourceStatements()) statement.execute(sql);
             for (String sql : slowSqlIncidentCleanupStatements()) statement.execute(sql);
             for (String sql : slowSqlTicketCleanupStatements()) statement.execute(sql);
+            for (String sql : migrationStatements("V20261227_100000__signal_incident_lifecycle.sql")) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -228,8 +230,10 @@ public abstract class PatrolSignalTestBase {
         ingest = new SignalIngestService(rowMapper, transitionMapper, sources);
         monitorStatus = new MonitorStatusService(monitorMapper, transitionMapper);
         routingAndNotifier();
+        lifecycle = new SignalLifecycleService(incidentMapper, ticketMapper, ticketLogMapper,
+                mock(cn.aslight.workhub.service.ops.grading.PatrolDecisionService.class), notifier);
         merge = new SignalMergeService(rowMapper, transitionMapper, dictionaryMapper, ruleMapper, incidentMapper, cursorMapper, ticketMapper,
-                sources, configs, defaults, notifier, relationMapper, manager, json, clock);
+                sources, configs, defaults, notifier, relationMapper, manager, json, lifecycle, clock);
         batchService = new SignalBatchService(batchMapper, incidentMapper, dictionaryMapper, taskMapper, agentMapper, reportMapper, reportService,
                 ticketMapper, configs, defaults, notifier, manager, clock);
         patrolTasks = new PatrolTaskService(taskMapper, requiredCheckMapper, reportService, reportMapper, agentMapper, json, manager, clock);
@@ -241,7 +245,7 @@ public abstract class PatrolSignalTestBase {
         dispatch = new SignalDispatchService(incidentMapper, batchMapper, taskMapper, configs, defaults, agentMapper, relationMapper, notifier,
                 batchService, patrolTasks, manager, clock);
         queries = new SignalQueryService(incidentMapper, batchMapper, dictionaryMapper, ruleMapper, rowMapper, taskMapper, agentMapper,
-                reportMapper, audit, json);
+                reportMapper, audit, json, lifecycle, clock);
     }
 
     private void stubAgentSide() {

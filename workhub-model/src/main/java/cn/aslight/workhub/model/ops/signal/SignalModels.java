@@ -20,6 +20,8 @@ public final class SignalModels {
     }
 
     /** 标噪声的可选原因。 */
+    public record SignalResolveRequest(String reason) { }
+
     public record SignalDismissRequest(String reason) {
     }
 
@@ -73,7 +75,9 @@ public final class SignalModels {
                                          LocalDateTime lastDispatchedAt, LocalDateTime nextDispatchAt, Boolean pendingDispatch,
                                          Integer dispatchCount, LocalDateTime directNotifiedAt, String verificationResult,
                                          String verificationSummary, LocalDateTime verifiedAt, String dismissedBy,
-                                         LocalDateTime dismissedAt, String dismissReason, LocalDateTime createdAt) {
+                                         LocalDateTime dismissedAt, String dismissReason, LocalDateTime createdAt,
+                                         String phase, Integer recurrenceCount, Integer spikeCount, LocalDateTime spikedAt,
+                                         LocalDateTime fellAt, LocalDateTime stoppedAt, String stoppedBy, String stopReason) {
     }
 
     /** 事件详情：原始信号行、同指纹的前序事件、同指纹在其他业务线的出现、当前批次。 */
@@ -92,7 +96,7 @@ public final class SignalModels {
                                       String runId, String reportId, LocalDateTime fallbackNotifiedAt, String fallbackReason,
                                       String resultSummary, String failureReason, List<SignalBatchItem> items) {
         public record SignalBatchItem(Long id, Long incidentId, Integer position, String findingKey, String fingerprint,
-                                      String serviceName, String status, String verificationResult, String summary) {
+                                      String serviceName, String status, String verificationResult, String summary, String phase) {
         }
     }
 

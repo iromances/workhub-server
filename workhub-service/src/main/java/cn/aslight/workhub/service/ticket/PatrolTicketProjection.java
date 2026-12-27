@@ -24,8 +24,11 @@ public class PatrolTicketProjection {
     private final IterationTicketMapper tickets;
     private final IterationTicketLogMapper logs;
     private final TicketBaselineGuard guard;
+    private final PatrolTicketAttribution attribution;
 
-    public PatrolTicketProjection(IterationTicketMapper tickets, IterationTicketLogMapper logs, TicketBaselineGuard guard) {
+    public PatrolTicketProjection(IterationTicketMapper tickets, IterationTicketLogMapper logs, TicketBaselineGuard guard,
+                                  PatrolTicketAttribution attribution) {
+        this.attribution = attribution;
         this.tickets = tickets;
         this.logs = logs;
         this.guard = guard;
@@ -104,7 +107,6 @@ public class PatrolTicketProjection {
                 ticket.setSourceConversationId(run.conversationId());
             }
             ticket.setProblemSummary(a.grade == null ? a.title : a.grade.reason());
-            ticket.setDevOwner(a.owner);
             ticket.setCreatedBy(actor);
             ticket.setCreatedAt(now);
             ticket.setOccurrenceCount(Math.max(1, a.signalCount));
@@ -118,6 +120,8 @@ public class PatrolTicketProjection {
             }
             if (increment) ticket.setOccurrenceCount(ticket.getOccurrenceCount() + 1);
         }
+        String priorOwner = ticket.getDevOwner();
+        if (fresh || "REPORT".equals(action)) attribution.fromReport(ticket, a);
         String previous = ticket.getSeverity();
         ticket.setAssessmentId(a.id);
         ticket.setSeverity(a.currentSeverity);
@@ -156,6 +160,7 @@ public class PatrolTicketProjection {
         };
         String note = "巡检处置 #" + a.id + " " + change + "，"
                 + (fresh ? "" : previous + " → ") + a.currentSeverity + (a.overdueOnUpgrade ? "（升级时已超窗）" : "");
+        if (priorOwner == null && ticket.getDevOwner() != null) note += "，已按提交作者指派研发负责人 " + ticket.getDevOwner();
         if (fresh && "FOLLOW_UP".equals(action)) {
             var previousTicket = tickets.findById(a.predecessorTicketId);
             logs.insert(new IterationTicketLogEntity(null, a.predecessorTicketId, "PATROL_ASSESSMENT",

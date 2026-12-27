@@ -114,6 +114,7 @@ class PatrolQueryIntegrationTest extends PatrolWorkflowFixture {
         incident.setId(27L);
         incident.setFingerprint("disk");
         incident.setActiveKey(0L);
+        incident.setStatus("ACTIVE");
         when(incidents.lockById(27L)).thenReturn(incident);
         var target = new SignalBinding.Target(PROD, 27, "f1", "disk", observed.minusMinutes(18), observed, null);
         when(binding.targets(any())).thenReturn(Map.of("f1", target));
