@@ -18,6 +18,7 @@ import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.project.ProjectInvolvedSystemEntity;
 import cn.aslight.workhub.model.ticket.*;
 import cn.aslight.workhub.service.agent.AgentJenkinsPolicy;
+import cn.aslight.workhub.service.agent.AgentReportContract;
 import cn.aslight.workhub.service.agent.FindingDecision;
 import cn.aslight.workhub.service.agent.PatrolReportAction;
 import cn.aslight.workhub.service.ops.signal.SignalBinding;
@@ -173,7 +174,7 @@ public class IterationTicketService {
                 : tickets.list(st, filter, ticketId, (long) (safePage - 1) * safeSize, safeSize);
         Map<String, String> lineNames = businessLineNameMap();
         var finished = finishedAssessments(rows);
-        List<IterationTicketResponse> items = rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished)).toList();
+        List<IterationTicketResponse> items = rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished, null)).toList();
 
         Map<String, Long> statusCounts = new LinkedHashMap<>();
         for (String code : IterationTicketStateRules.ALL_STATUSES) {
@@ -254,7 +255,25 @@ public class IterationTicketService {
     public IterationTicketResponse detail(Long id) {
         IterationTicketEntity entity = requireTicket(id);
         List<IterationTicketLogEntity> ticketLogs = logs.listByTicketId(id);
-        return toResponse(entity, businessLineNameMap(), ticketLogs, finishedAssessments(List.of(entity)));
+        return toResponse(entity, businessLineNameMap(), ticketLogs, finishedAssessments(List.of(entity)), patrolImpact(entity));
+    }
+
+    /** 只在查看单张巡检工单时取影响。归并会更新来源，不能沿用前次结果或用告警次数估算。 */
+    private String patrolImpact(IterationTicketEntity ticket) {
+        if (!ticket.trackedPatrol() || reportService == null
+                || trimToNull(ticket.getSourceRunId()) == null || trimToNull(ticket.getSourceReportId()) == null) return null;
+        String signature = ticket.getSignature().strip();
+        JsonNode report = reportService.findingsForImpact(ticket.getSourceRunId(), ticket.getSourceReportId(), signature);
+        if (report == null) return null;
+        var scope = new AgentScope(ticket.getBusinessLineCode(), ticket.getEnvironmentCode());
+        for (var finding : report.path("findings")) {
+            // 沿用建单时的范围、唯一性、核实状态和同一发现的证据校验。
+            var decision = FindingDecision.classify(report, finding, scope, signature, null, now());
+            if (decision.outcome() != FindingDecision.Outcome.UNVERIFIED && finding.path("impact").isString()) {
+                return trimToNull(finding.path("impact").asText(null));
+            }
+        }
+        return null;
     }
 
     private void requireWritableLevel(String severity, String line, String env) {
@@ -552,7 +571,7 @@ public class IterationTicketService {
         ticket.setSourceRunId(runId);
         ticket.setSourceReportId(reportId);
         ticket.setLastSeenAt(candidate.lastSeenAt());
-        ticket.setEvidenceSummary(abbreviate(evidenceOf(report, candidate.key()), 12000));
+        ticket.setEvidenceSummary(abbreviate(AgentReportContract.findingEvidence(report, candidate.key()), 12000));
         ticket.setUpdatedAt(now);
         var author = attribution.fill(ticket, candidate.finding().path("introducer"));
         // 信号入库时已关联并计数，核实报告只能补证。
@@ -608,7 +627,7 @@ public class IterationTicketService {
         entity.setSourceReportId(reportId);
         entity.setSignature(signature);
         entity.setProblemSummary(abbreviate(trimToNull(finding.path("trigger").asText()), 4000));
-        entity.setEvidenceSummary(abbreviate(trimToNull(evidenceOf(report, finding.path("key").asText())), 12000));
+        entity.setEvidenceSummary(abbreviate(AgentReportContract.findingEvidence(report, candidate.key()), 12000));
         entity.setRootCause(abbreviate(trimToNull(finding.path("analysis").asText()), 4000));
         entity.setFixSuggestion(abbreviate(trimToNull(finding.path("recommendation").asText()), 4000));
         entity.setOccurrenceCount(1);
@@ -634,18 +653,6 @@ public class IterationTicketService {
                     "数字员工「" + agentName + "」巡检发现的问题已自动建单，疑似由你提交的代码引入，请及时跟进。"));
         }
         return entity;
-    }
-
-    /** 挂在该问题上的证据（source：result 逐条）。 */
-    private static String evidenceOf(JsonNode report, String findingKey) {
-        StringBuilder evidence = new StringBuilder();
-        for (JsonNode item : report.path("evidence")) {
-            if ("FINDING".equals(item.path("targetType").asText()) && findingKey.equals(item.path("targetKey").asText())) {
-                if (!evidence.isEmpty()) evidence.append('\n');
-                evidence.append(item.path("source").asText()).append("：").append(item.path("result").asText());
-            }
-        }
-        return evidence.toString();
     }
 
     private static String attributionNote(IterationTicketIntroducerResponse introducer) {
@@ -674,7 +681,7 @@ public class IterationTicketService {
         };
         Map<String, String> lineNames = businessLineNameMap();
         var finished = finishedAssessments(rows);
-        return rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished)).toList();
+        return rows.stream().map(row -> toResponse(row, lineNames, List.of(), finished, null)).toList();
     }
 
     /** 编辑工单基础信息、问题分析与各阶段协作字段（乐观锁校验）。 */
@@ -1276,7 +1283,8 @@ public class IterationTicketService {
     }
 
     private IterationTicketResponse toResponse(IterationTicketEntity e, Map<String, String> lineNames,
-                                               List<IterationTicketLogEntity> logEntities, Set<Long> finished) {
+                                               List<IterationTicketLogEntity> logEntities, Set<Long> finished,
+                                               String impactSummary) {
         List<IterationTicketResponse.LogItem> logItems = logEntities.stream()
                 .map(l -> new IterationTicketResponse.LogItem(l.id(), l.actionType(), l.fromStatus(), l.toStatus(),
                         l.operatorUserName(), l.note(), l.createdAt()))
@@ -1287,7 +1295,7 @@ public class IterationTicketService {
                 e.getBusinessLineCode(), lineNames.getOrDefault(e.getBusinessLineCode(), e.getBusinessLineCode()),
                 e.getEnvironmentCode(), e.getSystemName(), e.getSourceType(), e.getSourceAgentId(), e.getSourceAgentName(),
                 e.getSourceConversationId(), e.getSourceRunId(), e.getSourceReportId(), e.getSignature(),
-                e.getProblemSummary(), e.getEvidenceSummary(), e.getRootCause(), e.getFixSuggestion(),
+                e.getProblemSummary(), impactSummary, e.getEvidenceSummary(), e.getRootCause(), e.getFixSuggestion(),
                 e.getDevOwner(), e.getTestOwner(), e.getAcceptanceOwner(), e.getReleaseOwner(),
                 e.isAutoDevEnabled(), e.getRepoName(), e.getBranchName(), e.getCommitSha(), e.getMrUrl(), e.getDevSummary(),
                 e.getDevAgentId(), e.getDevConversationId(), e.getDevAiStatus(), e.getDevCompletedAt(),

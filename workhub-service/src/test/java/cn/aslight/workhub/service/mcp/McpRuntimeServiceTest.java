@@ -782,6 +782,7 @@ class McpRuntimeServiceTest {
     void serverInstructionsAndToolDescriptionsPointToTheShortestPath() throws Exception {
         McpRuntimeService runtime = schemaRuntime(coordinateCatalog(), mock(DatabaseDiagnosticService.class));
         runtime.setTroubleshootingContextService(mock(TroubleshootingContextService.class));
+        runtime.setAgentChatBridgeService(mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class));
 
         var initialize = runtime.handleHttp("""
                 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"zcode","version":"0"}}}
@@ -798,6 +799,8 @@ class McpRuntimeServiceTest {
         assertTrue(instructions.indexOf("get_troubleshooting_context") < instructions.indexOf("search_business_logs 实时查询"), instructions);
 
         JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).at("/result/tools");
+        String ticketGuide = toolNamed(tools, "create_issue").path("description").asText();
+        assertTrue(ticketGuide.contains("待核实") && ticketGuide.contains("分条") && ticketGuide.contains("库表"));
         String logs = toolNamed(tools, "search_business_logs").path("description").asText();
         for (String expected : List.of("view=clustered", "countKind", "EXACT", "SAMPLE", "sampleLimit", "errorType",
                 "rejected unless view=clustered", "no query receipt")) {

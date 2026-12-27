@@ -178,6 +178,9 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
         assertTrue(prompt.contains("子代理并行核实"), "开关打开：要求主会话为各事件开子代理");
         assertTrue(prompt.contains("只读"));
         assertTrue(prompt.contains("reportType=INSPECTION") && prompt.contains("domain=SYSTEM_ALERT"));
+        assertTrue(prompt.contains("待核实项") && prompt.contains("result 只写支持结论的事实"));
+        assertTrue(prompt.contains("impact") && prompt.contains("实际影响") && prompt.contains("待核实"));
+        assertTrue(prompt.contains("source、locator、environment") && prompt.contains("库表字段"));
         assertTrue(prompt.contains("signature 原样照抄该事件的指纹"), "签名照抄，后续自动建单才能对上事件");
         int ordinal = 0;
         for (SignalIncidentEntity incident : incidents) {

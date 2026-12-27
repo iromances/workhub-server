@@ -70,7 +70,11 @@ final class SignalTurnPrompt {
                     .append("P0-04 仅限直接出账、结算、交易等关键业务作业该执行未执行、执行异常，或作业处理资金时已证实资金异常。")
                     .append("首次确认即建议 P0，不等重试。核对当批计划、执行和产出。仅对账比对、监控、采集、统计、通知或 EAS 制证失败不触发本条。\n");
         }
-        text.append("5. 每条发现附 FINDING 证据，targetKey 对应发现 key，注明来源、结果、环境和带时区的 observedAt。平台核对后按权限和策略处理。\n\n");
+        text.append("5. 每条发现附 FINDING 证据，targetKey 对应发现 key，注明来源、结果、环境和带时区的 observedAt。平台核对后按权限和策略处理。\n");
+        text.append("6. 工单正文用简短中文。trigger 写异常现象和次数，impact 单列实际影响，写清已核实的业务后果、对象和范围。")
+                .append("证据不足写「待核实」，确认无影响时注明核实范围。不要用告警次数推算业务笔数或损失。")
+                .append("根因分开写已证实原因与待核实项，建议按执行顺序分条。每条证据的 result 只写支持结论的事实，")
+                .append("工具名、库表字段、查询语句和环境代号留在 source、locator、environment 等专用字段。\n\n");
         text.append("能定位到具体代码时，请用 repository_blame 核对引入提交，在对应发现的 introducer 中填写 repository、file、line、commit 和 basis。")
                 .append("无法核实时留空，不能用值班人或任务负责人代替提交作者。\n\n");
         text.append("事件清单（时间均为 UTC）：\n");

@@ -9,6 +9,7 @@ import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentReportRows;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.agent.AgentScope;
@@ -44,6 +45,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.mockito.ArgumentCaptor;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.sql.Connection;
 import java.time.Clock;
@@ -76,6 +78,7 @@ class IterationTicketServiceTest {
     private IterationTicketAutomationService automationMock;
     private NotificationService notifications;
     private AgentMapper agentMapper;
+    private AgentReportMapper reports;
     private AgentReportService reportService;
     private RepositoryBlameService blame;
     private DeveloperAccountMatcher accountMatcher;
@@ -226,6 +229,7 @@ class IterationTicketServiceTest {
         automationMock = mock(IterationTicketAutomationService.class);
         notifications = mock(NotificationService.class);
         agentMapper = mock(AgentMapper.class);
+        reports = mock(AgentReportMapper.class);
         reportService = mock(AgentReportService.class);
         blame = mock(RepositoryBlameService.class);
         accountMatcher = mock(DeveloperAccountMatcher.class);
@@ -235,7 +239,7 @@ class IterationTicketServiceTest {
     private IterationTicketService newService(Clock withClock) {
         return new IterationTicketService(
                 ticketMapper, logMapper, lines, involvedSystemMapper, mock(UserMapper.class), agentMapper,
-                mock(AgentReportMapper.class), reportService, blame, accountMatcher, mock(AgentJenkinsPolicy.class),
+                reports, reportService, blame, accountMatcher, mock(AgentJenkinsPolicy.class),
                 automationMock, notifications, json, withClock);
     }
 
@@ -644,7 +648,7 @@ class IterationTicketServiceTest {
         assertEquals("scf-order", t1.systemName());
         assertEquals("scf-order", t1.repoName());
         assertEquals("触发 F1", t1.problemSummary());
-        assertEquals("ELK：3 条 ERROR：F1", t1.evidenceSummary());
+        assertEquals("3 条 ERROR：F1", t1.evidenceSummary());
         assertEquals("原因 F1", t1.rootCause());
         assertEquals("建议 F1", t1.fixSuggestion());
         assertEquals("agent-patrol", t1.sourceAgentId());
@@ -685,6 +689,123 @@ class IterationTicketServiceTest {
         verify(agentMapper).insertEvent(event.capture());
         assertEquals(IterationTicketService.INGEST_EVENT_KEY, event.getValue().eventKey());
         assertEquals("REPORT_TICKETS_INGESTED", event.getValue().kind());
+    }
+
+    @Test
+    void onlyPatrolDetailsReadTheMatchingImpactAndMergeFollowsTheLatestReport() {
+        var first = finding("first", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-impact", null);
+        var report = report(finding("other", "P1", "VERIFIED", "RESOLVED", "SYSTEM_ALERT", "unrelated", null), first);
+        stubPatrolReport("before", "sig-impact", report);
+        assertEquals(1, service.ingestReport("before").created());
+        var id = ticketBySignature("sig-impact").getId();
+        clearInvocations(reportService);
+        var page = service.list(null, "BL000001", null, null, null, "AGENT_PATROL", null, null, null, false, 1, 20);
+        assertEquals(1, page.items().size());
+        assertNull(page.items().getFirst().impactSummary());
+        verifyNoInteractions(reportService);
+        assertEquals("影响 first", service.detail(id).impactSummary());
+
+        var latest = finding("last", "P1", "VERIFIED", "PARTIAL", "SYSTEM_ALERT", "sig-impact", null);
+        ((ObjectNode) latest).put("impact", "  经核实，未影响客户结算。 ");
+        stubPatrolReport("after", "sig-impact", report(latest));
+        assertEquals(1, service.ingestReport("after").merged());
+        assertEquals("经核实，未影响客户结算。", service.detail(id).impactSummary());
+        assertEquals("触发 first", ticketMapper.findById(id).getProblemSummary());
+        assertEquals("  经核实，未影响客户结算。 ", latest.path("impact").asText());
+    }
+
+    @Test
+    void missingMismatchedAmbiguousOrUnverifiedReportsCannotSupplyAnImpact() {
+        var target = finding("target", "P2", "VERIFIED", "OPEN", "ACCOUNTING", "impact", null);
+        var original = report(target);
+        stubPatrolReport("origin", "impact", original);
+        assertEquals(1, service.ingestReport("origin").created());
+        var id = ticketBySignature("impact").getId();
+        for (String failure : List.of("type", "scope", "signature", "unverified", "evidence", "duplicate", "empty", "missing")) {
+            var value = (ObjectNode) original.deepCopy();
+            var finding = (ObjectNode) value.at("/findings/0");
+            switch (failure) {
+                case "type" -> value.put("reportType", "CODE_REVIEW");
+                case "scope" -> value.putObject("scope").putArray("businessLines").add("BL000002");
+                case "signature" -> finding.put("signature", "other");
+                case "unverified" -> finding.put("verificationStatus", "INFERRED");
+                case "evidence" -> value.putArray("evidence");
+                case "duplicate" -> value.withArray("findings").add(finding.deepCopy().put("key", "another"));
+                case "empty" -> finding.put("impact", " ");
+                case "missing" -> value = null;
+            }
+            when(reportService.findingsForImpact("origin", "report-origin", "impact")).thenReturn(value);
+            assertNull(service.detail(id).impactSummary(), failure);
+        }
+    }
+
+    @Test
+    void gradedReportWithTheSameSignatureInTwoScopesUsesOnlyTheTicketsEvidence() {
+        var target = finding("this", "P2", "VERIFIED", "OPEN", "ACCOUNTING", "same", null);
+        stubPatrolReport("scoped", "same", report(target));
+        service.ingestReport("scoped");
+        var id = ticketBySignature("same").getId();
+        var other = (ObjectNode) finding("other", "P1", "VERIFIED", "OPEN", "ACCOUNTING", "same", null);
+        other.putObject("risk").put("businessLineCode", "BL000000").put("environmentCode", "TEST");
+        ((ObjectNode) target).putObject("risk").put("businessLineCode", "BL000001").put("environmentCode", "PROD");
+        var scoped = (ObjectNode) report(other, target);
+        scoped.put("schemaVersion", 3).put("reportId", "report-scoped");
+        var scope = scoped.putObject("scope");
+        scope.putArray("businessLines").add("BL000000").add("BL000001");
+        scope.putArray("environments").add("TEST").add("PROD");
+        when(reportService.findingsForImpact("scoped", "report-scoped", "same")).thenReturn(scoped);
+        assertEquals("影响 this", service.detail(id).impactSummary());
+        ((ObjectNode) scoped.at("/evidence/1")).put("environment", "TEST");
+        assertNull(service.detail(id).impactSummary());
+
+        clearInvocations(reportService);
+        jdbc.update("UPDATE pm_iteration_ticket SET source_type='AGENT_CHAT' WHERE id=?", id);
+        assertNull(service.detail(id).impactSummary());
+        jdbc.update("UPDATE pm_iteration_ticket SET source_type='AGENT_PATROL', source_report_id=NULL WHERE id=?", id);
+        assertNull(service.detail(id).impactSummary());
+        verifyNoInteractions(reportService);
+    }
+
+    private void stubPatrolReport(String runId, String signature, JsonNode value) {
+        patrolRun(runId, "COMPLETED", "BL000001", "conversation-" + runId);
+        String reportId = "report-" + runId;
+        ((ObjectNode) value).put("reportId", reportId);
+        when(reports.find(runId)).thenReturn(new AgentReportRows.Report(reportId, runId, "agent-patrol", 2, "INSPECTION",
+                "巡检", "结论", "ISSUES_FOUND", "{}", "[]", "event", "hash", LocalDateTime.now(clock)));
+        when(reportService.findings(runId)).thenReturn(value);
+        when(reportService.findingsForImpact(runId, reportId, signature)).thenReturn(value);
+    }
+
+    @Test
+    void ticketKeepsOnlyDistinctFactsOfItsFindingOnCreationAndMerge() {
+        var report = report(finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-facts", null),
+                finding("F2", "P1", "VERIFIED", "RESOLVED", "SYSTEM_ALERT", "other", null));
+        var evidence = (tools.jackson.databind.node.ArrayNode) report.path("evidence");
+        var first = (tools.jackson.databind.node.ObjectNode) evidence.get(0);
+        first.put("source", "run_readonly_query / db-prod.example.task_log")
+                .put("result", " 14 次调度失败。 ");
+        evidence.addObject().put("targetType", "CHECK").put("targetKey", "F1")
+                .put("source", "检查项").put("result", "不属于该问题");
+        evidence.addObject().put("targetType", "REPORT").put("source", "报告").put("result", "整份报告的结论");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", " ").put("result", "缺少来源的结果");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "空结果").put("result", " ");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "监测记录").put("result", "14 次调度失败。");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "任务历史").put("result", "任务 94 未执行。");
+        when(reportService.findings(anyString())).thenReturn(report);
+        patrolRun("run-new", "COMPLETED", "BL000001", "conv-new");
+        assertEquals(1, service.ingestReport("run-new").created());
+        assertEquals("14 次调度失败。\n任务 94 未执行。", ticketBySignature("sig-facts").getEvidenceSummary());
+        assertEquals("run_readonly_query / db-prod.example.task_log", first.path("source").asText());
+        assertEquals(" 14 次调度失败。 ", first.path("result").asText());
+
+        first.put("result", "最近一次调度成功。");
+        patrolRun("run-merge", "COMPLETED", "BL000001", "conv-merge");
+        assertEquals(1, service.ingestReport("run-merge").merged());
+        assertEquals("最近一次调度成功。\n14 次调度失败。\n任务 94 未执行。", ticketBySignature("sig-facts").getEvidenceSummary());
     }
 
     @Test

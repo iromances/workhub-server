@@ -89,6 +89,16 @@ class IterationTicketControllerTest {
     }
 
     @Test
+    void patrolDetailExposesTheBusinessImpactSeparatelyFromTheSymptom() throws Exception {
+        when(service.detail(1L)).thenReturn(sampleResponse(1L, "PENDING_DEV", "待开发", "账期对账单未生成。"));
+        mockMvc.perform(get("/api/iteration-tickets/1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.problemSummary").value("现象"))
+                .andExpect(jsonPath("$.data.impactSummary").value("账期对账单未生成。"))
+                .andExpect(jsonPath("$.data.evidenceSummary").value("证据"));
+    }
+
+    @Test
     void drillPreservesOpenScopeAndReleasedChoice() throws Exception {
         mockMvc.perform(get("/api/iteration-tickets").param("openOnly", "true").param("includeReleased", "true")
                         .param("severity", "p1").param("environmentCode", "prod").param("sourceType", "agent_patrol"))
@@ -178,11 +188,16 @@ class IterationTicketControllerTest {
     }
 
     private static IterationTicketResponse sampleResponse(Long id, String status, String label) {
+        return sampleResponse(id, status, label, null);
+    }
+
+    private static IterationTicketResponse sampleResponse(Long id, String status, String label, String impact) {
         var now = LocalDateTime.of(2026, 12, 14, 2, 0);
         return new IterationTicketResponse(
                 id, "TK-20261214-001", "ELK 采集滞留", "P1", status, label,
-                "BL000000", "工作台", "PROD", "workhub-server", "AGENT_CHAT", "agent-1", "自愈工程师", "conv-1", "run-1", null, "sig-1",
-                "现象", "证据", "根因", "建议", "dev1", "qa1", null, null,
+                "BL000000", "工作台", "PROD", "workhub-server", impact == null ? "AGENT_CHAT" : "AGENT_PATROL",
+                "agent-1", "自愈工程师", "conv-1", "run-1", null, "sig-1",
+                "现象", impact, "证据", "根因", "建议", "dev1", "qa1", null, null,
                 false, "workhub-server", null, null, null, null, null, null, null, null,
                 null, false, null, null, null, false, null, null, false, null, null, null,
                 null, null, null, false, null, null, null, null, null, false, null, null, null, null, null,
