@@ -2,7 +2,7 @@ package cn.aslight.workhub.model.ops.signal;
 
 import java.time.LocalDateTime;
 
-/** 信号事件行（REQ-8537152e）。signalType 取 LOG、STATE；status 取 ACTIVE、STOPPED、DISMISSED；reason 取 NEW、SPIKE、RECURRENT、HARD_SIGNAL、KNOWN、STEADY、NONE。activeKey 为 0 时占住“同范围同指纹只有一个未结束事件”的位置。 */
+/** 信号事件行（REQ-8537152e）。signalType 取 LOG、STATE；status 取 ACTIVE、STOPPED；reason 取 NEW、SPIKE、RECURRENT、HARD_SIGNAL、KNOWN、STEADY、NONE。activeKey 为 0 时占住“同范围同指纹只有一个未结束事件”的位置。 */
 public class SignalIncidentEntity {
     private String activity = "NORMAL";
     private Integer spikeCount = 0;
@@ -11,6 +11,7 @@ public class SignalIncidentEntity {
     private LocalDateTime fellAt;
     private Integer recurrenceCount = 0;
     private LocalDateTime stoppedAt;
+    private String disposition;
     private String stopReason;
     private String stoppedBy;
     private LocalDateTime lastObservedAt;
@@ -80,6 +81,8 @@ public class SignalIncidentEntity {
     public void setRecurrenceCount(Integer recurrenceCount) { this.recurrenceCount = recurrenceCount; }
     public LocalDateTime getStoppedAt() { return stoppedAt; }
     public void setStoppedAt(LocalDateTime stoppedAt) { this.stoppedAt = stoppedAt; }
+    public String getDisposition() { return disposition; }
+    public void setDisposition(String disposition) { this.disposition = disposition; }
     public String getStopReason() { return stopReason; }
     public void setStopReason(String stopReason) { this.stopReason = stopReason; }
     public String getStoppedBy() { return stoppedBy; }

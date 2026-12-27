@@ -58,7 +58,7 @@ class SignalIncidentControllerTest {
                 "LOG", "ELK", null, null, "fp-" + id, "BL000012", "PROD", "demo-pay",
                 "ACTIVE", "NEW", T0, T0, 3L, 2, 10L, "订单 123 扣款失败", "java.lang.IllegalStateException", "com.demo.pay.PayService.deduct",
                 "cn.demo.PayService", "订单 <N> 扣款失败", null, 99L, null, null, null, null, true, 1, null, null, null, null,
-                null, null, null, T0, "ACTIVE", 0, 0, null, null, null, null, null);
+                null, null, null, T0, "ACTIVE", 0, 0, null, null, null, null, null, null);
     }
 
     @Test

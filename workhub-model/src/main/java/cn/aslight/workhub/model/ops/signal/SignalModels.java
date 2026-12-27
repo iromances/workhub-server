@@ -71,6 +71,9 @@ public final class SignalModels {
                                      Long totalSignalCount, Long ticketCount, LocalDateTime firstSeenAt) {
     }
 
+    public record IncidentTrend(LocalDateTime start, LocalDateTime end, long intervalSeconds,
+                                List<Long> counts, long expectedCount) {}
+
     public record SignalIncidentResponse(Long id, SignalEventSummary summary, String signalType, String sourceCode,
                                          String monitorType, String objectKey,
                                          String fingerprint, String businessLineCode, String environmentCode, String serviceName,
@@ -83,7 +86,7 @@ public final class SignalModels {
                                          String verificationSummary, LocalDateTime verifiedAt, String dismissedBy,
                                          LocalDateTime dismissedAt, String dismissReason, LocalDateTime createdAt,
                                          String phase, Integer recurrenceCount, Integer spikeCount, LocalDateTime spikedAt,
-                                         LocalDateTime fellAt, LocalDateTime stoppedAt, String stoppedBy, String stopReason) {
+                                         LocalDateTime fellAt, LocalDateTime stoppedAt, String stoppedBy, String stopReason, String disposition) {
     }
 
     /** 事件详情：原始信号行、同指纹的前序轮次与并入记录、同指纹在其他业务线的出现、当前批次。 */

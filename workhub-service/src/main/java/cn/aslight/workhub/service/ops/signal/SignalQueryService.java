@@ -28,6 +28,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -44,6 +45,7 @@ import java.util.regex.Pattern;
 @Service
 public class SignalQueryService {
     static final int MAX_PAGE_SIZE = 200;
+    private static final Set<String> INCIDENT_PHASES = Set.of("DISCOVERED", "RECURRENT", "LIVE", "SPIKE", "FALLING", "STOPPED");
     private static final Set<String> CATEGORIES = Set.of(SignalSupport.CATEGORY_UNKNOWN, SignalSupport.CATEGORY_NOISE, SignalSupport.CATEGORY_KNOWN_ISSUE);
     private static final Set<String> MATCH_TYPES = Set.of("LOGGER", "EXCEPTION");
     /** 消息模板里的占位符，与 {@link SignalFingerprint} 的替换结果一致。 */
@@ -95,6 +97,12 @@ public class SignalQueryService {
     @Transactional(readOnly = true)
     public SignalModels.Page<SignalModels.SignalIncidentResponse> incidents(String line, String environment, String status, String reason,
                                                                            String service, String keyword, int page, int pageSize) {
+        if (status != null && status.contains(",")) {
+            String[] phases = status.split(",", -1);
+            if (phases.length > INCIDENT_PHASES.size() || !INCIDENT_PHASES.containsAll(List.of(phases))) {
+                throw new IllegalArgumentException("事件状态组合无效");
+            }
+        }
         int size = size(pageSize);
         long offset = Math.max(page - 1L, 0) * size;
         return new SignalModels.Page<>(incidents.countEvents(line, environment, status, reason, service, keyword),
@@ -123,6 +131,32 @@ public class SignalQueryService {
         return incidents.listHistory(entity.getBusinessLineCode(), entity.getEnvironmentCode(), entity.getFingerprint(),
                         entity.getId(), HISTORY_SIZE, Math.max(0, page - 1L) * HISTORY_SIZE).stream()
                 .map(SignalQueryService::toResponse).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public SignalModels.IncidentTrend trend(long id) {
+        var event = eventMember(id);
+        var start = event.summary().firstSeenAt();
+        var end = SignalSupport.ACTIVE.equals(event.getStatus()) ? now() : event.getStoppedAt();
+        if (end == null) end = event.getLastSeenAt();
+        if (end.isBefore(start)) end = start;
+        long seconds = java.time.Duration.between(start, end).getSeconds();
+        long step = 60;
+        for (long candidate : new long[]{60, 300, 900, 3600, 21600, 86400, 604800}) {
+            step = candidate;
+            if (seconds / step < 240) break;
+        }
+        if (seconds / step >= 240) step = (seconds / 240 / 86400 + 1) * 86400;
+        int size = (int) (seconds / step) + 1;
+        var counts = new ArrayList<>(java.util.Collections.nCopies(size, 0L));
+        // 日志入库时间沿用平台本地时间，状态流水和事件时间为 UTC。
+        ZoneId zone = SignalSupport.STATE.equals(event.getSignalType()) ? ZoneOffset.UTC : ZoneId.systemDefault();
+        var from = start.atOffset(ZoneOffset.UTC).atZoneSameInstant(zone).toLocalDateTime();
+        var to = end.atOffset(ZoneOffset.UTC).atZoneSameInstant(zone).toLocalDateTime();
+        for (var bucket : incidents.activityCounts(event, from, to, step)) {
+            if (bucket.slot() >= 0 && bucket.slot() < size) counts.set(bucket.slot(), bucket.hits());
+        }
+        return new SignalModels.IncidentTrend(start, end, step, counts, incidents.countThroughRound(event));
     }
 
     private SignalEventView eventMember(long id) {
@@ -417,7 +451,7 @@ public class SignalQueryService {
                 e.getNextDispatchAt(), e.getPendingDispatch(), e.getDispatchCount(), e.getDirectNotifiedAt(), e.getVerificationResult(),
                 e.getVerificationSummary(), e.getVerifiedAt(), e.getDismissedBy(), e.getDismissedAt(), e.getDismissReason(), e.getCreatedAt(),
                 e.getPhase(), e.getRecurrenceCount(), e.getSpikeCount(), e.getSpikedAt(), e.getFellAt(), e.getStoppedAt(), e.getStoppedBy(),
-                e.getStopReason());
+                e.getStopReason(), e.getDisposition());
     }
 
     private static SignalModels.SignalRow toRow(SignalRowEntity row) {

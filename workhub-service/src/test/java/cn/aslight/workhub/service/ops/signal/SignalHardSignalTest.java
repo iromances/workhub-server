@@ -124,7 +124,9 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         merge.ingest();
         assertEquals(SignalSupport.STOPPED, incidentMapper.findById(prod.getId()).getStatus());
         assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(test.getId()).getStatus());
+        assertEquals(1L, queries.trend(prod.getId()).counts().stream().mapToLong(Long::longValue).sum());
         queries.dismiss(prod.getId(), "仅生产噪声", "ops");
+        assertEquals("AUTO", incidentMapper.findById(prod.getId()).getDisposition());
         assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(test.getId()).getStatus());
         assertEquals(SignalSupport.CATEGORY_UNKNOWN, dictionaryMapper.find(LINE, "TEST", "job-1", fp).getCategory());
     }

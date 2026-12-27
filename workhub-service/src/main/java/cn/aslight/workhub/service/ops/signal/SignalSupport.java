@@ -26,7 +26,6 @@ final class SignalSupport {
     static final String ACTIVE = "ACTIVE";
     static final String STOPPED = "STOPPED";
     static final String CLOSED = "CLOSED";
-    static final String DISMISSED = "DISMISSED";
 
     static final String REASON_NEW = "NEW";
     static final String REASON_SPIKE = "SPIKE";
@@ -237,7 +236,7 @@ final class SignalSupport {
      * 每一段都按「复发停止时间」判断，一天里后来的出现都累加进同一段。判定只看本段开始时的样子，不随时间变。
      */
     static boolean cameBack(SignalIncidentEntity incident, SignalIncidentEntity previous, int recurringStopMinutes) {
-        if (incident == null || previous == null || !LOG.equals(incident.getSignalType()) || recurringStopMinutes <= 0) return false;
+        if (incident == null || previous == null || CATEGORY_NOISE.equals(previous.getDisposition()) || !LOG.equals(incident.getSignalType()) || recurringStopMinutes <= 0) return false;
         if (incident.getFirstSeenAt() == null || previous.getLastSeenAt() == null) return false;
         return !previous.getLastSeenAt().isBefore(incident.getFirstSeenAt().minusMinutes(recurringStopMinutes));
     }

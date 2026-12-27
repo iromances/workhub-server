@@ -43,7 +43,7 @@ public class SignalLifecycleService {
     void resolve(SignalIncidentEntity event, String operator, String reason, LocalDateTime now) {
         if (!elk(event)) throw new IllegalArgumentException("只有 ELK 异常可以在此确认已解决");
         if (!SignalSupport.ACTIVE.equals(event.getStatus())) throw new IllegalArgumentException("事件已结束");
-        stop(event, operator, reason, now, now, false);
+        stop(event, operator, reason, now, now, "MANUAL");
     }
 
     /** 手工确认解决或上线复查通过。只接受当前关联且覆盖最后一次异常的结果。 */
@@ -55,7 +55,7 @@ public class SignalLifecycleService {
             if (event == null || !elk(event) || !related(event, ticket) || !SignalSupport.ACTIVE.equals(event.getStatus())) continue;
             if (event.getLastObservedAt() != null && event.getLastObservedAt().isAfter(through)
                     || event.getLastSeenAt().isAfter(through)) continue;
-            stop(event, operator, "工单 " + ticket.getTicketNo() + " " + reason, now, through, false);
+            stop(event, operator, "工单 " + ticket.getTicketNo() + " " + reason, now, through, "TICKET");
         }
     }
 
@@ -92,13 +92,14 @@ public class SignalLifecycleService {
     boolean recovered(SignalIncidentEntity event, String reason, LocalDateTime now, LocalDateTime through) {
         if (elk(event) || through == null || !SignalSupport.ACTIVE.equals(event.getStatus())
                 || event.getLastObservedAt() != null && through.isBefore(event.getLastObservedAt())) return false;
-        return stop(event, "system", reason, now, through, true);
+        return stop(event, "system", reason, now, through, "AUTO");
     }
 
     private boolean stop(SignalIncidentEntity event, String operator, String reason, LocalDateTime now,
-                         LocalDateTime through, boolean automatic) {
+                         LocalDateTime through, String disposition) {
+        boolean automatic = "AUTO".equals(disposition);
         String detail = SignalSupport.abbreviate(reason, 1000);
-        if (incidents.stop(event.getId(), now, operator, detail, through) != 1) return false;
+        if (incidents.stop(event.getId(), now, operator, detail, through, disposition) != 1) return false;
         decisions.recover(event, detail, now.toInstant(ZoneOffset.UTC));
         if (automatic && event.getRelatedTicketId() != null) closePatrolTicket(event, detail, now);
         notifier.audit("SIGNAL_STOP", "SIGNAL_INCIDENT", event.getId().toString(), Map.of(

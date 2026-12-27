@@ -202,7 +202,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         var id = members.getFirst().getId();
         var report = reportCovering(members, "RESOLVED");
         ((ObjectNode) report.path("findings").get(0)).put("verificationStatus", "UNVERIFIED");
-        incidentMapper.stop(id, nowUtc(), "tester", "已解决", nowUtc());
+        incidentMapper.stop(id, nowUtc(), "tester", "已解决", nowUtc(), "MANUAL");
         batchService.settle(batch.getId(), true, null);
         var row = incidentMapper.findById(id);
         assertEquals("STOPPED", row.getStatus());

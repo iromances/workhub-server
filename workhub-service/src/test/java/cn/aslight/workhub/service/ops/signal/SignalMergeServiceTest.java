@@ -56,7 +56,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         var fp = fingerprint("log", "同一错误", STACK);
         var first = incidentMapper.findOpen(LINE, ENV, fp);
         assertEquals(nowUtc().minusMinutes(18), first.getFirstSeenAt());
-        incidentMapper.stop(first.getId(), nowUtc(), "tester", "已解决", nowUtc());
+        incidentMapper.stop(first.getId(), nowUtc(), "tester", "已解决", nowUtc(), "MANUAL");
         clock.advance(120);
         signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
@@ -157,7 +157,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         SignalIncidentEntity first = incidentMapper.list(LINE, ENV, null, null, null, null, 10, 0).getFirst();
         queries.dismiss(first.getId(), "业务校验报错，不是故障", "ops");
         assertEquals(SignalSupport.CATEGORY_NOISE, dictionaryMapper.find(LINE, ENV, SERVICE, first.getFingerprint()).getCategory());
-        assertEquals(SignalSupport.DISMISSED, incidentMapper.findById(first.getId()).getStatus());
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(first.getId()).getStatus());
 
         signal(LINE, SERVICE, "cn.demo.PayService", "订单 999 扣款失败", STACK, null);
         signal(LINE, SERVICE, "cn.demo.PayService", "订单 777 扣款失败", STACK, null);
@@ -341,6 +341,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         var stopped = queries.resolve(firstId, "修复上线并验证", "dev");
         assertEquals("STOPPED", stopped.phase());
         assertEquals("dev", stopped.stoppedBy());
+        assertEquals("MANUAL", stopped.disposition());
         assertEquals(nowUtc(), stopped.stoppedAt());
         assertEquals("修复上线并验证", queries.resolve(firstId, "重试", "other").stopReason());
         clock.advance(1);

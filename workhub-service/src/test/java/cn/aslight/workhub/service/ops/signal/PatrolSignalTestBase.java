@@ -177,6 +177,7 @@ public abstract class PatrolSignalTestBase {
             for (String sql : slowSqlIncidentCleanupStatements()) statement.execute(sql);
             for (String sql : slowSqlTicketCleanupStatements()) statement.execute(sql);
             for (String sql : migrationStatements("V20261227_100000__signal_incident_lifecycle.sql")) statement.execute(sql);
+            for (String sql : migrationStatements("V20261227_210000__signal_incident_disposition.sql")) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -520,7 +521,7 @@ public abstract class PatrolSignalTestBase {
         return migrationStatements("V20261221_010000__patrol_signal_slow_sql_ticket_cleanup.sql");
     }
 
-    private static List<String> migrationStatements(String file) throws Exception {
+    protected static List<String> migrationStatements(String file) throws Exception {
         List<String> statements = new ArrayList<>();
         Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", file);
         if (!Files.isRegularFile(path)) {

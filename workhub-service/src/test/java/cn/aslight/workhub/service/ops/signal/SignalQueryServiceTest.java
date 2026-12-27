@@ -44,6 +44,75 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void migrateNoiseToFinalDisposition() throws Exception {
+        long signal = distinctSignal(0, "历史噪声");
+        merge.ingest();
+        long id = incidentOf(signal).getId();
+        jdbc.update("UPDATE ops_signal_incident SET status='DISMISSED', dismissed_by='ops', dismissed_at=CURRENT_TIMESTAMP, dismiss_reason='误报' WHERE id=?", id);
+        jdbc.execute("ALTER TABLE ops_signal_incident DROP COLUMN disposition");
+        for (String sql : migrationStatements("V20261227_210000__signal_incident_disposition.sql")) jdbc.execute(sql);
+        var result = incidentMapper.findById(id);
+        assertEquals("STOPPED", result.getStatus());
+        assertEquals("NOISE", result.getDisposition());
+        assertEquals("ops", result.getStoppedBy());
+        assertEquals("误报", result.getStopReason());
+        assertEquals(result.getDismissedAt(), result.getStoppedAt());
+        assertFalse(result.getPendingDispatch());
+    }
+
+    @Test
+    void activityTrendCountsBeyondDetailLimitAndEndsAtResolution() {
+        long first = distinctSignal(0, "重复失败");
+        for (int i = 1; i < 55; i++) distinctSignal(0, "重复失败");
+        signal(OTHER_LINE, SERVICE, "cn.demo.Logger0", "重复失败", stackOf(0), null);
+        merge.ingest();
+        long id = incidentOf(first).getId();
+        var resolved = queries.resolve(id, "人工核对", "ops");
+        var trend = queries.trend(id);
+        assertEquals(resolved.stoppedAt(), trend.end());
+        assertEquals(55L, trend.expectedCount());
+        assertEquals(55L, trend.counts().stream().mapToLong(Long::longValue).sum());
+        assertThrows(IllegalArgumentException.class, () -> queries.trend(-1L));
+    }
+
+    @Test
+    void trendIncludesEarlierRoundsAndZeroIntervalsButStopsAtSelectedRound() {
+        long first = distinctSignal(0, "订单 1 失败");
+        merge.ingest();
+        long old = incidentOf(first).getId();
+        queries.resolve(old, "确认修复", "ops");
+        clock.advance(125);
+        long latest = distinctSignal(0, "订单 2 失败");
+        merge.ingest();
+        assertEquals(List.of(1L), queries.trend(old).counts());
+        assertEquals(List.of(1L, 0L, 1L), queries.trend(incidentOf(latest).getId()).counts());
+        clock.advance(86400 * 30);
+        var month = queries.trend(incidentOf(latest).getId());
+        assertTrue(month.counts().size() <= 240);
+        assertEquals(2L, month.counts().getFirst());
+    }
+
+    @Test
+    void multiplePhasesAreFilteredBeforeCountingAndPaging() {
+        long stopped = distinctSignal(0, "已解决");
+        long noise = distinctSignal(1, "已标噪声");
+        distinctSignal(2, "新增");
+        distinctSignal(3, "活跃");
+        distinctSignal(3, "活跃");
+        signal(OTHER_LINE, "other", "org.demo.Other", "其他业务线", null, null);
+        merge.ingest();
+        queries.resolve(incidentOf(stopped).getId(), "已解决", "ops");
+        queries.dismiss(incidentOf(noise).getId(), "噪声", "ops");
+        var defaults = page(LINE, "DISCOVERED,RECURRENT,LIVE,SPIKE,FALLING", null, null, null, 1, 2);
+        assertEquals(2, defaults.total());
+        assertEquals(2, defaults.items().size());
+        assertEquals(2, page(LINE, "STOPPED", null, null, null, 1, 20).total());
+        assertEquals(1, page(LINE, "LIVE,DISCOVERED", null, null, "新增", 1, 20).total());
+        assertEquals(4, page(LINE, null, null, null, null, 1, 20).total());
+        assertThrows(IllegalArgumentException.class, () -> page(LINE, ",", null, null, null, 1, 20));
+    }
+
+    @Test
     void incidentsCanBeFilteredAndPaged() {
         distinctSignal(0, "订单 1 扣款失败");
         distinctSignal(1, "订单 2 扣款失败");
@@ -142,7 +211,10 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
 
         SignalModels.SignalIncidentResponse dismissed = queries.dismiss(mine.getId(), "业务校验报错，不是故障", "ops");
 
-        assertEquals(SignalSupport.DISMISSED, dismissed.status());
+        assertEquals(SignalSupport.STOPPED, dismissed.status());
+        assertEquals("NOISE", dismissed.disposition());
+        assertEquals("ops", dismissed.stoppedBy());
+        assertEquals(dismissed.dismissReason(), dismissed.stopReason());
         assertEquals("ops", dismissed.dismissedBy());
         assertEquals("业务校验报错，不是故障", dismissed.dismissReason());
         assertEquals(1, dictionaryMapper.count(null, null, SignalSupport.CATEGORY_NOISE, null), "仅当前线标噪声");
@@ -309,7 +381,7 @@ class SignalQueryServiceTest extends PatrolSignalTestBase {
         assertFalse(open.getPendingDispatch(), "已知问题不再派人");
 
         queries.categorize(dict.getId(), new SignalModels.SignalCategoryRequest("NOISE", null), "ops");
-        assertEquals(SignalSupport.DISMISSED, incidentMapper.findById(open.getId()).getStatus());
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(open.getId()).getStatus());
         assertThrows(IllegalArgumentException.class, () -> queries.categorize(dict.getId(),
                 new SignalModels.SignalCategoryRequest("WHATEVER", null), "ops"));
         verify(audit).operation(eq("ops"), eq("ops:system-alert:manage"), eq("CATEGORIZE"), eq("SIGNAL_FINGERPRINT"),

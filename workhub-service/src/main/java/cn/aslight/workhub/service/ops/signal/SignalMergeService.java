@@ -425,7 +425,7 @@ public class SignalMergeService {
     private static void linkPrevious(SignalIncidentEntity incident, SignalIncidentEntity previous) {
         if (previous == null) return;
         incident.setPreviousIncidentId(previous.getId());
-        if (!SignalSupport.STOPPED.equals(previous.getStatus())) return;
+        if (SignalSupport.CATEGORY_NOISE.equals(previous.getDisposition()) || !SignalSupport.STOPPED.equals(previous.getStatus())) return;
         incident.setRecurrenceCount(previous.getRecurrenceCount() + 1);
         incident.setRecoveredThrough(previous.getRecoveredThrough());
     }

@@ -255,7 +255,7 @@ public class SignalBatchService {
                 if (SignalSupport.LOG.equals(incident.getSignalType()) && !SignalLifecycleService.elk(incident)
                         && !SignalSupport.XXL_JOB_TASK.equals(incident.getSourceCode())) {
                     if (SignalSupport.RESULT_RESOLVED.equals(result)) {
-                        incidents.stop(incident.getId(), now, "system", "第三方日志核实通过", now);
+                        incidents.stop(incident.getId(), now, "system", "第三方日志核实通过", now, "VERIFIED");
                     } else {
                         incidents.stopIfQuiet(incident.getId(), now.minusMinutes(quietMinutes(incident, params)), now);
                     }

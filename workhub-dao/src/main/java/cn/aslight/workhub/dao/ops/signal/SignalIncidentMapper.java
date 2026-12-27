@@ -26,7 +26,7 @@ public interface SignalIncidentMapper {
             previous_incident_id, related_ticket_id, current_batch_id, last_batch_id, last_dispatched_at, next_dispatch_at,
             pending_dispatch, pending_since, dispatch_count, direct_notified_at, verification_result, verification_summary, verified_at,
             dismissed_by, dismissed_at, dismiss_reason, created_at, updated_at,
-            activity, spike_count, spiked_at, below_since, fell_at, recurrence_count, stopped_at, stop_reason, stopped_by,
+            activity, spike_count, spiked_at, below_since, fell_at, recurrence_count, stopped_at, stop_reason, stopped_by, disposition,
             last_observed_at, recovered_through, normal_count
             """;
 
@@ -120,13 +120,13 @@ public interface SignalIncidentMapper {
     /** 结束一轮，保留最近一轮的占位直至复现，以便串行判定晚到的信号。 */
     @Update("""
             UPDATE ops_signal_incident
-               SET status = 'STOPPED', stopped_at = #{now}, stopped_by = #{operator}, stop_reason = #{reason},
+               SET status = 'STOPPED', stopped_at = #{now}, stopped_by = #{operator}, stop_reason = #{reason}, disposition = #{disposition},
                    recovered_through = #{through}, pending_dispatch = 0, current_batch_id = NULL, pending_since = NULL,
                    next_dispatch_at = NULL, below_since = NULL, normal_count = 0, updated_at = #{now}
              WHERE id = #{id} AND status = 'ACTIVE' AND active_key = 0
             """)
     int stop(@Param("id") long id, @Param("now") LocalDateTime now, @Param("operator") String operator,
-             @Param("reason") String reason, @Param("through") LocalDateTime through);
+             @Param("reason") String reason, @Param("through") LocalDateTime through, @Param("disposition") String disposition);
 
     @Update("""
             UPDATE ops_signal_incident SET activity = #{activity}, spike_count = #{spikeCount}, spiked_at = #{spikedAt},
@@ -235,7 +235,7 @@ public interface SignalIncidentMapper {
     @Update("""
             UPDATE ops_signal_incident
                SET status = 'STOPPED', stopped_at = #{now}, recovered_through = #{now}, stopped_by = 'system',
-                   stop_reason = '达到该日志来源的静默时长', pending_dispatch = 0, pending_since = NULL,
+                   disposition = 'SILENCE', stop_reason = '达到该日志来源的静默时长', pending_dispatch = 0, pending_since = NULL,
                    next_dispatch_at = NULL, below_since = NULL, updated_at = #{now}
              WHERE id = #{id} AND status = 'ACTIVE' AND last_seen_at < #{threshold}
                AND signal_type = 'LOG' AND source_code NOT IN ('ELK','ELK_SLOW_SQL','XXL_JOB_TASK')
@@ -252,7 +252,8 @@ public interface SignalIncidentMapper {
     /** 人工标为噪声：事件关闭，不再派。 */
     @Update("""
             UPDATE ops_signal_incident
-               SET status = 'DISMISSED', active_key = id, pending_dispatch = 0, pending_since = NULL, next_dispatch_at = NULL, current_batch_id = NULL,
+               SET status = 'STOPPED', disposition = 'NOISE', stopped_at = #{now}, stopped_by = #{operator},
+                   stop_reason = LEFT(#{reason}, 1000), active_key = id, pending_dispatch = 0, pending_since = NULL, next_dispatch_at = NULL, current_batch_id = NULL,
                    dismissed_by = #{operator}, dismissed_at = #{now}, dismiss_reason = #{reason}, updated_at = #{now}
              WHERE id = #{id} AND status = 'ACTIVE'
             """)
@@ -311,17 +312,20 @@ public interface SignalIncidentMapper {
              <where>
               <if test="businessLineCode != null and businessLineCode != ''"> AND business_line_code = #{businessLineCode}</if>
               <if test="environmentCode != null and environmentCode != ''"> AND environment_code = #{environmentCode}</if>
-              <choose>
-                <when test="status == 'UNVERIFIED'">
-                  AND status = 'ACTIVE'
-                  AND (verification_result = 'UNVERIFIED' OR pending_dispatch = 1 OR current_batch_id IS NOT NULL)
-                </when>
-                <when test="status == 'DISCOVERED'"> AND status = 'ACTIVE' AND signal_count = 1 AND recurrence_count = 0</when>
-                <when test="status == 'RECURRENT'"> AND status = 'ACTIVE' AND signal_count = 1 AND recurrence_count > 0</when>
-                <when test="status == 'SPIKE' or status == 'FALLING'"> AND status = 'ACTIVE' AND activity = #{status}</when>
-                <when test="status == 'LIVE'"> AND status = 'ACTIVE' AND signal_count > 1 AND activity = 'NORMAL'</when>
-                <when test="status != null and status != ''"> AND status = #{status}</when>
-              </choose>
+              <if test="status != null and status != ''">
+                <foreach collection='status.split(",")' item="phase" open="AND (" separator=" OR " close=")">
+                  <choose>
+                    <when test="phase == 'UNVERIFIED'">
+                      status = 'ACTIVE' AND (verification_result = 'UNVERIFIED' OR pending_dispatch = 1 OR current_batch_id IS NOT NULL)
+                    </when>
+                    <when test="phase == 'DISCOVERED'">status = 'ACTIVE' AND signal_count = 1 AND recurrence_count = 0</when>
+                    <when test="phase == 'RECURRENT'">status = 'ACTIVE' AND signal_count = 1 AND recurrence_count > 0</when>
+                    <when test="phase == 'SPIKE' or phase == 'FALLING'">status = 'ACTIVE' AND activity = #{phase}</when>
+                    <when test="phase == 'LIVE'">status = 'ACTIVE' AND signal_count > 1 AND activity = 'NORMAL'</when>
+                    <otherwise>status = #{phase}</otherwise>
+                  </choose>
+                </foreach>
+              </if>
               <if test="reason != null and reason != ''"> AND reason = #{reason}</if>
               <if test="serviceName != null and serviceName != ''"> AND service_name = #{serviceName}</if>
               <if test="keyword != null and keyword != ''">
@@ -330,6 +334,48 @@ public interface SignalIncidentMapper {
               </if>
              </where>
             """;
+
+    record ActivityCount(int slot, long hits) {}
+
+    // 和事件列表使用同一业务线、环境、指纹。先按事件编号限定轮次，再汇总完整明细。
+    String TREND_SCOPE = """
+              JOIN ops_signal_incident i ON i.id = s.incident_id
+             WHERE i.business_line_code = #{event.businessLineCode} AND i.environment_code = #{event.environmentCode}
+               AND i.fingerprint = #{event.fingerprint} AND i.id &lt;= #{event.id}
+            """;
+
+    @Select("<script>" + """
+            SELECT FLOOR(TIMESTAMPDIFF(SECOND, CAST(#{start} AS DATETIME), sampled_at) / #{step}) AS slot, COUNT(*) AS hits
+              FROM (
+               <choose>
+                <when test="event.signalType == 'STATE'">
+                  SELECT LEAST(s.created_at, s.processed_at) AS sampled_at FROM ops_monitor_status_transition s
+            """ + TREND_SCOPE + """
+                   AND s.to_status = 'ERROR'
+                  UNION ALL
+                  SELECT LEAST(s.confirmed_at, s.confirmation_processed_at) AS sampled_at FROM ops_monitor_status_transition s
+            """ + TREND_SCOPE + """
+                   AND s.to_status = 'ERROR' AND s.confirmation_processed_at IS NOT NULL
+                </when>
+                <otherwise>
+                  SELECT s.created_at AS sampled_at FROM ops_system_alert_event s
+            """ + TREND_SCOPE + """
+                </otherwise>
+               </choose>
+              ) samples
+             WHERE sampled_at BETWEEN #{start} AND #{end}
+             GROUP BY slot ORDER BY slot
+            </script>
+            """)
+    List<ActivityCount> activityCounts(@Param("event") SignalIncidentEntity event, @Param("start") LocalDateTime start,
+                                       @Param("end") LocalDateTime end, @Param("step") long step);
+
+    @Select("""
+            SELECT COALESCE(SUM(signal_count), 0) FROM ops_signal_incident
+             WHERE business_line_code = #{businessLineCode} AND environment_code = #{environmentCode}
+               AND fingerprint = #{fingerprint} AND id <= #{id}
+            """)
+    long countThroughRound(SignalIncidentEntity event);
 
     // 按事件分组，先取当前轮次，再做状态、原因、关键词筛选与分页。旧轮不能把已复现的事件带回“已停止”中。
     // 仅按轮次自增编号确定先后，补采日志可能改变旧轮的 last_seen_at。

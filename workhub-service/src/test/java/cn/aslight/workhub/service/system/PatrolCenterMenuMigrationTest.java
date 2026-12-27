@@ -226,6 +226,22 @@ class PatrolCenterMenuMigrationTest {
         assertEquals(state, PermissionTestSchema.fullState(jdbc));
     }
 
+    @Test
+    void ticketCenterKeepsLinksAndOnlyAddsTheDirectoryToViewers() throws Exception {
+        var sql = PermissionTestSchema.statements("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261227_220000__ticket_center_ops.sql");
+        var expected = PermissionTestSchema.grantsByRole(jdbc);
+        expected.values().stream().filter(codes -> codes.contains("demand:ticket:view")).forEach(codes -> codes.add("ops:view"));
+        sql.forEach(jdbc::execute);
+        assertEquals(expected, PermissionTestSchema.grantsByRole(jdbc));
+        var menus = PermissionRules.buildMenus(menuNodes(jdbc), Set.of("ops:view", "demand:ticket:view"));
+        assertEquals(List.of("ops:view"), keys(menus));
+        assertEquals(List.of("demand:ticket:view"), keys(menus.getFirst().children()));
+        assertEquals("/demands/tickets", stringColumn(PermissionTestSchema.permission(jdbc, "demand:ticket:view"), "route_path"));
+        var state = PermissionTestSchema.fullState(jdbc);
+        sql.forEach(jdbc::execute);
+        assertEquals(state, PermissionTestSchema.fullState(jdbc));
+    }
+
     private static List<SysPermissionEntity> menuNodes(JdbcTemplate template) {
         return template.query("SELECT * FROM sys_permission WHERE permission_type IN ('DIR', 'MENU') AND enabled = 1 ORDER BY sort_order, id",
                 (row, index) -> {
