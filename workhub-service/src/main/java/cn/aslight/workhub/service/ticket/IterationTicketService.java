@@ -18,6 +18,7 @@ import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.project.ProjectInvolvedSystemEntity;
 import cn.aslight.workhub.model.ticket.*;
 import cn.aslight.workhub.service.agent.AgentJenkinsPolicy;
+import cn.aslight.workhub.service.agent.AgentReportContract;
 import cn.aslight.workhub.service.agent.FindingDecision;
 import cn.aslight.workhub.service.agent.PatrolReportAction;
 import cn.aslight.workhub.service.ops.signal.SignalBinding;
@@ -552,7 +553,7 @@ public class IterationTicketService {
         ticket.setSourceRunId(runId);
         ticket.setSourceReportId(reportId);
         ticket.setLastSeenAt(candidate.lastSeenAt());
-        ticket.setEvidenceSummary(abbreviate(evidenceOf(report, candidate.key()), 12000));
+        ticket.setEvidenceSummary(abbreviate(AgentReportContract.findingEvidence(report, candidate.key()), 12000));
         ticket.setUpdatedAt(now);
         var author = attribution.fill(ticket, candidate.finding().path("introducer"));
         // 信号入库时已关联并计数，核实报告只能补证。
@@ -608,7 +609,7 @@ public class IterationTicketService {
         entity.setSourceReportId(reportId);
         entity.setSignature(signature);
         entity.setProblemSummary(abbreviate(trimToNull(finding.path("trigger").asText()), 4000));
-        entity.setEvidenceSummary(abbreviate(trimToNull(evidenceOf(report, finding.path("key").asText())), 12000));
+        entity.setEvidenceSummary(abbreviate(AgentReportContract.findingEvidence(report, candidate.key()), 12000));
         entity.setRootCause(abbreviate(trimToNull(finding.path("analysis").asText()), 4000));
         entity.setFixSuggestion(abbreviate(trimToNull(finding.path("recommendation").asText()), 4000));
         entity.setOccurrenceCount(1);
@@ -634,18 +635,6 @@ public class IterationTicketService {
                     "数字员工「" + agentName + "」巡检发现的问题已自动建单，疑似由你提交的代码引入，请及时跟进。"));
         }
         return entity;
-    }
-
-    /** 挂在该问题上的证据（source：result 逐条）。 */
-    private static String evidenceOf(JsonNode report, String findingKey) {
-        StringBuilder evidence = new StringBuilder();
-        for (JsonNode item : report.path("evidence")) {
-            if ("FINDING".equals(item.path("targetType").asText()) && findingKey.equals(item.path("targetKey").asText())) {
-                if (!evidence.isEmpty()) evidence.append('\n');
-                evidence.append(item.path("source").asText()).append("：").append(item.path("result").asText());
-            }
-        }
-        return evidence.toString();
     }
 
     private static String attributionNote(IterationTicketIntroducerResponse introducer) {

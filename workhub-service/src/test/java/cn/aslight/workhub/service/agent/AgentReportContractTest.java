@@ -94,6 +94,21 @@ class AgentReportContractTest {
         ((ObjectNode)result.path("report").path("findings").get(0)).put("verificationStatus","UNVERIFIED");
         assertEquals(0,AgentReportContract.problems(result).size());
     }
+    @Test void bothPatrolContractsSeparateUserFacingFactsFromTraceInformation() throws Exception {
+        for (String text : new String[]{AgentReportContract.SCHEMA, AgentReportContract.SCHEMA_V3}) {
+            var fields = new ObjectMapper().readTree(text).at("/properties/report/properties");
+            var finding = fields.at("/findings/items/properties");
+            assertTrue(finding.at("/trigger/description").asText().contains("影响"));
+            assertTrue(finding.at("/analysis/description").asText().contains("待核实"));
+            assertTrue(finding.at("/recommendation/description").asText().contains("换行"));
+            String result = fields.at("/evidence/items/properties/result/description").asText();
+            assertTrue(result.contains("关键证据") && result.contains("工具名") && result.contains("库表"));
+        }
+        var report = fixture();
+        ((ObjectNode) report.at("/report/evidence/0")).put("source", "run_readonly_query / db-prod.example.logs")
+                .put("result", "任务 94 未执行。");
+        assertEquals("任务 94 未执行。", AgentReportContract.problems(report).at("/0/evidence").asText());
+    }
     @Test void schemaCarriesChineseWritingGuidelinesForKeyFields() throws Exception {
         var schema = new ObjectMapper().readTree(AgentReportContract.SCHEMA);
         assertFalse(schema.path("description").asText().isBlank());

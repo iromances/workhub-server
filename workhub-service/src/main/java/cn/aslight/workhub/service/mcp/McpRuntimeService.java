@@ -1431,6 +1431,10 @@ public class McpRuntimeService {
             registry.register("create_issue",
                     "Create one ticket under Demands -> Ticket Center (需求管理 -> 工单中心) ONLY when the user explicitly asks to create a ticket for a finding or problem. "
                             + "Pass title, severity (P0/P1/P2/P3), and structured context (problemSummary or description, evidenceSummary, rootCause, fixSuggestion, optional businessLineCode/environmentCode/systemName/repoName/branchName/signature). "
+                            + "工单用简明中文。现象用一两句话说明时间、影响和关键数字，根因区分已证实原因与待核实推测。"
+                            + "建议按处理顺序、关键证据按支持结论的事实，各列 1 至 3 条，分条换行，不重复或编造。"
+                            + "标题和正文不写工具名、环境代号、数据库或库表字段名、查询语句、地址及原始日志。"
+                            + "业务线和环境仍按授权范围填入专用字段。 "
                             + "The platform automatically attaches the current employee, conversation, turn and report, deduplicates active tickets by (businessLineCode, signature), and returns ticketNo plus pagePath.",
                     typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2", "P3")
                             .optionalText("problemSummary").optionalText("description")

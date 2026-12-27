@@ -644,7 +644,7 @@ class IterationTicketServiceTest {
         assertEquals("scf-order", t1.systemName());
         assertEquals("scf-order", t1.repoName());
         assertEquals("触发 F1", t1.problemSummary());
-        assertEquals("ELK：3 条 ERROR：F1", t1.evidenceSummary());
+        assertEquals("3 条 ERROR：F1", t1.evidenceSummary());
         assertEquals("原因 F1", t1.rootCause());
         assertEquals("建议 F1", t1.fixSuggestion());
         assertEquals("agent-patrol", t1.sourceAgentId());
@@ -685,6 +685,38 @@ class IterationTicketServiceTest {
         verify(agentMapper).insertEvent(event.capture());
         assertEquals(IterationTicketService.INGEST_EVENT_KEY, event.getValue().eventKey());
         assertEquals("REPORT_TICKETS_INGESTED", event.getValue().kind());
+    }
+
+    @Test
+    void ticketKeepsOnlyDistinctFactsOfItsFindingOnCreationAndMerge() {
+        var report = report(finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-facts", null),
+                finding("F2", "P1", "VERIFIED", "RESOLVED", "SYSTEM_ALERT", "other", null));
+        var evidence = (tools.jackson.databind.node.ArrayNode) report.path("evidence");
+        var first = (tools.jackson.databind.node.ObjectNode) evidence.get(0);
+        first.put("source", "run_readonly_query / db-prod.example.task_log")
+                .put("result", " 14 次调度失败。 ");
+        evidence.addObject().put("targetType", "CHECK").put("targetKey", "F1")
+                .put("source", "检查项").put("result", "不属于该问题");
+        evidence.addObject().put("targetType", "REPORT").put("source", "报告").put("result", "整份报告的结论");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", " ").put("result", "缺少来源的结果");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "空结果").put("result", " ");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "监测记录").put("result", "14 次调度失败。");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "任务历史").put("result", "任务 94 未执行。");
+        when(reportService.findings(anyString())).thenReturn(report);
+        patrolRun("run-new", "COMPLETED", "BL000001", "conv-new");
+        assertEquals(1, service.ingestReport("run-new").created());
+        assertEquals("14 次调度失败。\n任务 94 未执行。", ticketBySignature("sig-facts").getEvidenceSummary());
+        assertEquals("run_readonly_query / db-prod.example.task_log", first.path("source").asText());
+        assertEquals(" 14 次调度失败。 ", first.path("result").asText());
+
+        first.put("result", "最近一次调度成功。");
+        patrolRun("run-merge", "COMPLETED", "BL000001", "conv-merge");
+        assertEquals(1, service.ingestReport("run-merge").merged());
+        assertEquals("最近一次调度成功。\n14 次调度失败。\n任务 94 未执行。", ticketBySignature("sig-facts").getEvidenceSummary());
     }
 
     @Test
