@@ -11,13 +11,18 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import java.net.URI;
 import java.util.*;
+import java.util.regex.Pattern;
+import static cn.aslight.workhub.model.intake.IntakeTestDeployment.*;
 
 /** 提测只操作已登记的测试 Job；合测只写自有测试分支，生产和研发分支均不修改。 */
 @Service
 public class IntakeTestDeploymentService {
+    /** 容器任务里会改变发布语义的两个开关，提测只会把它们显式关掉。 */
+    private static final Set<String> SAFETY_PARAMETERS = Set.of("CHECK_ONLY", "FORCE_DEPLOY");
     private final IntakeTestDeploymentMapper deployments;
     private final IntakeMapper intakes;
     private final DevelopmentAnalysisMapper analyses;
@@ -229,29 +234,97 @@ public class IntakeTestDeploymentService {
     }
 
     static void validateBinding(Binding b) {
-        String env = b.environmentCode() == null ? "" : b.environmentCode().trim().toUpperCase();
-        String prefix = env.toLowerCase() + "-";
-        if (env.isEmpty() || "PROD".equals(env) || b.jobName() == null || !b.jobName().startsWith(prefix)
-            || !b.jobName().matches(prefix + "[A-Za-z0-9_-]+") || b.deployTarget() == null || !b.deployTarget().startsWith(prefix)
-            || b.serverAddress() == null || b.serverAddress().isBlank() || b.publicBranch() == null || b.publicBranch().isBlank())
+        String env = b.environmentCode() == null ? "" : b.environmentCode().trim().toUpperCase(Locale.ROOT);
+        String prefix = env.toLowerCase(Locale.ROOT) + "-";
+        boolean kubernetes = isKubernetes(b);
+        // 容器任务没有部署主机，目标由命名空间确定，不要求 serverAddress。
+        boolean addressMissing = !kubernetes && (b.serverAddress() == null || b.serverAddress().isBlank());
+        // 目标：容器任务是命名空间，按环境前缀命名（test-ol、sit-ol）；旧环境任务是 Job 环境参数里的一个选项（主机或别名），
+        // 提交时原样传给 Jenkins，所以只要不是生产目标即可，是否在选项里由 validateJob 对照 Job 定义核实。
+        boolean targetMissing = b.deployTarget() == null || b.deployTarget().isBlank() || productionLike(b.deployTarget())
+                || kubernetes && !b.deployTarget().startsWith(prefix);
+        // 测试 Job：以 test- 开头，或沿用按环境前缀命名的写法（sit-xxx）。容器任务一个 Job 管多个命名空间，Job 名不带环境字样；
+        // 智能柜、叉车的旧环境任务也是 test- 前缀、用环境参数区分 SIT/DEV/测试主机。
+        boolean jobMissing = b.jobName() == null || !b.jobName().matches("(test-|" + Pattern.quote(prefix) + ")[A-Za-z0-9_-]+");
+        if (env.isEmpty() || productionLike(env) || jobMissing || targetMissing || addressMissing
+                || b.publicBranch() == null || b.publicBranch().isBlank())
             throw new IllegalArgumentException("提测只允许明确登记的非生产测试 Job 和测试目标，禁止生产发布");
+        validateParameters(b);
+    }
+
+    /** 名字里带 prod 的目标按生产对待，宁可拒绝。 */
+    static boolean productionLike(String target) {
+        return target != null && target.toLowerCase(Locale.ROOT).contains("prod");
+    }
+
+    /** 平台与参数映射的结构预检：参数名合法、几类参数不重名，预演和强制覆盖只能是关闭。 */
+    static void validateParameters(Binding b) {
+        String platform = b.platform() == null || b.platform().isBlank() ? PLATFORM_VM : b.platform().trim().toUpperCase();
+        if (!Set.of(PLATFORM_VM, PLATFORM_K8S).contains(platform))
+            throw new IllegalArgumentException("未知的测试发布平台：" + b.platform());
+        if (isKubernetes(b) && (b.jobParameters() == null || b.jobParameters().environment() == null || b.jobParameters().environment().isBlank()))
+            throw new IllegalArgumentException("容器任务绑定必须声明环境参数名");
+        var owners = new HashMap<String, String>();
+        for (var entry : Map.of("分支参数", branchParameter(b), "环境参数", environmentParameter(b)).entrySet())
+            requireParameterName(owners, entry.getKey(), entry.getValue());
+        for (var entry : publicBranchParameters(b).entrySet()) requireParameterName(owners, "公共依赖分支参数", entry.getKey());
+        for (String reserved : SAFETY_PARAMETERS) {
+            if (owners.containsKey(reserved)) {
+                throw new IllegalArgumentException(reserved + " 是提测保留开关，不能映射为分支或环境参数");
+            }
+        }
+        for (var entry : fixedParameters(b).entrySet()) {
+            requireParameterName(owners, "固定参数", entry.getKey());
+            String value = entry.getValue();
+            if (value == null || value.length() > 4000 || value.indexOf('\0') >= 0)
+                throw new IllegalArgumentException("Jenkins 固定参数非法：" + entry.getKey());
+            if (SAFETY_PARAMETERS.contains(entry.getKey()) && !"false".equals(value))
+                throw new IllegalArgumentException(entry.getKey() + " 只能是 false，提测不预演也不强制覆盖进行中的发布");
+        }
+    }
+
+    private static void requireParameterName(Map<String, String> owners, String kind, String name) {
+        if (name == null || !name.matches("[A-Za-z_][A-Za-z0-9_-]{0,63}"))
+            throw new IllegalArgumentException("Jenkins 参数名称非法：" + kind);
+        String previous = owners.putIfAbsent(name, kind);
+        if (previous != null) throw new IllegalArgumentException("Jenkins " + previous + "与" + kind + "不能重名：" + name);
     }
 
     private void validateJob(Binding binding, AgentJenkinsClient.Target target) {
         var job = jenkins.testJobDefinition(target);
         if (!binding.jobName().equals(job.path("fullName").asText()) || !job.path("buildable").asBoolean())
             throw new IllegalArgumentException("测试 Job 不可构建或身份不符");
-        var names = new HashSet<String>(); boolean targetConfirmed = false;
+        var names = new HashSet<String>(); JsonNode environmentDefinition = null;
+        String environment = environmentParameter(binding);
         for (String section : List.of("actions", "property")) for (var property : job.path(section))
             for (var parameter : property.path("parameterDefinitions")) {
                 String name = parameter.path("name").asText(); names.add(name);
-                if ("deploy_test_env".equals(name)) {
-                    var choices = parameter.path("choices");
-                    targetConfirmed = choices.isArray() && choices.size() == 1 && binding.deployTarget().equals(choices.get(0).asText());
+                if (environment.equals(name)) {
+                    // Jenkins 可能在 actions 和 property 重复返回同一参数，不能用后一组覆盖前一组生产选项。
+                    if (environmentDefinition != null && !environmentDefinition.path("choices").equals(parameter.path("choices"))) {
+                        throw new IllegalArgumentException("测试环境参数存在不一致的选项，未触发构建");
+                    }
+                    environmentDefinition = parameter;
                 }
             }
-        if (!targetConfirmed || !names.containsAll(List.of("deploy_test_env", "project_branch", "thctay_public_branch")))
-            throw new IllegalArgumentException("Job 参数或唯一测试目标无法核实，未触发构建");
+        boolean targetConfirmed = false;
+        if (environmentDefinition != null) {
+            var choices = environmentDefinition.path("choices");
+            if (choices.isArray() && !choices.isEmpty()) {
+                // 两类任务都按环境参数的选项区分目标：容器任务是命名空间，旧环境任务是主机或别名。
+                // 登记的目标须是其中一个选项；选项里混有生产目标时整个 Job 不用于提测。
+                boolean mixed = false;
+                for (var choice : choices) {
+                    if (productionLike(choice.asText())) mixed = true;
+                    if (binding.deployTarget().equals(choice.asText())) targetConfirmed = true;
+                }
+                if (mixed) targetConfirmed = false;
+            }
+        }
+        var required = new HashSet<>(publicBranchParameters(binding).keySet());
+        required.add(branchParameter(binding)); required.add(environment);
+        if (!targetConfirmed || !names.containsAll(required))
+            throw new IllegalArgumentException("Job 参数或登记的测试目标无法核实，未触发构建");
     }
 
     private AgentJenkinsClient.Target target(Binding binding) {

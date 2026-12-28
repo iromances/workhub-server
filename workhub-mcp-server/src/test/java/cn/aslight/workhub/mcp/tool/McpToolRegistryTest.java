@@ -186,4 +186,46 @@ class McpToolRegistryTest {
         }
         assertTrue(checked.containsAll(List.of("typed", "nested", "run_readonly_query")), checked.toString());
     }
+
+    /** REQ-78c9b901：基础注册表只负责把 K8s 目标列进发现结果；工具本身由运行时注册（要解密令牌），这里没有令牌。 */
+    @Test
+    void kubernetesTargetsAppearInDiscoveryOnlyWhenRegisteredAndNeverWithTheirCertificate() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        var catalog = mapper.convertValue(Map.of(
+                "businessLines", List.of(Map.of("code", "BL000005", "name", "智能柜"), Map.of("code", "BL000006", "name", "物流平台")),
+                "environments", List.of(), "serverTargets", List.of(), "databaseTargets", List.of(),
+                "knowledge", Map.of(), "gitlab", Map.of(),
+                "kubernetesTargets", List.of(java.util.stream.Stream.of(
+                        Map.entry("key", "bl000005-test-k8s-test-ol"), Map.entry("clusterId", 7),
+                        Map.entry("clusterName", "测试集群"), Map.entry("businessLineCodes", List.of("BL000005")),
+                        Map.entry("environmentCode", "TEST"), Map.entry("name", "设备测试目标"), Map.entry("namespace", "test-ol"),
+                        Map.entry("apiBaseUrl", "https://rancher.example.com/k8s/clusters/c-1"),
+                        Map.entry("caCertPem", "-----BEGIN CERTIFICATE-----"), Map.entry("workloads", List.of("ol-gateway")),
+                        Map.entry("profiles", List.of(Map.of("key", "diagnostic", "maxLines", 200, "timeoutSeconds", 10,
+                                "maxBytes", 65536, "maxEvents", 50))))
+                        .collect(java.util.stream.Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> a, java.util.LinkedHashMap::new)))),
+                McpResourceCatalog.class);
+        McpToolRegistry registry = McpToolRegistry.firstVersion(catalog, mapper);
+
+        JsonNode targets = mapper.valueToTree(registry.call("list_mcp_targets", mapper.readTree("{}")));
+        assertEquals("bl000005-test-k8s-test-ol", targets.at("/kubernetesTargets/0/key").asText());
+        assertEquals(List.of("ol-gateway"), mapper.convertValue(targets.at("/kubernetesTargets/0/workloads"), List.class));
+        assertEquals(List.of("diagnostic"), mapper.convertValue(targets.at("/kubernetesTargets/0/profiles"), List.class));
+        String listed = targets.at("/kubernetesTargets").toString();
+        assertFalse(listed.contains("caCertPem"), "发现结果不带 CA 与入口地址");
+        assertFalse(listed.contains("apiBaseUrl"));
+        JsonNode owner = mapper.valueToTree(registry.call("get_business_line_context", mapper.readTree("{\"businessLine\":\"智能柜\"}")));
+        assertEquals(1, owner.at("/kubernetesTargets").size());
+        JsonNode other = mapper.valueToTree(registry.call("get_business_line_context", mapper.readTree("{\"businessLine\":\"物流平台\"}")));
+        assertFalse(other.has("kubernetesTargets"));
+
+        // 没有登记 K8s 目标时输出与原来一致，也不出现 K8s 工具
+        McpToolRegistry plain = McpToolRegistry.firstVersion(
+                new McpResourceCatalog(List.of(), List.of(), List.of(), List.of(), Map.of(), Map.of()), mapper);
+        assertFalse(mapper.valueToTree(plain.call("list_mcp_targets", mapper.readTree("{}"))).has("kubernetesTargets"));
+        for (JsonNode tool : plain.listTools()) {
+            assertFalse(tool.path("name").asText().startsWith("get_k8s_") || tool.path("name").asText().equals("list_k8s_events")
+                    || tool.path("name").asText().equals("read_k8s_pod_logs"), tool.toString());
+        }
+    }
 }

@@ -45,7 +45,7 @@ public class McpToolRegistry {
                 new CommandPolicyGuard(),
                 auditLogger
         );
-        registry.register("list_mcp_targets", "List business lines, environments, database targets and server targets.",
+        registry.register("list_mcp_targets", "List business lines, environments, database targets, server targets and, when registered, Kubernetes targets.",
                 registry.emptySchema(), ToolAnnotations.readOnly(false), ignored -> registry.targetSummary(catalog));
         registry.register("get_business_line_context", "Get GitLab, system, knowledge, database and server context for a business line.",
                 registry.objectSchema("businessLine"), ToolAnnotations.readOnly(false),
@@ -187,18 +187,45 @@ public class McpToolRegistry {
     }
 
     private Map<String, Object> targetSummary(McpResourceCatalog catalog) {
-        return Map.of(
-                "businessLines", catalog.businessLines(),
-                "environments", catalog.environments(),
-                "databaseTargets", catalog.databaseTargets().stream()
-                        .map(target -> databaseTargetSummary(catalog, target))
-                        .toList(),
-                "serverTargets", catalog.serverTargets().stream()
-                        .map(target -> serverTargetSummary(catalog, target))
-                        .toList(),
-                "knowledge", catalog.knowledge(),
-                "gitlab", catalog.gitlab()
-        );
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("businessLines", catalog.businessLines());
+        summary.put("environments", catalog.environments());
+        summary.put("databaseTargets", catalog.databaseTargets().stream()
+                .map(target -> databaseTargetSummary(catalog, target))
+                .toList());
+        summary.put("serverTargets", catalog.serverTargets().stream()
+                .map(target -> serverTargetSummary(catalog, target))
+                .toList());
+        summary.put("knowledge", catalog.knowledge());
+        summary.put("gitlab", catalog.gitlab());
+        return kubernetesSection(summary, catalog);
+    }
+
+    /** 有登记 K8s 目标时才带这一段，没有登记的部署输出与原来一致。K8s 工具本身由运行时注册：要按 clusterId 解密令牌。 */
+    public static Map<String, Object> kubernetesSection(Map<String, Object> target, McpResourceCatalog catalog) {
+        return kubernetesSection(target, catalog.kubernetesTargets());
+    }
+
+    public static Map<String, Object> kubernetesSection(Map<String, Object> target,
+                                                        List<McpResourceCatalog.KubernetesTarget> targets) {
+        if (!targets.isEmpty()) {
+            target.put("kubernetesTargets", targets.stream().map(McpToolRegistry::kubernetesTargetSummary).toList());
+        }
+        return target;
+    }
+
+    public static Map<String, Object> kubernetesTargetSummary(McpResourceCatalog.KubernetesTarget target) {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("key", target.key());
+        summary.put("clusterId", target.clusterId());
+        summary.put("clusterName", target.clusterName());
+        summary.put("businessLineCodes", target.businessLineCodes());
+        summary.put("environmentCode", target.environmentCode());
+        summary.put("name", target.name());
+        summary.put("namespace", target.namespace());
+        summary.put("workloads", target.workloads());
+        summary.put("profiles", target.profiles().stream().map(McpResourceCatalog.KubernetesProfile::key).toList());
+        return summary;
     }
 
     private Map<String, Object> businessLineContext(McpResourceCatalog catalog, String businessLine) {
@@ -214,6 +241,9 @@ public class McpToolRegistry {
         context.put("serverTargets", catalog.serverTargets().stream()
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .map(target -> serverTargetSummary(catalog, target))
+                .toList());
+        kubernetesSection(context, catalog.kubernetesTargets().stream()
+                .filter(target -> matchesBusinessLine(target.businessLineCodes(), matched))
                 .toList());
         return context;
     }

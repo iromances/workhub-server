@@ -569,6 +569,51 @@ class McpResourceServiceTest {
         assertEquals(List.of("assets-saps", "assets-admin"), businessLineSummary.get("involvedSystems"));
     }
 
+    @Test
+    void catalog_shouldCarryKubernetesTargetsWithTheirBusinessLinesAndEnvironments() {
+        McpResourceMapper mapper = mock(McpResourceMapper.class);
+        McpK8sService kubernetes = mock(McpK8sService.class);
+        McpResourceService service = new McpResourceService(
+                mapper,
+                new McpCryptoService(testProperties()),
+                mock(McpBastionService.class),
+                mock(BusinessLineMapper.class),
+                mock(ProjectInvolvedSystemMapper.class),
+                mock(SysConfigService.class)
+        );
+        when(mapper.findAll(isNull(), isNull(), isNull(), isNull(), anyBoolean())).thenReturn(List.of());
+        // 没接入 K8s 目标时目录照常带这个字段，只是为空
+        assertTrue(service.catalog().kubernetesTargets().isEmpty());
+
+        service.bindKubernetes(kubernetes);
+        Map<String, Object> testTarget = new java.util.LinkedHashMap<>();
+        testTarget.put("key", "bl000005-test-k8s-test-ol");
+        testTarget.put("businessLineCodes", List.of("BL000005"));
+        testTarget.put("environmentCode", "TEST");
+        testTarget.put("namespace", "test-ol");
+        List<Map<String, Object>> published = new java.util.ArrayList<>(List.of(testTarget));
+        // 每次取一份拷贝，和真实实现一样不把可变列表交给缓存
+        when(kubernetes.catalogTargets()).thenAnswer(invocation -> new java.util.ArrayList<>(published));
+
+        McpCatalogResponse catalog = service.catalog();
+
+        assertEquals(1, catalog.kubernetesTargets().size());
+        assertEquals("test-ol", catalog.kubernetesTargets().getFirst().get("namespace"));
+        assertTrue(catalog.businessLines().stream().anyMatch(line -> "BL000005".equals(line.get("code"))));
+        assertTrue(catalog.environments().stream().anyMatch(environment -> "TEST".equals(environment.get("code"))));
+
+        // K8s 目标变更后由 McpK8sService 触发失效；失效前读缓存，失效后读到新目录
+        ArgumentCaptor<Runnable> invalidator = ArgumentCaptor.forClass(Runnable.class);
+        verify(kubernetes).bindCatalogInvalidator(invalidator.capture());
+        published.add(Map.of("key", "bl000005-test-k8s-sit-ol", "businessLineCodes", List.of("BL000005"),
+                "environmentCode", "SIT"));
+        assertEquals(1, service.catalog().kubernetesTargets().size());
+        invalidator.getValue().run();
+        McpCatalogResponse refreshed = service.catalog();
+        assertEquals(2, refreshed.kubernetesTargets().size());
+        assertTrue(refreshed.environments().stream().anyMatch(environment -> "SIT".equals(environment.get("code"))));
+    }
+
     private McpResourceSaveRequest databaseRequest() {
         McpResourceSaveRequest request = new McpResourceSaveRequest();
         request.setResourceType("DATABASE");

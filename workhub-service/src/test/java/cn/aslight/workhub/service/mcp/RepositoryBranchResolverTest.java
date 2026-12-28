@@ -4,7 +4,9 @@ import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.IntakeTestDeploymentMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
+import cn.aslight.workhub.model.intake.IntakeTestDeployment;
 import cn.aslight.workhub.model.intake.IntakeTestDeployment.Binding;
+import cn.aslight.workhub.model.intake.IntakeTestDeployment.JobParameters;
 import cn.aslight.workhub.model.intake.IntakeTestDeployment.Plan;
 import cn.aslight.workhub.model.intake.IntakeTestDeployment.Row;
 import cn.aslight.workhub.model.intake.IntakeTestDeployment.Source;
@@ -23,6 +25,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.net.URI;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -207,6 +210,56 @@ class RepositoryBranchResolverTest {
         assertThrows(IllegalArgumentException.class, () -> resolve(null, null));
         verify(jenkins, times(3)).jobDetail(endpoint);
         verifyNoMoreInteractions(jenkins);
+    }
+
+    @Test
+    void kubernetesTargetOnlyTrustsTheLatestBuildOfItsOwnNamespace() {
+        Binding k8s = new Binding("k8s", LINE, "service", PROJECT, "build", URL, "test-k8s", "TEST", "test-east", "", "master", true,
+                IntakeTestDeployment.PLATFORM_K8S, new JobParameters("BRANCH", "NAMESPACE", Map.of(), Map.of()));
+        bind(k8s);
+        rows(row(k8s, FEATURE, "SUCCESS", SHA, NOW));
+        instance(URL);
+        when(configs.requireSecretValue("credentials", "token")).thenReturn("secret-placeholder");
+        var shared = new AgentJenkinsClient.Target(URI.create(URL), List.of("test-k8s"), "bot", "secret-placeholder");
+        String own = build(7, "test-east", "SUCCESS", false);
+        // 同一 Job 最近一次发往别的命名空间，本命名空间最近一次仍是记录的构建
+        namespacedBuilds(shared, build(9, "test-west", "SUCCESS", false), own);
+        assertEquals(new Selection(FEATURE, "TEST_DEPLOYMENT", SHA), resolve(null, null));
+        // 本命名空间有更新的构建、记录的构建仍在进行或失败、窗口里找不到本命名空间的构建，都不认定
+        for (String[] builds : List.of(
+                new String[]{build(9, "test-west", "SUCCESS", false), build(8, "test-east", "SUCCESS", false), own},
+                new String[]{build(9, "test-west", "SUCCESS", false), build(7, "test-east", "SUCCESS", true)},
+                new String[]{build(9, "test-west", "SUCCESS", false), build(7, "test-east", "FAILURE", false)},
+                new String[]{build(9, "test-west", "SUCCESS", false), "{\"number\":7,\"building\":false,\"result\":\"SUCCESS\"}"},
+                new String[]{build(12, "test-west", "SUCCESS", false)})) {
+            namespacedBuilds(shared, builds);
+            var error = assertThrows(IllegalArgumentException.class, () -> resolve(null, null));
+            assertFalse(error.getMessage().contains("secret-placeholder"));
+        }
+        // 容器目标不读 Job 的全局最近构建
+        verify(jenkins, never()).jobDetail(any());
+    }
+
+    @Test
+    void coexistingTargetsAreListedSoTheCallerCanPassBindingId() {
+        prepareDeployment(FEATURE);
+        bind(target, binding("k8s", PROJECT, "test-east", true));
+        var error = assertThrows(IllegalArgumentException.class, () -> resolve(null, null));
+        assertTrue(error.getMessage().contains("one、k8s"), error.getMessage());
+        assertTrue(error.getMessage().contains("bindingId"), error.getMessage());
+        assertEquals(FEATURE, resolve(null, "one").branch());
+        // 只有一个候选时保持原来的提示
+        bind(target);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> resolve(null, "missing")).getMessage().startsWith("无法唯一定位测试发布目标"));
+    }
+
+    private String build(int number, String namespace, String result, boolean building) {
+        return "{\"number\":%d,\"building\":%s,\"result\":\"%s\",\"actions\":[{\"parameters\":[{\"name\":\"NAMESPACE\",\"value\":\"%s\"}]}]}"
+                .formatted(number, building, result, namespace);
+    }
+
+    private void namespacedBuilds(AgentJenkinsClient.Target shared, String... builds) {
+        when(jenkins.recentBuilds(shared)).thenReturn(json.readTree("{\"builds\":[" + String.join(",", builds) + "]}"));
     }
 
     private Selection resolve(Long intakeId, String bindingId) {

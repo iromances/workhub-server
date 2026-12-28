@@ -161,9 +161,9 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 
 | 工具 | 必填参数 | 可选参数 | 说明 |
 | --- | --- | --- | --- |
-| `list_mcp_targets` | 无 | 无 | 业务线、环境、数据库/服务器目标、知识库与 GitLab 摘要 |
+| `list_mcp_targets` | 无 | 无 | 业务线、环境、数据库/服务器目标、知识库与 GitLab 摘要；登记了 K8s 目标时另带 `kubernetesTargets` |
 | `get_business_line_context` | businessLine | includeRepositories | 业务线的 GitLab 组、代码工作区根、知识库路径、访问地址（含已配置的登录凭据）与可见数据库/服务器目标。传 true 时按权限查询 GitLab 并返回 `projectPaths` |
-| `get_troubleshooting_context` | businessLine、environmentCode | intakeId | 一次返回某业务线在某环境的排查坐标：业务线、访问地址、GitLab 与知识库、数据库和服务器目标、各仓库的读取分支与已核验的远端提交（失败或超时的仓库带 `error`，其余照常）、启用的 ELK 日志范围与服务清单；传 intakeId 时附需求上下文。仓库段需要仓库读取授权，否则 `repositories.available=false`；需求段只对获授 `get_requirement_test_context` 的调用方返回 |
+| `get_troubleshooting_context` | businessLine、environmentCode | intakeId | 一次返回某业务线在某环境的排查坐标：业务线、访问地址、GitLab 与知识库、数据库和服务器目标、各仓库的读取分支与已核验的远端提交（失败或超时的仓库带 `error`，其余照常）、启用的 ELK 日志范围与服务清单；传 intakeId 时附需求上下文。仓库段需要仓库读取授权，否则 `repositories.available=false`；需求段只对获授 `get_requirement_test_context` 的调用方返回。该环境有 K8s 目标时带 `kubernetesTargets`，`logScopeNote` 写明 K8s 应用改读 Pod 日志、没有历史日志检索；没有启用的 ELK 范围时说明原因，有 K8s 目标则写明排查不依赖 ELK，并给出数据库与 Pod 日志两条路径 |
 | `list_repository_files` | path、员工代码上下文 | maxDepth、maxEntries | 逐次核验远端分支，列出该版本的目录 |
 | `search_repository_text` | path、keyword、员工代码上下文 | maxMatches | 检索该版本文本，返回相对路径和行号 |
 | `read_repository_text_file` | path、员工代码上下文 | maxBytes | 读取该版本的 UTF-8 文件 |
@@ -181,13 +181,16 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | `search_service_logs` | targetKey、profileKey、logPath、keyword | maxMatches | 固定字符串检索，支持 ZIP 流式读取 |
 | `list_server_directory` | targetKey、profileKey、path | maxDepth、maxEntries | 白名单目录内浏览，深度与条数受限 |
 | `read_server_file` | targetKey、profileKey、path | lines、maxBytes | 白名单目录内读取 UTF-8 文本或启动脚本，内容脱敏 |
+| `get_k8s_workload_status` | targetKey、workload | profileKey | K8s 目标里已登记工作负载的 Deployment 状态与 Pod 概况；Pod 归属经 ReplicaSet 链核对，核对不了的不返回，最多 50 个，超出 `truncated=true`。先调它拿 `podRef` 与容器名 |
+| `list_k8s_events` | targetKey、workload | podRef、maxEvents、profileKey | Deployment 及其 Pod（给了 `podRef` 则只看这个 Pod）的事件，按时间倒序；`maxEvents` 只能在 profile 上限内调小，`truncated=true` 表示不完整 |
+| `read_k8s_pod_logs` | targetKey、workload、podRef | container、previous、lines、sinceSeconds、profileKey | 尾读 Pod 里一个容器的日志并脱敏；单容器 Pod 可不传 `container`；`previous=true` 读上次终止的实例；行数、时间窗、字节数按 profile 收敛，超限 `truncated=true`；`available=false` 附 `reason` 表示容器还没启动，`previousAvailable=false` 表示没有上一个实例 |
 | `search_zentao_bugs` | 无 | productId、executionId、keyword、limit | 只读检索禅道缺陷；指定产品/迭代走作用域端点（缺失时回退全局列表按字段过滤），keyword 对标题/关键词/ID 包含匹配；默认 20 条、上限 50，最多扫描 5 页 |
 | `get_zentao_bug` | bugId | 无 | 只读查询单个禅道缺陷详情 |
 | `get_zentao_story` | storyId | 无 | 只读查询单个禅道需求详情 |
 | `get_zentao_task` | taskId | 无 | 只读查询单个禅道任务详情 |
 | `get_zentao_execution` | executionId | 无 | 只读查询单个禅道迭代详情（含所属项目/产品） |
 | `list_jenkins_jobs` | 无 | instanceId、folder、limit | 只读列出 Jenkins 实例根目录或 folder 下 Job；instanceId 缺省取首个启用实例；默认 50、上限 200 |
-| `get_jenkins_job` | jobPath | instanceId | 只读查询 Job 详情（可构建性、健康度、最近构建、参数清单）；jobPath 形如 `folder/job` |
+| `get_jenkins_job` | jobPath | instanceId | 只读查询 Job 详情（可构建性、健康度、最近构建、参数清单）；`parameters` 给出每个参数的类型、选项、默认值与说明（密码、凭据、文件类不带默认值），登记提测绑定前用它核对参数名和环境参数的可选值；jobPath 形如 `folder/job` |
 | `get_jenkins_build` | jobPath、buildNumber | instanceId | 只读查询构建状态、参数与耗时 |
 | `get_jenkins_build_log` | jobPath、buildNumber | instanceId、lines、maxBytes | 只读尾读构建控制台日志；默认 200 行/64 KiB，上限 2000 行/256 KiB |
 | `send_wecom_robot_markdown` | content | 无 | 向系统配置的企微群机器人发送一条 markdown 消息；content 为 UTF-8 1–4096 字节；webhook 服务端配置，AI 不提供，边界见下文 |
@@ -391,6 +394,7 @@ ZIP 解析最多接受 1,000 项，单个成员解压后最多 32 MiB。按需�
 
 - 资源分 DATABASE 与 SERVER 两类，均可绑定单个或多个业务线；`publicResource` 目标对所有业务线上下文可见。每个资源可配置多个 profile（连接方式），工具按 `targetKey` + `profileKey` 调用。
 - 业务线的展示文字：`list_mcp_targets` 的数据库与服务器目标除 `businessLineCode`、`businessLineCodes` 外，另带 `businessLineLabel`、`businessLineLabels`，写法是「业务线名称（编码）」（全角括号、中间没有空格，例如「保费分期（BL000001）」）；目录里查不到名称时只写编码，公共资源是空串与空列表。`get_agent_organization` 的关系与任务条目、`create_issue` 与 `list_issues` 的工单条目也带 `businessLineLabel`（不限业务线的关系为 `null`）。这些键只给人看：入参匹配、鉴权、审计仍按编码，调用方不要拿它当标识用。写法与后端 `BusinessLineLabels.format` 是同一条规则（独立进程里的实现在 `McpResourceCatalog.businessLineLabel`），由 `workhub-service` 的一则单测核对两边一致（REQ-a4dda753）。
+- K8s 目标是第三类目标（不属于 `publicResource` 体系）：集群保存 HTTPS 的 API 入口与只读令牌，目标把一个命名空间里允许读取的 Deployment 绑定到业务线和环境；工具按 `targetKey` + `workload` 调用，profile 只有读取限额。详见下文[K8s 只读诊断](#k8s-只读诊断)。
 - SERVER 资源的 `allowedServices` 控制按服务名的状态与 journalctl 查询，`allowedLogPaths` 控制按路径的日志尾读、检索、目录浏览与文件读取；两份白名单相互独立。
 - 环境编码统一大写；非公共资源的环境必须在所属业务线支持环境内（见[现状 · 环境编码](<../../../workhub-cache/docs/BL000000-工作台/现状.md>)）。
 - 连接复用：SSH 连接由 `SshConnectionManager` 管理并支持 SSH 隧道（`SshTunnel`）；数据库连接经 `JdbcConnectionLeaseCache` 复用，超时与上限取 profile 配置。
@@ -488,16 +492,29 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 
 保存 `allowedLogPaths=[]` 关闭按路径读取。回退应用时可保留 `/mnt` 配置；恢复备份中的其他目录属于扩权，必须逐项取得用户明确授权，不自动整表恢复。只读工具从不重启应用或执行启动脚本。
 
+## K8s 只读诊断
+
+测试环境的容器化应用不进 ELK，日志在 Pod 里。WorkHub 用三个只读工具直接读 K8s API（REQ-78c9b901），边界如下。
+
+- **登记**：MCP 页「K8s 只读诊断」页签。集群保存 HTTPS 的 API 入口（Rancher 代理地址或 kube-apiserver）与只读令牌；令牌以 `workhub.mcp.master-key` 加密，只写不读，管理接口只回 `tokenConfigured`。自签证书时把集群 CA 一并保存，之后只信任该 CA；留空则用运行环境的默认信任库。入口地址必须与证书 SAN 匹配：客户端按 JDK 规则校验，地址是 IP 时只认 SAN 里的 iPAddress。Rancher 自动生成的证书通常不含节点 IP，这时用证书里的域名（例如 `rancher.<IP 去点连中划线>.nip.io`），或让运维签发含该地址的证书；「测试连接」报 TLS 握手失败时先核对这一点，不要为此关掉校验。目标把一个命名空间里允许读取的 Deployment 绑定到业务线和环境：至少一个工作负载，不支持通配；环境编码大写，且须在所选业务线共同支持的环境内。`targetKey` 留空时按「业务线-环境-k8s-命名空间」生成，重名加序号，不能与数据库、服务器目标重名。
+- **只读身份**：令牌只需要目标命名空间里 Pod、ReplicaSet、Deployment、Event 与 Pod 日志的 `get`、`list`；不需要也不应该授予 exec、port-forward、patch 或任何写权限。客户端只发 GET、不跟随重定向、只访问登记的入口，响应体上限 2 MiB，连接超时 3 秒，瞬时失败（连接异常、超时、429、部分 5xx）重试一次。
+- **授权**：三个工具属于能力组 `K8S_READ`，默认没有角色获授，上线后在「开放治理与风控」里给需要的角色勾选。目标不是公共资源：调用方看得到目标的业务线与环境才能用，生产目标还要「允许生产环境」；外部调用方与平台任务轮次同一口径，目录过滤与调用前校验一致。
+- **边界**：只能读目标里登记过的工作负载及其 Pod。Pod 归属经 ReplicaSet → Deployment 的 controller 链逐个核对，核对不了的 Pod 不返回；不属于该工作负载的 Pod 在读日志之前就被拒绝。每个集群最多 8 个并发调用，超出返回「K8s 集群访问繁忙，请稍后重试」，这不是集群或目标异常。
+- **限额（profile）**：每个目标有一个 `diagnostic` profile，页面可调：日志行数默认 200、上限 1000；超时默认 10 秒、上限 30 秒；日志字节默认 64 KiB、上限 256 KiB；事件条数默认 50、上限 100。调用方的 `lines`（1–1000）、`sinceSeconds`（1–1800 秒）、`maxEvents`（1–100）只能在 profile 之内再调小。
+- **发现**：`list_mcp_targets`、`get_business_line_context`、`get_business_line_test_context`、`get_troubleshooting_context` 在调用方有可见目标时带 `kubernetesTargets`（key、集群、业务线、环境、命名空间、工作负载、profile 名），没有登记时输出与原来一致。排查上下文只列该环境的目标。目录不带令牌、CA 与入口地址，令牌在调用时按 `clusterId` 解密。
+- **审计**：每次调用写一条 MCP 审计（`tool` 为 `k8s_workload_status`、`k8s_events`、`k8s_pod_logs`；记录集群入口、命名空间、工作负载、Pod、限额、状态与耗时），不记录令牌、日志内容与事件正文。日志与事件文本输出前经脱敏。
+
 ## 资源维护接口（页面用）
 
 配置变更不通过 MCP 工具开放，仅由具备 MCP 资源维护权限的登录用户经页面接口操作：
 
 - SSH 隧道：`GET/POST /api/mcp/bastions`、`PUT /api/mcp/bastions/{id}`、`POST /api/mcp/bastions/test-connection`
 - 资源：`GET/POST /api/mcp/resources`、`PUT/DELETE /api/mcp/resources/{id}`、`POST /api/mcp/resources/test-database-connection`、`POST /api/mcp/resources/test-server-connection`
+- K8s：`GET/POST /api/mcp/k8s/clusters`、`PUT/DELETE /api/mcp/k8s/clusters/{id}`、`POST /api/mcp/k8s/clusters/test-connection`；`GET/POST /api/mcp/k8s/targets`、`PUT/DELETE /api/mcp/k8s/targets/{id}`、`POST /api/mcp/k8s/targets/test-connection`。权限沿用 `ops:mcp-resource:view/create/update/delete/manage`；集群令牌与 CA 修改时留空表示沿用，`clearCaCert=true` 表示改为不校验服务端证书。`GET /api/mcp/catalog` 多一个 `kubernetesTargets`（启用的目标，没有登记时为空数组，不带令牌）
 - 目录与审计：`GET /api/mcp/catalog`、`GET /api/mcp/audits`
 - 接入信息：`GET /api/mcp/access`，语义见上文「接入方式」
 
-资源目录在进程内缓存。本服务的资源新增、修改、删除在事务提交后立即清除缓存。在别处修改业务线、系统配置、SSH 隧道时最迟 60 秒收敛。工具注册表随目录实例复用。员工仓库读取仍逐次核对分支和远端提交，不受该时间窗口影响。
+资源目录在进程内缓存。本服务的资源、K8s 集群与目标新增、修改、删除在事务提交后立即清除缓存。在别处修改业务线、系统配置、 SSH 隧道时最迟 60 秒收敛。工具注册表随目录实例复用。员工仓库读取仍逐次核对分支和远端提交，不受该时间窗口影响。
 
 ## 配置项
 
@@ -511,6 +528,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 
 ## 相关需求
 
+- [REQ-78c9b901 · WorkHub适配K8s](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-78c9b901-2579-4fb1-8126-1e325c7447e7-WorkHub适配K8s/v1.1草案/proposal.md>)（测试环境 K8s 与旧环境并存：提测绑定声明 `platform` 与参数映射、按命名空间核对部署证据、K8s 只读诊断三工具与能力组 `K8S_READ`，迁移 `V20261225_160000`；规格为本机草案，尚未入库）
 - [REQ-da3c89c7 · MCP服务器目录与文本文件受控读取](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-da3c89c7-3acc-4a12-9140-b97359d2ea52-MCP服务器目录与文本文件受控读取/tasks.md>)
 - [REQ-718a4a66 · 堡垒机共享连接按配置隔离](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-718a4a66-bdd6-492d-9fe5-c771ca94b2a3-堡垒机共享连接按配置隔离/proposal.md>)
 - [REQ-0051c0a8 · 禅道Jenkins连接配置与MCP按需查询](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-0051c0a8-bfb5-4f4f-86b5-51e8ca12947e-禅道Jenkins连接配置与MCP按需查询/proposal.md>)

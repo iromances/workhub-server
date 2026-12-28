@@ -26,6 +26,9 @@ public class McpCapabilityCatalog {
     public static final String INTAKE_ATTACHMENT_DOWNLOAD_TOOL = "download_intake_attachment";
     public static final String TROUBLESHOOTING_CONTEXT_TOOL = "get_troubleshooting_context";
     public static final String BUSINESS_SCHEMA_TOOL = "describe_business_schema";
+    public static final String K8S_WORKLOAD_STATUS_TOOL = "get_k8s_workload_status";
+    public static final String K8S_EVENTS_TOOL = "list_k8s_events";
+    public static final String K8S_POD_LOGS_TOOL = "read_k8s_pod_logs";
 
     static boolean isIntakeAttachmentTool(String name) {
         return INTAKE_ATTACHMENT_TOOL.equals(name) || INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name);
@@ -91,6 +94,11 @@ public class McpCapabilityCatalog {
         register(map, "get_jenkins_job", McpCapabilityGroup.JENKINS_READ, "查询 Jenkins 任务详情", false, false, "LOW");
         register(map, "get_jenkins_build", McpCapabilityGroup.JENKINS_READ, "查询 Jenkins 构建详情", false, false, "LOW");
         register(map, "get_jenkins_build_log", McpCapabilityGroup.JENKINS_READ, "尾读 Jenkins 控制台日志", false, false, "LOW");
+
+        // K8s 只读：只访问目标里登记过的 Deployment，令牌不出服务端（REQ-78c9b901）
+        register(map, K8S_WORKLOAD_STATUS_TOOL, McpCapabilityGroup.K8S_READ, "查看 K8s 工作负载状态与 Pod 概况", false, false, "LOW");
+        register(map, K8S_EVENTS_TOOL, McpCapabilityGroup.K8S_READ, "查看 K8s 工作负载及其 Pod 的事件", false, false, "MEDIUM");
+        register(map, K8S_POD_LOGS_TOOL, McpCapabilityGroup.K8S_READ, "尾读 K8s Pod 日志并脱敏", false, false, "MEDIUM");
 
         // 写操作与外部动作（默认对外部关闭）
         register(map, "sync_gitlab_group_repositories", McpCapabilityGroup.WRITE_AND_EXTERNAL, "同步 GitLab 业务线代码仓库", true, false, "HIGH");

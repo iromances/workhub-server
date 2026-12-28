@@ -81,7 +81,7 @@ public class AgentDatabaseGateway {
             }
         }
         return new McpResourceCatalog(catalog.businessLines(), catalog.environments(), visible,
-                catalog.serverTargets(), catalog.knowledge(), catalog.gitlab());
+                catalog.serverTargets(), catalog.knowledge(), catalog.gitlab(), catalog.kubernetesTargets());
     }
 
     public String execute(McpCallerContext caller, String turn, Supplier<McpResourceCatalog> catalog,

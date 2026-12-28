@@ -277,7 +277,11 @@ public class McpAuthorizationService {
         List<McpResourceCatalog.ServerTarget> servers = fullCatalog.serverTargets().stream()
                 .filter(server -> allowsTarget(grant, server.publicResource(), server.businessLineCodes(), server.environmentCode()))
                 .toList();
-        return new McpResourceCatalog(lines, envs, dbs, servers, fullCatalog.knowledge(), fullCatalog.gitlab());
+        // K8s 目标不是公共资源：角色看得到它的业务线与环境才出现
+        List<McpResourceCatalog.KubernetesTarget> kubernetes = fullCatalog.kubernetesTargets().stream()
+                .filter(target -> allowsTarget(grant, false, target.businessLineCodes(), target.environmentCode()))
+                .toList();
+        return new McpResourceCatalog(lines, envs, dbs, servers, fullCatalog.knowledge(), fullCatalog.gitlab(), kubernetes);
     }
 
     private void enforceDataScope(McpRolePolicyService.EffectiveRoleGrant grant,
@@ -310,6 +314,13 @@ public class McpAuthorizationService {
             if (server != null) {
                 if (!allowsTarget(grant, server.publicResource(), server.businessLineCodes(), server.environmentCode())) {
                     throw new AccessDeniedException("当前角色无权访问服务器目标: " + targetKey);
+                }
+                return;
+            }
+            McpResourceCatalog.KubernetesTarget kubernetes = kubernetesTarget(catalog, targetKey);
+            if (kubernetes != null) {
+                if (!allowsTarget(grant, false, kubernetes.businessLineCodes(), kubernetes.environmentCode())) {
+                    throw new AccessDeniedException("当前角色无权访问 K8s 目标: " + targetKey);
                 }
                 return;
             }
@@ -390,10 +401,27 @@ public class McpAuthorizationService {
                     if (businessLineCode == null && server.businessLineCodes() != null && !server.businessLineCodes().isEmpty()) {
                         businessLineCode = server.businessLineCodes().get(0);
                     }
+                } else {
+                    McpResourceCatalog.KubernetesTarget kubernetes = kubernetesTarget(catalog, targetKey);
+                    if (kubernetes != null) {
+                        if (environmentCode == null) {
+                            environmentCode = kubernetes.environmentCode();
+                        }
+                        if (businessLineCode == null && !kubernetes.businessLineCodes().isEmpty()) {
+                            businessLineCode = kubernetes.businessLineCodes().get(0);
+                        }
+                    }
                 }
             }
         }
         return new AuthorizedScope(meta.capabilityGroup().name(), businessLineCode, environmentCode);
+    }
+
+    private static McpResourceCatalog.KubernetesTarget kubernetesTarget(McpResourceCatalog catalog, String targetKey) {
+        return catalog.kubernetesTargets().stream()
+                .filter(item -> item.key().equals(targetKey))
+                .findFirst()
+                .orElse(null);
     }
 
     private String resolveBusinessLineCode(McpResourceCatalog catalog, String input) {

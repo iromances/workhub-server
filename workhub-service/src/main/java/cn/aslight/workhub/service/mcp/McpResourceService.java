@@ -37,6 +37,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -59,15 +60,26 @@ public class McpResourceService {
     private final GitlabSettingsService gitlabSettings;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    /** K8s 只读目标；单测用旧构造时不接，目录里就没有 K8s 目标。 */
+    private McpK8sService kubernetes;
 
     /** 目录缓存的兜底有效期（毫秒）。 */
     static final long CATALOG_TTL_MILLIS = 60_000;
 
-    @org.springframework.beans.factory.annotation.Autowired
+    /** 不接 K8s 目标的构造：目录里没有 K8s 目标。单测与既有调用方继续使用。 */
     public McpResourceService(McpResourceMapper mapper, McpCryptoService crypto, McpBastionService bastion,
                               BusinessLineMapper lines, ProjectInvolvedSystemMapper systems,
                               SysConfigService configs, GitlabSettingsService gitlabSettings) {
         this(mapper, crypto, bastion, lines, systems, configs, Clock.systemUTC(), gitlabSettings);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public McpResourceService(McpResourceMapper mapper, McpCryptoService crypto, McpBastionService bastion,
+                              BusinessLineMapper lines, ProjectInvolvedSystemMapper systems,
+                              SysConfigService configs, GitlabSettingsService gitlabSettings,
+                              McpK8sService kubernetes) {
+        this(mapper, crypto, bastion, lines, systems, configs, Clock.systemUTC(), gitlabSettings);
+        bindKubernetes(kubernetes);
     }
 
     public McpResourceService(McpResourceMapper mcpResourceMapper,
@@ -78,6 +90,15 @@ public class McpResourceService {
                               SysConfigService sysConfigService) {
         this(mcpResourceMapper, mcpCryptoService, mcpBastionService, businessLineMapper, involvedSystemMapper,
                 sysConfigService, Clock.systemUTC());
+    }
+
+    /** K8s 目标与数据库、服务器目标共用这一份目录缓存：目标增删改后由 McpK8sService 在事务提交后失效。 */
+    void bindKubernetes(McpK8sService service) {
+        this.kubernetes = service;
+        if (service != null) {
+            service.bindCatalogInvalidator(this::invalidateCatalogAfterCommit);
+        }
+        invalidateCatalog();
     }
 
     McpResourceService(McpResourceMapper mcpResourceMapper,
@@ -204,12 +225,21 @@ public class McpResourceService {
 
     private McpCatalogResponse loadCatalog() {
         List<McpResourceResponse> resources = list(null, null, null, null, true);
+        List<Map<String, Object>> kubernetesTargets = loadKubernetesTargets();
         Set<String> businessLineCodes = new LinkedHashSet<>();
         Set<String> environmentCodes = new LinkedHashSet<>();
         resources.forEach(resource -> {
             businessLineCodes.addAll(resource.businessLineCodes());
             environmentCodes.add(resource.environmentCode());
         });
+        // K8s 目标的业务线与环境要并进目录的公共部分，授权和工具描述才能认出这些业务线与环境
+        for (Map<String, Object> target : kubernetesTargets) {
+            businessLineCodes.addAll(stringList(target.get("businessLineCodes")));
+            String environmentCode = trimToNull((String) target.get("environmentCode"));
+            if (environmentCode != null) {
+                environmentCodes.add(environmentCode);
+            }
+        }
         List<Map<String, Object>> businessLines = businessLineCatalog(businessLineCodes);
         List<Map<String, Object>> environments = environmentCodes.stream()
                 .map(code -> Map.<String, Object>of(
@@ -233,8 +263,21 @@ public class McpResourceService {
                 databaseTargets,
                 serverTargets,
                 knowledgeCatalog(),
-                gitlabSettings.catalogSummary()
+                gitlabSettings.catalogSummary(),
+                kubernetesTargets
         );
+    }
+
+    /** 没有登记 K8s 目标（或旧构造没有接入）时是空列表，目录里照常带这个字段。 */
+    private List<Map<String, Object>> loadKubernetesTargets() {
+        return kubernetes == null ? List.of() : kubernetes.catalogTargets();
+    }
+
+    private static List<String> stringList(Object value) {
+        if (!(value instanceof List<?> items)) {
+            return List.of();
+        }
+        return items.stream().filter(Objects::nonNull).map(String::valueOf).toList();
     }
 
     public McpAuditPageResponse auditEntries(int pageNum, int pageSize) {

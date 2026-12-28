@@ -146,9 +146,11 @@ public class IntegrationQueryService {
         return cast(audited("get_jenkins_job", params, () -> {
             var resolved = resolveJenkinsTarget(instanceId, jobSegments(jobPath, true));
             var detail = jenkinsClient.jobDetail(resolved.target());
-            List<String> parameterNames = jenkinsClient.probe(resolved.target()).parameterNames();
+            // 参数定义的完整结构会被深度收敛省略；登记提测绑定要按参数名、类型和可选值核对，所以单独拍平
+            List<Map<String, Object>> parameters = AgentJenkinsClient.parameterDefinitions(jenkinsClient.testJobDefinition(resolved.target()));
             Map<String, Object> job = toSanitizedMap(detail);
-            job.put("parameterNames", parameterNames);
+            job.put("parameterNames", parameters.stream().map(item -> (String) item.get("name")).distinct().sorted().toList());
+            job.put("parameters", parameters);
             Map<String, Object> output = new LinkedHashMap<>();
             output.put("instanceId", resolved.instance().id());
             output.put("jobPath", jobPath);
@@ -171,8 +173,29 @@ public class IntegrationQueryService {
             output.put("jobPath", jobPath);
             output.put("buildNumber", number);
             output.put("build", toSanitizedMap(build));
+            // 参数的完整结构会被深度收敛省略；同一个 Job 发往哪个环境只能从参数看出来，所以单独拍平
+            List<Map<String, Object>> parameters = buildParameters(build);
+            if (!parameters.isEmpty()) output.put("parameters", parameters);
             return output;
         }));
+    }
+
+    /** 构建参数拍平成名称与值；密码与文件类参数不返回。 */
+    static List<Map<String, Object>> buildParameters(tools.jackson.databind.JsonNode build) {
+        List<Map<String, Object>> parameters = new ArrayList<>();
+        for (var action : build.path("actions")) for (var parameter : action.path("parameters")) {
+            String type = parameter.path("_class").asText("");
+            if (type.endsWith("PasswordParameterValue") || type.endsWith("FileParameterValue")) continue;
+            String name = parameter.path("name").asText("");
+            var value = parameter.get("value");
+            if (name.isBlank() || value == null || !(value.isString() || value.isBoolean() || value.isIntegralNumber())) continue;
+            String text = value.asText();
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", name);
+            item.put("value", text.length() > MAX_FIELD_CHARS ? text.substring(0, MAX_FIELD_CHARS) + "…[字段截断]" : text);
+            parameters.add(item);
+        }
+        return parameters;
     }
 
     public Map<String, Object> getJenkinsBuildLog(String instanceId, String jobPath, String buildNumber, Integer lines, Integer maxBytes) {

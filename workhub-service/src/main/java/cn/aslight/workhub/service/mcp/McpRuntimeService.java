@@ -11,6 +11,8 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.mcp.db.AgentQueryException;
 import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
+import cn.aslight.workhub.mcp.kubernetes.KubernetesConnection;
+import cn.aslight.workhub.mcp.kubernetes.KubernetesDiagnosticService;
 import cn.aslight.workhub.mcp.runtime.WorkhubGuides;
 import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
@@ -110,7 +112,7 @@ public class McpRuntimeService {
     /** 新版 tools/list 的缓存提示（毫秒）。 */
     static final long TOOLS_LIST_TTL_MS = 300_000;
     private static final String SERVER_INSTRUCTIONS = """
-            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支：开始排查先调 get_troubleshooting_context，一次取得业务线、各仓库的读取分支与提交、库和服务器目标、日志范围；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，要看有哪几类错误、各发生多少次时加 view=clustered，并核对响应里的 view 字段是 clustered、countKind 是 EXACT 还是 SAMPLE；服务器日志作为补充，尤其在生产服务器需要 SSH 隧道时；查库前先调 describe_business_schema 取表清单、列和注释，不要用 SHOW、DESC 或查 information_schema 试探；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
+            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支：开始排查先调 get_troubleshooting_context，一次取得业务线、各仓库的读取分支与提交、库和服务器目标、日志范围；生产日志排查首选 search_business_logs 实时查询受控 ELK 范围，要看有哪几类错误、各发生多少次时加 view=clustered，并核对响应里的 view 字段是 clustered、countKind 是 EXACT 还是 SAMPLE；服务器日志作为补充，尤其在生产服务器需要 SSH 隧道时；部署在 K8s 上的应用见 kubernetesTargets，用 get_k8s_workload_status 取状态与 podRef，再用 list_k8s_events、read_k8s_pod_logs 只读查看，只能读目标里登记过的工作负载；查库前先调 describe_business_schema 取表清单、列和注释，不要用 SHOW、DESC 或查 information_schema 试探；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
             """.strip();
 
     private final McpResourceService mcpResourceService;
@@ -228,6 +230,14 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setRepositoryFileService(RepositoryFileService repositoryFileService) {
         this.repositoryFileService = repositoryFileService;
+    }
+
+    private McpK8sService kubernetesService;
+
+    /** REQ-78c9b901：K8s 只读诊断工具由 K8s 目标服务装配；未装配时 tools/list 不出现相关工具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setKubernetesService(McpK8sService kubernetesService) {
+        this.kubernetesService = kubernetesService;
     }
 
     private cn.aslight.workhub.service.system.IntegrationQueryService integrationQueryService;
@@ -1278,7 +1288,7 @@ public class McpRuntimeService {
                                 ? severityStandards.guide() : WorkhubGuides.read(path);
                     });
         }
-        registry.register("list_mcp_targets", "List business lines, environments, database targets and server targets.",
+        registry.register("list_mcp_targets", "List business lines, environments, database targets, server targets and, when registered, Kubernetes targets.",
                 objectSchema(List.of()), ToolAnnotations.readOnly(false),
                 args -> listTargetsForCurrentCaller(catalog));
         registry.register("get_business_line_context", "Get business line context. Set includeRepositories=true to discover authorized GitLab projectPaths for repository reads.",
@@ -1313,6 +1323,7 @@ public class McpRuntimeService {
         registerIntakeTools(registry, catalog);
         registerGitlabTools(registry);
         registerBusinessLogTools(registry, catalog);
+        registerKubernetesTools(registry, catalog);
         registerRepositoryFileTools(registry);
         if (platformDocuments != null) {
             registry.register("list_workhub_documents", "列出已入库的工作台文档。prefix 相对于工作台目录，分页返回文档路径。",
@@ -2072,7 +2083,7 @@ public class McpRuntimeService {
         result.put("serverTargets", effective.serverTargets().stream().map(target -> serverTargetSummary(effective, target)).toList());
         result.put("knowledge", effective.knowledge());
         result.put("gitlab", effective.gitlab());
-        return result;
+        return McpToolRegistry.kubernetesSection(result, effective.kubernetesTargets());
     }
 
     private Map<String, Object> businessLineContext(JsonNode args, McpResourceCatalog catalog) {
@@ -2193,6 +2204,16 @@ public class McpRuntimeService {
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .map(target -> serverTargetSummary(effective, target))
                 .toList());
+        putKubernetesTargets(context, effective, matched, null);
+    }
+
+    /** REQ-78c9b901：K8s 目标段，有登记才带。targetEnvironmentCode 为空时按业务线，否则再按环境收窄。 */
+    private void putKubernetesTargets(Map<String, Object> context, McpResourceCatalog effective,
+                                      McpResourceCatalog.BusinessLine matched, String targetEnvironmentCode) {
+        McpToolRegistry.kubernetesSection(context, effective.kubernetesTargets().stream()
+                .filter(target -> matchesBusinessLine(target.businessLineCodes(), matched))
+                .filter(target -> matchesEnvironment(target.environmentCode(), targetEnvironmentCode))
+                .toList());
     }
 
     /** REQ-a365eca5：排查上下文。目录过滤、业务线匹配和共用信息与 get_business_line_context 走同一段代码。 */
@@ -2252,16 +2273,38 @@ public class McpRuntimeService {
             section.put("items", List.of());
             context.put("repositories", section);
         }
+        // 只留这个环境里的 K8s 目标
+        context.remove("kubernetesTargets");
+        putKubernetesTargets(context, effective, matched, environmentCode);
         TroubleshootingContextService.LogScopes logScopes = troubleshootingContextService.logScopes(matched.code(), environmentCode);
         context.put("logScopes", logScopes.items());
-        if (logScopes.note() != null) {
-            context.put("logScopeNote", logScopes.note());
+        String note = logScopeNote(logScopes, context.containsKey("kubernetesTargets"));
+        if (note != null) {
+            context.put("logScopeNote", note);
         }
         if (requirement != null) {
             context.put("requirement", requirement);
         }
         context.put("generatedAt", Instant.now().toString());
         return context;
+    }
+
+    /**
+     * REQ-78c9b901：排查上下文里的日志提示。测试环境的 K8s 应用日志不进 ELK，这是设计如此而不是缺配置：有 K8s 目标时把数据库和 Pod 日志
+     * 两条读取路径直接写出来，免得调用方反复试探 search_business_logs，或把“没有 ELK”当缺陷报给用户。没有 K8s 目标时说明照旧。
+     */
+    private String logScopeNote(TroubleshootingContextService.LogScopes logScopes, boolean kubernetes) {
+        String kubernetesLogs = "K8s 上的应用用 read_k8s_pod_logs 读 Pod 日志、list_k8s_events 看事件，目标见 kubernetesTargets；"
+                + "只能读 Pod 里还留着的日志，没有历史日志检索。";
+        if (logScopes.note() == null) {
+            return kubernetes ? kubernetesLogs : null;
+        }
+        if (!kubernetes || !logScopes.items().isEmpty()) {
+            // 没有 K8s 目标，或启用了多个 ELK 范围：沿用原说明，有 K8s 目标时补一句去向
+            return logScopes.note() + (kubernetes ? kubernetesLogs : "");
+        }
+        return "该环境有 K8s 目标、没有登记 ELK 日志范围，排查不依赖 ELK：数据库用 run_readonly_query，目标见 databaseTargets；"
+                + kubernetesLogs + "search_business_logs 会拒绝查询，不必尝试，也不用补登记 ELK 范围。";
     }
 
     /** 与调用 get_requirement_test_context（只传 intakeId 和 environmentCode）的结果相同。 */
@@ -2348,7 +2391,82 @@ public class McpRuntimeService {
                 .filter(target -> matchesSystems(target.systemNames(), requestedSystems))
                 .map(target -> serverTargetSummary(effectiveCatalog, target))
                 .toList());
+        putKubernetesTargets(context, effectiveCatalog, matched, environmentCode);
         return context;
+    }
+
+    /** REQ-78c9b901：K8s 只读工具。只访问目标登记过的工作负载；令牌按 clusterId 在调用时解密，不进目录也不进结果。 */
+    private void registerKubernetesTools(McpToolRegistry registry, McpResourceCatalog catalog) {
+        if (kubernetesService == null) {
+            return;
+        }
+        KubernetesDiagnosticService diagnostics = kubernetesService.diagnostics();
+        String scope = "targetKey comes from kubernetesTargets (list_mcp_targets, get_business_line_context or "
+                + "get_troubleshooting_context) and workload must be one of its workloads. Read-only: GET requests only, "
+                + "never exec, port-forward or scale. ";
+        registry.register(McpCapabilityCatalog.K8S_WORKLOAD_STATUS_TOOL,
+                "Read the Deployment status and pod summary of one registered workload on a Kubernetes target. " + scope
+                        + "Pods are verified through the ReplicaSet chain of the Deployment; pods that cannot be verified are not returned. "
+                        + "Start here to get podRef and container names before list_k8s_events or read_k8s_pod_logs.",
+                typedSchema().requiredText("targetKey").requiredText("workload").optionalText("profileKey").build(),
+                ToolAnnotations.readOnly(true),
+                args -> {
+                    K8sCall call = k8sCall(args, catalog, null);
+                    return diagnostics.workloadStatus(call.connection(), call.target().namespace(), call.workload(), call.limits());
+                });
+        registry.register(McpCapabilityCatalog.K8S_EVENTS_TOOL,
+                "Read events of one registered workload on a Kubernetes target, newest first: the Deployment itself and its "
+                        + "pods, or only podRef when given. " + scope + "maxEvents only lowers the target profile's limit; "
+                        + "truncated true means the list is incomplete, narrow with podRef.",
+                typedSchema().requiredText("targetKey").requiredText("workload").optionalText("podRef")
+                        .optionalInteger("maxEvents", 1, KubernetesDiagnosticService.MAX_EVENTS).optionalText("profileKey").build(),
+                ToolAnnotations.readOnly(true),
+                args -> {
+                    K8sCall call = k8sCall(args, catalog,
+                            optionalInt(args, "maxEvents", KubernetesDiagnosticService.MAX_EVENTS, 1, KubernetesDiagnosticService.MAX_EVENTS));
+                    return diagnostics.events(call.connection(), call.target().namespace(), call.workload(),
+                            optionalText(args, "podRef"), call.limits());
+                });
+        registry.register(McpCapabilityCatalog.K8S_POD_LOGS_TOOL,
+                "Tail the log of one container of a pod that belongs to a registered workload on a Kubernetes target. " + scope
+                        + "podRef comes from get_k8s_workload_status; container may be omitted for single-container pods. "
+                        + "previous=true reads the last terminated instance. lines and sinceSeconds are capped by the target profile "
+                        + "(maxLines, 30 minutes). Content is masked on the server. available false with reason means the container is "
+                        + "not started yet; previousAvailable false means there is no previous instance.",
+                typedSchema().requiredText("targetKey").requiredText("workload").requiredText("podRef").optionalText("container")
+                        .optionalBoolean("previous").optionalInteger("lines", 1, KubernetesDiagnosticService.MAX_LINES)
+                        .optionalInteger("sinceSeconds", 1, KubernetesDiagnosticService.MAX_SINCE_SECONDS).optionalText("profileKey").build(),
+                ToolAnnotations.readOnly(true),
+                args -> {
+                    K8sCall call = k8sCall(args, catalog, null);
+                    return diagnostics.podLogs(call.connection(), call.target().namespace(), call.workload(),
+                            requireText(args, "podRef"), optionalText(args, "container"),
+                            Boolean.TRUE.equals(optionalBooleanValue(args, "previous")),
+                            optionalInt(args, "lines", KubernetesDiagnosticService.DEFAULT_MAX_LINES, 1, KubernetesDiagnosticService.MAX_LINES),
+                            optionalInt(args, "sinceSeconds", KubernetesDiagnosticService.DEFAULT_SINCE_SECONDS, 1,
+                                    KubernetesDiagnosticService.MAX_SINCE_SECONDS),
+                            call.limits());
+                });
+    }
+
+    private record K8sCall(McpResourceCatalog.KubernetesTarget target,
+                           KubernetesConnection connection,
+                           String workload,
+                           KubernetesDiagnosticService.Limits limits) {
+    }
+
+    /** 解析目标与工作负载，按 profile 收敛限额；maxEvents 只能在 profile 之内再调小。 */
+    private K8sCall k8sCall(JsonNode args, McpResourceCatalog catalog, Integer maxEvents) {
+        McpResourceCatalog.KubernetesTarget target = catalog.requireKubernetesTarget(requireText(args, "targetKey"));
+        String workload = requireText(args, "workload");
+        if (!target.workloads().contains(workload)) {
+            throw new IllegalArgumentException("工作负载未登记在该 K8s 目标里：" + workload
+                    + "，可读取：" + String.join("、", target.workloads()));
+        }
+        McpResourceCatalog.KubernetesProfile profile = target.requireProfile(optionalText(args, "profileKey"));
+        KubernetesDiagnosticService.Limits limits = new KubernetesDiagnosticService.Limits(profile.maxLines(),
+                profile.timeoutSeconds(), profile.maxBytes(), maxEvents == null ? profile.maxEvents() : Math.min(maxEvents, profile.maxEvents()));
+        return new K8sCall(target, kubernetesService.connection(target.clusterId()), workload, limits);
     }
 
     private List<Map<String, Object>> accessEndpointSummaries(String businessLineCode, String environmentCode) {
