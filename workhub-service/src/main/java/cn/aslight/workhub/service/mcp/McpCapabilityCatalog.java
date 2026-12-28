@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.mcp;
 import cn.aslight.workhub.model.mcp.McpCapabilityGroup;
 import cn.aslight.workhub.model.mcp.McpPluginBundleResponse;
 import cn.aslight.workhub.model.mcp.McpToolMetadata;
+import cn.aslight.workhub.service.collaboration.A2aTools;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -129,6 +130,12 @@ public class McpCapabilityCatalog {
         register(map, "list_org_tasks", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出数字员工的组织任务", false, true, "LOW");
         register(map, "assign_subordinate_task", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向直接下属派发任务", true, true, "HIGH");
         register(map, "report_to_superior", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向直接上级汇报", true, true, "HIGH");
+        // REQ-79894896：数字员工发起 A2A 委派。内容会离开 WorkHub，同样不对外部开放；查询只读。
+        register(map, A2aTools.DELEGATE, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向外部对端发起 A2A 委派", true, true, "HIGH");
+        register(map, A2aTools.LIST, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出数字员工发起的 A2A 委派", false, true, "LOW");
+        register(map, A2aTools.GET, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "读取数字员工发起的 A2A 委派", false, true, "LOW");
+        register(map, A2aTools.SUPPLY, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向外部对端补交 A2A 委派的输入", true, true, "HIGH");
+        register(map, A2aTools.CANCEL, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "取消数字员工发起的 A2A 委派", true, true, "HIGH");
 
         this.tools = Collections.unmodifiableMap(map);
     }

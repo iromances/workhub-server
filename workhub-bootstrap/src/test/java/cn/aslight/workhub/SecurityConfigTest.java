@@ -1,5 +1,6 @@
 package cn.aslight.workhub;
 
+import cn.aslight.workhub.config.CorsConfig;
 import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.config.RestAuthenticationHandlers;
 import cn.aslight.workhub.config.SecurityConfig;
@@ -8,14 +9,21 @@ import cn.aslight.workhub.controller.mcp.McpResourceController;
 import cn.aslight.workhub.model.mcp.McpPersonalTokenContextResponse;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.security.ImIntegrationTokenFilter;
+import cn.aslight.workhub.security.A2aAuditLogger;
+import cn.aslight.workhub.security.A2aCredentialAuthenticationFilter;
 import cn.aslight.workhub.security.JwtAuthenticationFilter;
 import cn.aslight.workhub.security.JwtTokenService;
 import cn.aslight.workhub.security.McpAccessTokenAuthenticationFilter;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.collaboration.A2aProperties;
+import cn.aslight.workhub.service.collaboration.A2aServices;
+import cn.aslight.workhub.service.collaboration.A2aTraffic;
+import cn.aslight.workhub.service.collaboration.CollaborationSwitches;
 import cn.aslight.workhub.service.mcp.McpPersonalTokenService;
 import cn.aslight.workhub.service.system.SysConfigService;
 import jakarta.servlet.DispatcherType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -30,10 +38,9 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.FilterChainProxy;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
-import org.springframework.web.cors.CorsConfigurationSource;
-import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import tools.jackson.databind.ObjectMapper;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -55,6 +62,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class SecurityConfigTest {
+
+    /** A2A 入口的审计日志写到这里，不落在运行目录。 */
+    @TempDir
+    static Path temp;
 
     private final SecurityConfig securityConfig = new SecurityConfig();
 
@@ -207,6 +218,77 @@ class SecurityConfigTest {
         assertFalse(reached.get(), "没通过密钥校验的接入平台请求不应放行");
         assertTrue(response.getContentAsString().contains("\"data\":{\"errorCode\":\"AGENT_UNAUTHORIZED\"}"),
                 response.getContentAsString());
+    }
+
+    @Test
+    void a2aCredentialAuthenticationFilterRegistration_shouldDisableServletRegistration() {
+        A2aCredentialAuthenticationFilter filter = mock(A2aCredentialAuthenticationFilter.class);
+
+        FilterRegistrationBean<A2aCredentialAuthenticationFilter> registration =
+                securityConfig.a2aCredentialAuthenticationFilterRegistration(filter);
+
+        assertFalse(registration.isEnabled());
+        assertSame(filter, registration.getFilter());
+    }
+
+    /** A2A 入口不走门户登录：/a2a/** 全部交给 A2A 凭据过滤器，wh_a2a_ 令牌不会被当成 JWT；入口开关关闭时一律 404。 */
+    @Test
+    void securityFilterChain_shouldRouteA2aToCredentialFilterAndStayClosedByDefault() throws Exception {
+        try (AnnotationConfigWebApplicationContext context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.register(TestSecurityConfiguration.class);
+            context.refresh();
+
+            FilterChainProxy filterChain =
+                    context.getBean("springSecurityFilterChain", FilterChainProxy.class);
+            for (String[] call : new String[][]{
+                    {"GET", "/a2a/abc123/.well-known/agent-card.json"},
+                    {"POST", "/a2a/abc123/message:send"},
+                    {"GET", "/a2a/abc123/tasks/t1"},
+                    {"POST", "/a2a/abc123/tasks/t1:cancel"}
+            }) {
+                MockHttpServletRequest request = new MockHttpServletRequest(call[0], call[1]);
+                request.setServletPath(call[1]);
+                request.setContentType("application/a2a+json");
+                request.addHeader("A2A-Version", "1.0");
+                request.addHeader("Authorization", "Bearer wh_a2a_not-a-jwt");
+                MockHttpServletResponse response = new MockHttpServletResponse();
+                AtomicReference<Boolean> reached = new AtomicReference<>(false);
+                filterChain.doFilter(request, response,
+                        (servletRequest, servletResponse) -> reached.set(true));
+
+                assertEquals(404, response.getStatus(), call[1]);
+                assertTrue(response.getContentAsString().contains("SERVICE_NOT_FOUND"), call[1]);
+                assertFalse(reached.get(), call[1]);
+            }
+
+            // 入口不参与跨域：带 Origin 的请求（含预检）到不了 A2A 过滤器。
+            for (String[] call : new String[][]{
+                    {"GET", "/a2a/abc123/.well-known/agent-card.json"},
+                    {"OPTIONS", "/a2a/abc123/message:send"}
+            }) {
+                MockHttpServletRequest cross = new MockHttpServletRequest(call[0], call[1]);
+                cross.setServletPath(call[1]);
+                cross.addHeader("Origin", "http://portal.example.test");
+                if ("OPTIONS".equals(call[0])) cross.addHeader("Access-Control-Request-Method", "POST");
+                MockHttpServletResponse crossResponse = new MockHttpServletResponse();
+                AtomicReference<Boolean> reached = new AtomicReference<>(false);
+                filterChain.doFilter(cross, crossResponse,
+                        (servletRequest, servletResponse) -> reached.set(true));
+                assertEquals(403, crossResponse.getStatus(), call[0] + " " + call[1]);
+                assertFalse(reached.get(), call[0] + " " + call[1]);
+            }
+
+            // 入口以外的路径照旧要求门户登录，跨域策略不变（按来源回显）。
+            MockHttpServletRequest other = new MockHttpServletRequest("GET", "/api/agents");
+            other.setServletPath("/api/agents");
+            other.addHeader("Origin", "http://portal.example.test");
+            MockHttpServletResponse otherResponse = new MockHttpServletResponse();
+            filterChain.doFilter(other, otherResponse,
+                    (servletRequest, servletResponse) -> { throw new AssertionError("未登录的业务请求不应到达 Servlet"); });
+            assertEquals(401, otherResponse.getStatus());
+            assertEquals("http://portal.example.test", otherResponse.getHeader("Access-Control-Allow-Origin"));
+        }
     }
 
     @Test
@@ -382,7 +464,7 @@ class SecurityConfigTest {
 
     @Configuration(proxyBeanMethods = false)
     @EnableWebSecurity
-    @Import(SecurityConfig.class)
+    @Import({SecurityConfig.class, CorsConfig.class})
     static class TestSecurityConfiguration {
 
         @Bean
@@ -424,14 +506,18 @@ class SecurityConfigTest {
             return new ImIntegrationTokenFilter(sysConfigService, new ObjectMapper());
         }
 
+        /** 真实的 A2A 入口过滤器，各开关保持关闭；鉴权与限流的协作者在这里用不到。 */
         @Bean
-        RestAuthenticationHandlers restAuthenticationHandlers() {
-            return new RestAuthenticationHandlers(new ObjectMapper());
+        A2aCredentialAuthenticationFilter a2aCredentialAuthenticationFilter() {
+            return new A2aCredentialAuthenticationFilter(mock(A2aServices.class), mock(A2aTraffic.class),
+                    new A2aProperties("", "", 20, 20, 1800, "", false, false),
+                    new CollaborationSwitches(false, false, false, false, false),
+                    new A2aAuditLogger(temp.resolve("a2a-audit.jsonl")), new ObjectMapper());
         }
 
         @Bean
-        CorsConfigurationSource corsConfigurationSource() {
-            return new UrlBasedCorsConfigurationSource();
+        RestAuthenticationHandlers restAuthenticationHandlers() {
+            return new RestAuthenticationHandlers(new ObjectMapper());
         }
     }
 }

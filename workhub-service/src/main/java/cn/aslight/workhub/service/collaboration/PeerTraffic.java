@@ -35,14 +35,15 @@ final class PeerTraffic {
             acquired=cmd.transaction(()->{
                 var row=state();
                 if(row==null || !discovery && !row.enabled) throw denied();
+                // 窗口按数据库时钟计算，各实例共用。间隔写成带引号的标准形式：MySQL 语义与不带引号时相同，H2 的 MySQL 模式也能解析。
                 jdbc.update("""
                     delete from pm_collab_peer_slot where peer_id=? and
-                    (started_at < utc_timestamp(6)-interval 20 second or
-                     (busy=false and started_at <= utc_timestamp(6)-interval 1 second))
+                    (started_at < utc_timestamp(6)-interval '20' second or
+                     (busy=false and started_at <= utc_timestamp(6)-interval '1' second))
                     """,peer);
                 if(cmd.store.count("select count(*) from pm_collab_peer_slot where peer_id=? and busy",peer)>=5)
                     throw new Rejected(429,"连接并发已满");
-                if(cmd.store.count("select count(*) from pm_collab_peer_slot where peer_id=? and started_at>utc_timestamp(6)-interval 1 second",peer)>=10)
+                if(cmd.store.count("select count(*) from pm_collab_peer_slot where peer_id=? and started_at>utc_timestamp(6)-interval '1' second",peer)>=10)
                     return null;
                 jdbc.update("insert into pm_collab_peer_slot values(?,?,utc_timestamp(6),true)",key,peer);
                 return row;

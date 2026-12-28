@@ -27,6 +27,10 @@ public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    /** REQ-79894896：A2A 任务的轮次结束后收尾；延迟注入，未配置时跳过（对账另由派发循环兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private A2aTasks a2aTasks;
     /** REQ-8537152e：信号核实批次的收口；延迟注入，未配置时跳过（对账另由归并任务兜底）。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
@@ -69,6 +73,7 @@ public class AgentTurnHooks {
         if (run == null) return;
         if (patrolEvidence != null) patrolEvidence.finish(run);
         if (orgTasks != null) bestEffort("org task settlement", runId, orgTasks::afterTurn);
+        if (a2aTasks != null) bestEffort("a2a task settlement", runId, a2aTasks::afterTurn);
         var conversation = mapper.findConversation(run.conversationId());
         boolean recheck = conversation != null && AgentConversationEntity.TICKET_RECHECK.equals(conversation.source());
         // 测试执行只认用例结果回写，不走巡检式的报告建单与通报

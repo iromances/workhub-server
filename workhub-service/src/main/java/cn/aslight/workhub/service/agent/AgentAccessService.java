@@ -72,6 +72,11 @@ public class AgentAccessService {
         return new Actor(user.getUserName(), Set.copyOf(permissions.permissionCodes(user.getId())));
     }
 
+    /** REQ-79894896：A2A 任务的轮次按任务与服务准入；延迟注入，避免与运行存储成环。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private A2aTasks a2aTasks;
+
     /** 管理级（REQ-d3447596 由 requireAgent 改名，放行条件不变）：员工归属人，或持 agent:manage。 */
     public void requireAgentManage(Actor actor, AgentDefinitionEntity agent) {
         if (agent == null) throw new IllegalArgumentException("数字员工不存在");
@@ -174,7 +179,7 @@ public class AgentAccessService {
     /**
      * 轮次准入：发起人能使用该员工（REQ-d3447596：归属人、agent:manage，或员工是平台数字员工），持 agent:task:operate，
      * 员工归属人持 agent:view，员工启用，AI 接入未变更。
-     * 受控协作的轮次与组织任务的轮次例外：按协作执行记录或组织关系准入，不要求发起人是员工的归属人，执行中持续复核。
+     * 受控协作、组织任务与 A2A 任务按协作执行记录、组织关系或任务与服务准入，不要求发起人是员工的归属人，执行中持续复核。
      * REQ-f28567e3：平台任务的轮次同理按任务记录准入，并且不要求 agent:task:operate（任何启用的账号都可以 @）。
      * 执行前重新检查账号、员工和所选 AI 接入；快照不能延续被撤销的授权。
      */
@@ -183,7 +188,7 @@ public class AgentAccessService {
         var requester = actor(context.requestedBy());
         boolean imTurn = imDelegated(context);
         boolean delegated = patrol != null && patrol.delegated(context) || orgTasks != null && orgTasks.delegated(context)
-                || imTurn;
+                || imTurn || a2aTasks != null && a2aTasks.delegated(context);
         if (current == null) throw new IllegalArgumentException("数字员工不存在");
         if (!delegated) requireAgentUse(requester, current);
         // 平台任务由 @ 的人发起，不设任务执行权限的门槛；归属人仍须持 agent:view，员工须启用。

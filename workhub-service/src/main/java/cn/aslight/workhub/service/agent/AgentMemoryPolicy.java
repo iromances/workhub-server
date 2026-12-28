@@ -54,6 +54,7 @@ final class AgentMemoryPolicy {
             }
             return Mode.SCOPED;
         }
+        // REQ-79894896：外部系统的任务与外部对端的回报不读写业务记忆。
         return Mode.NONE;
     }
 

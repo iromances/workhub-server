@@ -31,6 +31,10 @@ public class AgentExecutionCoordinator {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    /** REQ-79894896：A2A 任务对账（超时、漏掉的收尾、服务停用后的收尾）；延迟注入，未配置时跳过。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private A2aTasks a2aTasks;
     /** REQ-8537152e：工单复查对账（轮次已结束而复查没有结论的记录）；延迟注入，未配置时跳过。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
@@ -70,6 +74,10 @@ public class AgentExecutionCoordinator {
         if (orgTasks != null) {
             try { orgTasks.reconcile(); }
             catch (RuntimeException ex) { log.warn("组织任务对账失败 {}", ex.getClass().getSimpleName()); }
+        }
+        if (a2aTasks != null) {
+            try { a2aTasks.reconcile(); }
+            catch (RuntimeException ex) { log.warn("A2A 任务对账失败 {}", ex.getClass().getSimpleName()); }
         }
         if (ticketRecheck != null) {
             try { ticketRecheck.reconcile(); }

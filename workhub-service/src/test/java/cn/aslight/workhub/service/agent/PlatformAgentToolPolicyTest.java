@@ -6,6 +6,7 @@ import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.service.auth.PermissionContextService;
+import cn.aslight.workhub.service.collaboration.A2aTools;
 import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.im.ImTurnToolPolicy;
 import cn.aslight.workhub.service.mcp.McpCapabilityCatalog;
@@ -86,7 +87,7 @@ class PlatformAgentToolPolicyTest {
 
     /** 清单与 Q-12 的结论逐项一致：只读与查询类可用；调整定时、记忆读写、提交报告与交付、派工与汇报、运行监测、对外发送与建单不可用。 */
     @Test
-    void allowedToolsAreTheReadOnlyAndQueryToolsMinusCollaborationAndOrganization() {
+    void allowedToolsExcludeControlledAndOwnerOnlyData() {
         var allowed = policy.allowedTools();
         assertTrue(allowed.containsAll(List.of("list_mcp_targets", "get_business_line_context", "get_knowledge_context",
                 "get_troubleshooting_context", "read_workhub_guide", "list_workhub_documents", "read_workhub_document",
@@ -105,6 +106,8 @@ class PlatformAgentToolPolicyTest {
             assertFalse(allowed.contains(blocked), blocked);
         }
         CollaborationTools.PERMISSION.keySet().forEach(tool -> assertFalse(allowed.contains(tool), tool));
+        // 委派记录按员工归集，普通使用者不能读取其他会话的委派内容。
+        A2aTools.ALL.forEach(tool -> assertFalse(allowed.contains(tool), tool));
         // 范围只落在目录登记为非写操作的工具里
         allowed.forEach(tool -> assertFalse(catalog.resolveOrDefault(tool).writeOperation(), tool));
         // 拒绝文案说明原因，不回显参数

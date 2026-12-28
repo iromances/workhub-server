@@ -18,7 +18,13 @@ import cn.aslight.workhub.model.im.ImEmployeesResponse;
 import cn.aslight.workhub.model.im.ImLinkRemovedResponse;
 import cn.aslight.workhub.model.im.ImRemovedResponse;
 import cn.aslight.workhub.model.system.SysUserEntity;
+import cn.aslight.workhub.security.A2aAuditLogger;
+import cn.aslight.workhub.security.A2aCredentialAuthenticationFilter;
 import cn.aslight.workhub.security.ImIntegrationTokenFilter;
+import cn.aslight.workhub.service.collaboration.A2aProperties;
+import cn.aslight.workhub.service.collaboration.A2aServices;
+import cn.aslight.workhub.service.collaboration.A2aTraffic;
+import cn.aslight.workhub.service.collaboration.CollaborationSwitches;
 import cn.aslight.workhub.security.JwtAuthenticationFilter;
 import cn.aslight.workhub.security.JwtTokenService;
 import cn.aslight.workhub.security.McpAccessTokenAuthenticationFilter;
@@ -347,6 +353,15 @@ class ImIntegrationSecurityChainTest {
         @Bean
         ImIntegrationTokenFilter imIntegrationTokenFilter(SysConfigService sysConfigService) {
             return new ImIntegrationTokenFilter(sysConfigService, new ObjectMapper());
+        }
+
+        @Bean
+        A2aCredentialAuthenticationFilter a2aCredentialAuthenticationFilter() {
+            // 与生产过滤链相同，A2A 开关关闭，IM 请求不应进入 A2A 的鉴权与审计。
+            return new A2aCredentialAuthenticationFilter(mock(A2aServices.class), mock(A2aTraffic.class),
+                    new A2aProperties("", "", 20, 20, 1800, "", false, false),
+                    new CollaborationSwitches(false, false, false, false, false),
+                    mock(A2aAuditLogger.class), new ObjectMapper());
         }
 
         @Bean

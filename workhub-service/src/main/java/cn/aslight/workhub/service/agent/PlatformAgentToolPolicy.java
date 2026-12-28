@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.service.collaboration.A2aTools;
 import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.mcp.McpCapabilityCatalog;
 import org.springframework.stereotype.Service;
@@ -15,13 +16,13 @@ import java.util.Set;
  * 以及私有员工上的任何轮次都不受影响，照旧用全部工具。
  * 按轮次令牌找到轮次，工具清单和调用校验共用 {@link #restrictedTools} 的同一个结果；每次都重新算，
  * 轮次进行中发起人被收回 agent:manage，从下一次调用起生效。
- * 写类、对外动作和数字员工内部专用的设置类工具都不放开；记忆与组织关系的读写按管理级对待，不在只读范围里。
+ * 写类、对外动作和数字员工内部专用的设置类工具都不放开；记忆、组织关系和 A2A 委派记录的读写按管理级对待，不在只读范围里。
  */
 @Service
 public class PlatformAgentToolPolicy {
-    /** 只读，但读的是归属人的组织关系、下属报告与组织任务，不对其他使用者开放。 */
+    /** 只读，但读的是归属人的组织关系、下属报告、组织任务与跨会话的 A2A 委派，不对其他使用者开放。 */
     private static final Set<String> OWNER_ONLY_READ_TOOLS = Set.of(
-            "get_agent_organization", "list_subordinate_reports", "list_org_tasks");
+            "get_agent_organization", "list_subordinate_reports", "list_org_tasks", A2aTools.LIST, A2aTools.GET);
 
     private final AgentMapper agents;
     private final AgentAccessService access;
@@ -52,7 +53,7 @@ public class PlatformAgentToolPolicy {
         return Optional.of(allowedTools());
     }
 
-    /** 只读与查询类工具：能力目录里登记为非写操作的工具，去掉受控协作工具和组织关系三个只读工具。目录里没登记的工具不在其中。 */
+    /** 只读与查询类工具：能力目录里登记为非写操作的工具，去掉受控协作工具和仅归属人或管理员可用的工具。目录里没登记的工具不在其中。 */
     public Set<String> allowedTools() {
         var result = new LinkedHashSet<String>();
         for (var tool : catalog.allTools()) {

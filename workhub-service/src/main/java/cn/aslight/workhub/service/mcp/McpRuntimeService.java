@@ -33,6 +33,7 @@ import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
 import cn.aslight.workhub.model.ops.BusinessLogSearchRequest;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
+import cn.aslight.workhub.service.collaboration.A2aTools;
 import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.im.ImOwnerNotifier;
 import cn.aslight.workhub.service.im.ImTurnToolPolicy;
@@ -107,6 +108,8 @@ public class McpRuntimeService {
             "get_business_line_context", "get_business_line_test_context", "get_requirement_test_context");
     /** REQ-2f35ccc2 沿组织关系的写工具：汇报会话里不列出，调用也拒绝。 */
     private static final Set<String> ORG_WRITE_TOOLS = Set.of("assign_subordinate_task", "report_to_superior");
+    /** REQ-79894896：发起 A2A 委派的工具，A2A 回报会话里不列出也调不到。 */
+    private static final String A2A_DELEGATE_TOOL = "delegate_a2a_task";
     /** 新版 server/discover 的缓存提示（毫秒）。 */
     static final long DISCOVER_TTL_MS = 3_600_000;
     /** 新版 tools/list 的缓存提示（毫秒）。 */
@@ -286,6 +289,34 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setAgentOrgTasks(cn.aslight.workhub.service.agent.AgentOrgTasks agentOrgTasks) {
         this.agentOrgTasks = agentOrgTasks;
+    }
+
+    /** REQ-79894896：A2A 任务会话的工具限于服务放行清单，回报会话不能发起委派；延迟注入，未装配时不受约束。 */
+    private cn.aslight.workhub.service.agent.A2aTasks a2aTasks;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    public void setA2aTasks(cn.aslight.workhub.service.agent.A2aTasks a2aTasks) {
+        this.a2aTasks = a2aTasks;
+    }
+
+    /** REQ-79894896：五个 A2A 委派工具由委派服务装配；延迟注入，未装配或委派开关关闭时 tools/list 不出现。 */
+    private cn.aslight.workhub.service.collaboration.A2aDelegations a2aDelegations;
+    private cn.aslight.workhub.service.collaboration.A2aProperties a2aProperties;
+    private cn.aslight.workhub.service.collaboration.CollaborationSwitches collaborationSwitches;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    public void setA2aDelegations(cn.aslight.workhub.service.collaboration.A2aDelegations a2aDelegations) {
+        this.a2aDelegations = a2aDelegations;
+    }
+
+    /** REQ-79894896：委派开关（a2aDelegation 与三个协作开关）决定是否登记 A2A 委派工具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setA2aSwitches(cn.aslight.workhub.service.collaboration.A2aProperties a2aProperties,
+                               cn.aslight.workhub.service.collaboration.CollaborationSwitches collaborationSwitches) {
+        this.a2aProperties = a2aProperties;
+        this.collaborationSwitches = collaborationSwitches;
     }
 
     private cn.aslight.workhub.service.agent.AgentReportToolService agentReportToolService;
@@ -681,13 +712,35 @@ public class McpRuntimeService {
         return readOnlyUse.map(tools -> new TurnRestriction(false, tools, null, true));
     }
 
+    /** REQ-79894896：A2A 任务会话只能用服务放行的平台工具。返回空表示当前请求不在 A2A 任务会话里。 */
+    private Optional<Set<String>> a2aToolAllowance() {
+        if (a2aTasks == null) return Optional.empty();
+        String token = turnToken();
+        return token == null ? Optional.empty() : a2aTasks.toolAllowance(token);
+    }
+
+    /** REQ-79894896：A2A 回报会话只读，不能发起委派。 */
+    private boolean a2aReportConversation() {
+        if (a2aTasks == null) return false;
+        String token = turnToken();
+        return token != null && a2aTasks.reportConversation(token);
+    }
+
+    /** REQ-79894896：当前轮次能否发起委派（普通对话，或未纳管的定时轮次）。回报会话另由 a2aReportConversation 排除。 */
+    private boolean a2aDelegatable() {
+        return a2aDelegations == null || a2aDelegations.delegatable(turnToken());
+    }
+
     private ArrayNode visibleToolsForCurrentCaller() {
         ArrayNode all = registry().listTools();
         McpCallerContext caller = currentCaller();
         var restricted = restrictedTools(caller);
+        var a2a = a2aToolAllowance();
         ArrayNode filtered = objectMapper.createArrayNode();
         for (JsonNode tool : all) {
             String toolName = tool.path("name").asText();
+            // 同一轮既受平台员工权限限制又属于 A2A 时，工具只取两份清单的交集。
+            if (a2a.isPresent() && !a2a.get().contains(toolName)) continue;
             if (restricted.isPresent()) {
                 var limit = restricted.get();
                 // 受控协作轮次只列协作白名单里的协作工具；平台任务轮次（REQ-f28567e3）与平台数字员工的其他使用者（REQ-d3447596）
@@ -697,6 +750,10 @@ public class McpRuntimeService {
                 }
                 continue;
             }
+            if (A2A_DELEGATE_TOOL.equals(toolName) && a2aReportConversation()) continue;
+            // REQ-79894896：五个 A2A 委派工具只属于数字员工的对话轮次：外部调用者看不到；delegate_a2a_task 只在能发起委派的轮次里列出。
+            if (A2aTools.ALL.contains(toolName) && (caller.isExternal()
+                    || A2A_DELEGATE_TOOL.equals(toolName) && !a2aDelegatable())) continue;
             if (CollaborationTools.PERMISSION.containsKey(toolName)) continue;
             // REQ-f28567e3：notify_agent_owner 只在平台任务轮次里列出（走上面的白名单），其余轮次不出现，调用侧同样拒绝。
             if (ImTurnToolPolicy.NOTIFY_OWNER_TOOL.equals(toolName)) continue;
@@ -717,6 +774,29 @@ public class McpRuntimeService {
             if (!CollaborationTools.PERMISSION.containsKey(name) && !ImTurnToolPolicy.NOTIFY_OWNER_TOOL.equals(name)) names.add(name);
         });
         return List.copyOf(names);
+    }
+
+    /**
+     * REQ-79894896：A2A 服务可放行的只读工具。能力目录登记为非写操作，且当前已登记可用；
+     * 页面的候选清单与服务端保存时的校验都以它为准。
+     */
+    public List<Map<String, String>> a2aReadOnlyTools() {
+        if (a2aCatalog == null) return List.of();
+        List<Map<String, String>> tools = new ArrayList<>();
+        var registry = registry();
+        for (var meta : a2aCatalog.allTools()) {
+            // 写操作与数字员工内部专用工具（组织关系、定时、报告等）都不向外部任务放行。
+            if (meta.writeOperation() || meta.internalAgentOnly() || !registry.contains(meta.toolName())) continue;
+            tools.add(Map.of("name", meta.toolName(), "description", meta.displayName()));
+        }
+        return List.copyOf(tools);
+    }
+
+    private cn.aslight.workhub.service.mcp.McpCapabilityCatalog a2aCatalog;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setA2aCapabilityCatalog(cn.aslight.workhub.service.mcp.McpCapabilityCatalog a2aCatalog) {
+        this.a2aCatalog = a2aCatalog;
     }
 
     private AgentChatProgress chatProgress;
@@ -759,6 +839,19 @@ public class McpRuntimeService {
             arguments = params.path("arguments");
             // 列表裁剪不能代替调用校验。外部身份不得凭 turn 取得协作授权。
             var restricted = restrictedTools(caller);
+            // REQ-79894896：A2A 任务会话只放行清单内的工具；A2A 回报会话不能发起委派。列表裁剪不能代替调用校验。
+            var a2a = a2aToolAllowance();
+            if (A2aTools.ALL.contains(name) && caller.isExternal()) {
+                auditRiskLevel = "HIGH";
+                auditFailureDecision = "DENIED";
+                throw new AccessDeniedException("A2A 委派工具仅限数字员工在对话轮次内调用");
+            }
+            if (a2a.isPresent() && !a2a.get().contains(name)) {
+                throw new AccessDeniedException("A2A 任务轮次未放行此工具");
+            }
+            if (A2A_DELEGATE_TOOL.equals(name) && a2aReportConversation()) {
+                throw new AccessDeniedException("A2A 回报会话内不能再发起委派");
+            }
             if (CollaborationTools.PERMISSION.containsKey(name)) {
                 if (restricted.isEmpty() || !restricted.get().contains(name)) {
                     // 在通用授权和风控之前拒绝，外部审计仍按内部协作工具的风险等级记录。
@@ -1344,6 +1437,7 @@ public class McpRuntimeService {
         registerCollaborationTools(registry);
         registerImTurnTools(registry);
         registerAgentOrganizationTools(registry);
+        registerA2aDelegationTools(registry);
         registerDeliverableTools(registry);
         registerRepositoryBlameTools(registry);
         return registry;
@@ -1431,6 +1525,50 @@ public class McpRuntimeService {
                     args -> agentOrgTasks.listForChatTurn(optionalText(args, "status"), args.hasNonNull("limit") ? optionalInt(args, "limit", 10, 1, 50) : null));
         }
     }
+
+    /**
+     * REQ-79894896：数字员工发起 A2A 委派的五个工具。都只认本轮令牌，不接受指定员工或操作者的参数；登记为内部专用，
+     * 外部调用者与受控协作轮次都到不了这里。委派开关关闭时不登记。内容会离开 WorkHub，文本在服务端脱敏后才发送。
+     */
+    private void registerA2aDelegationTools(McpToolRegistry registry) {
+        if (a2aDelegations == null || a2aProperties == null || collaborationSwitches == null
+                || !a2aProperties.a2aDelegationOpen(collaborationSwitches)) return;
+        registry.register(A2aTools.DELEGATE,
+                "把一项任务交给管理员已授权的外部对端（A2A）：peer 是对端别名；text 是自然语言任务，或用 skill 加 input 发结构化任务，二者选一。"
+                        + "文本发送前会脱敏；只能发往授权给当前员工的对端、模式与技能，本轮最多 5 个、同时未结束 3 个。"
+                        + "只能在普通对话轮次或未纳管的定时轮次里调用；A2A 回报会话和其他系统来源的会话里不能调用。员工与操作者由当前轮次确定。"
+                        + "结果会作为回报回到你的会话。",
+                objectArgument("input", typedSchema().requiredText("peer").optionalText("text").optionalText("skill")),
+                ToolAnnotations.additive(false, false), args -> a2aDelegations.delegate(a2aArguments(args)));
+        registry.register(A2aTools.LIST,
+                "列出当前数字员工发起的 A2A 委派（状态、对端、结果摘要），最近创建的在前。status 可选：SENDING、SENT、INPUT_REQUIRED、COMPLETED、"
+                        + "FAILED、REJECTED、CANCELED、UNKNOWN、MANUAL；limit 缺省 10，最大 50。只能看本员工发起的。",
+                typedSchema().optionalText("status").optionalInteger("limit", 1, 50).build(),
+                ToolAnnotations.readOnly(true), args -> a2aDelegations.list(a2aArguments(args)));
+        registry.register(A2aTools.GET,
+                "读取当前数字员工发起的一条 A2A 委派：状态与脱敏后的结果或原因。taskId 是委派任务号。只能看本员工发起的。",
+                typedSchema().requiredText("taskId").build(), ToolAnnotations.readOnly(true),
+                args -> a2aDelegations.get(a2aArguments(args)));
+        registry.register(A2aTools.SUPPLY,
+                "对端要求补充输入（委派状态为 INPUT_REQUIRED）时，向该 A2A 委派补交输入：taskId 加 text，或 taskId 加 input，二者选一。"
+                        + "补交的文本同样脱敏。补交后继续跟踪，结束时结果会作为回报回到你的会话。",
+                objectArgument("input", typedSchema().requiredText("taskId").optionalText("text")),
+                ToolAnnotations.additive(false, false), args -> a2aDelegations.supply(a2aArguments(args)));
+        registry.register(A2aTools.CANCEL,
+                "取消当前数字员工发起、尚未结束的 A2A 委派：向对端发出取消请求。taskId 是委派任务号。",
+                typedSchema().requiredText("taskId").build(), ToolAnnotations.destructive(false, false),
+                args -> a2aDelegations.cancel(a2aArguments(args)));
+    }
+
+    /** input 是任意 JSON 对象：在入参约定里按真实类型声明为 object，其余参数沿用 typedSchema。 */
+    private ObjectNode objectArgument(String name, McpInputSchema schema) {
+        ObjectNode node = schema.build();
+        ((ObjectNode) node.get("properties")).set(name, objectMapper.createObjectNode().put("type", "object"));
+        return node;
+    }
+
+    /** A2A 委派服务自己解析并校验参数（含拒绝清单外的参数），这里原样转交。 */
+    private static String a2aArguments(JsonNode args) { return args == null ? "{}" : args.toString(); }
 
     /** 含数值、布尔或枚举参数的工具用它按真实类型声明入参；其余工具仍用 objectSchema。 */
     private McpInputSchema typedSchema() {

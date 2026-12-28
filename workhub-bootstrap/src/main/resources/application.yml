@@ -161,6 +161,21 @@ workhub:
     # AI 客户端接入页显示的对外基地址；留空时用页面访问地址。
     public-base-url: "${WORKHUB_MCP_PUBLIC_BASE_URL:}"
     repository-read-roots: "@repositories"
+  # REQ-79894896：数字员工 A2A 对外入口。开关 workhub.collaboration.a2aPublic / a2aDelegation 默认关闭，不在这个文件里打开。
+  a2a:
+    # 服务地址的前缀；留空时按请求的协议、主机和端口拼接。内网可直接用 http://主机:端口；部署了 TLS 或网关时在这里配置对外地址。
+    public-base-url: "${WORKHUB_A2A_PUBLIC_BASE_URL:}"
+    # 来源地址白名单（CIDR，逗号分隔）。留空不限制。
+    allowed-networks: "${WORKHUB_A2A_ALLOWED_NETWORKS:}"
+    entry-concurrency: 20
+    max-blocking-waits: 20
+    task-timeout-seconds: 1800
+  collaboration:
+    a2a:
+      # 出站对端地址的主机或网段白名单（逗号分隔）。留空时只允许回环地址。
+      allowed-hosts: "${WORKHUB_A2A_ALLOWED_HOSTS:}"
+      # 访问出站对端用的 Bearer 令牌，按连接登记的引用名逐个配置；连接表只保存引用名。
+      credentials: {}
   # REQ-5e0a9e11：数字员工工位目录根路径（每员工一个子目录，含 work/、storage/、logs/ 与 AGENTS.md）；~ 展开为运行用户主目录。
   agent:
     workspace-root: "~/.workhub/agent-workspaces"

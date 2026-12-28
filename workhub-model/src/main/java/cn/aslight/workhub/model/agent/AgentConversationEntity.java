@@ -42,6 +42,12 @@ public record AgentConversationEntity(String id, String agentId, String title,
      * report_test_case_results 回写结果，发起人是点「启动」的人。
      */
     public static final String TEST_EXECUTE = "TEST_EXECUTE";
+    /**
+     * REQ-79894896：外部系统经 A2A 入口交给员工的任务会话（来源引用是入站任务标识，重试一轮在标识后加「:1」），
+     * 以及外部对端结束后的回报会话（来源引用是委派标识）。两种会话都不读写业务记忆，回报会话不能再发起委派。
+     */
+    public static final String A2A_TASK = "A2A_TASK";
+    public static final String A2A_REPORT = "A2A_REPORT";
 
     /** 组织任务的会话：首条轮次按组织关系准入，不要求发起人是本员工的归属人。 */
     public static boolean orgSource(String source) { return ORG_TASK.equals(source) || ORG_REPORT.equals(source); }
@@ -68,6 +74,7 @@ public record AgentConversationEntity(String id, String agentId, String title,
                 || ISSUE_FIX.equals(source) || TICKET_DEV.equals(source)
                 || TICKET_ACCEPT.equals(source) || TICKET_VERIFY.equals(source) || orgSource(source)
                 || SIGNAL.equals(source) || TICKET_RECHECK.equals(source)
-                || AGENT_TASK.equals(source) || TEST_EXECUTE.equals(source);
+                || AGENT_TASK.equals(source) || TEST_EXECUTE.equals(source)
+                || A2A_TASK.equals(source) || A2A_REPORT.equals(source);
     }
 }

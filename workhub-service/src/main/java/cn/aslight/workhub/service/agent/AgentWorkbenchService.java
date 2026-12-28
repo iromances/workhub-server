@@ -60,6 +60,11 @@ public class AgentWorkbenchService {
     @Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     public void setOrgTasks(AgentOrgTasks orgTasks) { this.orgTasks = orgTasks; }
+    /** REQ-79894896：A2A 任务的轮次按任务与服务准入（延迟，避免与会话服务成环）；员工停用时服务随之停用。 */
+    private A2aTasks a2aTasks;
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    public void setA2aTasks(A2aTasks a2aTasks) { this.a2aTasks = a2aTasks; }
     private AgentOrganizationService organization;
     @Autowired(required = false)
     @org.springframework.context.annotation.Lazy
@@ -162,6 +167,8 @@ public class AgentWorkbenchService {
         checkChanged(mapper.setEnabled(id, version, enabled, now()));
         if (!enabled) {
             revokeIneligible(id, null, actor.name());
+            // REQ-79894896：员工的 A2A 服务随之停用并留痕，在途任务按服务停用的规则收尾。
+            if (a2aTasks != null) a2aTasks.agentDisabled(id, actor.name());
             for (String runId : mapper.findActiveRunIds(id)) {
                 AgentRunEntity run = mapper.lockRun(runId);
                 if (!TERMINAL.contains(run.status()) && !run.cancelRequested()) {
@@ -320,8 +327,11 @@ public class AgentWorkbenchService {
         // REQ-f28567e3：平台任务的轮次由接入平台里 @ 的人发起，凭任务记录准入，不要求 agent:task:operate。
         boolean imTurn = conversation != null && AgentConversationEntity.AGENT_TASK.equals(conversation.source());
         if (!imTurn) actor.require("agent:task:operate");
+        // REQ-79894896：A2A 任务的首轮与重试一轮按任务与服务准入，不要求经办人是本员工的归属人；之后的人工追问走原有准入。
+        if (a2aTasks != null && conversation != null && AgentConversationEntity.A2A_TASK.equals(conversation.source())
+                && mapper.countRunsByConversation(conversationId) == 0) a2aTasks.validateDispatch(conversation, agent, scope, requestedBy);
         // REQ-2f35ccc2：组织任务的首条轮次按关系准入，不要求发起人是本员工的归属人；之后的追问与重发走原有准入。
-        if (orgTasks != null && conversation != null && AgentConversationEntity.orgSource(conversation.source())
+        else if (orgTasks != null && conversation != null && AgentConversationEntity.orgSource(conversation.source())
                 && mapper.countRunsByConversation(conversationId) == 0) {
             orgTasks.validateDispatch(conversation, agent, scope, requestedBy);
         } else if (imTurn) access.requireImTurn(conversation, agent, requestedBy);

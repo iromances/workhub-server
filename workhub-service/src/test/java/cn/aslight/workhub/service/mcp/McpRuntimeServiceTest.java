@@ -2776,6 +2776,37 @@ class McpRuntimeServiceTest {
         assertTrue(errorTextOf(callTool(runtime, "memory_delete", "{\"name\":\"z\"}")).contains("SCOPE_DENIED"));
     }
 
+    /** REQ-79894896（AC-11）：A2A 任务轮次只看得到、也只调得到服务放行清单里的平台工具，默认一个都不放行；别的轮次不受影响。 */
+    @Test
+    void a2aTaskTurnsSeeAndCallOnlyTheToolsTheServiceAllows() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+        var tasks = mock(cn.aslight.workhub.service.agent.A2aTasks.class);
+        runtime.setA2aTasks(tasks);
+        var request = new MockHttpServletRequest();
+        var previous = RequestContextHolder.getRequestAttributes();
+        try {
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+            // 不带本轮令牌的调用者不受影响。
+            List<String> everyone = names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools"));
+            assertTrue(everyone.contains("list_mcp_targets"));
+            String outside = everyone.stream().filter(name -> !"list_mcp_targets".equals(name)).findFirst().orElseThrow();
+
+            // 任务轮次默认不放行：清单为空，调用任何平台工具都被拒。
+            request.setParameter("turn", "a2a-turn");
+            when(tasks.toolAllowance("a2a-turn")).thenReturn(Optional.of(Set.of()));
+            assertEquals(List.of(), names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools")));
+            assertTrue(errorTextOf(callTool(runtime, "list_mcp_targets", "{}")).contains("A2A 任务轮次未放行此工具"));
+
+            // 服务放行了哪个工具，清单里就只有它；清单外的调用仍被拒。
+            when(tasks.toolAllowance("a2a-turn")).thenReturn(Optional.of(Set.of("list_mcp_targets")));
+            assertEquals(List.of("list_mcp_targets"),
+                    names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools")));
+            assertTrue(errorTextOf(callTool(runtime, outside, "{}")).contains("A2A 任务轮次未放行此工具"), outside);
+        } finally {
+            RequestContextHolder.setRequestAttributes(previous);
+        }
+    }
+
     @Test
     void organizationTools_areInternalFollowTurnTokensAndAreHiddenInReportConversations() throws Exception {
         McpRuntimeService runtime = legacyRuntime();

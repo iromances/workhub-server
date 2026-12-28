@@ -12,12 +12,22 @@ public class PeerRegistry {
     private final CollaborationCommands cmd;
     private final CollaborationStore db;
     private final CollaborationAccess acl;
+    /** REQ-79894896：出站目的地白名单与对外入口开关；未装配时等同于开关关闭，只接受回环地址与宿主注入的连接。 */
+    private A2aProperties properties=new A2aProperties("","",20,20,1800,"",false,false);
+    /** REQ-79894896：配置里的对端令牌，按连接表的引用名解析；未装配时没有可用令牌。 */
+    private A2aPeerCredentials credentials=A2aPeerCredentials.none();
 
     public PeerRegistry(CollaborationCommands cmd, CollaborationAccess acl) {
         this.cmd = cmd;
         this.db = cmd.store;
         this.acl = acl;
     }
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void setA2aProperties(A2aProperties properties) { if (properties!=null) this.properties=properties; }
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void setCredentials(A2aPeerCredentials credentials) { if (credentials!=null) this.credentials=credentials; }
 
     /** 由隔离宿主注入的受信连接。门户不能任意配置 URL 或传入令牌。 */
     public interface Binding {
@@ -33,20 +43,35 @@ public class PeerRegistry {
         Instant validUntil();
     }
 
-    public record Change(String requestKey,Long expectedVersion,String teamId,String alias,boolean enabled) implements Command {}
-    private record Peer(String id,String teamId,String principal,String endpoint,String credentialRef,
-                        String cardHash,boolean enabled,long version,String tenantCode,int failures,
-                        String pendingCard,String pendingEndpoint,String verifiedBy,boolean reviewRequired,String flowMode,String pendingMode) {}
+    /**
+     * 对端的启用与“允许数字员工委派”。delegationEnabled 为空表示保持原值：不带该字段的旧请求只改启用状态。
+     */
+    public record Change(String requestKey,Long expectedVersion,String teamId,String alias,boolean enabled,Boolean delegationEnabled) implements Command {
+        public Change(String requestKey,Long expectedVersion,String teamId,String alias,boolean enabled) {
+            this(requestKey,expectedVersion,teamId,alias,enabled,null);
+        }
+    }
+    /**
+     * 连接表的一行。skillsJson 是核验时记下的卡片技能清单，delegationEnabled 是是否允许数字员工向该对端委派（REQ-79894896）。
+     * flowMode、pendingMode 与 updated_at 在 MySQL 里是不可见列，读取时须显式列出。
+     */
+    record Peer(String id,String teamId,String principal,String endpoint,String credentialRef,
+                String cardHash,boolean enabled,long version,String tenantCode,int failures,
+                String pendingCard,String pendingEndpoint,String verifiedBy,boolean reviewRequired,String flowMode,String pendingMode,
+                String skillsJson,boolean delegationEnabled) {}
 
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     List<Binding> bindings=List.of();
 
     private EvidenceProtocol adapter(String id,Binding b) {
-        return new EvidenceProtocol(cmd,id,b.teamId(),b.principal(),b.endpoint(),b.tenant(),b.tls());
+        return new EvidenceProtocol(cmd,id,b.teamId(),b.principal(),b.endpoint(),b.tenant(),b.tls(),properties);
     }
 
+    /** 对外入口开关已打开：非回环的对端地址与配置提供的受信绑定由此可用。 */
+    private boolean open() { return properties.nonLoopbackPeers(cmd.switches); }
+
     private static String direction(String code) {
-        return switch(code) {
+        return switch (code) {
             case "IN" -> "仅接收";
             case "OUT" -> "仅发起";
             case "BOTH" -> "双向";
@@ -57,9 +82,45 @@ public class PeerRegistry {
     private Binding trusted(String team,String ref) {
         if (!cmd.switches.a2a()) throw unavailable("连接未启用");
         var match=bindings.stream().filter(b->b.alias().equals(ref) && team.equals(b.teamId()) &&
-                b.validUntil().isAfter(instant(cmd.now()))).findFirst().orElseThrow(CollaborationRules::denied);
+                b.validUntil().isAfter(instant(cmd.now()))).findFirst().orElse(null);
+        // REQ-79894896：宿主没有注入时，入口开关打开后可由已登记的连接加配置里的令牌解析。
+        if (match==null) match=registered(team,ref);
+        if (match==null) throw denied();
         direction(match.direction());
         return match;
+    }
+
+    /** 同一团队下引用名对应的已登记连接；引用名不唯一时无法确定是哪一个，按不可用处理。 */
+    private Binding registered(String team,String ref) {
+        if (!open() || team==null || ref==null) return null;
+        var rows=db.list(Peer.class,"select *,flow_mode,pending_mode from pm_collab_peer where team_id=? and credential_ref=?",team,ref);
+        return rows.size()==1?configured(rows.getFirst()):null;
+    }
+
+    /**
+     * 已登记的连接作为受信绑定：端点、身份、租户与方向取自连接表，令牌按引用名取自配置，有效期随团队。
+     * 团队不存在或已到期、令牌没有配置时返回空，该连接因此不可用，不回落为空令牌。
+     */
+    private Binding configured(Peer p) {
+        var team=p.teamId==null?null:db.team(p.teamId,false);
+        var token=credentials.token(p.credentialRef).orElse(null);
+        if (team==null || !team.validUntil().isAfter(cmd.now()) || token==null) return null;
+        return new Binding() {
+            public String alias() {return p.credentialRef;}
+            public String teamId() {return p.teamId;}
+            public String principal() {return p.principal;}
+            public java.net.URI endpoint() {return java.net.URI.create(p.endpoint);}
+            public String token() {return token;}
+            public String tenant() {return p.tenantCode;}
+            public String direction() {return p.flowMode;}
+            public Instant validUntil() {return instant(team.validUntil());}
+        };
+    }
+
+    /** 连接对应的受信绑定：先取宿主注入的，其次取已登记连接加配置令牌（仅入口开关打开时）。 */
+    private Binding binding(Peer p) {
+        var injected=bindings.stream().filter(x->p.teamId.equals(x.teamId()) && p.credentialRef.equals(x.alias())).findFirst().orElse(null);
+        return injected!=null?injected:open()?configured(p):null;
     }
 
     private record Check(String peerId,long peerVersion,LocalDateTime checkedAt,boolean protocolOk,boolean addressOk,
@@ -71,7 +132,7 @@ public class PeerRegistry {
 
     private List<Map<String,Object>> differences(Peer p,List<Check> history) {
         var last=history.isEmpty()?null:history.getFirst();
-        var b=bindings.stream().filter(x->p.teamId.equals(x.teamId()) && p.credentialRef.equals(x.alias())).findFirst().orElse(null);
+        var b=binding(p);
         var prior=history.stream().filter(c->c.accepted && c.peerVersion<p.version &&
                 (p.pendingCard==null || c.peerVersion<p.version-1)).findFirst().orElse(null);
         String previous=prior==null?"未记录":prior.cardVersion;
@@ -101,6 +162,7 @@ public class PeerRegistry {
             history.computeIfAbsent(check.peerId,k->new ArrayList<>()).add(check);
         return peers.stream()
                 .map(p->fields("id",p.id,"teamId",p.teamId,"alias",p.credentialRef,"enabled",p.enabled,
+                        "delegationEnabled",p.delegationEnabled,"skills",EvidenceProtocol.skillIds(p.skillsJson,cmd.json),
                         "differences",differences(p,history.getOrDefault(p.id,List.of())),
                         "inspections",history.getOrDefault(p.id,List.of()),"failures",p.failures,"pendingCard",p.pendingCard,
                         "reviewRequired",p.reviewRequired,"canRestore",!p.reviewRequired || p.pendingCard!=null && !who.user().equals(p.verifiedBy),
@@ -121,9 +183,10 @@ public class PeerRegistry {
                 var b=trusted(in.teamId,in.alias);
                 adapter(id,b);
                 db.db.update("""
-                    insert into pm_collab_peer(id,team_id,endpoint,principal,credential_ref,version,created_at,tenant_code,flow_mode)
-                    values(?,?,?,?,?,1,?,?,?)
-                    """,id,in.teamId,b.endpoint().toString(),b.principal(),in.alias,cmd.now(),b.tenant(),b.direction());
+                    insert into pm_collab_peer(id,team_id,endpoint,principal,credential_ref,version,created_at,tenant_code,flow_mode,delegation_enabled)
+                    values(?,?,?,?,?,1,?,?,?,?)
+                    """,id,in.teamId,b.endpoint().toString(),b.principal(),in.alias,cmd.now(),b.tenant(),b.direction(),
+                        Boolean.TRUE.equals(in.delegationEnabled));
                 return new Result(id,1,"DISABLED",trace);
             }
             var row=db.one(Peer.class,"select *,flow_mode,pending_mode from pm_collab_peer where id=? for update",key);
@@ -152,8 +215,11 @@ public class PeerRegistry {
                 }
                 if(row.cardHash==null || !row.flowMode.equals(b.direction()) || !row.endpoint.equals(b.endpoint().toString())) throw denied();
             }
-            changed(db.db.update("update pm_collab_peer set enabled=?,version=version+1 where id=? and version=?",
-                    in.enabled,key,row.version));
+            // REQ-79894896：“允许数字员工委派”随连接设置一起保存；请求不带该字段时保持原值。
+            changed(in.delegationEnabled==null
+                    ?db.db.update("update pm_collab_peer set enabled=?,version=version+1 where id=? and version=?",in.enabled,key,row.version)
+                    :db.db.update("update pm_collab_peer set enabled=?,delegation_enabled=?,version=version+1 where id=? and version=?",
+                        in.enabled,in.delegationEnabled,key,row.version));
             return new Result(key,row.version+1,in.enabled?"ENABLED":"DISABLED",trace);
         });
     }
@@ -182,14 +248,16 @@ public class PeerRegistry {
                 return new CollaborationCommands.Target(row.teamId,null);
             },trace->{
                 if(row.reviewRequired || !row.flowMode.equals(b.direction()) || !row.endpoint.equals(b.endpoint().toString()) || row.cardHash!=null && !card.equals(row.cardHash)) {
+                    // 技能清单随卡片一起登记；复核通过时卡片摘要换成待复核的那一份，技能清单已是它的。
                     changed(db.db.update("""
-                        update pm_collab_peer set pending_card=?,pending_endpoint=?,pending_mode=?,verified_by=?,review_required=true,version=version+1
+                        update pm_collab_peer set pending_card=?,pending_endpoint=?,pending_mode=?,verified_by=?,review_required=true,skills_json=?,version=version+1
                         where id=? and enabled=false and version=?
-                        """,card,b.endpoint().toString(),b.direction(),who.user(),key,row.version));
+                        """,card,b.endpoint().toString(),b.direction(),who.user(),observation.skills(),key,row.version));
                     return new Result(key,row.version+1,"REVIEW_REQUIRED",trace);
                 }
-                changed(db.db.update("update pm_collab_peer set card_hash=?,version=version+1 where id=? and enabled=false and version=?",
-                        card,key,row.version));
+                changed(db.db.update("""
+                    update pm_collab_peer set card_hash=?,skills_json=?,version=version+1 where id=? and enabled=false and version=?
+                    """,card,observation.skills(),key,row.version));
                 return new Result(key,row.version+1,"VERIFIED",trace);
             });
         } catch (InterruptedException e) {
@@ -201,7 +269,8 @@ public class PeerRegistry {
     public record Remote(String requestKey,Long expectedVersion,String peerId,String taskId,
                          EvidenceProtocol.Input input,String approvalId) implements Command {}
 
-    private record Destination(EvidenceProtocol protocol,Binding binding) {}
+    /** 出站目的地：协议适配器与其受信绑定。 */
+    record Destination(EvidenceProtocol protocol,Binding binding) {}
 
     private Destination resolve(String team,String peer) {
         var row=db.one(Peer.class,"select *,flow_mode,pending_mode from pm_collab_peer where id=?",peer);
@@ -210,6 +279,43 @@ public class PeerRegistry {
         if(!row.tenantCode.equals(b.tenant()) || !row.endpoint.equals(b.endpoint().toString()) || !row.principal.equals(b.principal())) throw denied();
         if(!row.flowMode.equals(b.direction()) || "IN".equals(row.flowMode)) throw denied();
         return new Destination(adapter(row.id,b),b);
+    }
+
+    // ---- REQ-79894896：员工委派读取连接，不经过上面的人员操作路径 ----
+
+    /** 对端别名即连接表里的凭据引用名。同一别名可能登记在多个团队下，由调用方判断是否唯一。 */
+    List<Peer> peers(String alias) {
+        return alias==null?List.of():db.list(Peer.class,"select *,flow_mode,pending_mode from pm_collab_peer where credential_ref=?",alias);
+    }
+
+    Peer peer(String id) {
+        return id==null?null:db.one(Peer.class,"select *,flow_mode,pending_mode from pm_collab_peer where id=?",id);
+    }
+
+    /**
+     * 连接当前能否作为员工委派的出站目的地。返回空表示可用，否则返回原因，由委派服务按顺序给出提示。
+     * 这里不改任何状态：团队停用或到期、尚未核验、受信绑定或令牌缺失、地址不在白名单、与受信范围不符。
+     */
+    String outboundProblem(Peer p) {
+        var team=p.teamId==null?null:db.team(p.teamId,false);
+        if (team==null || !team.enabled() || !team.validUntil().isAfter(cmd.now())) return "所属团队未启用或已到期";
+        if (p.cardHash==null) return "对端尚未核验";
+        if (!Set.of("IN","OUT","BOTH").contains(p.flowMode)) return "连接方向无效";
+        var b=binding(p);
+        if (b==null) return open() && !credentials.token(p.credentialRef).isPresent()?"未配置引用 "+p.credentialRef+" 的令牌":"受信连接未配置";
+        if (!b.validUntil().isAfter(instant(cmd.now()))) return "受信连接已到期";
+        var problem=EvidenceProtocol.problem(b.endpoint(),b.tenant(),b.tls(),open(),properties);
+        if (problem!=null) return problem;
+        if (!p.tenantCode.equals(b.tenant()) || !p.endpoint.equals(b.endpoint().toString()) || !p.principal.equals(b.principal())
+                || !p.flowMode.equals(b.direction())) return "与受信范围不符";
+        return null;
+    }
+
+    /** 员工委派用的出站目的地。调用方须先用 {@link #outboundProblem} 确认可用；不可用时返回空。 */
+    Destination destination(Peer p) {
+        if (p==null || outboundProblem(p)!=null) return null;
+        var b=binding(p);
+        return new Destination(adapter(p.id,b),b);
     }
 
     /** 意图先提交，HTTP 在事务外执行。失联保留 UNKNOWN，仅按已知任务号查询。 */
