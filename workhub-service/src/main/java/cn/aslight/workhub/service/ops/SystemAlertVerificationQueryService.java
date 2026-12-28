@@ -13,7 +13,8 @@ import java.util.*;
 /** 不改变普通看板；Agent查询在同一数据库快照中核对来源、完整分页和实际事件。 */
 @Service
 public class SystemAlertVerificationQueryService {
-    private static final int MAX_PAGES=256, MAX_REFERENCES=20_000;
+    static final int MAX_PAGES=256;
+    private static final int MAX_REFERENCES=20_000, MAX_RECEIPT_BYTES=8_388_608;
     private final SystemAlertService alerts;
     private final SystemAlertScopeMapper scopes;
     private final SystemAlertScopeIngestionMapper ingestion;
@@ -83,57 +84,10 @@ public class SystemAlertVerificationQueryService {
 
     private void verify(Evidence state,SystemAlertCollectionMapper.Page end,String definitionHash,List<String> expected,
             LocalDateTime from,LocalDateTime to,SystemAlertDashboardResponse dashboard,int size) {
-        require(end.pageNumber()>0 && end.pageNumber()<=MAX_PAGES && collections.receiptBytes(end.windowId())<=8_388_608L,"COLLECTION_PROOF_LIMIT_EXCEEDED");
+        require(end.pageNumber()>0 && end.pageNumber()<=MAX_PAGES && collections.receiptBytes(end.windowId())<=MAX_RECEIPT_BYTES,"COLLECTION_PROOF_LIMIT_EXCEEDED");
         var pages=collections.boundedPages(end.windowId(),MAX_PAGES+1);
         require(!pages.isEmpty() && pages.size()<=MAX_PAGES && pages.size()==end.pageNumber(),"COLLECTION_PAGE_CHAIN_INCOMPLETE");
-        var expectedRows=new LinkedHashMap<Long,String>(); var sourceIds=new HashSet<String>();
-        var hashes=new ArrayList<String>(); String previous=null; int references=0;
-        for(int i=0;i<pages.size();i++) {
-            var page=pages.get(i);
-            require(page.pageNumber()==i+1 && Objects.equals(page.scopeId(),end.scopeId()) && Objects.equals(page.windowId(),end.windowId())
-                    && Objects.equals(page.fromTime(),end.fromTime()) && Objects.equals(page.toTime(),end.toTime())
-                    && page.complete()==(i==pages.size()-1) && Objects.equals(page.definitionHash(),definitionHash)
-                    && hash(page.receiptJson()).equals(page.receiptHash()),"COLLECTION_PAGE_CHAIN_INVALID");
-            var receipt=json.readValue(page.receiptJson(),SystemAlertCollectionStore.Receipt.class);
-            require(receipt.definition()!=null && hash(json.writeValueAsString(receipt.definition())).equals(definitionHash)
-                    && Objects.equals(receipt.recordTimeZone(),zone.getId()) && receipt.complete()==page.complete()
-                    && Objects.equals(previous,receipt.previousPositionHash())
-                    && (receipt.complete()?receipt.nextPositionHash()==null:digest(receipt.nextPositionHash())),"COLLECTION_DEFINITION_CHANGED");
-            if(receipt.contentTruncated()) state.problems.add("TRUNCATED_EVIDENCE");
-            var execution=receipt.execution();
-            require(execution!=null && Objects.equals(state.target,execution.targetBindingHash()) && digest(execution.snapshotHash())
-                    && execution.startedAt()!=null && execution.finishedAt()!=null && !execution.finishedAt().isBefore(execution.startedAt())
-                    && !execution.startedAt().isBefore(utc(end.toTime())) && !execution.finishedAt().isAfter(clock.instant())
-                    && (state.finished==null || !execution.startedAt().isBefore(state.finished)),"COLLECTION_EXECUTION_INVALID");
-            if(execution.activityIssue()!=null) state.problems.add(execution.activityIssue());
-            if(state.started==null) state.started=execution.startedAt(); state.finished=execution.finishedAt();
-            if(receipt.complete()) state.activities=execution.activities()==null?List.of():execution.activities().stream().filter(a->expected.contains(a.serviceName())).toList();
-            require(receipt.events()!=null,"COLLECTION_CONTENT_UNPROVEN"); references+=receipt.events().size();
-            require(references<=MAX_REFERENCES,"COLLECTION_PROOF_LIMIT_EXCEEDED");
-            for(var event:receipt.events()) {
-                require(event.sourceEventId()!=null && !event.sourceEventId().isBlank() && sourceIds.add(event.sourceEventId())
-                        && digest(event.payloadHash()) && event.occurredAt()!=null
-                        && !event.occurredAt().isBefore(utc(end.fromTime())) && !event.occurredAt().isAfter(utc(end.toTime())),"COLLECTION_EVENT_INVALID");
-                if(event.serviceName()==null || event.serviceName().isBlank()) { state.problems.add("UNRESOLVED_SERVICE"); continue; }
-                if(!expected.contains(event.serviceName())) continue;
-                LocalDateTime at=event.storedOccurredAt()==null?LocalDateTime.ofInstant(event.occurredAt(),zone):event.storedOccurredAt();
-                if(at.isBefore(from) || at.isAfter(to)) continue;
-                if("IGNORE".equals(event.action())) {
-                    state.ignoredCount++;
-                    require(event.ignoredEvent()!=null && hash(json.writeValueAsString(event.ignoredEvent())).equals(event.payloadHash())
-                            && Objects.equals(event.sourceEventId(),event.ignoredEvent().sourceEventId())
-                            && Objects.equals(event.serviceName(),event.ignoredEvent().serviceName())
-                            && Objects.equals(event.occurredAt(),event.ignoredEvent().occurredAt()),"FILTERED_CONTENT_UNPROVEN");
-                    if(state.ignored.size()<size) state.ignored.add(event.ignoredEvent());
-                } else {
-                    require(event.sourceMatchesStored() && event.storedId()!=null && event.storedOccurredAt()!=null && digest(event.storedHash())
-                            && Set.of("SYSTEM_ERROR","SLOW_SQL").contains(event.action()),"COLLECTION_CONTENT_UNPROVEN");
-                    require(expectedRows.put(event.storedId(),event.storedHash())==null,"COLLECTION_EVENT_INVALID");
-                }
-            }
-            previous=receipt.nextPositionHash();hashes.add(page.receiptHash());
-        }
-        state.pages=pages.size();state.chainHash=hash(json.writeValueAsString(hashes));
+        var expectedRows=verifyPages(state,end,definitionHash,expected,from,to,size,pages,false);
         var actual=new LinkedHashMap<Long,String>();
         for(var event:dashboard.events()) {
             if(!"ELK".equals(event.sourceType()) || actual.put(event.id(),SystemAlertEventProof.hash(json,event))!=null)
@@ -149,6 +103,84 @@ public class SystemAlertVerificationQueryService {
             else if(activity.latestAt().isBefore(from.atZone(zone).toInstant()) || activity.latestAt().isAfter(to.atZone(zone).toInstant()))
                 state.problems.add("ACTIVITY_OUTSIDE_QUERY_WINDOW");
         }
+    }
+
+    /**
+     * 清理只检查留存证据本身，按当时的定义、目标和分页链核验，不因当前看板、服务筛选条件变化而淘汰证据。
+     * 先检查大小，再读取有界页。数据库异常向外传播，不能把读取失败当作可删除。
+     */
+    boolean hasIntactChain(long scopeId, String windowId, long pageNumber) {
+        if (pageNumber < 1 || pageNumber > MAX_PAGES || collections.receiptBytes(windowId) > MAX_RECEIPT_BYTES) {
+            return false;
+        }
+        var pages = collections.boundedPages(windowId, MAX_PAGES + 1);
+        if (pages.size() != pageNumber || pages.getLast().scopeId() != scopeId) return false;
+        var end = pages.getLast();
+        var state = new Evidence();
+        try {
+            verifyPages(state, end, end.definitionHash(), List.of(), end.fromTime(), end.toTime(), 0, pages, true);
+            return state.problems.isEmpty();
+        } catch (InvalidReceipt | tools.jackson.core.JacksonException invalid) {
+            return false;
+        }
+    }
+
+    private Map<Long,String> verifyPages(Evidence state, SystemAlertCollectionMapper.Page end, String definitionHash,
+            List<String> expected, LocalDateTime from, LocalDateTime to, int size,
+            List<SystemAlertCollectionMapper.Page> pages, boolean chainOnly) {
+        var expectedRows=new LinkedHashMap<Long,String>(); var sourceIds=new HashSet<String>();
+        var hashes=new ArrayList<String>(); String previous=null; int references=0;
+        for(int i=0;i<pages.size();i++) {
+            var page=pages.get(i);
+            require(page.pageNumber()==i+1 && Objects.equals(page.scopeId(),end.scopeId()) && Objects.equals(page.windowId(),end.windowId())
+                    && Objects.equals(page.fromTime(),end.fromTime()) && Objects.equals(page.toTime(),end.toTime())
+                    && page.complete()==(i==pages.size()-1) && Objects.equals(page.definitionHash(),definitionHash)
+                    && hash(page.receiptJson()).equals(page.receiptHash()),"COLLECTION_PAGE_CHAIN_INVALID");
+            var receipt=json.readValue(page.receiptJson(),SystemAlertCollectionStore.Receipt.class);
+            require(receipt!=null && receipt.definition()!=null && hash(json.writeValueAsString(receipt.definition())).equals(definitionHash)
+                    && Objects.equals(receipt.recordTimeZone(),zone.getId()) && receipt.complete()==page.complete()
+                    && Objects.equals(previous,receipt.previousPositionHash())
+                    && (receipt.complete()?receipt.nextPositionHash()==null:digest(receipt.nextPositionHash())),"COLLECTION_DEFINITION_CHANGED");
+            if(receipt.contentTruncated()) state.problems.add("TRUNCATED_EVIDENCE");
+            var execution=receipt.execution();
+            if (chainOnly && i == 0 && execution != null) {
+                state.target = execution.targetBindingHash();
+                require(digest(state.target),"COLLECTION_EXECUTION_INVALID");
+            }
+            require(execution!=null && Objects.equals(state.target,execution.targetBindingHash()) && digest(execution.snapshotHash())
+                    && execution.startedAt()!=null && execution.finishedAt()!=null && !execution.finishedAt().isBefore(execution.startedAt())
+                    && !execution.startedAt().isBefore(utc(end.toTime())) && !execution.finishedAt().isAfter(clock.instant())
+                    && (state.finished==null || !execution.startedAt().isBefore(state.finished)),"COLLECTION_EXECUTION_INVALID");
+            if(execution.activityIssue()!=null) state.problems.add(execution.activityIssue());
+            if(state.started==null) state.started=execution.startedAt(); state.finished=execution.finishedAt();
+            if(!chainOnly && receipt.complete()) state.activities=execution.activities()==null?List.of():execution.activities().stream().filter(a->expected.contains(a.serviceName())).toList();
+            require(receipt.events()!=null,"COLLECTION_CONTENT_UNPROVEN"); references+=receipt.events().size();
+            require(references<=MAX_REFERENCES,"COLLECTION_PROOF_LIMIT_EXCEEDED");
+            for(var event:receipt.events()) {
+                require(event!=null && event.sourceEventId()!=null && !event.sourceEventId().isBlank() && sourceIds.add(event.sourceEventId())
+                        && digest(event.payloadHash()) && event.occurredAt()!=null
+                        && !event.occurredAt().isBefore(utc(end.fromTime())) && !event.occurredAt().isAfter(utc(end.toTime())),"COLLECTION_EVENT_INVALID");
+                if(event.serviceName()==null || event.serviceName().isBlank()) { state.problems.add("UNRESOLVED_SERVICE"); continue; }
+                if(!chainOnly && !expected.contains(event.serviceName())) continue;
+                LocalDateTime at=event.storedOccurredAt()==null?LocalDateTime.ofInstant(event.occurredAt(),zone):event.storedOccurredAt();
+                if(!chainOnly && (at.isBefore(from) || at.isAfter(to))) continue;
+                if("IGNORE".equals(event.action())) {
+                    state.ignoredCount++;
+                    require(event.ignoredEvent()!=null && hash(json.writeValueAsString(event.ignoredEvent())).equals(event.payloadHash())
+                            && Objects.equals(event.sourceEventId(),event.ignoredEvent().sourceEventId())
+                            && Objects.equals(event.serviceName(),event.ignoredEvent().serviceName())
+                            && Objects.equals(event.occurredAt(),event.ignoredEvent().occurredAt()),"FILTERED_CONTENT_UNPROVEN");
+                    if(state.ignored.size()<size) state.ignored.add(event.ignoredEvent());
+                } else {
+                    require(event.sourceMatchesStored() && event.storedId()!=null && event.storedOccurredAt()!=null && digest(event.storedHash())
+                            && event.action()!=null && Set.of("SYSTEM_ERROR","SLOW_SQL").contains(event.action()),"COLLECTION_CONTENT_UNPROVEN");
+                    require(expectedRows.put(event.storedId(),event.storedHash())==null,"COLLECTION_EVENT_INVALID");
+                }
+            }
+            previous=receipt.nextPositionHash();hashes.add(page.receiptHash());
+        }
+        state.pages=pages.size();state.chainHash=hash(json.writeValueAsString(hashes));
+        return expectedRows;
     }
 
     private SystemAlertCollectionStore.Definition definition(SystemAlertScopeEntity scope) {
