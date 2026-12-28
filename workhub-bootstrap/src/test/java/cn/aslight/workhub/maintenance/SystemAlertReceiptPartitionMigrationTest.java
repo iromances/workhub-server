@@ -2,6 +2,7 @@ package cn.aslight.workhub.maintenance;
 
 import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.flywaydb.core.internal.parser.ParsingContext;
+import org.flywaydb.core.internal.resolver.ChecksumCalculator;
 import org.flywaydb.core.internal.resource.StringResource;
 import org.flywaydb.database.mysql.MySQLParser;
 import org.junit.jupiter.api.Test;
@@ -10,6 +11,20 @@ import java.util.ArrayList;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SystemAlertReceiptPartitionMigrationTest {
+    @Test
+    void deployedReceiptMigrationsRemainAvailableWithOriginalChecksums() throws Exception {
+        assertMigrationChecksum("V20261227_223000__alert_receipt_retention_index.sql", -1856712567);
+        assertMigrationChecksum("V20261227_233000__alert_receipt_partitions.sql", -1934265994);
+    }
+
+    private void assertMigrationChecksum(String file, int expected) throws Exception {
+        try (var in = getClass().getResourceAsStream("/db/schema/mysql/" + file)) {
+            assertNotNull(in, file);
+            var sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(expected, ChecksumCalculator.calculate(new StringResource(sql)), file);
+        }
+    }
+
     @Test
     void partitionOnlyEmptyTableAndLeaveExistingReceiptsForPlannedMigration() throws Exception {
         String sql;

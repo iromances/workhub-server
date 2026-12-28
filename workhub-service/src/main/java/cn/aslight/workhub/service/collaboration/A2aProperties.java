@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.collaboration;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -34,6 +35,7 @@ public class A2aProperties {
     private final boolean a2aPublic;
     private final boolean a2aDelegation;
 
+    @Autowired
     public A2aProperties(
             @Value("${workhub.a2a.public-base-url:}") String publicBaseUrl,
             @Value("${workhub.a2a.allowed-networks:}") String allowedNetworks,
