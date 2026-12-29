@@ -96,11 +96,11 @@ public interface AgentMemoryMapper {
             + "#{safeFromOrdinal},#{generation},#{status},#{executionId},#{leaseHash})")
     void insertMemoryContext(Context context);
 
-    record Replay(String question, String answer) {}
+    record Replay(String question, String answer, String runId) {}
 
     /** 只回放同一授权边界中正式完成的问答，排除本轮、后续排队项及失败或被撤销的消息。 */
     @Select("""
-            SELECT q.content AS question, a.content AS answer
+            SELECT q.content AS question, a.content AS answer, a.run_id AS run_id
             FROM pm_agent_message a
             JOIN pm_agent_message q ON q.conversation_id=a.conversation_id AND q.agent_id=a.agent_id
                 AND q.ordinal=a.ordinal-1 AND q.role='USER'

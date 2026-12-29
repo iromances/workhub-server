@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 数字员工的派发循环（REQ-c051a911）：每轮先处理到期的员工定时（建会话、入队），再恢复过期租约，然后领取排队轮次。
- * 同一员工最多同时执行 workhub.agent.concurrent-runs-per-employee 个轮次，同会话、带记忆与定时的轮次各自串行（REQ-d3447596）。
+ * 同一员工最多同时执行 workhub.agent.concurrent-runs-per-employee 个轮次，同会话、涉及系统任务的记忆轮次与定时轮次各自串行（REQ-d3447596）。
  * 工作线程只承载本机执行，数据库才是轮次真相；重启或多实例不依赖内存去重。
  */
 @Service
@@ -62,6 +62,37 @@ public class AgentExecutionCoordinator {
         this.chatExecution = chatExecution;
         this.hooks = hooks;
         pulses.scheduleWithFixedDelay(this::heartbeat, 1, 5, TimeUnit.SECONDS);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.system.DynamicJobScheduler scheduler;
+    private final AtomicBoolean waking = new AtomicBoolean();
+    private final AtomicBoolean requested = new AtomicBoolean();
+
+    /** 合并同一时刻的唤醒，轮询仍负责跨实例和失败兜底。 */
+    void wake() {
+        if (closed.get() || scheduler == null) return;
+        requested.set(true);
+        if (!waking.compareAndSet(false, true)) return;
+        Thread.startVirtualThread(() -> {
+            try {
+                while (requested.getAndSet(false) && !closed.get()) {
+                    if (scheduler.scheduledHere("AGENT_EXECUTION_DISPATCH")) drain();
+                }
+            } catch (RuntimeException ex) {
+                log.warn("即时派发失败，等待定时派发。type={}", ex.getClass().getSimpleName());
+            } finally {
+                waking.set(false);
+                if (requested.get()) wake();
+            }
+        });
+    }
+
+    /** 拒绝已提交后立即告知本机持租约的执行线程，其他实例通过心跳停止。 */
+    void interruptBlocked(String id, String owner) {
+        var current = local.get(id);
+        if (current != null && current.claim.ownerToken().equals(owner)) current.interrupt();
     }
 
     public void tick() {
@@ -147,6 +178,7 @@ public class AgentExecutionCoordinator {
             }
         } finally {
             local.remove(claim.id(), execution);
+            wake();
         }
     }
 

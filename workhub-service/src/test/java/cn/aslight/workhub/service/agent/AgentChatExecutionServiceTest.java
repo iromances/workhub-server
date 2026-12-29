@@ -540,7 +540,9 @@ class AgentChatExecutionServiceTest extends AgentChatExecutionFixture {
         }
         assertTrue(grants.get(1L).isEmpty());
         assertTrue(events.stream().noneMatch(e -> "delta".equals(e.name()) || "activity".equals(e.name())));
-        assertEquals(2, mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50).size());
+        var recorded = mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50);
+        assertEquals(3, recorded.size());
+        assertTrue(recorded.getLast().payloadJson().contains("已核对规则范围"));
         assertEquals("DISCARDED", mapper.memoryContext(run.id()).status());
         assertNotEquals("COMPLETED", store.get(run.id()).status());
     }
@@ -566,7 +568,9 @@ class AgentChatExecutionServiceTest extends AgentChatExecutionFixture {
         assertNull(assistant.thinking());
         assertTrue(events.stream().anyMatch(e -> "已核对规则范围".equals(e.payload().get("text"))));
         var steps = mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50);
-        assertEquals(4, steps.size());
+        assertEquals(5, steps.size());
+        assertTrue(steps.getFirst().payloadJson().contains("正在启动执行器"));
+        assertTrue(steps.get(1).payloadJson().contains("已启动，等待模型回复"));
         assertFalse((steps.toString() + events).contains("再汇总差异结论"));
         assertTrue(store.events(run.id()).stream().noneMatch(e -> e.kind().startsWith("CHAT_THINK")));
     }

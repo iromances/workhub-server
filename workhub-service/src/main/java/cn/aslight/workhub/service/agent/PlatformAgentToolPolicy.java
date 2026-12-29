@@ -42,10 +42,14 @@ public class PlatformAgentToolPolicy {
         if (token == null || token.isBlank()) return Optional.empty();
         var run = agents.findActiveRunByToolToken(token);
         if (run == null || run.agentId() == null) return Optional.empty();
-        var agent = agents.findAgent(run.agentId());
+        return restrictedFor(run.agentId(), run.requestedBy());
+    }
+
+    public Optional<Set<String>> restrictedFor(String agentId, String requestedBy) {
+        var agent = agents.findAgent(agentId);
         if (agent == null || !agent.platform()) return Optional.empty();
         try {
-            if (access.canManage(access.actor(run.requestedBy()), agent)) return Optional.empty();
+            if (access.canManage(access.actor(requestedBy), agent)) return Optional.empty();
         } catch (RuntimeException unresolved) {
             // 发起人解析不出启用的账号（停用、已删除、找不到、锁定）：这一轮没有任何工具，不抛到接口层。
             return Optional.of(Set.of());

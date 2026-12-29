@@ -158,6 +158,11 @@ public class DefaultAiGatewayClient implements AiGatewayClient {
 
     @Override
     public AiGatewayResult executeAgentApi(AiAgentApiRequest request) {
+        return streamAgentApi(request, null);
+    }
+
+    @Override
+    public AiGatewayResult streamAgentApi(AiAgentApiRequest request, java.util.function.Consumer<String> outputSink) {
         long startedAt = System.nanoTime();
         String providerCode = null;
         String model = null;
@@ -183,7 +188,7 @@ public class DefaultAiGatewayClient implements AiGatewayClient {
                     apiKey, model,
                     firstText(request.reasoningLevel(), provider.getDefaultReasoningLevel()),
                     provider.getDefaultSpeedMode(), request.timeoutSeconds(),
-                    requireText(request.prompt(), "Agent 任务上下文为空"), List.of(), null));
+                    requireText(request.prompt(), "Agent 任务上下文为空"), List.of(), null), outputSink);
             return AiGatewayResult.succeeded(output, providerCode, model, elapsedMillis(startedAt));
         } catch (Exception ex) {
             log.warn("Agent API invocation failed. providerCode={}, model={}, errorType={}", providerCode, model, ex.getClass().getSimpleName());
@@ -478,12 +483,16 @@ public class DefaultAiGatewayClient implements AiGatewayClient {
     }
 
     private String executeApi(AiApiInvocation invocation) throws Exception {
+        return executeApi(invocation, null);
+    }
+
+    private String executeApi(AiApiInvocation invocation, java.util.function.Consumer<String> sink) throws Exception {
         String protocol = normalize(invocation.provider().getApiProtocol());
         if (PROTOCOL_RESPONSES.equals(protocol)) {
-            return responsesClient.execute(invocation);
+            return sink == null ? responsesClient.execute(invocation) : responsesClient.execute(invocation, sink);
         }
         if (PROTOCOL_OPENROUTER.equals(protocol) || PROTOCOL_OPENAI_COMPATIBLE.equals(protocol) || PROTOCOL_CUSTOM.equals(protocol)) {
-            return chatClient.execute(invocation);
+            return sink == null ? chatClient.execute(invocation) : chatClient.execute(invocation, sink);
         }
         throw new IllegalStateException("不支持的 AI API 协议: " + invocation.provider().getApiProtocol());
     }

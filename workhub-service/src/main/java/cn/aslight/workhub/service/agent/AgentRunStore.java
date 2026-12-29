@@ -338,6 +338,11 @@ public class AgentRunStore {
         String actual = run.cancelRequested() ? "CANCELLED" : status;
         String safeResult = result == null ? null : data.sanitizeReport(result).asText();
         String safeError = error == null ? null : data.sanitize(error).asText();
+        var block = mapper.findEventByKey(runId, AgentChatControl.BLOCK);
+        if (block != null) {
+            actual = "FAILED";
+            safeError = json.readTree(block.payloadJson()).path("notice").asText("访问校验未通过");
+        }
         long elapsed = elapsedSinceClaim(run, owner);
         if (safeError != null && safeError.length() > 2000) safeError = safeError.substring(0, 2000);
         if (run.stepCount() > 0) append(runId, "step:" + run.stepCount() + ":handled", "STEP_COMPLETED", Map.of("status", actual));

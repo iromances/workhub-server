@@ -53,6 +53,21 @@ public final class ZCodeChatConversation implements ChatConversation {
     private final String token;
     private final ChatConversation.Listener listener;
     private final String inputId = UUID.randomUUID().toString();
+    private final java.util.Set<String> steering = new java.util.HashSet<>();
+
+    public synchronized boolean canSteer() {
+        return "RUNNING".equals(phase) && turnId != null && !continuation;
+    }
+
+    /** v4 的 accepted 只确认命令入站。仅当前 turn 的 steerDrained 才证明已注入。 */
+    public synchronized boolean steer(String id, String text) throws IOException {
+        if (!canSteer() || !steering.add(id)) return false;
+        request("wh-guide-" + id, "v4/command", Map.of("commandId", id, "clientId", "workhub",
+                "sessionId", sessionId, "issuedAt", System.currentTimeMillis(), "type", "sendText",
+                "payload", Map.of("text", text, "requestedDelivery", "guide")));
+        return true;
+    }
+
     private OutputStream input;
     private String sessionId;
     private String turnId;
@@ -175,6 +190,20 @@ public final class ZCodeChatConversation implements ChatConversation {
             return null;
         }
         if (message.has("id")) {
+            String rpcId = message.path("id").asText("");
+            if (rpcId.startsWith("wh-guide-")) {
+                String id = rpcId.substring("wh-guide-".length());
+                var result = message.path("result");
+                if (!steering.contains(id)) return null;
+                if (!message.hasNonNull("error") && id.equals(result.path("commandId").asText())
+                        && "accepted".equals(result.path("status").asText())) {
+                    listener.steeringAccepted(id);
+                } else {
+                    steering.remove(id);
+                    listener.steeringReceipt(id, false);
+                }
+                return null;
+            }
             response(message);
             return null;
         }
@@ -212,7 +241,17 @@ public final class ZCodeChatConversation implements ChatConversation {
             if (!"SEND".equals(phase) && !"RUNNING".equals(phase)) throw invalid("未提交消息却收到运行事件");
             if (!inputId.equals(payload.path("inputId").asText()) || event.path("turnId").asText().isBlank()) throw invalid("运行身份不匹配");
             turnId = event.path("turnId").asText();
+            listener.started();
             return "ZCode 已开始处理消息";
+        }
+        if ("turn.steerDrained".equals(type) && turnId != null
+                && turnId.equals(payload.path("targetTurnId").asText())) {
+            for (var pending : payload.path("pendingInputIds")) {
+                String id = pending.asText();
+                if (id.startsWith("queue_")) id = id.substring(6);
+                if (steering.remove(id)) listener.steeringReceipt(id,true);
+            }
+            return null;
         }
         if ("turn.failed".equals(type)) {
             requireTurn(event);

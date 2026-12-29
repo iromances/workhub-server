@@ -731,6 +731,12 @@ public class McpRuntimeService {
         return a2aDelegations == null || a2aDelegations.delegatable(turnToken());
     }
 
+    private static final String CHAT_PROGRESS = "report_chat_progress";
+
+    private boolean canReportProgress(McpCallerContext caller) {
+        return caller.isEmployee() && chatProgress != null && chatProgress.canReport(turnToken(),caller.clientId());
+    }
+
     private ArrayNode visibleToolsForCurrentCaller() {
         ArrayNode all = registry().listTools();
         McpCallerContext caller = currentCaller();
@@ -739,6 +745,7 @@ public class McpRuntimeService {
         ArrayNode filtered = objectMapper.createArrayNode();
         for (JsonNode tool : all) {
             String toolName = tool.path("name").asText();
+            if (CHAT_PROGRESS.equals(toolName) && !canReportProgress(caller)) continue;
             // 同一轮既受平台员工权限限制又属于 A2A 时，工具只取两份清单的交集。
             if (a2a.isPresent() && !a2a.get().contains(toolName)) continue;
             if (restricted.isPresent()) {
@@ -817,6 +824,10 @@ public class McpRuntimeService {
         }
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.agent.AgentChatControl chatControl;
+
     private ObjectNode toolsCallResult(JsonNode params, boolean modern) {
         ObjectNode result = modern ? modernResult() : objectMapper.createObjectNode();
         ArrayNode content = objectMapper.createArrayNode();
@@ -837,6 +848,8 @@ public class McpRuntimeService {
         try {
             name = requireText(params, "name");
             arguments = params.path("arguments");
+            if (CHAT_PROGRESS.equals(name) && !canReportProgress(caller))
+                throw new AccessDeniedException("仅限当前普通会话报告进展");
             // 列表裁剪不能代替调用校验。外部身份不得凭 turn 取得协作授权。
             var restricted = restrictedTools(caller);
             // REQ-79894896：A2A 任务会话只放行清单内的工具；A2A 回报会话不能发起委派。列表裁剪不能代替调用校验。
@@ -953,7 +966,17 @@ public class McpRuntimeService {
             if (employeeDatabase && (!caller.isEmployee() || agentDatabases == null || turnToken() == null)) {
                 throw new AgentQueryException(AgentQueryException.Reason.AGENT_ACCESS_DENIED);
             }
-            if (!caller.isExternal()) observed = observeStart(name);
+            if (chatControl != null && caller.isEmployee() && turnToken() != null) {
+                String correction = chatControl.beforeTool(turnToken(), caller.clientId(), name);
+                if (correction != null) {
+                    text.put("text", correction);
+                    content.add(text);
+                    result.set("content", content);
+                    result.put("isError", true);
+                    return result;
+                }
+            }
+            if (!caller.isExternal() && !CHAT_PROGRESS.equals(name)) observed = observeStart(name);
             executing = true;
             Object outcome = employeeDatabase && "run_readonly_query".equals(name)
                     ? agentDatabases.execute(caller, turnToken(), this::currentCatalog,
@@ -961,6 +984,10 @@ public class McpRuntimeService {
                     : registry().call(name, arguments);
             returned = true;
             long executedAt = System.currentTimeMillis();
+            if (chatControl != null && caller.isEmployee() && turnToken() != null
+                    && outcome instanceof Map<?,?> map && "DENIED".equals(map.get("status"))) {
+                chatControl.denyTool(turnToken(), caller.clientId(), name, "ACCESS_DENIED", "操作未通过权限检查，已停止后续操作。请核对授权。");
+            }
             String rendered = renderToolResult(caller, name, outcome);
             long finishedAt = System.currentTimeMillis();
             long duration = finishedAt - startedAt;
@@ -984,6 +1011,20 @@ public class McpRuntimeService {
             } catch (RuntimeException unavailable) { log.warn("MCP 会话过程错误未记录"); }
             long finishedAt = System.currentTimeMillis();
             long duration = finishedAt - startedAt;
+            if (!CHAT_PROGRESS.equals(name) && chatControl != null && caller.isEmployee() && turnToken() != null) {
+                String reason = ex instanceof AccessDeniedException ? "操作未通过权限检查，已停止后续操作。请核对授权。"
+                        : ex instanceof AgentQueryException query ? switch (query.reason()) {
+                            case AGENT_ACCESS_DENIED -> "业务数据查询未通过访问校验，已停止后续操作。请核对授权与数据源配置。";
+                            case MASKED_SOURCE_REQUIRED -> "受限数据源不可用，已停止后续操作。请管理员检查数据源配置。";
+                            case QUERY_NOT_ALLOWED -> "查询不符合只读规则，已停止后续操作。请核对允许查询的字段和范围。";
+                            case MASKING_FAILED -> "无法安全返回数据，已停止后续操作。请管理员检查脱敏配置。";
+                            default -> null;
+                        } : null;
+                if (reason != null) {
+                    String code = ex instanceof AgentQueryException query ? query.reason().name() : "ACCESS_DENIED";
+                    chatControl.denyTool(turnToken(), caller.clientId(), name, code, reason);
+                }
+            }
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
             // 平台任务轮次的授权拒绝发生在执行之前，文案里没有 SQL、连接或单元格内容，数据库工具的调用也原样返回，数字员工好转述。
             if (employeeDatabaseCall(caller, name) && !(ex instanceof AgentQueryException)
@@ -1633,6 +1674,13 @@ public class McpRuntimeService {
                     args -> agentChatBridgeService.listIssuesForChatTurn(
                             optionalText(args, "scope"),
                             optionalText(args, "status")));
+        }
+        if (chatProgress != null) {
+            registry.register(CHAT_PROGRESS,
+                    "普通会话使用其他工具前先单独报告下一步，用户追加要求时简述调整。updateId 为本轮唯一编号，text 不超过 300 字，禁止内部推理和敏感信息。被过滤时无需重试。",
+                    objectSchema(List.of("updateId","text")), ToolAnnotations.additive(true,false),
+                    args -> Map.of("accepted",chatProgress.report(turnToken(), currentCaller().clientId(),
+                            requireText(args,"updateId"), requireText(args,"text"))));
         }
         if (agentReportToolService != null) {
             registry.register("submit_report",

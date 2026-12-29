@@ -108,6 +108,7 @@ public class McpCapabilityCatalog {
         register(map, "submit_deliverable", McpCapabilityGroup.WRITE_AND_EXTERNAL, "提交交付物", true, false, "HIGH");
 
         // 数字员工内部专用（永不对外部 AI 暴露）
+        register(map, "report_chat_progress", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "报告本轮公开进展", true, true, "LOW");
         register(map, "update_schedule", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "调整数字员工定时计划", true, true, "HIGH");
         register(map, "list_issues", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出迭代工单", false, true, "LOW");
         register(map, "repository_blame", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "查询仓库文件提交归属", false, true, "LOW");

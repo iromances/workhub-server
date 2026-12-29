@@ -312,7 +312,11 @@ public class AgentMemoryRuntime {
         /** 每次请求和工具操作都重新验证当前授权。撤销、到期、换租约或版本变化一律中止。 */
         void check() {
             progress();
-            if (!inputs.refs().equals(inputs(ctx).refs())) throw denied();
+            var now = inputs(ctx);
+            if (!inputs.refs().equals(now.refs())) {
+                concurrentSnapshot(now.snapshot());
+                if (!inputs.shared().equals(now.shared())) throw denied();
+            }
         }
 
         /** 流式输出仍逐次检查租约、账号、委派、源修订和到期时间，无需按字符重复解析全库清单。 */
@@ -333,7 +337,30 @@ public class AgentMemoryRuntime {
             if (!ctx.equals(mapper.memoryContext(ctx.runId())) || !lease(run).equals(ctx.leaseHash())
                     || !binding.equals(current) || !policy.equals(policy(tools, channel, guide))) throw denied();
             for (var shared : inputs.shared()) grants.requireCurrent(shared);
-            if (ctx.canRead() && !inputs.snapshot().head().equals(store.head(ctx.agentId()))) throw conflict("STALE_VERSION");
+            if (ctx.canRead() && !inputs.snapshot().head().equals(store.head(ctx.agentId()))) {
+                concurrentSnapshot(store.current(ctx.agentId()));
+            }
+        }
+
+        /** 只接受同员工普通会话的并发提交。跨代删除、迁移、管理端修订、授权变化仍拒绝。 */
+        private void concurrentSnapshot(Snapshot now) {
+            if (!AgentConversationEntity.USER.equals(ctx.source()) || now == null || inputs.snapshot() == null)
+                throw conflict("STALE_VERSION");
+            String version = now.head().currentVersionId();
+            String base = inputs.snapshot().head().currentVersionId();
+            for (int count = 0; !Objects.equals(version,base); count++) {
+                if (version == null || count >= 100) throw conflict("STALE_VERSION");
+                var edit = mapper.memoryVersion(ctx.agentId(),version);
+                if (edit == null || !"CHAT".equals(edit.origin()) || edit.runId() == null) throw conflict("STALE_VERSION");
+                var other = mapper.memoryContext(edit.runId());
+                if (other == null || !AgentConversationEntity.USER.equals(other.source())
+                        || !ctx.agentId().equals(other.agentId()) || !"COMMITTED".equals(other.status()))
+                    throw conflict("STALE_VERSION");
+                version = edit.parentId();
+            }
+            for (var old : inputs.snapshot().visible(ctx.scope())) {
+                if (now.byId(old.entry().entryId()) == null) throw denied();
+            }
         }
 
         String selection(String question, int baseLength) {
@@ -448,10 +475,9 @@ public class AgentMemoryRuntime {
             return changes;
         }
 
-        private Candidate prepare(Map<String, Body> changes) {
+        private Candidate prepare(Map<String, Body> changes, Snapshot snapshot) {
             if (changes.isEmpty()) return null;
             if (!workspace.writable()) throw denied();
-            var snapshot = inputs.snapshot();
             var next = new ArrayList<>(snapshot.items());
             changes.forEach((name, body) -> {
                 Item old = snapshot.find(ctx.scope(), name);
@@ -467,26 +493,41 @@ public class AgentMemoryRuntime {
             check();
             try {
                 var changes = changes();
-                var candidate = prepare(changes);
-                pendingSession = workspace == null || candidate != null ? null : workspace.saveSession();
-                store.transaction(() -> {
-                    lock();
-                    check();
-                    long generation = candidate == null ? ctx.generation() : store.publish(candidate,
-                            Map.of("operationId", ctx.executionId(), "source", ctx.source(), "scope", scopeKey(ctx.scope()),
-                                    "changedCount", changes.size()));
-                    Binding next = new Binding(binding.conversationId(), binding.agentId(), binding.lineCode(),
-                            binding.envCode(), ctx.runId(), ctx.boundaryHash(), ctx.safeFromOrdinal(), pendingSession, binding.version());
-                    if (mapper.updateMemoryBinding(next) != 1
-                            || mapper.finishMemoryContext(ctx.runId(), ctx.executionId(), "COMMITTED") != 1) {
-                        throw conflict("STALE_VERSION");
-                    }
-                    event("MEMORY_COMMITTED", generation, changes.size(), "OK");
-                    finishChat.run();
-                    var completed = mapper.findRun(ctx.runId());
-                    if (completed == null || !"COMPLETED".equals(completed.status())) throw conflict("INVALID_STATE");
-                    return null;
-                });
+                pendingSession = workspace == null || !changes.isEmpty() ? null : workspace.saveSession();
+                // 文件准备在事务外。提交时发现指针前移，只重新合并记忆，不重跑模型或业务动作。
+                for (int retry = 0; ; retry++) {
+                    if (retry > 10) throw conflict("STALE_VERSION");
+                    var current = changes.isEmpty() ? inputs.snapshot() : store.current(ctx.agentId());
+                    if (!changes.isEmpty() && !current.head().equals(inputs.snapshot().head())) concurrentSnapshot(current);
+                    var merged = new LinkedHashMap<>(changes);
+                    merged.keySet().removeIf(name -> !Objects.equals(inputs.snapshot().find(ctx.scope(), name),
+                            current.find(ctx.scope(),name)));
+                    var candidate = prepare(merged, current);
+                    boolean saved = store.transaction(() -> {
+                        lock();
+                        if (!changes.isEmpty() && !current.head().equals(mapper.lockMemoryHead(ctx.agentId()))) return false;
+                        check();
+                        long generation = candidate == null ? ctx.generation() : store.publish(candidate,
+                                Map.of("operationId", ctx.executionId(), "source", ctx.source(), "scope", scopeKey(ctx.scope()),
+                                        "changedCount", merged.size()));
+                        if (merged.size() != changes.size()) {
+                            runs.recordToolEvent(ctx.runId(), AgentChatControl.PARTIAL, "CHAT_PARTIAL",
+                                    Map.of("reason","MEMORY_CONFLICT","notice","另一会话更新了同一条记忆。已保留对方版本，本次冲突内容未写入。"));
+                        }
+                        Binding next = new Binding(binding.conversationId(), binding.agentId(), binding.lineCode(),
+                                binding.envCode(), ctx.runId(), ctx.boundaryHash(), ctx.safeFromOrdinal(), pendingSession, binding.version());
+                        if (mapper.updateMemoryBinding(next) != 1
+                                || mapper.finishMemoryContext(ctx.runId(), ctx.executionId(), "COMMITTED") != 1) {
+                            throw conflict("STALE_VERSION");
+                        }
+                        event("MEMORY_COMMITTED", generation, merged.size(), "OK");
+                        finishChat.run();
+                        var completed = mapper.findRun(ctx.runId());
+                        if (completed == null || !"COMPLETED".equals(completed.status())) throw conflict("INVALID_STATE");
+                        return true;
+                    });
+                    if (saved) break;
+                }
                 committed = true;
                 AgentMemoryWorkspace.removeSession(store, ctx, binding.sessionStore());
             } catch (RuntimeException ex) {

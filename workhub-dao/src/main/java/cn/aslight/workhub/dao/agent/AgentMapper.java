@@ -110,6 +110,63 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Select("SELECT COUNT(*) FROM pm_agent_definition WHERE id=#{agentId} AND schedule_enabled=1")
     int countEnabledSchedulesByAgent(@Param("agentId") String agentId);
 
+    // ---- 普通会话补充，在会话、轮次锁内分配序号 ----
+    String INPUT_COLUMNS = "id,run_id,ordinal,sender,content,status,created_at";
+
+    @Select("SELECT " + INPUT_COLUMNS + " FROM pm_agent_chat_input WHERE conversation_id=#{chat} AND request_key=#{key}")
+    cn.aslight.workhub.model.agent.AgentChatFeedback.Input chatInput(@Param("chat") String chat, @Param("key") String key);
+
+    @Select("SELECT " + INPUT_COLUMNS + " FROM pm_agent_chat_input WHERE run_id=#{id} ORDER BY ordinal")
+    List<cn.aslight.workhub.model.agent.AgentChatFeedback.Input> chatInputs(String id);
+
+    @Select("""
+            <script>
+            SELECT id, run_id, ordinal, sender, content, status, created_at FROM pm_agent_chat_input
+            WHERE run_id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            ORDER BY run_id, ordinal
+            </script>
+            """)
+    List<AgentChatFeedback.Input> inputsForRuns(@Param("ids") List<String> ids);
+
+    @Select("""
+            <script>
+            SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at FROM pm_agent_event
+            WHERE event_key IN ('chat:blocked','chat:partial') AND run_id IN
+            <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<AgentEventEntity> chatOutcomes(@Param("ids") List<String> ids);
+
+    // 输入只追加、状态只前进。跨实例轮询只读计数，不在每个心跳反复拉取整轮正文。
+    @Select("""
+            SELECT COALESCE(SUM(CASE status WHEN 'RECEIVED' THEN 1 WHEN 'SENDING' THEN 2 WHEN 'ACCEPTED' THEN 3 ELSE 4 END),0)
+                + (SELECT COUNT(*) FROM pm_agent_event WHERE run_id=#{id} AND event_key IN ('chat:blocked','chat:partial'))
+            FROM pm_agent_chat_input WHERE run_id=#{id}
+            """)
+    long feedbackRevision(String id);
+
+    @Select("SELECT COUNT(*) FROM pm_agent_chat_input WHERE run_id=#{id} AND status IN ('SENDING','ACCEPTED')")
+    int sendingChatInputs(String id);
+
+    @Select("SELECT COUNT(*) FROM pm_agent_chat_input WHERE run_id=#{id} AND status='RECEIVED'")
+    int pendingChatInputs(String id);
+
+    @Insert("""
+            INSERT INTO pm_agent_chat_input(id,conversation_id,run_id,request_key,ordinal,sender,content,status,created_at)
+            VALUES (#{input.id},#{chat},#{input.runId},#{key},#{input.ordinal},#{input.sender},#{input.content},#{input.status},#{input.createdAt})
+            """)
+    int insertChatInput(@Param("chat") String chat, @Param("key") String key,
+                        @Param("input") cn.aslight.workhub.model.agent.AgentChatFeedback.Input input);
+
+    @Update("UPDATE pm_agent_chat_input SET status=#{next} WHERE run_id=#{run} AND id=#{id} AND status=#{prior}")
+    int transitionInput(@Param("run") String run, @Param("id") String id, @Param("prior") String prior, @Param("next") String next);
+
+    @Delete("DELETE FROM pm_agent_chat_input WHERE conversation_id=#{id}")
+    int deleteChatInputs(String id);
+
+    @Update("UPDATE pm_agent_run SET status='FAILED',error_message=#{notice},version=version+1 WHERE id=#{id} AND status='QUEUED'")
+    int rejectQueued(@Param("id") String id, @Param("notice") String notice);
+
     // ---- 对话轮次 ----
 
     @Select("SELECT " + RUN_COLUMNS + " FROM pm_agent_run WHERE id=#{id}")
@@ -165,8 +222,7 @@ public interface AgentMapper extends AgentMemoryMapper {
 
     /**
      * 待领取的轮次。同一员工最多同时执行 concurrency 个轮次，超出的排队（REQ-d3447596）。有三处仍然串行，
-     * 因为并行会出错或改变语义：同一会话（续聊目录与消息顺序）、带记忆的轮次（PRIVATE / SCOPED，并发写记忆会报版本冲突，
-     * 所以带记忆的轮次之间互斥）、定时任务（每次的时间窗从上一次执行时间算起，重叠会重复检查同一段数据）。
+     * 因为并行会出错或改变语义：同一会话（续聊目录与消息顺序）、涉及系统任务的记忆轮次（普通会话使用独立快照）、定时任务（每次的时间窗从上一次执行时间算起，重叠会重复检查同一段数据）。
      * 按 created_at、消息序号（同会话固定时钟/同微秒下保序）、id 排序。
      */
     @Select("""
@@ -183,7 +239,8 @@ public interface AgentMapper extends AgentMemoryMapper {
                 WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING')
                   AND (active.conversation_id=r.conversation_id
                        OR (c.source='SCHEDULE' AND ca.source='SCHEDULE')
-                       OR (EXISTS (SELECT 1 FROM pm_agent_memory_context am
+                       OR ((COALESCE(c.source,'')!='USER' OR COALESCE(ca.source,'')!='USER')
+                           AND EXISTS (SELECT 1 FROM pm_agent_memory_context am
                                    WHERE am.run_id=active.id AND am.memory_mode IN ('PRIVATE','SCOPED'))
                            AND EXISTS (SELECT 1 FROM pm_agent_memory_context rm
                                        WHERE rm.run_id=r.id AND rm.memory_mode IN ('PRIVATE','SCOPED')))))

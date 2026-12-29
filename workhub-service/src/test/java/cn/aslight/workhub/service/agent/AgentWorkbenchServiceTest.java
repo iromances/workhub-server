@@ -566,7 +566,7 @@ class AgentWorkbenchServiceTest {
     // ---- 领取、令牌与失联恢复 ----
 
     @Test
-    void concurrentWorkersClaimEveryTurnExactlyOnceAndMemoryTurnsOfOneEmployeeStaySerial() throws Exception {
+    void concurrentWorkersClaimEveryTurnExactlyOnceIncludingIndependentMemoryTurns() throws Exception {
         var agent = enabledAgent();
         for (int i = 0; i < 40; i++) {
             var another = enabledAgent();
@@ -583,15 +583,15 @@ class AgentWorkbenchServiceTest {
             assertEquals(40, ids.size());
         }
         assertNull(store.claim());
-        // 归属人自己的两个会话都带记忆：带记忆的轮次之间串行，且先入队先执行
+        // 不同普通会话均可领取，使用各自的租约
         var first = send(agent, "会话一", "第一个问题", "a1").run();
         clock.advance(1);
         var second = send(agent, "会话二", "第二个问题", "b1").run();
         var claim = store.claim();
         assertEquals(first.id(), claim.id());
+        var next = store.claim();
         assertNull(store.claim());
         store.finishChat(claim.id(), claim.ownerToken(), "第一个问题已答复", null, null, null);
-        var next = store.claim();
         assertEquals(second.id(), next.id());
         assertNotEquals(claim.ownerToken(), next.ownerToken());
         store.finishChat(next.id(), next.ownerToken(), "第二个问题已答复", null, null, null);
@@ -664,9 +664,9 @@ class AgentWorkbenchServiceTest {
         assertEquals(second.run().id(), store.claim().id());
     }
 
-    /** 归属人自己带记忆的轮次与其他使用者的轮次可以并行；带记忆的轮次之间才互斥。 */
+    /** 归属人自己带记忆的轮次与其他使用者的轮次可以并行；不同普通会话按快照并行。 */
     @Test
-    void memoryTurnsRunWithOtherUsersTurnsButNotWithEachOther() {
+    void memoryTurnsRunInParallelAcrossUserConversations() {
         var platform = enabledPlatformEmployee();
         var ownerTurn = send(platform, "归属人的会话", "问题", "memory-1").run();
         assertEquals("PRIVATE", jdbc.queryForObject("SELECT memory_mode FROM pm_agent_memory_context WHERE run_id=?", String.class, ownerTurn.id()));
@@ -677,7 +677,7 @@ class AgentWorkbenchServiceTest {
         assertEquals(otherTurn.id(), store.claim().id(), "其他使用者的轮次不带记忆，可以与归属人的轮次并行");
         clock.advance(1);
         var anotherOwnerTurn = send(platform, "归属人的另一个会话", "问题", "memory-3").run();
-        assertNull(store.claim(), "归属人的两个会话都带记忆，不能并行：" + anotherOwnerTurn.id());
+        assertEquals(anotherOwnerTurn.id(), store.claim().id(), "归属人的不同普通会话可并行");
     }
 
     private AgentDefinitionResponse enabledPlatformEmployee() {

@@ -24,6 +24,11 @@ final class AiHttpExecutor {
 
     static HttpResponse<String> send(HttpRequest request, AiProviderConfigEntity provider,
                                      Integer callTimeoutSeconds) throws Exception {
+        return send(request, provider, callTimeoutSeconds, null);
+    }
+
+    static HttpResponse<String> send(HttpRequest request, AiProviderConfigEntity provider,
+                                     Integer callTimeoutSeconds, AgentApiStream stream) throws Exception {
         int connect = positive(provider.getConnectTimeoutSeconds(), 30);
         int read = positive(provider.getReadTimeoutSeconds(), 300);
         int call = positive(callTimeoutSeconds, positive(provider.getCallTimeoutSeconds(), 600));
@@ -34,10 +39,15 @@ final class AiHttpExecutor {
                 .build();
         CompletableFuture<HttpResponse<String>> future = client.sendAsync(
                 timedRequest,
-                responseInfo -> new ReadTimeoutSubscriber(read)
+                info -> new ReadTimeoutSubscriber(read, stream != null && info.statusCode() == 200
+                        && info.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream") ? stream : null)
         );
         try {
             return future.get(call, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw ex;
         } catch (TimeoutException ex) {
             future.cancel(true);
             throw new HttpTimeoutException("AI 调用超过总超时时间 " + call + " 秒");
@@ -58,7 +68,9 @@ final class AiHttpExecutor {
         private volatile Flow.Subscription subscription;
         private volatile ScheduledFuture<?> timeout;
 
-        private ReadTimeoutSubscriber(int timeoutSeconds) {
+        private final AgentApiStream stream;
+        private ReadTimeoutSubscriber(int timeoutSeconds, AgentApiStream stream) {
+            this.stream = stream;
             this.timeoutSeconds = timeoutSeconds;
             resetTimeout();
         }
@@ -76,7 +88,17 @@ final class AiHttpExecutor {
         @Override
         public void onNext(List<ByteBuffer> item) {
             resetTimeout();
-            delegate.onNext(item);
+            if (stream == null) delegate.onNext(item);
+            else {
+                try {
+                    for (var bytes : item) stream.accept(bytes);
+                    subscription.request(1);
+                } catch (RuntimeException ex) {
+                    subscription.cancel();
+                    onError(ex);
+                    return;
+                }
+            }
             resetTimeout();
         }
 

@@ -25,7 +25,13 @@ public class OpenAiChatClient {
     }
 
     String execute(AiApiInvocation invocation) throws Exception {
+        return execute(invocation, null);
+    }
+
+    String execute(AiApiInvocation invocation, java.util.function.Consumer<String> sink) throws Exception {
+        var stream = sink == null ? null : new AgentApiStream(objectMapper, sink);
         Map<String, Object> body = new LinkedHashMap<>();
+        if (stream != null) body.put("stream", true);
         body.put("model", requireText(invocation.model(), "AI 模型不能为空"));
         body.put("messages", List.of(Map.of(
                 "role", "user",
@@ -63,7 +69,10 @@ public class OpenAiChatClient {
         HttpRequest request = requestBuilder
                 .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8))
                 .build();
-        HttpResponse<String> response = AiHttpExecutor.send(request, invocation.provider(), invocation.timeoutSeconds());
+        HttpResponse<String> response = AiHttpExecutor.send(request, invocation.provider(), invocation.timeoutSeconds(), stream);
+        if (stream != null && response.statusCode() == 200
+                && response.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream"))
+            return stream.finish();
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new IllegalStateException("Chat Completions HTTP " + response.statusCode() + ": " + safeError(response.body()));
         }

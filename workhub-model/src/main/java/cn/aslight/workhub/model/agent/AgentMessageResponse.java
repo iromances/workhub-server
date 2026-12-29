@@ -14,13 +14,14 @@ public record AgentMessageResponse(String id, String conversationId, String agen
                                    boolean reportAvailable, String errorMessage,
                                    List<AgentDeliverableResponse> deliverables,
                                    LocalDateTime createdAt,
-                                   String thinking, Long thinkingDurationMs, AgentChatProcess.Summary process) {
+                                   String thinking, Long thinkingDurationMs, AgentChatProcess.Summary process,
+                                   AgentChatFeedback feedback) {
     public AgentMessageResponse(String id, String conversationId, String agentId, int ordinal, String role,
                                 String content, String runId, String status, boolean retryAllowed,
                                 boolean reportAvailable, String errorMessage,
                                 List<AgentDeliverableResponse> deliverables,
                                 LocalDateTime createdAt) {
         this(id, conversationId, agentId, ordinal, role, content, runId, status, retryAllowed,
-                reportAvailable, errorMessage, deliverables, createdAt, null, null, null);
+                reportAvailable, errorMessage, deliverables, createdAt, null, null, null, null);
     }
 }

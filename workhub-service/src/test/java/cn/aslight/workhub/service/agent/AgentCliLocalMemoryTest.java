@@ -33,6 +33,17 @@ import static org.mockito.Mockito.*;
 class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
     private String modelId = "fixture-model";
     private boolean messagesApi;
+    private boolean steering;
+    private final CountDownLatch initialRequest = new CountDownLatch(1);
+    private final CountDownLatch allowResponse = new CountDownLatch(1);
+    private final String correction = "跳过第二项，改查第三项-" + UUID.randomUUID();
+
+    @Test @Timeout(180)
+    void zcodeSteerWhileFirstRequestIsPending() throws Exception {
+        steering = true;
+        modelId = "glm-5.4";
+        verifyChannel(true);
+    }
     private static final String SENTINEL = marker();
     private static final String OTHER = marker();
     private static final String PROD = marker();
@@ -97,6 +108,11 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
                     return;
                 }
                 requests.add(body.toString());
+                if (steering && requests.size() == 1) {
+                    initialRequest.countDown();
+                    try { allowResponse.await(12, TimeUnit.SECONDS); }
+                    catch (InterruptedException ex) { Thread.currentThread().interrupt(); return; }
+                }
                 if (messagesApi && (!"/v1/messages".equals(exchange.getRequestURI().toString())
                         || !"Bearer fixture-only".equals(headers.getFirst("Authorization")))) {
                     exchange.sendResponseHeaders(403, -1);
@@ -155,7 +171,7 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         business.setEnabled(true);
         when(lines.findByCode(peer.businessLineCode())).thenReturn(business);
         var created = workbench.create(new AgentSaveRequest(null, new AgentConfiguration("隔离测试",
-                "仅回答问题", 1L, provider.getDefaultModel(), List.of(scope, prod, peer), null)), "owner");
+                "仅回答问题", 1L, provider.getDefaultModel(), steering ? List.of(scope) : List.of(scope, prod, peer), null)), "owner");
         var agent = workbench.setEnabled(created.id(), created.version(), true, "owner");
         if (nativeLaunch) {
             var runtime = new AgentChatExecutionService(mapper, store, workspaces, memory, mock(AiGatewayClient.class),
@@ -165,6 +181,30 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
             conversations.send(agent.id(), chat, new AgentMessageSendRequest("请只回答 " + SENTINEL, "native"), "owner");
             var run = store.claim();
             tools = new LocalMemoryMcp(memory, new AgentMcpAuthentication(mapper, json, clock), run.toolToken());
+            if (steering) {
+                var control = new AgentChatControl(mapper, store, access, mock(AgentExecutionCoordinator.class),
+                        broadcaster, mock(cn.aslight.workhub.service.mcp.AgentChatPreflight.class), json);
+                org.springframework.test.util.ReflectionTestUtils.setField(conversations, "control", control);
+                runtime.control = control;
+                var work = java.util.concurrent.CompletableFuture.runAsync(() -> runtime.execute(run.id(), run.ownerToken()));
+                try {
+                    for (int n = 0; n < 450 && !work.isDone() && initialRequest.getCount() > 0; n++)
+                        initialRequest.await(100, TimeUnit.MILLISECONDS);
+                    assertEquals(0, initialRequest.getCount(), () -> store.get(run.id()).errorMessage());
+                    conversations.send(agent.id(), chat, new AgentMessageSendRequest(correction, "adjust", "STEER", run.id()), "owner");
+                    for (int n = 0; n < 50 && mapper.feedbackRevision(run.id()) < 3; n++) Thread.sleep(100);
+                    assertEquals("ACCEPTED", mapper.chatInputs(run.id()).getFirst().status());
+                } finally { allowResponse.countDown(); }
+                work.get(65, TimeUnit.SECONDS);
+                var result = store.get(run.id());
+                assertEquals("COMPLETED", result.status(), result::errorMessage);
+                assertFalse(requests.getFirst().contains(correction));
+                assertTrue(requests.stream().skip(1).anyMatch(r -> r.contains(correction)), "追加未进入后续模型输入");
+                assertEquals("DELIVERED", mapper.chatInputs(run.id()).getFirst().status());
+                assertEquals("已改查第三项", result.resultText().strip());
+                assertEquals(1, mapper.countRunsByAgent(agent.id()));
+                return;
+            }
             runtime.execute(run.id(), run.ownerToken());
             var result = store.get(run.id());
             assertEquals("COMPLETED", result.status(), result::errorMessage);
@@ -442,7 +482,10 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
         List<?> chunks;
         boolean report = tools != null && "submit_report".equals(tools.tool);
         String arguments = report ? "{\"path\":\"work/probe.json\"}" : CALL;
-        if (nested) {
+        if (steering && requests.size() == 1) {
+            tool = "Read";
+            arguments = json.writeValueAsString(Map.of("file_path", "AGENTS.md"));
+        } else if (nested) {
             if (requests.size() == 1 && input.contains(nestedQuestion)) {
                 for (var entry : body.path("tools")) {
                     if ("Agent".equals(entry.at("/function/name").asText())) tool = "Agent";
@@ -470,7 +513,8 @@ class AgentCliLocalMemoryTest extends AgentChatExecutionFixture {
             chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "tool_calls", List.of(call))),
                     Map.of("index", 0, "delta", Map.of(), "finish_reason", "tool_calls"));
         } else {
-            String output = nested ? nestedReply(body) : report && tools.reportAccepted ? "本轮合成报告已存档" : answer(input);
+            String output = steering && input.contains(correction) ? "已改查第三项"
+                    : nested ? nestedReply(body) : report && tools.reportAccepted ? "本轮合成报告已存档" : answer(input);
             chunks = List.of(Map.of("index", 0, "delta", Map.of("role", "assistant", "content", output)),
                     Map.of("index", 0, "delta", Map.of(), "finish_reason", "stop"));
         }

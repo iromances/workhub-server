@@ -628,6 +628,29 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
         assertTrue(prompts.getLast().contains("新的回复"));
     }
 
+    @Test void concurrentUserTurnsMergeDisjointWritesAndKeepFirstConflictingValue() {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI").id();
+        var first = send(agent, chat(agent,null), "任务一");
+        var second = send(agent, chat(agent,null), "任务二");
+        try (var a = begin(first); var b = begin(second)) {
+            assertNotEquals(a.root(), b.root());
+            token(first.toolToken());
+            memory.saveForChatRun("first", "", "fact", "甲");
+            memory.saveForChatRun("common", "", "fact", "先发布");
+            token(second.toolToken());
+            memory.saveForChatRun("second", "", "fact", "乙");
+            memory.saveForChatRun("common", "", "fact", "后发布");
+            commit(first, a);
+            b.check();
+            commit(second, b);
+        }
+        assertEquals(3, memory.list(agent,"owner").size());
+        assertEquals("COMPLETED",store.get(second.id()).status());
+        assertNotNull(store.event(second.id(),AgentChatControl.PARTIAL));
+        assertEquals("先发布",memoryStore.body(memoryStore.current(agent).find(null,"common")).content());
+    }
+
     @Test void nativeAndMcpWritesCommitTogetherAndConflictOrRollbackLeavesNoChange() throws Exception {
         useCliChannel();
         var id = enabledAgent("owner", "CLI").id();

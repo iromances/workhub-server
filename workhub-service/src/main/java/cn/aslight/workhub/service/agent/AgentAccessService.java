@@ -83,6 +83,13 @@ public class AgentAccessService {
         if (!canManage(actor, agent)) throw new AccessDeniedException("无权访问该数字员工");
     }
 
+    /** 与调整定时的入口复用管理权限，预检不写配置。 */
+    public void requireScheduleAccess(AgentToolContext context) {
+        var agent = mapper.findAgent(context.agentId());
+        requireAgentManage(actor(context.requestedBy()), agent);
+        actor(agent.ownerName()).require("agent:task:operate");
+    }
+
     public boolean canManage(Actor actor, AgentDefinitionEntity agent) {
         return agent != null && (agent.ownerName().equals(actor.name()) || actor.has("agent:manage"));
     }

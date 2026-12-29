@@ -26,6 +26,8 @@ import java.util.UUID;
  */
 @Service
 public class AgentConversationService {
+    @Autowired
+    AgentChatControl control;
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     /** REQ-2f35ccc2：删除会话时一并清理它的组织任务；延迟注入，未配置时跳过。 */
@@ -141,14 +143,15 @@ public class AgentConversationService {
         var thinkingMap = thinkingByRun(runIds);
         var processMap = processByRun(runIds);
         var visible = access.processVisibility(agent);
+        var feedback = control == null ? new java.util.HashMap<String,AgentChatFeedback>() : control.feedbackForPage(rows);
         var messages = rows.subList(0, Math.min(rows.size(), size)).stream()
                 .map(row -> {
                     var thinking = thinkingMap.get(row.runId());
                     var process = processMap.get(row.runId());
-                    boolean allowed = (process == null && thinking == null) || (row.agentId().equals(agentId)
+                    boolean allowed = (!feedback.containsKey(row.runId()) && process == null && thinking == null) || (row.agentId().equals(agentId)
                             && row.conversationId().equals(conversationId) && visible.test(row.processSpecification()));
                     return message(row, deliverables.getOrDefault(row.runId(), List.of()), allowed ? thinking : null,
-                            allowed ? process : null);
+                            allowed ? process : null, allowed ? feedback.get(row.runId()) : null);
                 }).toList();
         return new AgentConversationDetailResponse(conversation.id(), conversation.agentId(), conversation.title(),
                 conversation.nativeSessionId(), conversation.cliType(), conversation.createdBy(),
@@ -178,6 +181,7 @@ public class AgentConversationService {
         audit("CONVERSATION", conversationId, "DELETE", actor.name(), Map.of("title", conversation.title(),
                 "deletedMessages", mapper.countMessages(conversationId),
                 "deletedRuns", mapper.countRunsByConversation(conversationId)));
+        if (control != null) mapper.deleteChatInputs(conversationId);
         monitorRuns.deleteByConversation(conversationId);
         reports.deleteConversation(conversationId);
         // 组织任务随它的会话删除，任务的会话与轮次引用因此不会悬空。
@@ -194,7 +198,7 @@ public class AgentConversationService {
 
     /**
      * 发送消息：写入用户消息与一条空的员工消息并排队对话轮次；requestKey 幂等，重复提交返回同一结果。
-     * 同一会话有进行中的轮次时同样进入队列（REQ-a94537c5），由派发循环按员工串行且按会话消息顺序依次执行。
+     * STEER 只向指定轮次追加。旧客户端继续按会话内消息顺序排队，其他普通会话可并行。
      */
     @Transactional
     public AgentConversationTurnResponse send(String agentId, String conversationId, AgentMessageSendRequest request, String user) {
@@ -206,6 +210,15 @@ public class AgentConversationService {
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireTurnAccess(actor, agent, conversation);
         var existing = mapper.findUserMessageByRequestKey(conversationId, request.requestKey());
+        if ("STEER".equals(request.intent())) {
+            if (existing != null || control == null) throw new IllegalArgumentException("该消息不能作为补充发送");
+            var assistant = control.steer(conversation, request, actor.name());
+            return turnResponse(null, assistant);
+        }
+        if ((request.intent() != null && !"START".equals(request.intent())) || request.targetRunId() != null)
+            throw new IllegalArgumentException("无效的发送方式");
+        if (control != null && mapper.chatInput(conversationId, request.requestKey()) != null)
+            throw new IllegalArgumentException("消息标识已用于补充");
         if (existing != null) {
             if (!existing.content().equals(request.content())) {
                 throw new IllegalArgumentException("此消息标识已用于另一条消息，请更换后重试");
@@ -222,6 +235,7 @@ public class AgentConversationService {
         // trigger 由用户消息派生，(agent_id, trigger_key) 唯一键兜底幂等；重试经 retry: 前缀错开。
         var run = workbench.enqueueTurn(agentId, conversationId, assistant.id(), "chat:" + userMessage.id(), content, actor.name());
         checkChanged(mapper.updateMessageRun(assistant.id(), run.id()));
+        if (control != null) control.submitted(conversation, run);
         mapper.touchConversation(conversationId, now());
         // 审计不落正文全文，只落长度与 requestKey。
         audit("CONVERSATION", conversationId, "SEND", actor.name(), Map.of("messageId", userMessage.id(),
@@ -262,6 +276,7 @@ public class AgentConversationService {
                 ? "" : previousUserMessage.content();
         var next = workbench.enqueueTurn(agentId, conversationId, messageId, triggerKey, objective, actor.name());
         checkChanged(mapper.updateMessageRun(messageId, next.id()));
+        if (control != null) control.submitted(conversation, next);
         mapper.touchConversation(conversationId, now());
         audit("CONVERSATION", conversationId, "RETRY", actor.name(), Map.of("messageId", messageId,
                 "requestKey", request.requestKey(), "previousRunId", run.id(), "runId", next.id()));
@@ -412,15 +427,16 @@ public class AgentConversationService {
         var deliverables = deliverablesByRun(runIds);
         var thinkingMap = thinkingByRun(runIds);
         var process = processByRun(runIds);
-        if (run != null && (!thinkingMap.isEmpty() || !process.isEmpty())) {
+        if (run != null && (control != null || !thinkingMap.isEmpty() || !process.isEmpty())) {
             if (!run.messageId().equals(assistant.id()) || !run.conversationId().equals(assistant.conversationId())
                     || !run.agentId().equals(assistant.agentId())) throw new AccessDeniedException("消息与轮次不匹配");
             access.requireProcessScope(mapper.findAgent(run.agentId()), run);
         }
-        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of(), null, null),
+        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of(), null, null, null),
                 assistant == null ? null : message(row(assistant, run, run == null ? 0 : reportCount(run.id())),
                         deliverables.getOrDefault(assistant.runId(), List.of()), thinkingMap.get(assistant.runId()),
-                        process.get(assistant.runId())),
+                        process.get(assistant.runId()), control == null || run == null ? null
+                                : control.feedback(run.id(),run.status())),
                 run == null ? null : workbench.runResponse(run));
     }
 
@@ -437,7 +453,7 @@ public class AgentConversationService {
 
     /** 员工消息状态按轮次合成：QUEUED/RUNNING/CANCELLING→回复中，COMPLETED→完成，FAILED→失败（可重发），CANCELLED→已停止（可重发），其余→已中断。 */
     private AgentMessageResponse message(AgentMapper.MessageRow row, List<AgentDeliverableResponse> deliverables,
-                                         ThinkingView thinking, AgentChatProcess.Summary process) {
+                                         ThinkingView thinking, AgentChatProcess.Summary process, AgentChatFeedback feedback) {
         String status = null;
         boolean retryAllowed = false;
         String thinkingText = null;
@@ -452,7 +468,7 @@ public class AgentConversationService {
         }
         return new AgentMessageResponse(row.id(), row.conversationId(), row.agentId(), row.ordinal(), row.role(),
                 row.content(), row.runId(), status, retryAllowed, row.runReportAvailable() > 0,
-                row.runErrorMessage(), deliverables, row.createdAt(), thinkingText, thinkingDurationMs, process);
+                row.runErrorMessage(), deliverables, row.createdAt(), thinkingText, thinkingDurationMs, process, feedback);
     }
 
     private Map<String, AgentChatProcess.Summary> processByRun(List<String> runIds) {

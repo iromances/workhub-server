@@ -30,6 +30,8 @@ class ZCodeChatConversationTest {
     private static final class Recorded implements ChatConversation.Listener {
         final List<String> deltas = new ArrayList<>();
         final List<String[]> activities = new ArrayList<>();
+        @Override public void steeringAccepted(String id) { progress.add(id + ":accepted"); }
+        @Override public void steeringReceipt(String id, boolean ok) { progress.add(id + ":" + ok); }
         final List<String> progress = new ArrayList<>();
 
         @Override public void publicSummary(String id, String text) { progress.add(id + ":" + text); }
@@ -282,6 +284,24 @@ class ZCodeChatConversationTest {
     private static final long LONG_WAIT = 5 * 60 * 1000L;
 
     /** 建会话、订阅并发送消息，返回平台的 inputId；之后处于 RUNNING 之前的 SEND 阶段。 */
+    @Test void guideRequiresDrainOnTheOriginalTurn() throws Exception {
+        var listener = new Recorded();
+        var cli = new ZCodeChatConversation(json,java.nio.file.Path.of("."),null,selection(),"原任务",null,null,listener);
+        var out = new ByteArrayOutputStream();
+        send(cli,out);
+        assertTrue(cli.steer("i1","改查三"));
+        var sent = request(out);
+        assertEquals("v4/command",sent.path("method").asText());
+        assertEquals("guide",sent.path("params").path("payload").path("requestedDelivery").asText());
+        cli.accept(json.valueToTree(Map.of("id","wh-guide-i1","result",Map.of("commandId","i1","status","accepted"))));
+        assertEquals(List.of("i1:accepted"), listener.progress);
+        cli.accept(event(2,"turn.steerDrained",Map.of("targetTurnId","other","pendingInputIds",List.of("queue_i1"))));
+        assertEquals(List.of("i1:accepted"), listener.progress);
+        cli.accept(event(3,"turn.steerDrained",Map.of("targetTurnId","turn-1","pendingInputIds",List.of("queue_i1"))));
+        cli.accept(json.valueToTree(Map.of("id","wh-guide-i1","result",Map.of("commandId","i1","status","accepted"))));
+        assertEquals(List.of("i1:accepted", "i1:true"), listener.progress);
+    }
+
     private String send(ZCodeChatConversation conversation, ByteArrayOutputStream out) throws IOException {
         return send(conversation, out, stub(out));
     }
