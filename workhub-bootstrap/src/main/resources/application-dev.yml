@@ -28,3 +28,5 @@ workhub:
     master-key: workhub-payment-dev-master-key
   mcp:
     master-key: workhub-mcp-dev-master-key
+  ai:
+    master-key: aada64761ef7a1ff6f8340073c36158b8e3cd0f6bca71d091dd642614d6749f2
