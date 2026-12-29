@@ -67,12 +67,15 @@ public class SystemAlertReceiptPartitions {
         }
 
         public List<Partition> layout() {
+            // MySQL 的 PARTITIONS 不提供 ENGINE，按库名和表名从 TABLES 读取。
             return db.query("""
-                    SELECT partition_name, partition_method, partition_expression, partition_description,
-                           subpartition_name, engine
-                    FROM information_schema.partitions
-                    WHERE table_schema = DATABASE() AND table_name = 'ops_system_alert_collection_page'
-                    ORDER BY partition_ordinal_position
+                    SELECT p.partition_name, p.partition_method, p.partition_expression, p.partition_description,
+                           p.subpartition_name, t.engine
+                    FROM information_schema.partitions p
+                    JOIN information_schema.tables t
+                      ON t.table_schema = p.table_schema AND t.table_name = p.table_name
+                    WHERE p.table_schema = DATABASE() AND p.table_name = 'ops_system_alert_collection_page'
+                    ORDER BY p.partition_ordinal_position
                     """, rs -> {
                 var partitions = new ArrayList<Partition>();
                 LocalDate lower = LocalDate.of(1000, 1, 1);
