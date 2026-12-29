@@ -1462,6 +1462,12 @@ public class IntakeService {
         if (intakeMapper.existsApproval(source.externalId(), request.approvalCode())) {
             throw new IllegalArgumentException("该审批单已录入，请勿重复导入");
         }
+        // 兼容历史删除。与新记录一起提交，收录失败时旧来源键也会回滚。
+        intakeMapper.findDeletedWecomApprovalId(source.externalId()).ifPresent(deletedId -> {
+            if (intakeMapper.releaseDeletedWecomApproval(deletedId, source.externalId()) != 1) {
+                throw new IllegalArgumentException("该审批单的收录状态已变化，请刷新后重试");
+            }
+        });
         IntakeRecordEntity entity = new IntakeRecordEntity();
         entity.setSourceType(WecomApprovalMaterial.SOURCE);
         entity.setSourceChannel("企业微信审批");

@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.intake;
 
-import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.integration.wecom.WecomContactClient;
 import cn.aslight.workhub.model.intake.WecomApproval;
@@ -8,6 +7,7 @@ import cn.aslight.workhub.model.intake.WecomApprovalSyncStateEntity;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.util.List;
@@ -28,7 +28,7 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
     @BeforeEach
     void setUp() {
         service = new WecomApprovalService(client, new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)),
-                mock(IntakeMapper.class), mapper, null, mock(UserMapper.class));
+                intakeRecords, mapper, null, mock(UserMapper.class));
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");
@@ -46,7 +46,7 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
         seedApproval("C", "OPERATIONS", NOW - 300, 2, NOW);
         seedApproval("E", "DEVELOPMENT", NOW - 400, 3, NOW);
         seedApproval("F", "DEVELOPMENT", NOW - 1000, 1, NOW);
-        seedIntake("WECOM:" + CORP + ":B", null, 1);
+        seedIntake("WECOM:" + CORP + ":B", null, 0);
         seedUser("zhangsan", "张三", "u1");
         when(config.findPlainValue(GROUP, "user.u2")).thenReturn("配置里的名字");
 
@@ -63,6 +63,34 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
         assertNull(page.me(), "当前账号没绑企微账号");
         assertEquals(new WecomApproval.SyncState(null, null, null, true, null, false), page.sync(), "从没同步过");
         verifyNoInteractions(client);
+    }
+
+    @Test
+    void transferredApprovalIsPendingForNewApproverAfterDeletion() {
+        long id = seedApproval("001", "DEVELOPMENT", NOW - 100, 1, NOW);
+        seedApprover(id, "new-user");
+        seedUser("receiver", "接收人", "new-user");
+        seedUser("other", "其他人", "other-user");
+        seedIntake("WECOM:" + CORP + ":001", "001", 1);
+        when(client.detail(CORP, "mock-only", "001")).thenReturn(new ObjectMapper().readTree("""
+                {"sp_no":"001","sp_status":1,"template_id":"dev","apply_time":1710000023,
+                 "apply_data":{"contents":[{"control":"Textarea","title":[{"text":"需求描述"}],
+                                            "value":{"text":"转交的需求"}}]}}
+                """));
+        var pending = new WecomApproval.Search(null, NOW - 350, NOW, null, false, null, true);
+        var collected = new WecomApproval.Search(null, NOW - 350, NOW, null, true, null, true);
+
+        assertEquals(List.of("001"), codes(service.search(pending, "receiver")));
+        assertTrue(service.search(pending, "other").items().isEmpty());
+        assertTrue(service.search(collected, "receiver").items().isEmpty());
+        assertFalse(service.preview("001", "receiver", true).summary().alreadyImported());
+        assertFalse(service.lookup("001").summary().alreadyImported());
+
+        seedIntake(null, "001", 0);
+        assertTrue(service.search(pending, "receiver").items().isEmpty());
+        assertEquals(List.of("001"), codes(service.search(collected, "receiver")));
+        assertTrue(service.preview("001", "receiver", true).summary().alreadyImported());
+        assertTrue(service.lookup("001").summary().alreadyImported());
     }
 
     @Test

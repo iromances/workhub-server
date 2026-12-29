@@ -268,7 +268,7 @@ public class WecomApprovalService {
         intake.validateApprovalAssignment(request);
         Source source = load(scope, request.approvalCode());
         if (source.preview().summary().alreadyImported()) {
-            throw new IllegalArgumentException("该审批单已录入或已删除，请先核对历史记录");
+            throw new IllegalArgumentException("该审批单已录入，请勿重复导入");
         }
         if (!source.preview().fingerprint().equals(request.fingerprint())) {
             throw new IllegalArgumentException("审批单内容或状态已变化，请重新预览");
