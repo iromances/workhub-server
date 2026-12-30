@@ -20,6 +20,10 @@ import cn.aslight.workhub.model.system.UserOptionResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.system.SysConfigService;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -28,6 +32,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import javax.imageio.ImageIO;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -474,6 +481,65 @@ class WecomApprovalServiceTest {
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("new-template");
         assertThrows(IllegalArgumentException.class, () -> service.attachment(request, OPERATOR, true));
         verify(client, times(1)).download(any(), any(), any(), anyInt());
+    }
+
+    @Test
+    void pdfFirstPageRendersOnlyTheAuthorizedFirstPageWithinBoundsAndLeavesDownloadIntact() throws Exception {
+        var buffer = new ByteArrayOutputStream();
+        try (var document = new PDDocument()) {
+            var page = new PDPage(new PDRectangle(2000, 1500));
+            document.addPage(page);
+            document.addPage(new PDPage());
+            try (var canvas = new PDPageContentStream(document, page)) {
+                canvas.addRect(400, 300, 1200, 900);
+                canvas.fill();
+            }
+            document.save(buffer);
+        }
+        var pdf = buffer.toByteArray();
+        when(client.download("demo", "mock-only", "a", LIMIT))
+                .thenReturn(new WecomApprovalClient.Download("文档.pdf", "application/octet-stream", pdf));
+        var fingerprint = service.preview(CODE).fingerprint();
+        var cover = new WecomApproval.AttachmentLookup(CODE, fingerprint, 1, true);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.attachment(cover, OPERATOR, false));
+        assertThrows(IllegalArgumentException.class, () -> service.attachment(
+                new WecomApproval.AttachmentLookup(CODE, "0".repeat(64), 1, true), OPERATOR, true));
+        verify(client, never()).download(any(), any(), any(), anyInt());
+
+        when(syncMapper.findWecomUserid(OPERATOR)).thenReturn("me");
+        when(syncMapper.existsApprover("demo", CODE, "me")).thenReturn(true);
+        var thumbnail = service.attachment(cover, OPERATOR, false);
+        assertEquals("image/png", thumbnail.contentType());
+        var image = ImageIO.read(new ByteArrayInputStream(thumbnail.bytes()));
+        assertEquals(1440, image.getWidth());
+        assertEquals(1080, image.getHeight());
+        assertEquals(0xff000000, image.getRGB(720, 540));
+        assertEquals(0xffffffff, image.getRGB(30, 30));
+
+        var original = service.attachment(new WecomApproval.AttachmentLookup(CODE, fingerprint, 1), OPERATOR, false);
+        assertArrayEquals(pdf, original.bytes());
+        assertEquals("文档.pdf", original.filename());
+        assertEquals("application/pdf", original.contentType());
+        verifyNoInteractions(enrichment);
+    }
+
+    @Test
+    void pdfFirstPageRejectsSpoofedAndMalformedFilesWithoutBlockingOriginalDownload() {
+        var fingerprint = service.preview(CODE).fingerprint();
+        var request = new WecomApproval.AttachmentLookup(CODE, fingerprint, 1, true);
+        var broken = "%PDF-1.7\ninvalid".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        when(client.download("demo", "mock-only", "a", LIMIT))
+                .thenReturn(new WecomApprovalClient.Download("伪装.pdf", "application/pdf", new byte[]{1, 2}))
+                .thenReturn(new WecomApprovalClient.Download("损坏.pdf", "application/pdf", broken));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> service.attachment(request, OPERATOR, true)).getMessage().contains("不是 PDF"));
+        for (int i = 0; i < 3; i++) {
+            assertTrue(assertThrows(IllegalArgumentException.class,
+                    () -> service.attachment(request, OPERATOR, true)).getMessage().contains("无法预览 PDF 首页"));
+        }
+        var original = new WecomApproval.AttachmentLookup(CODE, fingerprint, 1, false);
+        assertArrayEquals(broken, service.attachment(original, OPERATOR, true).bytes());
     }
 
     @Test

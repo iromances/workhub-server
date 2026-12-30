@@ -36,7 +36,11 @@ public final class WecomApproval {
     public record AttachmentLookup(
             @NotBlank @Pattern(regexp = "[0-9]{1,64}", message = "请输入有效的审批编号") String approvalCode,
             @NotBlank @Pattern(regexp = "[0-9a-f]{64}", message = "请重新预览审批单") String fingerprint,
-            @Positive(message = "附件序号无效") int position) {
+            @Positive(message = "附件序号无效") int position,
+            Boolean pdfFirstPage) {
+        public AttachmentLookup(String approvalCode, String fingerprint, int position) {
+            this(approvalCode, fingerprint, position, null);
+        }
     }
 
     public record Import(@NotBlank @Pattern(regexp = "[0-9]{1,64}", message = "请输入有效的审批编号") String approvalCode,

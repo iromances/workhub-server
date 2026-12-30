@@ -278,6 +278,9 @@ public class WecomApprovalService {
         if (bytes == null || bytes.length == 0 || bytes.length > limit) {
             throw new IllegalArgumentException("附件为空或超过单个 20 MB 限制");
         }
+        if (Boolean.TRUE.equals(request.pdfFirstPage())) {
+            return WecomApprovalPdfPreview.firstPage(bytes);
+        }
         String fallback = WecomApprovalContent.safeMediaName(preview.attachments().get(position - 1), medium.id(), "附件" + position);
         return new Download(WecomApprovalContent.safeMediaName(name, medium.id(), fallback),
                 WecomApprovalAttachments.previewType(bytes), bytes);

@@ -68,6 +68,22 @@ class WecomApprovalControllerTest {
     }
 
     @Test
+    void pdfFirstPageUsesTheSameAuthenticatedRouteAndNoCacheHeaders() throws Exception {
+        var request = new WecomApproval.AttachmentLookup("001", "f".repeat(64), 1, true);
+        byte[] bytes = {1, 2, 3};
+        when(service.attachment(request, "operator", false)).thenReturn(
+                new cn.aslight.workhub.service.intake.WecomApprovalClient.Download("首页.png", "image/png", bytes));
+        var response = mvc.perform(post(API + "attachment").principal(operator).contentType(MediaType.APPLICATION_JSON)
+                        .content(new tools.jackson.databind.ObjectMapper().writeValueAsBytes(request)))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertEquals("image/png", response.getContentType());
+        assertEquals("no-store", response.getHeader("Cache-Control"));
+        assertEquals("nosniff", response.getHeader("X-Content-Type-Options"));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(bytes, response.getContentAsByteArray());
+        verify(service).attachment(request, "operator", false);
+    }
+
+    @Test
     void searchAndPreviewPassWhetherTheCallerCanCreate() throws Exception {
         // 类级不再要求录入权限；录入权限只挂在立即同步与收录上。
         assertNull(WecomApprovalController.class.getAnnotation(PreAuthorize.class));
