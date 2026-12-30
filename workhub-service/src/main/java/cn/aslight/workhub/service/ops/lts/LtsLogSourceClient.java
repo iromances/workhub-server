@@ -187,8 +187,9 @@ public class LtsLogSourceClient implements SystemAlertLogSource, LogSearchPort {
         }
         Map<String, ServiceStat> servicesSeen = new LinkedHashMap<>(current.services() == null ? Map.of() : current.services());
         discovered.forEach((name, stat) -> servicesSeen.merge(name, stat, ServiceStat::plus));
+        // 不用 Map.copyOf：它返回的 Map 遍历顺序每次启动都不一样，回执里服务活动的先后会跟着变。这里保持读到的先后顺序。
         sequences.set(index, new Sequence(current.target(), current.service(), oldest, current.read() + rows.size(), sequenceComplete,
-                Map.copyOf(servicesSeen)));
+                Collections.unmodifiableMap(new LinkedHashMap<>(servicesSeen))));
         boolean complete = sequences.stream().allMatch(Sequence::done);
         List<Activity> activities = List.of();
         if (complete) {
