@@ -5,7 +5,7 @@ import java.time.LocalDateTime;
 /**
  * 研发分析草稿实体。
  */
-public class DevelopmentAnalysisEntity {
+public class DevelopmentAnalysisEntity implements IntakeAnalysisRun {
 
     private Long id;
     private Long intakeId;

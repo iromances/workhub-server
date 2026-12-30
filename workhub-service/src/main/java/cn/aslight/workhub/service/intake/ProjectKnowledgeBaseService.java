@@ -625,7 +625,6 @@ public class ProjectKnowledgeBaseService {
     private String requirementTitleSegment(IntakeStructuredData structuredData) {
         return safePathSegment(firstNonBlank(
                 structuredData == null ? null : structuredData.requirementNameOrTitle(),
-                structuredData == null ? null : structuredData.requirementDigest(),
                 "未命名需求"
         ));
     }
@@ -636,7 +635,6 @@ public class ProjectKnowledgeBaseService {
                                                String rawRelativePath) {
         String title = firstNonBlank(
                 structuredData == null ? null : structuredData.requirementNameOrTitle(),
-                structuredData == null ? null : structuredData.requirementDigest(),
                 "未命名需求"
         );
         StringBuilder builder = new StringBuilder();
@@ -828,7 +826,6 @@ public class ProjectKnowledgeBaseService {
             addKeyword(keywords, structuredData.businessLine());
             addKeyword(keywords, structuredData.department());
             addKeyword(keywords, structuredData.requirementNameOrTitle());
-            addKeyword(keywords, structuredData.requirementDigest());
             addKeyword(keywords, structuredData.requirementSummary());
             addKeyword(keywords, structuredData.remark());
             if (structuredData.fields() != null) {
@@ -904,7 +901,6 @@ public class ProjectKnowledgeBaseService {
         appendDemandText(builder, structuredData.businessLine());
         appendDemandText(builder, structuredData.department());
         appendDemandText(builder, structuredData.requirementNameOrTitle());
-        appendDemandText(builder, structuredData.requirementDigest());
         appendDemandText(builder, structuredData.requirementSummary());
         appendDemandText(builder, structuredData.remark());
         if (structuredData.fields() != null) {

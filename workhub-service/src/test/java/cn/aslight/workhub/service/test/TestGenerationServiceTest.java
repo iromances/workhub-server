@@ -166,7 +166,7 @@ class TestGenerationServiceTest {
         assertTrue(call.getValue().outputSchema().contains("\"testPoints\""));
         Map<String, Object> variables = call.getValue().variables();
         assertEquals("保费分期登录改造", variables.get("requirementTitle"));
-        assertEquals("没有待办事项的支付\n\n需求摘要", variables.get("requirementSummary"));
+        assertEquals("没有待办事项的支付", variables.get("requirementSummary"));
         assertTrue(variables.get("skills").toString().contains("## 技能：需求分析与测试点提取"), "场景引用的技能正文进 skills 变量");
         assertFalse(variables.containsKey("testPoints"), "出测试点不需要测试点变量");
         assertEquals("（没有已确认的研发任务）", variables.get("workItems"));
@@ -409,7 +409,6 @@ class TestGenerationServiceTest {
         intake.setBusinessLineCode("BL000001");
         intake.setRequirementName("保费分期登录改造");
         intake.setRequirementSummary("没有待办事项的支付");
-        intake.setRequirementDigest("需求摘要");
         return intake;
     }
 

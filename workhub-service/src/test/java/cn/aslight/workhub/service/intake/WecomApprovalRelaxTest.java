@@ -66,7 +66,7 @@ class WecomApprovalRelaxTest extends WecomApprovalSyncTestBase {
                 new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(),
                 mock(IntakeEnrichmentService.class), null, null, new ObjectMapper(), null, users, null);
         service = new WecomApprovalService(client, new WecomApprovalAccess(config, new WecomApprovalDirectory(mock(WecomContactClient.class))),
-                records, mapper, intake, users);
+                records, mapper, intake, users, mock(WecomApprovalAttachments.class));
         when(users.findActiveUsers()).thenReturn(List.of(
                 new UserOptionResponse("shihao", "石浩", null),
                 new UserOptionResponse("wangwenlong", "王文龙", null),

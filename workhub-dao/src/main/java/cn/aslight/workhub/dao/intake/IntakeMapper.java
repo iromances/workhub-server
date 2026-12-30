@@ -20,8 +20,18 @@ import java.util.Optional;
 @Mapper
 public interface IntakeMapper {
 
-    String SUMMARY_COLUMNS = """
+    // 只判断最新一轮，不能先按运行状态过滤而命中被替代的旧轮次。分页后按 intake_id 索引读取。
+    int ANALYSIS_TIMEOUT_MINUTES = 30;
+    String FRESH_RUN = "updated_at >= TIMESTAMPADD(MINUTE, -" + ANALYSIS_TIMEOUT_MINUTES + ", CURRENT_TIMESTAMP)";
+    String ACTIVE_RUN = "analysis_status IN ('PENDING', 'RUNNING') AND " + FRESH_RUN;
+    String ANALYSIS_PHASE = "COALESCE((SELECT CASE WHEN " + ACTIVE_RUN + " THEN 'CLARIFICATION' END"
+            + " FROM pm_intake_clarification_analysis WHERE intake_id = pm_intake_record.id ORDER BY id DESC LIMIT 1),"
+            + " (SELECT CASE WHEN " + ACTIVE_RUN + " THEN 'DEVELOPMENT' END"
+            + " FROM pm_intake_development_analysis WHERE intake_id = pm_intake_record.id ORDER BY id DESC LIMIT 1))";
+
+    String SUMMARY_COLUMNS = ANALYSIS_PHASE + " AS analysis_phase, " + """
             id,
+            ai_development_analysis_enabled,
             source_type,
             source_channel,
             external_message_id,
@@ -53,7 +63,6 @@ public interface IntakeMapper {
             requirement_type,
             requirement_name,
             requirement_summary,
-            requirement_digest,
             department,
             (SELECT bl.business_line_name FROM pm_business_line bl WHERE CAST(bl.business_line_code AS BINARY) = CAST(pm_intake_record.business_line_code AS BINARY) LIMIT 1) AS business_line,
             business_line_code,
@@ -118,7 +127,7 @@ public interface IntakeMapper {
             """;
 
     // 总数与分页共用条件；所有输入都使用参数绑定，关键词按字面子串匹配。
-    // keyword 是页面的关键词框：一个词命中编号、名称、摘要、备注、提出人、研发负责人（账号或显示名）任一字段。
+    // keyword 是页面的关键词框：一个词命中编号、名称、描述、备注、提出人、研发负责人（账号或显示名）任一字段。
     // 需求表的账号列与 sys_user.user_name 的排序规则不同（utf8mb4_unicode_ci 对 utf8mb4_0900_ai_ci），直接关联会报
     // Illegal mix of collations，所以两边都转成二进制再比；子查询不关联外层，只执行一次。
     String LIST_WHERE = """
@@ -128,8 +137,7 @@ public interface IntakeMapper {
                     AND CAST(intake_status AS BINARY) = CAST(#{query.status} AS BINARY)
                 </if>
                 <if test="query.requirementName != null">
-                    AND (LOCATE(CAST(#{query.requirementName} AS BINARY), CAST(requirement_name AS BINARY)) &gt; 0
-                         OR LOCATE(CAST(#{query.requirementName} AS BINARY), CAST(requirement_digest AS BINARY)) &gt; 0)
+                    AND LOCATE(CAST(#{query.requirementName} AS BINARY), CAST(requirement_name AS BINARY)) &gt; 0
                 </if>
                 <if test="query.approvalCode != null">
                     AND LOCATE(CAST(#{query.approvalCode} AS BINARY), CAST(approval_code AS BINARY)) &gt; 0
@@ -143,7 +151,6 @@ public interface IntakeMapper {
                 <if test="query.keyword != null">
                     AND (LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(approval_code) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_name) AS BINARY)) &gt; 0
-                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_digest) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_summary) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(remark) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(proposer_name) AS BINARY)) &gt; 0
@@ -192,8 +199,9 @@ public interface IntakeMapper {
             LIST_ORDER_BY, "</script>"})
     List<IntakeRecordEntity> findAll(@Param("status") String status);
 
-    @Select("""
-            SELECT id,
+    @Select("SELECT " + ANALYSIS_PHASE + " AS analysis_phase, " + """
+                   id,
+                   ai_development_analysis_enabled,
                    source_type,
                    source_channel,
                    external_message_id,
@@ -225,7 +233,6 @@ public interface IntakeMapper {
                    requirement_type,
                    requirement_name,
                    requirement_summary,
-                   requirement_digest,
                    department,
                    (SELECT bl.business_line_name FROM pm_business_line bl WHERE CAST(bl.business_line_code AS BINARY) = CAST(pm_intake_record.business_line_code AS BINARY) LIMIT 1) AS business_line,
                    business_line_code,
@@ -269,6 +276,12 @@ public interface IntakeMapper {
 
     @Select("SELECT id FROM pm_intake_record WHERE id = #{id} AND deleted = 0 FOR UPDATE")
     Long lockProcessInfo(Long id);
+
+    @Select("SELECT " + ANALYSIS_PHASE + " FROM pm_intake_record WHERE id = #{id} AND deleted = 0")
+    String findAnalysisPhase(Long id);
+
+    @Update("UPDATE pm_intake_record SET ai_development_analysis_enabled = #{enabled} WHERE id = #{id} AND deleted = 0")
+    int updateDevelopmentAnalysisChoice(@Param("id") Long id, @Param("enabled") boolean enabled);
 
     @Select("SELECT id FROM pm_intake_development_analysis WHERE intake_id = #{id} ORDER BY id DESC LIMIT 1 FOR UPDATE")
     Long lockProcessAnalysis(Long id);
@@ -324,7 +337,6 @@ public interface IntakeMapper {
                    requirement_type,
                    requirement_name,
                    requirement_summary,
-                   requirement_digest,
                    department,
                    (SELECT bl.business_line_name FROM pm_business_line bl WHERE CAST(bl.business_line_code AS BINARY) = CAST(pm_intake_record.business_line_code AS BINARY) LIMIT 1) AS business_line,
                    business_line_code,
@@ -446,7 +458,6 @@ public interface IntakeMapper {
             UPDATE pm_intake_record
                SET requirement_name = COALESCE(NULLIF(requirement_name, ''), #{requirementName}),
                    requirement_summary = COALESCE(NULLIF(requirement_summary, ''), #{requirementSummary}),
-                   requirement_digest = COALESCE(NULLIF(requirement_digest, ''), #{requirementDigest}),
                    development_branch_name = COALESCE(NULLIF(development_branch_name, ''), #{developmentBranchName})
              WHERE id = #{id} AND deleted = 0
             """)
@@ -482,7 +493,6 @@ public interface IntakeMapper {
                 requirement_type,
                 requirement_name,
                 requirement_summary,
-                requirement_digest,
                 department,
                 business_line_code,
                 project_hint,
@@ -540,7 +550,6 @@ public interface IntakeMapper {
                 #{requirementType},
                 #{requirementName},
                 #{requirementSummary},
-                #{requirementDigest},
                 #{department},
                 #{businessLineCode},
                 #{projectHint},
@@ -647,7 +656,6 @@ public interface IntakeMapper {
                 requirement_type = #{requirementType},
                 requirement_name = #{requirementName},
                 requirement_summary = #{requirementSummary},
-                requirement_digest = #{requirementDigest},
                 department = #{department},
                 business_line_code = #{businessLineCode},
                 project_hint = #{projectHint},

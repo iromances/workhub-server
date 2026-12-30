@@ -325,7 +325,6 @@ class IntakeControllerTest {
                         "高",
                         null,
                         null,
-                        "沃橙绑卡至嘉泰保理",
                         "供应链业务部",
                         "沃橙项目增加客户绑卡至嘉泰保理的需求0325",
                         "为避免单一支付通道暂停风险，需要补充嘉泰保理易宝商户号绑卡方案。",
@@ -370,7 +369,7 @@ class IntakeControllerTest {
                 .andExpect(jsonPath("$.data.items[0].submittedTime").value("2026/3/25 16:17"))
                 .andExpect(jsonPath("$.data.items[0].requirementType").value("研发需求"))
                 .andExpect(jsonPath("$.data.items[0].priority").value("高"))
-                .andExpect(jsonPath("$.data.items[0].requirementDigest").value("沃橙绑卡至嘉泰保理"))
+                .andExpect(jsonPath("$.data.items[0].requirementDigest").doesNotExist())
                 .andExpect(jsonPath("$.data.items[0].department").value("供应链业务部"))
                 .andExpect(jsonPath("$.data.items[0].requirementName").value("沃橙项目增加客户绑卡至嘉泰保理的需求0325"))
                 .andExpect(jsonPath("$.data.items[0].estimatedEffort").doesNotExist())
@@ -517,7 +516,6 @@ class IntakeControllerTest {
                         "研发需求",
                         "feature/req-202603250009",
                         null,
-                        "沃橙绑卡",
                         "沃橙绑卡需求",
                         "描述",
                         "供应链业务部",
@@ -565,6 +563,30 @@ class IntakeControllerTest {
     }
 
     @Test
+    void analysisSwitchesBindIndependentlyForJsonAndMultipart() throws Exception {
+        IntakeService service = mock(IntakeService.class);
+        var mvc = MockMvcBuilders.standaloneSetup(controller(service)).build();
+        mvc.perform(post("/api/intake/1/stage-actions")
+                .principal(new UsernamePasswordAuthenticationToken("admin", "N/A"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"action":"START_CLARIFICATION","aiClarificationEnabled":true,"aiDevelopmentAnalysisEnabled":false}
+                        """)).andExpect(status().isOk());
+        mvc.perform(multipart("/api/intake/1/stage-actions")
+                .param("action", "START_CLARIFICATION").param("aiClarificationEnabled", "false")
+                .param("aiDevelopmentAnalysisEnabled", "true")
+                .principal(new UsernamePasswordAuthenticationToken("admin", "N/A"))).andExpect(status().isOk());
+        var args = org.mockito.ArgumentCaptor.forClass(cn.aslight.workhub.model.intake.IntakeStageActionRequest.class);
+        org.mockito.Mockito.verify(service).advanceStage(eq(1L), args.capture(), eq("admin"));
+        org.junit.jupiter.api.Assertions.assertTrue(args.getValue().getAiClarificationEnabled());
+        org.junit.jupiter.api.Assertions.assertFalse(args.getValue().getAiDevelopmentAnalysisEnabled());
+        org.mockito.Mockito.verify(service).advanceStage(eq(1L), args.capture(), any(), eq("admin"));
+        org.junit.jupiter.api.Assertions.assertFalse(args.getValue().getAiClarificationEnabled());
+        org.junit.jupiter.api.Assertions.assertTrue(args.getValue().getAiDevelopmentAnalysisEnabled());
+        org.junit.jupiter.api.Assertions.assertNull(args.getValue().getAiDevelopmentEnabled());
+    }
+
+    @Test
     void advanceStageWithFiles_shouldAcceptMultipartRequest() throws Exception {
         IntakeService intakeService = mock(IntakeService.class);
         when(intakeService.advanceStage(eq(2L), any(), any(), eq("admin"))).thenReturn(new IntakeDetailResponse(
@@ -587,7 +609,6 @@ class IntakeControllerTest {
                         "数据提取/运维",
                         null,
                         null,
-                        "批量修复还款数据",
                         "批量修复还款数据",
                         "描述",
                         "运营支持部",

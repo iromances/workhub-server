@@ -5,7 +5,7 @@ import java.time.LocalDateTime;
 /**
  * 需求澄清分析实体。
  */
-public class IntakeClarificationAnalysisEntity {
+public class IntakeClarificationAnalysisEntity implements IntakeAnalysisRun {
 
     private Long id;
     private Long intakeId;

@@ -1181,7 +1181,7 @@ class McpRuntimeServiceTest {
 
         assertTrue(response.at("/result/isError").asBoolean());
         assertTrue(response.at("/result/content/0/text").asText()
-                .contains("审批编号、需求名称或摘要关键词至少填写一个"));
+                .contains("审批编号、需求名称或关键词至少填写一个"));
     }
 
     // ---- REQ-47e72fa4：需求清单未命中审批编号时回退查企微审批同步表 ----
@@ -1944,7 +1944,6 @@ class McpRuntimeServiceTest {
                 "高",
                 "feature/mcp",
                 null,
-                "摘要",
                 "研发部",
                 "MCP 需求读取",
                 "让 MCP 支持需求内容读取",
@@ -1988,7 +1987,6 @@ class McpRuntimeServiceTest {
                 "研发需求",
                 "feature/demo",
                 null,
-                "摘要",
                 "新增 MCP 需求读取",
                 "让 MCP 读取需求详情",
                 "研发部",

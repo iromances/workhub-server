@@ -91,7 +91,6 @@ class IntakeEnrichmentServiceTest {
         entity.setApprovalCode("202603240005");
         entity.setSubmittedAt(LocalDateTime.of(2026, 3, 24, 11, 54));
         entity.setRequirementType("研发需求");
-        entity.setRequirementDigest("原始需求");
         entity.setRequirementName("原始需求");
         entity.setDemandStatus(null);
         when(intakeMapper.findById(7L)).thenReturn(entity);
@@ -118,7 +117,6 @@ class IntakeEnrichmentServiceTest {
                 "研发需求",
                 null,
                         null,
-                "新增分账核验规则并改造接口",
                 "里易二轮车换电项目迭代优化（三期）——新增分账核验规则",
                 null,
                 null,
@@ -196,7 +194,6 @@ class IntakeEnrichmentServiceTest {
                         "研发需求",
                         null,
                         null,
-                        "国胜项目迭代",
                         "国胜项目-系统迭代需求1104 (2)",
                         "包含5项变更",
                         "风险管理部",
@@ -326,7 +323,6 @@ class IntakeEnrichmentServiceTest {
                 "研发需求",
                 null,
                 null,
-                "趣学呗主体账户变更",
                 null,
                 "趣学呗需要调整平台收款账户。",
                 null,

@@ -42,6 +42,32 @@ class WecomApprovalControllerTest {
             List.of(new SimpleGrantedAuthority("intake:record:create")));
 
     @Test
+    void attachmentIsAuthenticatedBinaryWithSafeDispositionAndNoCaching() throws Exception {
+        byte[] bytes = {1, 2, 3};
+        var request = new WecomApproval.AttachmentLookup("001", "f".repeat(64), 1);
+        when(service.attachment(request, "operator", false)).thenReturn(
+                new cn.aslight.workhub.service.intake.WecomApprovalClient.Download("设计说明.pdf", "application/pdf", bytes));
+        String body = """
+                {"approvalCode":"001","fingerprint":"%s","position":%d}
+                """;
+        var response = mvc.perform(post(API + "attachment").principal(operator).contentType(MediaType.APPLICATION_JSON)
+                        .content(body.formatted(request.fingerprint(), 1)))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertEquals("application/pdf", response.getContentType());
+        assertEquals("no-store", response.getHeader("Cache-Control"));
+        assertEquals("nosniff", response.getHeader("X-Content-Type-Options"));
+        var disposition = org.springframework.http.ContentDisposition.parse(response.getHeader("Content-Disposition"));
+        assertEquals("attachment", disposition.getType());
+        assertEquals("设计说明.pdf", disposition.getFilename());
+        org.junit.jupiter.api.Assertions.assertArrayEquals(bytes, response.getContentAsByteArray());
+        mvc.perform(post(API + "attachment").principal(creator).contentType(MediaType.APPLICATION_JSON)
+                        .content(body.formatted(request.fingerprint(), 0))).andExpect(status().isBadRequest());
+        mvc.perform(post(API + "attachment").principal(creator).contentType(MediaType.APPLICATION_JSON)
+                        .content(body.formatted("invalid", 1))).andExpect(status().isBadRequest());
+        verify(service, times(1)).attachment(any(), any(), anyBoolean());
+    }
+
+    @Test
     void searchAndPreviewPassWhetherTheCallerCanCreate() throws Exception {
         // 类级不再要求录入权限；录入权限只挂在立即同步与收录上。
         assertNull(WecomApprovalController.class.getAnnotation(PreAuthorize.class));

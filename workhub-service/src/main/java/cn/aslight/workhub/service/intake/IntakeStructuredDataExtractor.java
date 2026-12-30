@@ -32,7 +32,6 @@ public class IntakeStructuredDataExtractor {
         String requirementType = firstNonBlank(firstValue(fields, "需求类型", "事项类型"), inferRequirementType(normalized));
         String requirementName = firstValue(fields, "需求名称", "需求标题");
         String requirementSummary = firstValue(fields, "需求简介", "需求描述", "需求说明");
-        String requirementDigest = firstNonBlank(firstValue(fields, "需求摘要", "摘要"), buildRequirementDigest(requirementName, requirementSummary, approvalTitle));
         String department = firstValue(fields, "所在部门", "申请部门");
         String businessLine = firstValue(fields, "需求所属业务线", "业务线");
         String projectHint = firstValue(fields, "业务线", "所属业务线", "项目组", "所属项目组");
@@ -56,7 +55,6 @@ public class IntakeStructuredDataExtractor {
                 requirementType,
                 null,
                 null,
-                requirementDigest,
                 requirementName,
                 requirementSummary,
                 department,
@@ -179,17 +177,5 @@ public class IntakeStructuredDataExtractor {
             }
         }
         return false;
-    }
-
-    private String buildRequirementDigest(String requirementName, String requirementSummary, String approvalTitle) {
-        String source = firstNonBlank(requirementSummary, firstNonBlank(requirementName, approvalTitle));
-        if (source == null) {
-            return null;
-        }
-        String normalized = source.replace("\n", " ").replace("\r", " ").trim().replaceAll("\\s+", "");
-        if (normalized.length() <= 24) {
-            return normalized;
-        }
-        return normalized.substring(0, 24);
     }
 }

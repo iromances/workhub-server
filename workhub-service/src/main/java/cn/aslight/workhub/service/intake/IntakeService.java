@@ -537,7 +537,7 @@ public class IntakeService {
 
     /**
      * operatorUserName 是当前登录人：有它才算得出这一行 TA 能做哪些阶段动作（REQ-d4ba7da5）。
-     * keyword 是页面的关键词框：一个词命中编号、名称、摘要、备注、提出人、研发负责人（账号或显示名）任一字段，
+     * keyword 是页面的关键词框：一个词命中编号、名称、描述、备注、提出人、研发负责人（账号或显示名）任一字段，
      * 不区分大小写；和其余条件是「并且」关系。
      */
     @Transactional(readOnly = true)
@@ -970,7 +970,7 @@ public class IntakeService {
     public IntakeDetailResponse pauseDemand(Long id,
                                             IntakePauseRequest request,
                                             String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         IntakeStructuredData structuredData = toStructuredData(entity);
         String currentDemandStatus = IntakeDemandStatusRules.resolve(entity, structuredData);
         if (currentDemandStatus == null) {
@@ -1000,7 +1000,7 @@ public class IntakeService {
 
     @Transactional
     public IntakeDetailResponse resumeDemand(Long id, String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         IntakeStructuredData structuredData = toStructuredData(entity);
         String currentDemandStatus = IntakeDemandStatusRules.resolve(entity, structuredData);
         if (!IntakeDemandStatusRules.PAUSED.equals(currentDemandStatus)) {
@@ -1023,7 +1023,7 @@ public class IntakeService {
 
     @Transactional
     public void delete(Long id, String operatorUserName) {
-        requireExisting(id);
+        requireEditable(id);
         intakeMapper.markDeleted(id, LocalDateTime.now(), trimToNull(operatorUserName));
     }
 
@@ -1039,7 +1039,7 @@ public class IntakeService {
      */
     @Transactional
     public IntakeDetailResponse retryEnrichment(Long id, String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         String enrichmentStatus = IntakeDemandStatusRules.resolveEnrichmentStatus(entity);
         if (!IntakeEnrichmentStatus.FAILED.equals(enrichmentStatus) && !IntakeEnrichmentStatus.UNVERIFIED.equals(enrichmentStatus)) {
             throw new IllegalArgumentException("当前需求不是识别失败或待人工核对状态，不能重新识别");
@@ -1069,7 +1069,7 @@ public class IntakeService {
     public IntakeDetailResponse updateApprovalCode(Long id,
                                                    IntakeApprovalCodeUpdateRequest request,
                                                    String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         String approvalCode = normalizeApprovalCodeInput(request == null ? null : request.getApprovalCode());
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         IntakeStructuredData baseline = normalizeStructuredData(currentStructuredData);
@@ -1234,7 +1234,6 @@ public class IntakeService {
                 baseline.approvalCode(),
                 baseline.submittedTime(),
                 baseline.requirementName(),
-                baseline.requirementDigest(),
                 baseline.requirementSummary()
         );
         if (baseline.developmentBranchName() != null && !Objects.equals(baseline.developmentBranchName(), generatedForOldCode)) {
@@ -1246,7 +1245,6 @@ public class IntakeService {
                 approvalCode,
                 baseline.submittedTime(),
                 baseline.requirementName(),
-                baseline.requirementDigest(),
                 baseline.requirementSummary()
         );
     }
@@ -1278,7 +1276,6 @@ public class IntakeService {
                 structuredData.requirementType(),
                 developmentBranchName,
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
@@ -1321,7 +1318,7 @@ public class IntakeService {
                                                   List<MultipartFile> screenshots,
                                                   List<MultipartFile> attachments,
                                                   String operatorUserName) {
-        requireExisting(id);
+        requireEditable(id);
         if (!hasAnyFile(screenshots) && !hasAnyFile(attachments)) {
             throw new IllegalArgumentException("请至少上传一个需求截图或需求附件");
         }
@@ -1346,7 +1343,7 @@ public class IntakeService {
      */
     @Transactional
     public IntakeDetailResponse deleteAttachment(Long id, Long attachmentId, String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         AttachmentResponse deleted = attachmentService.deleteIntakeMaterial(id, attachmentId);
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         IntakeStructuredData nextStructuredData = removeAttachmentSummary(currentStructuredData, deleted.fileName());
@@ -1372,7 +1369,7 @@ public class IntakeService {
      */
     @Transactional
     public IntakeDetailResponse replaceAttachment(Long id, Long attachmentId, MultipartFile file, String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         AttachmentService.AttachmentReplaceResult replaced = attachmentService.replaceIntakeMaterial(id, attachmentId, file);
         scheduleMaterialExport(id);
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
@@ -1684,7 +1681,7 @@ public class IntakeService {
                                              IntakeStageActionRequest request,
                                              List<MultipartFile> dataFiles,
                                              String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         String currentDemandStatus = IntakeDemandStatusRules.resolve(entity, currentStructuredData);
         if (currentDemandStatus == null) {
@@ -1718,6 +1715,14 @@ public class IntakeService {
                 nextDemandStatus,
                 uploadedFileNames
         );
+        if (IntakeDemandStatusRules.ACTION_START_CLARIFICATION.equals(action) && isDevelopmentRequirement(nextStructuredData)) {
+            boolean clarify = Boolean.TRUE.equals(request.getAiClarificationEnabled());
+            boolean analyze = Boolean.TRUE.equals(request.getAiDevelopmentAnalysisEnabled());
+            intakeMapper.updateDevelopmentAnalysisChoice(id, analyze);
+            String choices = "AI 辅助澄清：" + (clarify ? "开启" : "关闭")
+                    + "，AI 辅助分析开发任务：" + (analyze ? "开启" : "关闭");
+            historyDetail = historyDetail == null ? choices : historyDetail + "\n" + choices;
+        }
         if (IntakeDemandStatusRules.ACTION_CONFIRM_DESIGN.equals(action) && isDevelopmentRequirement(nextStructuredData)) {
             String aiDevelopmentChoice = Boolean.FALSE.equals(request.getAiDevelopmentEnabled())
                     ? "未启用（人工开发）" : "启用";
@@ -1739,7 +1744,7 @@ public class IntakeService {
                     historyDetail == null ? "由非处理人代操作" : historyDetail, operatorUserName);
         }
         notifyStageChanged(id, nextDemandStatus, operatorUserName);
-        schedulePostStageAutomation(id, action, nextStructuredData, request, operatorUserName);
+        schedulePostStageAutomation(entity, action, nextStructuredData, request, operatorUserName);
         return detail(id, operatorUserName, false);
     }
 
@@ -1748,7 +1753,7 @@ public class IntakeService {
      */
     @Transactional
     public IntakeDetailResponse rollbackStage(Long id, IntakeStageRollbackRequest request, String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         IntakeStructuredData structuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         String currentDemandStatus = IntakeDemandStatusRules.resolve(entity, structuredData);
         if (currentDemandStatus == null) {
@@ -1798,6 +1803,7 @@ public class IntakeService {
         }
         intakeMapper.lockProcessAnalysis(id);
         IntakeRecordEntity entity = requireExisting(id);
+        IntakeAnalysisGuard.requireIdle(entity.getAnalysisPhase());
         IntakeStructuredData structured = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         IntakeProcessInfoResponse before = IntakeProcessInfoSupport.read(entity, structured, objectMapper);
         // 历史数据可能只有总预估，没有开发/测试拆分；显式清空也须覆盖该历史总值。
@@ -1878,7 +1884,7 @@ public class IntakeService {
     public IntakeDetailResponse updateZentaoLink(Long id,
                                                  IntakeZentaoLinkRequest request,
                                                  String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         IntakeStructuredData nextStructuredData = mergeZentaoLink(currentStructuredData, request);
         intakeStructuredFieldNormalizer.applyStructuredData(entity, nextStructuredData);
@@ -1896,7 +1902,7 @@ public class IntakeService {
     public IntakeDetailResponse updateDevelopmentBranch(Long id,
                                                         IntakeDevelopmentBranchRequest request,
                                                         String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         IntakeStructuredData nextStructuredData = mergeDevelopmentBranch(currentStructuredData, request);
         intakeStructuredFieldNormalizer.applyStructuredData(entity, nextStructuredData);
@@ -1913,7 +1919,7 @@ public class IntakeService {
     /** 设置或清除需求的开发数字员工：AI 分支开发触发时优先使用，清除后回退系统配置默认。 */
     @Transactional
     public IntakeDetailResponse updateAiAgent(Long id, IntakeAiAgentUpdateRequest request, String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         String agentId = trimToNull(request == null ? null : request.getAgentId());
         if (agentId != null && agentId.length() > 64) {
             throw new IllegalArgumentException("数字员工 ID 不能超过 64 字符");
@@ -1931,7 +1937,7 @@ public class IntakeService {
     public IntakeDetailResponse updateBusinessLine(Long id,
                                                    IntakeBusinessLineUpdateRequest request,
                                                    String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         BusinessLineEntity businessLineEntity = resolveEnabledBusinessLine(
                 request == null ? null : request.getBusinessLineCode(),
                 request == null ? null : request.getBusinessLine(),
@@ -1968,7 +1974,7 @@ public class IntakeService {
     public IntakeDetailResponse updatePriority(Long id,
                                                IntakePriorityUpdateRequest request,
                                                String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         String priority = requireDemandPriority(request == null ? null : request.getPriority());
         String previousPriority = trimToNull(entity.getPriority());
         if (Objects.equals(previousPriority, priority)) {
@@ -1987,7 +1993,7 @@ public class IntakeService {
     public IntakeDetailResponse updateRequirementType(Long id,
                                                       IntakeRequirementTypeUpdateRequest request,
                                                       String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         String requirementType = requireRequirementType(request == null ? null : request.getRequirementType());
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         String previousRequirementType = currentStructuredData == null ? null : trimToNull(currentStructuredData.requirementType());
@@ -2023,7 +2029,7 @@ public class IntakeService {
      */
     @Transactional
     public IntakeDetailResponse generateSqlDraft(Long id, String operatorUserName) {
-        IntakeRecordEntity entity = requireExisting(id);
+        IntakeRecordEntity entity = requireEditable(id);
         IntakeStructuredData currentStructuredData = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id));
         if (currentStructuredData == null) {
             throw new IllegalArgumentException("当前需求尚未生成结构化信息，不能生成 SQL 草稿");
@@ -2082,6 +2088,13 @@ public class IntakeService {
         entity.setDeletedAt(null);
         entity.setDeletedBy(null);
         intakeMapper.insert(entity);
+    }
+
+    private IntakeRecordEntity requireEditable(Long id) {
+        intakeMapper.lockProcessInfo(id);
+        IntakeRecordEntity entity = requireExisting(id);
+        IntakeAnalysisGuard.requireIdle(entity.getAnalysisPhase());
+        return entity;
     }
 
     private IntakeRecordEntity requireExisting(Long id) {
@@ -2193,7 +2206,9 @@ public class IntakeService {
                 readAttachmentNotices(entity),
                 entity.getApplicantUserName(),
                 entity.getTestOwnerUserName(),
-                stageActions
+                stageActions,
+                entity.getAnalysisPhase(),
+                Boolean.TRUE.equals(entity.getAiDevelopmentAnalysisEnabled())
         );
     }
 
@@ -2237,7 +2252,6 @@ public class IntakeService {
                 firstNonBlank(entity.getRequirementType(), legacyPayload == null ? null : legacyPayload.requirementType()),
                 firstNonBlank(entity.getDevelopmentBranchName(), legacyPayload == null ? null : legacyPayload.developmentBranchName()),
                 firstNonBlank(entity.getZentaoUrl(), legacyPayload == null ? null : legacyPayload.zentaoUrl()),
-                firstNonBlank(legacyPayload == null ? null : legacyPayload.requirementDigest(), entity.getRequirementDigest()),
                 firstNonBlank(legacyPayload == null ? null : legacyPayload.requirementName(), entity.getRequirementName()),
                 firstNonBlank(legacyPayload == null ? null : legacyPayload.requirementSummary(), entity.getRequirementSummary()),
                 firstNonBlank(entity.getDepartment(), legacyPayload == null ? null : legacyPayload.department()),
@@ -2274,7 +2288,6 @@ public class IntakeService {
                 || trimToNull(entity.getRequirementType()) != null
                 || trimToNull(entity.getRequirementName()) != null
                 || trimToNull(entity.getRequirementSummary()) != null
-                || trimToNull(entity.getRequirementDigest()) != null
                 || trimToNull(entity.getDepartment()) != null
                 || trimToNull(entity.getBusinessLine()) != null
                 || trimToNull(entity.getBusinessLineCode()) != null
@@ -2302,7 +2315,6 @@ public class IntakeService {
 
     private IntakeStructuredData toSqlDraftPayload(IntakeSqlDraft sqlDraft) {
         return new IntakeStructuredData(
-                null,
                 null,
                 null,
                 null,
@@ -2419,7 +2431,6 @@ public class IntakeService {
                 entity.getPriority(),
                 structuredData == null ? null : structuredData.developmentBranchName(),
                 structuredData == null ? null : structuredData.zentaoUrl(),
-                formalQueryFields ? entity.getRequirementDigest() : structuredData == null ? null : structuredData.requirementDigest(),
                 structuredData == null ? null : structuredData.department(),
                 formalQueryFields ? entity.getRequirementName() : structuredData == null ? null : structuredData.requirementName(),
                 formalQueryFields ? entity.getRequirementSummary() : structuredData == null ? null : structuredData.requirementSummary(),
@@ -2451,7 +2462,9 @@ public class IntakeService {
                 entity.getActiveTodoCount() == null ? 0L : entity.getActiveTodoCount(),
                 entity.getApplicantUserName(),
                 entity.getTestOwnerUserName(),
-                stageActions
+                stageActions,
+                entity.getAnalysisPhase(),
+                Boolean.TRUE.equals(entity.getAiDevelopmentAnalysisEnabled())
         );
     }
 
@@ -2613,7 +2626,6 @@ public class IntakeService {
                 structuredData.requirementType(),
                 structuredData.developmentBranchName(),
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
@@ -2663,7 +2675,6 @@ public class IntakeService {
                     null,
                     null,
                     null,
-                    null,
                     businessLine,
                     businessLineCode,
                     null,
@@ -2698,7 +2709,6 @@ public class IntakeService {
                 structuredData.requirementType(),
                 structuredData.developmentBranchName(),
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
@@ -2761,7 +2771,6 @@ public class IntakeService {
                     null,
                     null,
                     null,
-                    null,
                     List.of(),
                     List.of(),
                     null
@@ -2777,7 +2786,6 @@ public class IntakeService {
                 requirementType,
                 structuredData.developmentBranchName(),
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
@@ -2942,7 +2950,6 @@ public class IntakeService {
                 structuredData.approvalCode(),
                 structuredData.submittedTime(),
                 structuredData.requirementName(),
-                structuredData.requirementDigest(),
                 structuredData.requirementSummary()
         );
         String zentaoUrl = trimToNull(structuredData.zentaoUrl());
@@ -2965,7 +2972,6 @@ public class IntakeService {
                 requirementType,
                 developmentBranchName,
                 zentaoUrl,
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
@@ -3046,7 +3052,6 @@ public class IntakeService {
                                                   String approvalCode,
                                                   String submittedTime,
                                                   String requirementName,
-                                                  String requirementDigest,
                                                   String requirementSummary) {
         return DevelopmentBranchNameGenerator.normalize(
                 developmentBranchName,
@@ -3054,7 +3059,6 @@ public class IntakeService {
                 approvalCode,
                 submittedTime,
                 requirementName,
-                requirementDigest,
                 requirementSummary
         );
     }
@@ -3210,7 +3214,6 @@ public class IntakeService {
                     null,
                     null,
                     null,
-                    null,
                     List.of(),
                     List.of(),
                     null
@@ -3294,7 +3297,6 @@ public class IntakeService {
                 baseline.requirementType(),
                 baseline.developmentBranchName(),
                 baseline.zentaoUrl(),
-                baseline.requirementDigest(),
                 baseline.requirementName(),
                 baseline.requirementSummary(),
                 baseline.department(),
@@ -3339,7 +3341,6 @@ public class IntakeService {
                 baseline.requirementType(),
                 baseline.developmentBranchName(),
                 trimToNull(request.getZentaoUrl()),
-                baseline.requirementDigest(),
                 baseline.requirementName(),
                 baseline.requirementSummary(),
                 baseline.department(),
@@ -3380,7 +3381,6 @@ public class IntakeService {
                 baseline.approvalCode(),
                 baseline.submittedTime(),
                 baseline.requirementName(),
-                baseline.requirementDigest(),
                 baseline.requirementSummary()
         );
         return new IntakeStructuredData(
@@ -3393,7 +3393,6 @@ public class IntakeService {
                 baseline.requirementType(),
                 normalizedBranchName,
                 baseline.zentaoUrl(),
-                baseline.requirementDigest(),
                 baseline.requirementName(),
                 baseline.requirementSummary(),
                 baseline.department(),
@@ -3437,7 +3436,6 @@ public class IntakeService {
                 normalized.requirementType(),
                 normalized.developmentBranchName(),
                 normalized.zentaoUrl(),
-                normalized.requirementDigest(),
                 normalized.requirementName(),
                 normalized.requirementSummary(),
                 normalized.department(),
@@ -3614,21 +3612,23 @@ public class IntakeService {
         return structuredData != null && "研发需求".equals(trimToNull(structuredData.requirementType()));
     }
 
-    private void schedulePostStageAutomation(Long intakeId,
+    private void schedulePostStageAutomation(IntakeRecordEntity entity,
                                              String action,
                                              IntakeStructuredData nextStructuredData,
                                              IntakeStageActionRequest request,
                                              String operatorUserName) {
-        if (intakeClarificationAnalysisService == null || !isDevelopmentRequirement(nextStructuredData)) {
+        if (!isDevelopmentRequirement(nextStructuredData)) {
             return;
         }
+        Long intakeId = entity.getId();
         if (IntakeDemandStatusRules.ACTION_START_CLARIFICATION.equals(action)) {
-            if (request != null && Boolean.FALSE.equals(request.getAiClarificationEnabled())) {
-                return;
+            if (Boolean.TRUE.equals(request.getAiClarificationEnabled())) {
+                runAfterCommit(intakeClarificationAnalysisService.prepareAfterStage(intakeId, operatorUserName));
             }
-            runAfterCommit(() -> intakeClarificationAnalysisService.analyze(intakeId, operatorUserName));
         } else if (IntakeDemandStatusRules.ACTION_CONFIRM_CLARIFICATION.equals(action)) {
-            runAfterCommit(() -> intakeClarificationAnalysisService.triggerDevelopmentAnalysis(intakeId, operatorUserName));
+            if (Boolean.TRUE.equals(entity.getAiDevelopmentAnalysisEnabled())) {
+                runAfterCommit(intakeClarificationAnalysisService.prepareDevelopmentAfterStage(intakeId, operatorUserName));
+            }
         } else if (IntakeDemandStatusRules.ACTION_CONFIRM_DESIGN.equals(action)) {
             if (intakeAiDevelopmentService != null && !Boolean.FALSE.equals(request.getAiDevelopmentEnabled())) {
                 runAfterCommit(() -> intakeAiDevelopmentService.triggerAfterDesignConfirmed(intakeId, operatorUserName));
@@ -3915,7 +3915,7 @@ public class IntakeService {
     }
 
     private String dashboardDemandTitle(IntakeSummaryResponse record) {
-        return firstNonBlank(firstNonBlank(record.requirementName(), record.requirementDigest()), firstNonBlank(record.approvalCode(), "未命名需求"));
+        return firstNonBlank(firstNonBlank(record.requirementName(), record.requirementSummary()), firstNonBlank(record.approvalCode(), "未命名需求"));
     }
 
     private boolean isUnreleasedDemand(IntakeSummaryResponse record) {

@@ -128,6 +128,7 @@ public class IntakeSubmitTestReviewService {
      */
     public IntakeSubmitTestReviewResponse startReview(Long intakeId, String operatorUserName) {
         IntakeRecordEntity intake = requireExisting(intakeId);
+        IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
         requireDevelopmentRequirement(intake);
         requireCanSubmitTesting(intake);
         IntakeSubmitTestReviewEntity existing = reviewMapper.findByIntakeId(intakeId);
@@ -166,6 +167,7 @@ public class IntakeSubmitTestReviewService {
                                                            IntakeSubmitTestConfirmRequest request,
                                                            String operatorUserName) {
         IntakeRecordEntity intake = requireExisting(intakeId);
+        IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
         requireDevelopmentRequirement(intake);
         requireCanSubmitTesting(intake);
         boolean triggerJenkins = !Boolean.FALSE.equals(request.getTriggerJenkins());

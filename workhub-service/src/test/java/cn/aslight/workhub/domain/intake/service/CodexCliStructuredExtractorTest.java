@@ -89,6 +89,23 @@ class CodexCliStructuredExtractorTest {
     }
 
     @Test
+    void verifiedOperationsAsksOnlyForTheMissingName() {
+        var gateway = new RecordingAiGatewayClient();
+        var json = new ObjectMapper();
+        var extractor = new CodexCliStructuredExtractor(gateway, json);
+        extractor.extract("企业微信审批", "需求描述：导出已归档清单", List.of(), List.of(), true);
+        var schema = json.readTree(gateway.capturedRequest.outputSchema());
+        assertEquals(1, schema.path("properties").size());
+        assertTrue(schema.path("properties").has("requirementName"));
+        assertFalse(schema.path("additionalProperties").asBoolean());
+        assertEquals("requirementName", schema.path("required").get(0).asString());
+        var response = new CodexCliStructuredExtractor(new FixedOutputAiGatewayClient(
+                "{\"requirementName\":\"导出已归档清单\"}"), json)
+                .extract("企业微信审批", "需求描述：导出已归档清单", List.of(), List.of(), true);
+        assertEquals("导出已归档清单", response.structuredData().requirementName());
+    }
+
+    @Test
     void extract_shouldFailClearlyWhenStructuredExtractionUseCaseIsMissing() {
         AiGatewayClient aiGatewayClient = mock(AiGatewayClient.class);
         when(aiGatewayClient.isConfigured("intake.structured.extract")).thenReturn(false);
@@ -206,7 +223,6 @@ class CodexCliStructuredExtractorTest {
                 "数据提取/运维",
                 null,
                 null,
-                "导出支付失败订单",
                 "支付失败订单导出",
                 "需要导出 4 月支付失败订单",
                 null,

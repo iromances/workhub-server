@@ -52,9 +52,6 @@ public class IntakeStructuredFieldNormalizer {
             Map.entry("需求描述", "requirement_summary"),
             Map.entry("需求说明", "requirement_summary"),
             Map.entry("需求内容", "requirement_summary"),
-            Map.entry("需求摘要", "requirement_digest"),
-            Map.entry("摘要", "requirement_digest"),
-            Map.entry("requirementDigest", "requirement_digest"),
             Map.entry("需求所属业务线", "business_line"),
             Map.entry("业务线", "business_line"),
             Map.entry("所属业务线", "business_line"),
@@ -141,7 +138,6 @@ public class IntakeStructuredFieldNormalizer {
         entity.setRequirementType(blankToNull(structuredData.requirementType()));
         entity.setRequirementName(blankToNull(structuredData.requirementName()));
         entity.setRequirementSummary(blankToNull(structuredData.requirementSummary()));
-        entity.setRequirementDigest(blankToNull(structuredData.requirementDigest()));
         entity.setDepartment(blankToNull(structuredData.department()));
         entity.setBusinessLine(blankToNull(structuredData.businessLine()));
         entity.setBusinessLineCode(blankToNull(structuredData.businessLineCode()));
@@ -233,7 +229,7 @@ public class IntakeStructuredFieldNormalizer {
         for (IntakeStructuredField field : structuredData.fields()) {
             String normalizedKey = normalizedKey(field == null ? null : field.label());
             if ("estimated_effort".equals(normalizedKey)) {
-                return EffortUnitNormalizer.normalizeEffort(field.value());
+                return EffortUnitNormalizer.estimatedHours(field.value());
             }
         }
         return null;

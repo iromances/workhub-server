@@ -133,12 +133,13 @@ class IntakeMapperPaginationTest {
         assertEquals(2, count(query));
         var noOwner = new IntakeListQuery(null, null, null, null, "wang", null, null, null, null, null, 0, 20, null);
         assertEquals(0, count(noOwner), "负责人按主表独立列子串匹配，未命中返回空");
-        assertEquals(5, count(new IntakeListQuery(null, "流程", null, null, "资产业务", null, null, null, null, 0, 20)),
+        assertEquals(5, count(new IntakeListQuery(null, "绑卡", null, null, "资产业务", null, null, null, null, 0, 20)),
                 "不传负责人时行为不变");
 
         var nameQuery = new IntakeListQuery(null, "流程", null, null, "资产业务", null, null, null, null, 0, 20);
-        assertEquals(5, count(nameQuery));
-        assertEquals(5, page(nameQuery).size());
+        assertEquals(0, count(nameQuery), "旧短摘要不能作为名称命中");
+        assertTrue(page(nameQuery).isEmpty());
+        assertEquals(0, count(new IntakeListQuery(null, null, null, null, null, null, null, null, null, null, 0, 20, "流程")));
         var noMatch = new IntakeListQuery(null, null, null, null, "不存在业务线", null, null, null, null, 0, 20);
         assertEquals(0, count(noMatch));
         assertTrue(page(noMatch).isEmpty());

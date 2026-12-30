@@ -68,6 +68,9 @@ public class IntakeRecordEntity {
      * 需求管理状态。
      */
     private String demandStatus;
+    /** 从两种分析的最新有效轮次读取，不修改需求本身的阶段。 */
+    private String analysisPhase;
+    private Boolean aiDevelopmentAnalysisEnabled;
     /**
      * 暂停前需求管理状态。
      */
@@ -128,10 +131,6 @@ public class IntakeRecordEntity {
      * 需求说明。
      */
     private String requirementSummary;
-    /**
-     * 需求摘要。
-     */
-    private String requirementDigest;
     /**
      * 提出部门。
      */
@@ -403,6 +402,22 @@ public class IntakeRecordEntity {
         this.intakeStatus = intakeStatus;
     }
 
+    public String getAnalysisPhase() {
+        return analysisPhase;
+    }
+
+    public void setAnalysisPhase(String analysisPhase) {
+        this.analysisPhase = analysisPhase;
+    }
+
+    public Boolean getAiDevelopmentAnalysisEnabled() {
+        return aiDevelopmentAnalysisEnabled;
+    }
+
+    public void setAiDevelopmentAnalysisEnabled(Boolean aiDevelopmentAnalysisEnabled) {
+        this.aiDevelopmentAnalysisEnabled = aiDevelopmentAnalysisEnabled;
+    }
+
     public String getDemandStatus() {
         return demandStatus;
     }
@@ -529,14 +544,6 @@ public class IntakeRecordEntity {
 
     public void setRequirementSummary(String requirementSummary) {
         this.requirementSummary = requirementSummary;
-    }
-
-    public String getRequirementDigest() {
-        return requirementDigest;
-    }
-
-    public void setRequirementDigest(String requirementDigest) {
-        this.requirementDigest = requirementDigest;
     }
 
     public String getDepartment() {

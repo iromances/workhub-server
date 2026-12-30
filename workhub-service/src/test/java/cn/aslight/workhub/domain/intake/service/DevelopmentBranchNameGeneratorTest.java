@@ -15,7 +15,6 @@ class DevelopmentBranchNameGeneratorTest {
                 "202604240005",
                 "2026/4/24 18:44",
                 "【保费分期】退保数据修正",
-                "修正退保批单金额错误",
                 "退保批单金额错误，需要修正退保数据"
         );
 
@@ -30,7 +29,6 @@ class DevelopmentBranchNameGeneratorTest {
                 "202603240005",
                 "2026/3/24 11:54",
                 "里易二轮车换电项目迭代优化（三期）——新增分账核验规则",
-                "新增分账核验规则并改造接口",
                 null
         );
 
@@ -44,7 +42,6 @@ class DevelopmentBranchNameGeneratorTest {
                 "研发需求",
                 "202603250009",
                 "2026/3/25 16:17",
-                null,
                 null,
                 null
         );

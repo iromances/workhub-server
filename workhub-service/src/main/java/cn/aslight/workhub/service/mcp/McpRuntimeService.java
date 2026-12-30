@@ -2084,7 +2084,7 @@ public class McpRuntimeService {
         String requirementName = optionalText(args, "requirementName");
         String keyword = optionalText(args, "keyword");
         if (approvalCode == null && requirementName == null && keyword == null) {
-            throw new IllegalArgumentException("审批编号、需求名称或摘要关键词至少填写一个");
+            throw new IllegalArgumentException("审批编号、需求名称或关键词至少填写一个");
         }
         int limit = optionalInt(args, "limit", 10, 1, 50);
         List<IntakeSummaryResponse> matches = searchIntakeCandidates(approvalCode, requirementName, keyword, limit);
@@ -2161,7 +2161,7 @@ public class McpRuntimeService {
         String requirementName = optionalText(args, "requirementName");
         String keyword = optionalText(args, "keyword");
         if (intakeId == null && approvalCode == null && requirementName == null && keyword == null) {
-            throw new IllegalArgumentException("intakeId、审批编号、需求名称或摘要关键词至少填写一个");
+            throw new IllegalArgumentException("intakeId、审批编号、需求名称或关键词至少填写一个");
         }
 
         IntakeDetailResponse detail;
@@ -2528,7 +2528,6 @@ public class McpRuntimeService {
         summary.put("intakeId", detail.id());
         summary.put("approvalCode", structuredData == null ? null : structuredData.approvalCode());
         summary.put("requirementName", structuredData == null ? null : structuredData.requirementName());
-        summary.put("requirementDigest", structuredData == null ? null : structuredData.requirementDigest());
         summary.put("requirementSummary", structuredData == null ? null : structuredData.requirementSummary());
         summary.put("businessLineCode", structuredData == null ? null : structuredData.businessLineCode());
         summary.put("businessLine", structuredData == null ? null : structuredData.businessLine());

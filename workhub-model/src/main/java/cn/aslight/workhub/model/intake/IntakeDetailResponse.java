@@ -41,7 +41,9 @@ public record IntakeDetailResponse(Long id,
                                    List<WecomApproval.AttachmentNotice> attachmentNotices,
                                    String applicantUserName,
                                    String testOwnerUserName,
-                                   IntakeStageActions stageActions) {
+                                   IntakeStageActions stageActions,
+                                   String analysisPhase,
+                                   boolean aiDevelopmentAnalysisEnabled) {
 
     public IntakeDetailResponse {
         attachmentNotices = attachmentNotices == null ? List.of() : List.copyOf(attachmentNotices);
@@ -81,7 +83,7 @@ public record IntakeDetailResponse(Long id,
                 receivedAt, demandStatus, pausePreviousDemandStatus, pauseReason, pauseDate, rawContent, structuredData,
                 involvedSystems, relatedWorkItems, histories, status, enrichmentStatus, enrichmentErrorSummary,
                 enrichmentUpdatedAt, aiDraft, attachments, todos, convertedWorkItemId, createdAt, updatedAt, processInfo,
-                aiAgentId, attachmentNotices, null, null, null);
+                aiAgentId, attachmentNotices, null, null, null, null, false);
     }
 
     public IntakeDetailResponse(Long id,

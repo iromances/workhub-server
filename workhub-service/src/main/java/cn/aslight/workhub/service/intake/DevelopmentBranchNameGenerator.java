@@ -59,12 +59,11 @@ final class DevelopmentBranchNameGenerator {
                             String approvalCode,
                             String submittedTime,
                             String requirementName,
-                            String requirementDigest,
                             String requirementSummary) {
         if (!"研发需求".equals(trimToNull(requirementType))) {
             return null;
         }
-        String textSource = firstNonBlank(requirementName, firstNonBlank(requirementDigest, requirementSummary));
+        String textSource = firstNonBlank(requirementName, requirementSummary);
         String suffixToken = resolveSuffixToken(approvalCode, submittedTime);
         String normalizedExistingBranchName = normalizeExistingBranchName(existingBranchName, suffixToken);
         if (normalizedExistingBranchName != null) {

@@ -2,6 +2,7 @@ package cn.aslight.workhub.model.intake;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
 import java.util.List;
@@ -29,6 +30,13 @@ public final class WecomApproval {
     }
 
     public record Lookup(@NotBlank @Pattern(regexp = "[0-9]{1,64}", message = "请输入有效的审批编号") String approvalCode) {
+    }
+
+    /** 序号从 1 开始，由服务端按实时原单定位，调用方不能指定素材或附件表主键。 */
+    public record AttachmentLookup(
+            @NotBlank @Pattern(regexp = "[0-9]{1,64}", message = "请输入有效的审批编号") String approvalCode,
+            @NotBlank @Pattern(regexp = "[0-9a-f]{64}", message = "请重新预览审批单") String fingerprint,
+            @Positive(message = "附件序号无效") int position) {
     }
 
     public record Import(@NotBlank @Pattern(regexp = "[0-9]{1,64}", message = "请输入有效的审批编号") String approvalCode,

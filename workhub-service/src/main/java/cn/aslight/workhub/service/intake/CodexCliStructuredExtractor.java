@@ -27,6 +27,20 @@ public class CodexCliStructuredExtractor {
     private static final String USE_CASE_CODE = "intake.structured.extract";
     private static final java.util.Set<String> APPROVAL_CODE_LABELS = java.util.Set.of("审批编号", "单号", "审批单号");
     private static final java.util.Set<String> BRANCH_NAME_LABELS = java.util.Set.of("推荐研发分支", "研发分支名", "developmentBranchName");
+    // 原生运维审批只需补名，沿用已有网关配置，限制模型输出以免重复识别原单。
+    private static final String APPROVAL_NAME_SCHEMA = """
+            {
+              "type": "object",
+              "properties": {
+                "requirementName": {
+                  "type": ["string", "null"],
+                  "description": "根据运维审批正文给出简明的需求名称，无法确定时返回 null。"
+                }
+              },
+              "required": ["requirementName"],
+              "additionalProperties": false
+            }
+            """;
     private static final String OUTPUT_SCHEMA = """
             {
               "type": "object",
@@ -39,7 +53,6 @@ public class CodexCliStructuredExtractor {
                 "requirementType": { "type": ["string", "null"], "enum": ["数据提取/运维", "研发需求", null] },
                 "developmentBranchName": { "type": ["string", "null"] },
                 "zentaoUrl": { "type": ["string", "null"] },
-                "requirementDigest": { "type": ["string", "null"] },
                 "requirementName": { "type": ["string", "null"] },
                 "requirementSummary": { "type": ["string", "null"] },
                 "department": { "type": ["string", "null"] },
@@ -72,7 +85,6 @@ public class CodexCliStructuredExtractor {
                 "requirementType",
                 "developmentBranchName",
                 "zentaoUrl",
-                "requirementDigest",
                 "requirementName",
                 "requirementSummary",
                 "department",
@@ -110,7 +122,7 @@ public class CodexCliStructuredExtractor {
 
     CodexCliExtractionResult extract(String sourceChannel, String rawContent,
                                      List<AttachmentService.AttachmentFileContext> attachments,
-                                     List<IntakeAttachmentSummary> attachmentSummaries, boolean hasVerifiedApproval) {
+                                     List<IntakeAttachmentSummary> attachmentSummaries, boolean approvalNameOnly) {
         if (!aiGatewayClient.isConfigured(USE_CASE_CODE)) {
             return CodexCliExtractionResult.failed("AI 场景未配置或已停用: " + USE_CASE_CODE);
         }
@@ -135,13 +147,13 @@ public class CodexCliStructuredExtractor {
                     invocation.workingDirectory(),
                     invocation.addDirs(),
                     invocation.imagePaths(),
-                    OUTPUT_SCHEMA
+                    approvalNameOnly ? APPROVAL_NAME_SCHEMA : OUTPUT_SCHEMA
             ).withImages(memoryImages));
             if (!result.succeeded()) {
                 return CodexCliExtractionResult.failed(result.failureSummary());
             }
             IntakeStructuredData extracted = objectMapper.readValue(result.output(), IntakeStructuredData.class);
-            if (hasVerifiedApproval) {
+            if (approvalNameOnly) {
                 // 企微原件可能包含其他审批截图，附件中的单号不能替代原生接口的编号。
                 return CodexCliExtractionResult.succeeded(extracted);
             }
@@ -180,7 +192,6 @@ public class CodexCliStructuredExtractor {
                 structuredData.requirementType(),
                 null,
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
