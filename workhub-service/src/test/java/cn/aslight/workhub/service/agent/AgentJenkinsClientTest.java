@@ -2,6 +2,8 @@ package cn.aslight.workhub.service.agent;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import cn.aslight.workhub.service.agent.AgentJenkinsClient.InputReceipt;
+import cn.aslight.workhub.service.agent.AgentJenkinsClient.InputStatus;
 import org.junit.jupiter.api.*;
 import tools.jackson.databind.ObjectMapper;
 
@@ -179,6 +181,114 @@ class AgentJenkinsClientTest {
         assertThrows(IllegalArgumentException.class, () -> new AgentJenkinsClient.Target(target.baseUri(), List.of(".."), "user", "token"));
         assertThrows(IllegalArgumentException.class, () -> client.submit(target, Map.of("bad name", "value")));
         assertTrue(requests.isEmpty());
+    }
+
+    private final String pending = job + "27/wfapi/pendingInputActions";
+    private final String proceed = job + "27/input/Release_1/proceedEmpty";
+
+    private Map<String, Object> releaseAction() {
+        return new LinkedHashMap<>(Map.of("id", "Release_1", "message", "是否发布？",
+                "proceedText", "Proceed", "inputs", List.of(), "proceedUrl", proceed));
+    }
+
+    @Test void checksBothPluginLinkFormatsButPostsOnlyToBoundEmptyInput() {
+        for (String link : List.of(proceed, job + "27/wfapi/inputSubmit?inputId=Release_1",
+                target.jobUri("27/input/Release_1/proceedEmpty").toString())) {
+            requests.clear();
+            var action = releaseAction();
+            action.put("proceedUrl", link);
+            reply(pending, List.of(action));
+            replies.put(proceed, new Reply(200, "", null, 0));
+            var input = client.pendingReleaseInput(target, 27);
+            assertEquals(InputStatus.READY, input.status());
+            assertEquals("Release_1", input.id());
+            assertEquals(InputReceipt.ACCEPTED, client.confirmTestRelease(target, 27, input.id()));
+            assertEquals(List.of(pending, pending, proceed), requests.stream().map(Request::path).toList());
+            assertEquals(List.of("GET", "GET", "POST"), requests.stream().map(Request::method).toList());
+            assertEquals("", requests.getLast().body());
+            assertTrue(requests.getLast().authorization().startsWith("Basic "));
+        }
+    }
+
+    @Test void rejectsUnverifiedPromptsParametersAndForeignLinksWithoutPosting() {
+        for (var replacement : List.of(
+                Map.of("message", "是否执行 SQL？"), Map.of("message", "是否强制覆盖？"),
+                Map.of("proceedText", "强制发布"), Map.of("proceedText", "独立执行脚本"),
+                Map.of("message", "是否发布？请回滚"), Map.of("id", "../other"),
+                Map.of("inputs", List.of(Map.of("name", "version"))), Map.of("inputs", "[]"),
+                Map.of("parameters", List.of(1)), Map.of("proceedUrl", "https://other.invalid" + proceed),
+                Map.of("proceedUrl", proceed.replace("27/", "28/")),
+                Map.of("proceedUrl", proceed.replace("app/", "other/")),
+                Map.of("proceedUrl", proceed.replace("proceedEmpty", "abort")),
+                Map.of("proceedUrl", job + "27/wfapi/inputSubmit?inputId=Other"),
+                Map.of("proceedUrl", proceed + "?other=true"))) {
+            var action = releaseAction();
+            action.putAll(replacement);
+            reply(pending, List.of(action));
+            assertEquals(InputStatus.MANUAL, client.pendingReleaseInput(target, 27).status(), replacement.toString());
+            assertEquals(InputReceipt.CHANGED, client.confirmTestRelease(target, 27, "Release_1"));
+        }
+        for (String field : List.of("inputs", "id", "message", "proceedUrl")) {
+            var action = releaseAction();
+            action.remove(field);
+            reply(pending, List.of(action));
+            assertEquals(InputStatus.MANUAL, client.pendingReleaseInput(target, 27).status());
+        }
+        reply(pending, List.of(releaseAction(), releaseAction()));
+        assertEquals(InputStatus.MANUAL, client.pendingReleaseInput(target, 27).status());
+        reply(pending, List.of(releaseAction()));
+        assertEquals(InputReceipt.CHANGED, client.confirmTestRelease(target, 27, "PreviouslySeen"));
+        reply(pending, List.of());
+        assertEquals(InputStatus.NONE, client.pendingReleaseInput(target, 27).status());
+        assertEquals(InputReceipt.CHANGED, client.confirmTestRelease(target, 27, "Release_1"));
+        assertTrue(requests.stream().allMatch(r -> pending.equals(r.path()) && "GET".equals(r.method())));
+    }
+
+    @Test void neverFollowsConfirmationRedirectsOrTreatsAccessFailureAsAnEmptyQueue() {
+        for (var failure : List.of(new Reply(403, "", null, 0), new Reply(404, "", null, 0),
+                new Reply(302, "", "/login", 0), new Reply(200, "<html>login</html>", null, 0),
+                new Reply(200, "{}", null, 0))) {
+            replies.put(pending, failure);
+            assertEquals(InputStatus.UNAVAILABLE, client.pendingReleaseInput(target, 27).status());
+        }
+        replies.put(pending, new Reply(503, "", null, 0));
+        assertThrows(AgentJenkinsClient.ClientFailure.class, () -> client.pendingReleaseInput(target, 27));
+        reply(pending, List.of(releaseAction()));
+        replies.put(proceed, new Reply(403, "", null, 0));
+        assertEquals(InputReceipt.REJECTED, client.confirmTestRelease(target, 27, "Release_1"));
+        for (var ambiguous : List.of(new Reply(302, "", "/login", 0), new Reply(200, "login", null, 0),
+                new Reply(500, "", null, 0))) {
+            replies.put(proceed, ambiguous);
+            assertEquals(InputReceipt.UNCERTAIN, client.confirmTestRelease(target, 27, "Release_1"));
+        }
+        assertTrue(requests.stream().noneMatch(r -> "/login".equals(r.path())));
+        assertEquals(4, requests.stream().filter(r -> "POST".equals(r.method())).count());
+    }
+
+    @Test void verifyingBeforeConfirmationRequiresTheExactRunningBuildAndAllParameters() {
+        var details = new HashMap<>(build(27, 55, parameters));
+        details.put("building", true);
+        String path = job + "27/api/json";
+        reply(path, details);
+        assertTrue(client.matchesRunningTestBuild(target, 27, 55, parameters));
+        assertFalse(client.matchesRunningTestBuild(target, 27, 56, parameters));
+        var extra = new HashMap<>(parameters);
+        extra.put("FORCE_DEPLOY", "true");
+        for (Object bad : List.of(actions(extra), actions(Map.of("REQUEST_ID", "request-1")),
+                List.of(actions(parameters).getFirst(), actions(parameters).getFirst()))) {
+            details.put("actions", bad);
+            reply(path, details);
+            assertFalse(client.matchesRunningTestBuild(target, 27, 55, parameters));
+        }
+        details.put("actions", actions(parameters));
+        details.put("building", false);
+        reply(path, details);
+        assertFalse(client.matchesRunningTestBuild(target, 27, 55, parameters));
+        details.put("url", target.jobUri("28/").toString());
+        reply(path, details);
+        assertThrows(AgentJenkinsClient.ClientFailure.class,
+                () -> client.matchesRunningTestBuild(target, 27, 55, parameters));
+        assertTrue(requests.stream().allMatch(r -> "GET".equals(r.method())));
     }
 
     private List<Object> actions(Map<String, String> values) {

@@ -7,11 +7,17 @@ import cn.aslight.workhub.model.intake.IntakeTestDeployment.*;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.service.agent.*;
 import cn.aslight.workhub.service.system.SysConfigService;
+import com.sun.net.httpserver.HttpServer;
+import org.apache.ibatis.session.SqlSession;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DuplicateKeyException;
 import tools.jackson.databind.ObjectMapper;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -342,5 +348,288 @@ class IntakeTestDeploymentServiceTest {
         k8sJob(k8s,k8sParameters.replace("\"dev-scs\"","\"dev-scs\",\"prod-scs\""));
         assertThrows(IllegalArgumentException.class,()->service.submit(277L,new Request("k8s",List.of(277L),null),"tester"));
         verify(jenkins,times(1)).submit(any(),any());
+    }
+
+    /** 真实 MyBatis/H2 校验资格、回执和状态。远端只用桩，禁止请求真实 Job。 */
+    @Nested
+    class TestInput {
+        private SqlSession session;
+        private IntakeTestDeploymentMapper db;
+        private final AgentJenkinsClient.ReleaseInput ready = new AgentJenkinsClient.ReleaseInput(
+                AgentJenkinsClient.InputStatus.READY, "Release");
+        private final AgentJenkinsClient.ReleaseInput none = new AgentJenkinsClient.ReleaseInput(
+                AgentJenkinsClient.InputStatus.NONE, null);
+
+        @BeforeEach void prepare() throws Exception {
+            session = DeploymentTestSchema.deploymentDatabase().openSession(true);
+            try (var sql = session.getConnection().createStatement()) {
+                sql.execute(DeploymentTestSchema.deploymentMigration());
+                sql.execute(DeploymentTestSchema.inputMigration());
+                sql.execute("""
+                        CREATE TABLE pm_intake_submit_test_review(
+                            intake_id BIGINT, zentao_test_task_no VARCHAR(30), jenkins_environment_code VARCHAR(10),
+                            jenkins_build_number BIGINT, jenkins_build_url VARCHAR(300), jenkins_build_status VARCHAR(30),
+                            updated_at DATETIME)
+                        """);
+                sql.execute("INSERT INTO pm_intake_submit_test_review(intake_id,zentao_test_task_no) VALUES(277,'123')");
+            }
+            db = mock(IntakeTestDeploymentMapper.class,
+                    org.mockito.AdditionalAnswers.delegatesTo(session.getMapper(IntakeTestDeploymentMapper.class)));
+            doReturn(0).when(db).markInterrupted(); // H2 不支持历史巡检 SQL 中的 DATE_SUB
+            service = new IntakeTestDeploymentService(db, intakes, analyses, lines, configs, policies, jenkins, gitlab, json);
+            intakes.findById(277L).setActualEffort("8h");
+            running(45L, 124L);
+        }
+
+        private void running(long queue, long build) {
+            when(jenkins.submit(any(), any())).thenReturn(queue);
+            when(jenkins.queue(any(), eq(queue), any())).thenReturn(new AgentJenkinsClient.QueueState("STARTED",queue,build,true));
+            when(jenkins.build(any(), eq(build), any())).thenReturn(new AgentJenkinsClient.BuildState("RUNNING",build,null,true,queue));
+            when(jenkins.pendingReleaseInput(any(), eq(build))).thenReturn(ready);
+            when(jenkins.matchesRunningTestBuild(any(), eq(build), eq(queue), any())).thenReturn(true);
+            when(jenkins.confirmTestRelease(any(), eq(build), eq("Release"))).thenReturn(AgentJenkinsClient.InputReceipt.ACCEPTED);
+        }
+
+        @AfterEach void close() {
+            if (session != null) session.close();
+        }
+
+        private View submit(Request request) {
+            var view = service.submit(277L, request, "tester");
+            service.watch();
+            assertEquals("QUEUED", db.find(view.id()).status());
+            return view;
+        }
+
+        @Test void loopbackPublishesAndConfirmsExactlyOnceThroughTheRealClientAndDatabase() throws Exception {
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/ci/";
+            var local = new Binding(binding.id(), binding.businessLineCode(), binding.systemName(), binding.projectPath(),
+                    binding.instanceId(), baseUrl, binding.jobName(), "TEST", binding.deployTarget(), "localhost", "master", true);
+            when(configs.findPlainValue("intake.testDeploy","bindings")).thenReturn(json.writeValueAsString(List.of(local)));
+            when(policies.current()).thenReturn(new AgentJenkinsPolicy.Policy(List.of(new AgentJenkinsPolicy.Instance(
+                    "jenkins","Jenkins",baseUrl,"tester","jenkins.credentials","token",true)),List.of()));
+            String job = "/ci/job/test-scs-saps/";
+            String jobUrl = baseUrl + "job/test-scs-saps/";
+            String proceed = job + "124/input/Release/proceedEmpty";
+            var posts = new CopyOnWriteArrayList<String>();
+            var actions = List.of(Map.of("parameters", List.of(
+                    Map.of("name","project_branch","value","feature/req-277"),
+                    Map.of("name","deploy_test_env","value","test-scs-server"),
+                    Map.of("name","thctay_public_branch","value","master"))),
+                    Map.of("remoteUrls",List.of("https://git.invalid/scs/scs-saps.git"),"lastBuiltRevision",Map.of("SHA1",sha)));
+            var jobDefinition = jenkins.testJobDefinition(null);
+            server.createContext("/", exchange -> {
+                String path = exchange.getRequestURI().getPath();
+                exchange.getRequestBody().readAllBytes();
+                boolean post = "POST".equals(exchange.getRequestMethod());
+                if (post) posts.add(path);
+                Object data = null;
+                int status = 200;
+                if (post && path.equals(job + "buildWithParameters")) {
+                    exchange.getResponseHeaders().set("Location", "/ci/queue/item/45/");
+                    status = 201;
+                } else if (post && path.equals(proceed)) {
+                    status = 200;
+                } else if (path.equals(job + "api/json")) {
+                    data = jobDefinition;
+                } else if (path.equals("/ci/queue/item/45/api/json")) {
+                    data = Map.of("id",45,"actions",actions,"task",Map.of("url",jobUrl),
+                            "executable",Map.of("number",124,"url",jobUrl+"124/"));
+                } else if (path.equals(job + "124/api/json")) {
+                    var build = new HashMap<String,Object>(Map.of("number",124,"url",jobUrl+"124/","queueId",45,
+                            "actions",actions,"building",!posts.contains(proceed)));
+                    if (posts.contains(proceed)) build.put("result","SUCCESS");
+                    data = build;
+                } else if (path.equals(job + "124/wfapi/pendingInputActions")) {
+                    data = List.of(Map.of("id","Release","message","是否发布？","inputs", List.of(),
+                            "proceedUrl",job+"124/wfapi/inputSubmit?inputId=Release"));
+                } else status = 404;
+                try (exchange) {
+                    byte[] bytes = data == null ? new byte[0] : json.writeValueAsBytes(data);
+                    exchange.sendResponseHeaders(status, bytes.length);
+                    exchange.getResponseBody().write(bytes);
+                }
+            });
+            var client = new AgentJenkinsClient(json);
+            server.start();
+            try {
+                service = new IntakeTestDeploymentService(db,intakes,analyses,lines,configs,policies,client,gitlab,json);
+                var release = submit(single());
+                service.watch();
+                assertEquals("ACCEPTED", db.inputConfirmation(release.id()).state());
+                assertEquals("RUNNING", db.find(release.id()).status());
+                service.watch();
+                service.watch();
+                Row finished = db.find(release.id());
+                assertEquals("SUCCESS", finished.status());
+                assertEquals(sha, finished.actualSha());
+                assertTrue(finished.message().contains("已自动确认"));
+                assertEquals(List.of(job + "buildWithParameters", proceed), posts);
+            } finally {
+                client.close();
+                server.stop(0);
+            }
+        }
+
+        @Test void confirmsNewTestBuildOnceThenChecksRevisionAndRearmsOnlyForExplicitRepublish() {
+            var first = submit(single());
+            assertEquals("ARMED", db.inputConfirmation(first.id()).state());
+            when(jenkins.pendingReleaseInput(any(), eq(124L))).thenReturn(none, ready, ready, none);
+            service.watch();
+            verify(jenkins, never()).confirmTestRelease(any(), anyLong(), any());
+            service.watch();
+            assertEquals("ACCEPTED", db.inputConfirmation(first.id()).state());
+            assertTrue(db.find(first.id()).message().contains("已自动确认"));
+            assertEquals("RUNNING", db.find(first.id()).status());
+            service.watch();
+            service.watch();
+            assertEquals("CONTINUED", db.inputConfirmation(first.id()).state());
+            verify(jenkins).confirmTestRelease(any(), eq(124L), eq("Release"));
+            verify(jenkins).matchesRunningTestBuild(any(), eq(124L), eq(45L), eq(IntakeTestDeployment.parameters(first.plan())));
+            when(jenkins.build(any(),eq(124L),any())).thenReturn(new AgentJenkinsClient.BuildState("FINISHED",124,"SUCCESS",true,45L));
+            when(jenkins.repositoryRevision(any(),eq(124L),any())).thenReturn(base);
+            service.watch();
+            assertEquals("VERSION_MISMATCH", db.find(first.id()).status());
+            running(46L, 125L);
+            var next = submit(new Request("test",List.of(277L),first.id()));
+            service.watch();
+            assertEquals("ACCEPTED", db.inputConfirmation(next.id()).state());
+            verify(jenkins).confirmTestRelease(any(), eq(125L), eq("Release"));
+            verify(jenkins, times(2)).submit(any(), any());
+            assertEquals("8h", intakes.findById(277L).getActualEffort());
+        }
+
+        @Test void checksSitNamespaceAndKeepsReceiptWithoutChangingZentao() throws Exception {
+            Binding sit = new Binding("sit","BL000011","scs-saps","scs/scs-saps","jenkins",binding.baseUrl(),
+                    "test-k8s-scs-saps","SIT","sit-scs","","master",true,k8s.platform(),k8s.jobParameters());
+            k8sJob(sit,k8sParameters);
+            var release = submit(new Request("sit",List.of(),null));
+            service.watch();
+            verify(jenkins).matchesRunningTestBuild(any(), eq(124L), eq(45L), eq(Map.of("BRANCH","feature/req-277",
+                    "NAMESPACE","sit-scs","SCS_PUBLIC_BRANCH","master","CHECK_ONLY","false","FORCE_DEPLOY","false")));
+            verify(jenkins).confirmTestRelease(any(), eq(124L), eq("Release"));
+            when(jenkins.build(any(),eq(124L),any())).thenReturn(new AgentJenkinsClient.BuildState("FINISHED",124,"SUCCESS",true,45L));
+            when(jenkins.repositoryRevision(any(),eq(124L),any())).thenReturn(sha);
+            service.watch();
+            assertEquals("SUCCESS", db.find(release.id()).status());
+            try (var sql = session.getConnection().createStatement();
+                 var result = sql.executeQuery("SELECT * FROM pm_intake_submit_test_review WHERE intake_id=277")) {
+                assertTrue(result.next());
+                assertEquals("SIT", result.getString("jenkins_environment_code"));
+                assertEquals("123", result.getString("zentao_test_task_no"));
+                assertEquals("SUCCESS", result.getString("jenkins_build_status"));
+            }
+        }
+
+        @Test void checksTheMergedBranchInsteadOfPublishingOneSource() {
+            var release = service.submit(277L, new Request("test",List.of(278L),null), "tester");
+            String branch = release.plan().branch();
+            when(gitlab.branch(repo, branch)).thenReturn(null, new AgentGitLabClient.Branch(branch, merged, false, false));
+            service.watch();
+            service.watch();
+            assertEquals("ACCEPTED", db.inputConfirmation(release.id()).state());
+            verify(jenkins).confirmTestRelease(any(), eq(124L), eq("Release"));
+            verify(jenkins).matchesRunningTestBuild(any(), eq(124L), eq(45L), argThat(p -> branch.equals(p.get("project_branch"))));
+        }
+
+        @Test void lostResponseAndRestartCannotSendAgainAndFailureIsStillObserved() {
+            var release = submit(single());
+            when(jenkins.confirmTestRelease(any(), eq(124L), eq("Release")))
+                    .thenThrow(mock(AgentJenkinsClient.ClientFailure.class));
+            service.watch();
+            assertEquals("UNCERTAIN", db.inputConfirmation(release.id()).state());
+            assertTrue(db.find(release.id()).message().contains("待核实"));
+            service = new IntakeTestDeploymentService(db, intakes, analyses, lines, configs, policies, jenkins, gitlab, json);
+            service.watch();
+            when(jenkins.pendingReleaseInput(any(), anyLong())).thenReturn(none);
+            service.watch();
+            when(jenkins.build(any(),eq(124L),any())).thenReturn(new AgentJenkinsClient.BuildState("FINISHED",124,"FAILURE",true,45L));
+            service.watch();
+            assertEquals("FAILED", db.find(release.id()).status());
+            assertEquals("UNCERTAIN", db.inputConfirmation(release.id()).reasonCode());
+            verify(jenkins).confirmTestRelease(any(), eq(124L), eq("Release"));
+            verify(jenkins).submit(any(), any());
+        }
+
+        @Test void temporaryReadFailureCanRecoverButRejectedApprovalIsNotRetried() {
+            var release = submit(single());
+            when(jenkins.pendingReleaseInput(any(), eq(124L)))
+                    .thenThrow(mock(AgentJenkinsClient.ClientFailure.class)).thenReturn(ready, ready, none);
+            when(jenkins.confirmTestRelease(any(), eq(124L), eq("Release")))
+                    .thenReturn(AgentJenkinsClient.InputReceipt.REJECTED);
+            service.watch();
+            assertTrue(db.find(release.id()).message().contains("稍后重查"));
+            assertEquals("ARMED", db.inputConfirmation(release.id()).state());
+            service.watch();
+            service.watch();
+            assertTrue(db.find(release.id()).message().contains("核对权限"));
+            assertEquals("MANUAL", db.inputConfirmation(release.id()).state());
+            service.watch();
+            assertEquals("CONTINUED", db.inputConfirmation(release.id()).state());
+            assertFalse(db.find(release.id()).message().contains("已自动确认"));
+            verify(jenkins).confirmTestRelease(any(), eq(124L), eq("Release"));
+            verify(jenkins).submit(any(), any());
+        }
+
+        @Test void anotherNodeEvenWithTheSameMessageRemainsManual() {
+            var release = submit(single());
+            when(jenkins.pendingReleaseInput(any(), eq(124L))).thenReturn(ready, none,
+                    new AgentJenkinsClient.ReleaseInput(AgentJenkinsClient.InputStatus.READY,"Other"));
+            service.watch();
+            service.watch();
+            service.watch();
+            assertTrue(db.find(release.id()).message().contains("人工处理"));
+            verify(jenkins).confirmTestRelease(any(), anyLong(), anyString());
+        }
+
+        @Test void ordinaryRunningBuildAndInterruptedClaimNeverPost() {
+            when(jenkins.pendingReleaseInput(any(),eq(124L))).thenReturn(none);
+            var release = submit(single());
+            service.watch();
+            service.watch();
+            assertEquals("ARMED", db.inputConfirmation(release.id()).state());
+            assertEquals(1, db.decideInput(db.find(release.id()), "Release", "SENDING", "CLAIMED"));
+            when(jenkins.pendingReleaseInput(any(),eq(124L))).thenReturn(ready);
+            service.watch();
+            assertTrue(db.find(release.id()).message().contains("待核实"));
+            verify(jenkins, never()).confirmTestRelease(any(), anyLong(), any());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"DEV","OLD","BRANCH","BUILD","MANUAL","UNAVAILABLE","QUEUE","BINDING","CANCELLED"})
+        void doesNotConfirmWhenTheTargetOrActionIsNotVerified(String reason) throws Exception {
+            if ("DEV".equals(reason)) {
+                var dev = new Binding("test","BL000011","scs-saps","scs/scs-saps","jenkins",binding.baseUrl(),
+                        "test-scs-saps","DEV","test-scs-server","host","master",true);
+                when(configs.findPlainValue("intake.testDeploy","bindings")).thenReturn(json.writeValueAsString(List.of(dev)));
+            }
+            var release = submit(single());
+            switch (reason) {
+                case "DEV" -> assertNull(db.inputConfirmation(release.id()));
+                case "OLD" -> {
+                    try (var sql = session.getConnection().createStatement()) {
+                        sql.executeUpdate("DELETE FROM pm_intake_test_input_confirmation");
+                    }
+                }
+                case "BRANCH" -> when(gitlab.branch(repo,release.plan().branch())).thenReturn(
+                        new AgentGitLabClient.Branch(release.plan().branch(),base,false,false));
+                case "BUILD" -> when(jenkins.matchesRunningTestBuild(any(), anyLong(), anyLong(), any())).thenReturn(false);
+                case "MANUAL","UNAVAILABLE" -> when(jenkins.pendingReleaseInput(any(),anyLong())).thenReturn(
+                        new AgentJenkinsClient.ReleaseInput(AgentJenkinsClient.InputStatus.valueOf(reason),null));
+                case "QUEUE" -> when(jenkins.build(any(),eq(124L),any())).thenReturn(
+                        new AgentJenkinsClient.BuildState("RUNNING",124,null,true,999L));
+                case "BINDING" -> when(configs.findPlainValue("intake.testDeploy","bindings")).thenReturn("[]");
+                case "CANCELLED" -> intakes.findById(277L).setDemandStatus("已终止");
+                default -> fail(reason);
+            }
+            service.watch();
+            service.watch();
+            verify(jenkins, never()).confirmTestRelease(any(),anyLong(),any());
+            if (Set.of("DEV","OLD","QUEUE","BINDING").contains(reason))
+                verify(jenkins, never()).pendingReleaseInput(any(), anyLong());
+            else assertEquals("MANUAL", db.inputConfirmation(release.id()).state());
+            assertNotNull(db.find(release.id()).activeKey());
+        }
     }
 }

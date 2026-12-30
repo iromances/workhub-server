@@ -1,20 +1,16 @@
 package cn.aslight.workhub.dao.intake;
 
 import cn.aslight.workhub.model.intake.IntakeTestDeployment.Row;
-import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
-import org.apache.ibatis.mapping.Environment;
-import org.apache.ibatis.session.Configuration;
-import org.apache.ibatis.session.SqlSessionFactoryBuilder;
-import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
-import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static cn.aslight.workhub.dao.intake.DeploymentTestSchema.*;
+import static org.junit.jupiter.api.Assertions.*;
 
 /** 用真实提测表和 Mapper 验证范围与顺序。H2 中仅补齐本查询所需的 MySQL JSON 函数。 */
 public class IntakeTestDeploymentMapperTest {
@@ -29,17 +25,85 @@ public class IntakeTestDeploymentMapperTest {
     }
 
     @Test
+    void oneClaimSurvivesConcurrentPollersAndOldRowsNeverAcquirePermission() throws Exception {
+        var factory = deploymentDatabase();
+        try (var session = factory.openSession(true); var statement = session.getConnection().createStatement()) {
+            statement.execute(deploymentMigration());
+            statement.execute("""
+                    INSERT INTO pm_intake_test_deployment(id,intake_id,active_key,plan_json,status,queue_id,build_number,requested_by)
+                    VALUES('old',1,'x:before','{}','RUNNING',1,2,'dev')
+                    """);
+            statement.execute(inputMigration());
+            var db = session.getMapper(IntakeTestDeploymentMapper.class);
+            assertNull(db.inputConfirmation("old"));
+            assertEquals(0, db.decideInput(db.find("old"), "Release", "SENDING", "CLAIMED"));
+            var running = new Row("new", 2L, "x:test", "{}", "RUNNING", 12L, 34L,
+                    "http://localhost/job/test/34/", null, "running", "dev", null, null);
+            try (var transaction = factory.openSession(false)) {
+                var tx = transaction.getMapper(IntakeTestDeploymentMapper.class);
+                tx.insert(running);
+                tx.armInput("new");
+                transaction.rollback();
+            }
+            assertNull(db.find("new"));
+            assertNull(db.inputConfirmation("new"));
+            db.insert(running);
+            db.armInput("new");
+            assertEquals(0, db.decideInput(running, "Release", "SENDING", "CLAIMED"));
+            db.claim("new");
+            assertEquals(1, db.update(running));
+            Row otherBuild = new Row("new", 2L, "x:test", "{}", "RUNNING", 12L, 35L,
+                    null, null, null, "dev", null, null);
+            assertEquals(0, db.decideInput(otherBuild, "Release", "SENDING", "CLAIMED"));
+            var ready = new CyclicBarrier(2);
+            try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                java.util.concurrent.Callable<Integer> task = () -> {
+                    try (var worker = factory.openSession(true)) {
+                        ready.await(5, TimeUnit.SECONDS);
+                        return worker.getMapper(IntakeTestDeploymentMapper.class)
+                                .decideInput(running, "Release", "SENDING", "CLAIMED");
+                    }
+                };
+                var a = pool.submit(task);
+                var b = pool.submit(task);
+                assertEquals(1, a.get(8, TimeUnit.SECONDS) + b.get(8, TimeUnit.SECONDS));
+            }
+            assertEquals("SENDING", db.inputConfirmation("new").state());
+            assertEquals(0, db.decideInput(running, "Release", "SENDING", "CLAIMED"));
+            assertEquals(0, db.finishInput("new", "Other", "ACCEPTED", "ACCEPTED"));
+            assertEquals(1, db.finishInput("new", "Release", "UNCERTAIN", "UNCERTAIN"));
+            assertEquals(0, db.decideInput(running, "Release", "SENDING", "CLAIMED"));
+            assertEquals(1, db.inputContinued("new"));
+            assertEquals("UNCERTAIN", db.inputConfirmation("new").reasonCode());
+            assertEquals(0, db.finishInput("new", "Release", "ACCEPTED", "ACCEPTED"));
+            Row done = new Row("new", 2L, null, "{}", "SUCCESS", 12L, 34L,
+                    running.buildUrl(), "abc", "done", "dev", null, null);
+            assertEquals(1, db.update(done));
+            assertEquals(0, db.update(running));
+            assertEquals("SUCCESS", db.find("new").status());
+            assertNull(db.find("new").activeKey());
+
+            // 另一台实例先观察到节点消失，迟到的 POST 回执仍应补齐原因且不得再次取得资格。
+            var second = new Row("second", 2L, "x:test", "{}", "RUNNING", 13L, 35L,
+                    "http://localhost/job/test/35/", null, "running", "dev", null, null);
+            db.insert(second);
+            db.armInput("second");
+            db.claim("second");
+            db.update(second);
+            assertEquals(1, db.decideInput(second, "Other", "SENDING", "CLAIMED"));
+            assertEquals(1, db.inputContinued("second"));
+            assertEquals(1, db.finishInput("second", "Other", "ACCEPTED", "ACCEPTED"));
+            assertEquals("CONTINUED", db.inputConfirmation("second").state());
+            assertEquals("ACCEPTED", db.inputConfirmation("second").reasonCode());
+            assertEquals(0, db.decideInput(second, "Other", "SENDING", "CLAIMED"));
+        }
+    }
+
+    @Test
     void keepsNewerUnknownAndConcurrentAttemptsForTheExactTargetAcrossRequirements() throws Exception {
-        String url = "jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL";
-        var dataSource = new UnpooledDataSource("org.h2.Driver", url, "", "");
-        var config = new Configuration(new Environment("test", new JdbcTransactionFactory(), dataSource));
-        config.setMapUnderscoreToCamelCase(true);
-        config.addMapper(IntakeTestDeploymentMapper.class);
-        try (var session = new SqlSessionFactoryBuilder().build(config).openSession();
+        try (var session = deploymentDatabase().openSession();
              var statement = session.getConnection().createStatement()) {
-            String migration = Files.readString(Path.of("../workhub-bootstrap/src/main/resources/db/schema/mysql/"
-                    + "V20261117_200000__intake_test_deployment.sql"));
-            statement.execute(migration.substring(0, migration.indexOf(';')));
+            statement.execute(deploymentMigration());
             String name = IntakeTestDeploymentMapperTest.class.getName();
             statement.execute("CREATE ALIAS JSON_EXTRACT FOR '" + name + ".extract'");
             statement.execute("CREATE ALIAS JSON_UNQUOTE FOR '" + name + ".unquote'");

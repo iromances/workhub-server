@@ -10,6 +10,7 @@ import cn.aslight.workhub.service.system.SysConfigService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -31,6 +32,7 @@ public class IntakeTestDeploymentService {
     private final GitlabSettingsService settings;
     private final AgentJenkinsPolicy policies;
     private final AgentJenkinsClient jenkins;
+    private final IntakeTestInputConfirmation inputs;
     private final AgentGitLabClient gitlab;
     private final ObjectMapper json;
 
@@ -48,6 +50,7 @@ public class IntakeTestDeploymentService {
         this.settings = settings;
         this.deployments=deployments; this.intakes=intakes; this.analyses=analyses; this.lines=lines;
         this.configs=configs; this.policies=policies; this.jenkins=jenkins; this.gitlab=gitlab; this.json=json;
+        this.inputs = new IntakeTestInputConfirmation(deployments, jenkins);
     }
 
     /** 返回本需求已配置的测试目标，未配置不猜测 Job。 */
@@ -119,6 +122,7 @@ public class IntakeTestDeploymentService {
                 "PENDING", null, null, null, null, "等待准备测试发布", actor, null, null);
         try { deployments.insert(row); }
         catch (DuplicateKeyException ex) { throw new IllegalArgumentException("该测试系统已有发布进行中或待核实，未重复触发"); }
+        if (IntakeTestInputConfirmation.eligible(binding)) deployments.armInput(id);
         return view(deployments.find(id));
     }
 
@@ -128,6 +132,7 @@ public class IntakeTestDeploymentService {
     }
 
     /** 只执行已提交意图，提交前落 SUBMITTING；中断或超时不自动重新触发。 */
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void watch() {
         deployments.markInterrupted();
         for (var row : deployments.pending()) {
@@ -137,6 +142,7 @@ public class IntakeTestDeploymentService {
                 } else observe(row);
             } catch (RuntimeException ex) {
                 var current = deployments.find(row.id());
+                if (current == null || current.activeKey() == null || "UNKNOWN".equals(current.status())) continue;
                 boolean preparing = "PREPARING".equals(current.status());
                 save(current, plan(current), preparing ? "FAILED" : "UNKNOWN", current.queueId(),
                         current.buildNumber(), current.actualSha(), safeMessage(ex), preparing);
@@ -169,6 +175,7 @@ public class IntakeTestDeploymentService {
         validateJob(binding, target);
         requireCurrent(row, plan);
         row = save(row, plan, "SUBMITTING", null, null, null, "正在提交测试构建", false);
+        if (row == null) return;
         try {
             long queue = jenkins.submit(target, IntakeTestDeployment.parameters(plan));
             save(row, plan, "QUEUED", queue, null, null, "已提交 Jenkins，等待测试构建", false);
@@ -200,7 +207,14 @@ public class IntakeTestDeploymentService {
         if (!build.parametersMatch() || !Objects.equals(row.queueId(), build.queueId()))
             throw new IllegalStateException("Jenkins 构建参数或队列不一致，请人工核对");
         if ("RUNNING".equals(build.state())) {
-            save(row, plan, "RUNNING", row.queueId(), number, null, "正在构建并发布测试环境", false); return;
+            Row current = row.buildNumber() != null ? row
+                    : save(row, plan, "RUNNING", row.queueId(), number, null, IntakeTestInputConfirmation.RUNNING, false);
+            if (current == null) return;
+            String message = inputs.observe(current, plan.binding(), target,
+                    () -> matchesRelease(current, plan, target, parameters));
+            if (!message.equals(current.message()))
+                save(current, plan, "RUNNING", current.queueId(), number, null, message, false);
+            return;
         }
         if (!"FINISHED".equals(build.state())) throw new IllegalStateException("构建状态尚不能确认");
         if (!"SUCCESS".equals(build.result())) {
@@ -214,22 +228,52 @@ public class IntakeTestDeploymentService {
                         : "Jenkins 成功，但业务构建版本与预期不一致或无法核实，不能视为部署验收通过", true);
     }
 
+    /** 等待确认期间可能已经改分支、切环境或重配 Job，发送前以原发布快照逐项复核。 */
+    private boolean matchesRelease(Row row, Plan plan, AgentJenkinsClient.Target original, Map<String, String> parameters) {
+        var binding = plan.binding();
+        requireCurrent(row, plan, true);
+        var current = target(binding);
+        if (!current.equals(original) || !Objects.equals(row.activeKey(), binding.instanceId() + ":" + binding.jobName()))
+            return false;
+        validateJob(binding, current);
+        var branch = gitlab.branch(repository(binding), plan.branch());
+        if (branch == null || !plan.branch().equals(branch.name()) || plan.expectedSha() == null
+                || !plan.expectedSha().equals(branch.sha())) return false;
+        return jenkins.matchesRunningTestBuild(current, row.buildNumber(), row.queueId(), parameters);
+    }
+
     private Row save(Row row, Plan plan, String status, Long queue, Long number, String sha, String message, boolean terminal) {
         String base = plan.binding().baseUrl();
+        if (terminal && number != null && IntakeTestInputConfirmation.eligible(plan.binding())) {
+            var confirmation = deployments.inputConfirmation(row.id());
+            if (confirmation != null && "ACCEPTED".equals(confirmation.reasonCode()))
+                message = "已自动确认测试发布。" + message;
+        }
         String url = number != null ? base + "job/" + plan.binding().jobName() + "/" + number + "/"
                 : queue != null ? base + "queue/item/" + queue + "/" : null;
         var next = new Row(row.id(), row.intakeId(), terminal ? null : row.activeKey(), json.writeValueAsString(plan),
                 status, queue, number, url, sha, message, row.requestedBy(), row.createdAt(), row.updatedAt());
-        deployments.update(next); deployments.updateReview(next); return next;
+        // 其他巡检者可能已收到终态，迟到的 RUNNING 不得重新占用活动键或覆盖回执。
+        if (deployments.update(next) != 1) return null;
+        deployments.updateReview(next, plan.binding().environmentCode());
+        if (terminal && IntakeTestInputConfirmation.eligible(plan.binding())) deployments.closeInput(row.id());
+        return next;
     }
 
     private void requireCurrent(Row row, Plan plan) {
+        requireCurrent(row, plan, false);
+    }
+
+    private void requireCurrent(Row row, Plan plan, boolean confirming) {
         if (!bindings(row.intakeId()).contains(plan.binding())) throw new IllegalArgumentException("测试绑定已变化，停止原发布");
         for (var source : plan.sources()) {
             var intake = requireIntake(source.intakeId());
             if (!source.branch().equals(intake.getDevelopmentBranchName())
                     || !plan.binding().businessLineCode().equals(intake.getBusinessLineCode()))
                 throw new IllegalArgumentException("需求归属或开发分支已变化，请核对原测试发布");
+            if (confirming && (!Set.of("开发中", "开发完成", "测试中").contains(intake.getDemandStatus())
+                    || !systems(source.intakeId()).contains(plan.binding().systemName())))
+                throw new IllegalArgumentException("需求状态或涉及系统已变化，未自动确认");
         }
     }
 
