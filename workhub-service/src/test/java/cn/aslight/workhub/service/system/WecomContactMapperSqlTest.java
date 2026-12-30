@@ -164,6 +164,23 @@ class WecomContactMapperSqlTest {
         assertEquals(3L, userMapper.count(null, null, false), "默认列表不含已删除账号");
     }
 
+    @Test
+    void linkedProfileTargetsExcludeOtherPagesDisabledDeletedUnlinkedAndMirroredUsers() {
+        insertUser("bound", "已关联", "linked", false);
+        insertUser("mirrored", "有镜像", "known", false);
+        insertUser("disabled", "停用", "disabled", false);
+        insertUser("deleted", "删除", "deleted", true);
+        insertUser("empty", "未关联", null, false);
+        insertUser("other", "其他页", "other", false);
+        userMapper.updateStatus(3L, "DISABLED");
+        contactMapper.insertMember(member("known", "有镜像", "工程师", 1, 2L));
+        contactMapper.markMembersLeft(List.of("known"));
+
+        assertEquals(List.of("linked"), userMapper.findLinkedUseridsWithoutMirror(List.of(1L, 2L, 3L, 4L, 5L)));
+        assertTrue(userMapper.findLinkedUseridsWithoutMirror(List.of(2L)).isEmpty(), "已离职镜像不能被只读查询覆盖");
+        assertEquals(1, contactMapper.findMembers().size(), "不初始化完整通讯录");
+    }
+
     private void insertUser(String userName, String displayName, String wecomUserid, boolean deleted) {
         SysUserEntity user = new SysUserEntity();
         user.setUserName(userName);

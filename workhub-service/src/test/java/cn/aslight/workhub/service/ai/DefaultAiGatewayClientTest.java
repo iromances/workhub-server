@@ -23,6 +23,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -420,6 +421,30 @@ class DefaultAiGatewayClientTest {
             verify(context.codexCliClient, never()).execute(any(), any());
             verify(context.useCaseService, never()).requireEnabledByCode(any());
         }
+    }
+
+    /** REQ-d3447596：来源为归属人的个人 AI 密钥时覆盖本次调用的密钥；没有覆盖值时照旧取接入配置的密钥。 */
+    @Test
+    void agentApiUsesTheResolvedKeyWhenGivenAndTheProviderKeyOtherwise() throws Exception {
+        TestContext context = new TestContext();
+        var provider = provider(9L, "API", "OPENAI_RESPONSES");
+        when(context.providerService.getEnabledById(9L)).thenReturn(provider);
+        when(context.responsesClient.execute(any())).thenReturn("ok");
+
+        var overridden = context.gateway.executeAgentApi(new AiAgentApiRequest(9L, "chosen-model", "task-context", 20, 0,
+                "OPENAI_RESPONSES", "high", "owner-key-synthetic-7Qb9"));
+        assertTrue(overridden.succeeded());
+        verify(context.responsesClient).execute(argThat(call -> "owner-key-synthetic-7Qb9".equals(call.apiKey())));
+        verify(context.providerService, never()).resolveApiKey(any());
+
+        when(context.providerService.resolveApiKey(9L)).thenReturn("provider-key");
+        assertTrue(context.gateway.executeAgentApi(new AiAgentApiRequest(9L, "chosen-model", "task-context", 20, 0,
+                "OPENAI_RESPONSES", "high")).succeeded());
+        verify(context.providerService).resolveApiKey(9L);
+        // 空白串视同没有覆盖值
+        assertTrue(context.gateway.executeAgentApi(new AiAgentApiRequest(9L, "chosen-model", "task-context", 20, 0,
+                "OPENAI_RESPONSES", "high", "")).succeeded());
+        verify(context.providerService, times(2)).resolveApiKey(9L);
     }
 
     @Test

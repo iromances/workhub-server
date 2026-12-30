@@ -72,7 +72,7 @@ public class AgentChatStreamService {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         AgentDefinitionEntity agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         AgentConversationEntity conversation = mapper.findConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireConversationAccess(actor, agent, conversation);

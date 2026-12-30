@@ -62,6 +62,31 @@ class AgentJenkinsClientTest {
         assertFalse(json.writeValueAsString(target).contains("dummy-token"));
     }
 
+    @Test void parameterDefinitionsExposeTypeChoicesAndDefaultButNeverPasswordOrFileValues() {
+        reply(job + "api/json", Map.of("buildable", true,
+                "property", List.of(Map.of("parameterDefinitions", List.of(
+                        Map.of("name", "NAMESPACE", "type", "ChoiceParameterDefinition", "choices", List.of("test-ol", "sit-ol"),
+                                "defaultParameterValue", Map.of("value", "test-ol"), "description", "选环境"),
+                        Map.of("name", "DEPLOY_TOKEN", "type", "PasswordParameterDefinition",
+                                "defaultParameterValue", Map.of("value", "should-not-leak")),
+                        Map.of("name", "KEY_FILE", "type", "FileParameterDefinition"),
+                        Map.of("type", "StringParameterDefinition"),
+                        Map.of("name", "NOTE", "type", "TextParameterDefinition", "description", "x".repeat(400)))))));
+        var definitions = client.parameterDefinitions(target);
+        assertEquals(List.of("NAMESPACE", "DEPLOY_TOKEN", "KEY_FILE", "NOTE"),
+                definitions.stream().map(item -> item.get("name")).toList(), "没有名称的条目跳过");
+        var namespace = definitions.getFirst();
+        assertEquals("ChoiceParameterDefinition", namespace.get("type"));
+        assertEquals(List.of("test-ol", "sit-ol"), namespace.get("choices"));
+        assertEquals("test-ol", namespace.get("defaultValue"));
+        assertEquals("选环境", namespace.get("description"));
+        for (var item : definitions.subList(1, 3)) {
+            assertEquals(Set.of("name", "type"), item.keySet(), "密码与文件类只给名称和类型：" + item.get("name"));
+        }
+        assertEquals(300, ((String) definitions.get(3).get("description")).length(), "说明截到 300 字符");
+        assertEquals(1, requests.size(), "只取一次 Job 定义");
+    }
+
     @Test void submitsExactParametersOnceAndReturnsBoundedQueueIdentity() {
         replies.put(job + "buildWithParameters", new Reply(201, "{}", target.baseUri() + "queue/item/12/", 0));
         assertEquals(12, client.submit(target, parameters));

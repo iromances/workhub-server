@@ -20,6 +20,9 @@ final class AgentMemoryWorkspace {
     private final Session manifest;
 
     private record Session(String project, String location, Map<String, String> files) {}
+
+    /** 技能文件（REQ-e28a2785）：{@code {code}/SKILL.md}。{@code code} 是目录名，只能是小写字母、数字和连字符。 */
+    record Skill(String code, String content) {}
     private Path sockets;
     private final boolean zcode;
     private final boolean shared;
@@ -66,6 +69,21 @@ final class AgentMemoryWorkspace {
             }
         }
         return directory(parent, Files.createDirectory(parent.resolve(id())));
+    }
+
+    /**
+     * 把技能写进本轮目录（REQ-e28a2785）：工作目录和用户目录各一份——员工所用的 CLI 实际从哪边发现技能没有先例，
+     * 两边都写是为了不依赖其中一处。清单由上层在建目录之前解析好。没有技能时不建 {@code .zcode} 目录。
+     */
+    void skills(List<Skill> skills) {
+        if (skills.isEmpty()) return;
+        for (Skill skill : skills) {
+            if (skill.code() == null || !skill.code().matches("[a-z0-9]+(-[a-z0-9]+)*")) throw bad("技能目录名不合法");
+            for (String base : List.of("work", "home")) {
+                Path dir = directory(root, root.resolve(base).resolve(".zcode").resolve("skills").resolve(skill.code()));
+                write(root, dir.resolve("SKILL.md"), bytes(skill.content() == null ? "" : skill.content()));
+            }
+        }
     }
 
     private void project(List<AgentMemorySelector.Source> sources) {

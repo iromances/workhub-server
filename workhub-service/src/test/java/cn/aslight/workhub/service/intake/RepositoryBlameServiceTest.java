@@ -125,6 +125,64 @@ class RepositoryBlameServiceTest {
     }
 
     @Test
+    void ignoredRangeIsVerifiedAgainstTheWholeFileBeforeSelectingOneLine() throws Exception {
+        body = "[" + segment(A, "other", "", "2026-12-01", "前四行", 4)
+                + "," + segment(B, "cairui", "cairui@xxt.com", "2026-12-02", "目标行", 2) + "]";
+
+        var result = service.blame("BL000001", "scf-order", "A.java", 5, 5, "fix/a");
+
+        assertEquals(1, result.path("totalLines").asInt());
+        assertEquals(1, result.path("ranges").size());
+        var range = result.path("ranges").path(0);
+        assertEquals(5, range.path("startLine").asInt());
+        assertEquals(5, range.path("endLine").asInt());
+        assertEquals(B, range.path("commit").asText());
+        assertEquals(1, result.path("authors").size());
+        assertEquals(1, result.path("authors").path(0).path("lines").asInt());
+        assertEquals(1, result.path("matchedUsers").size());
+        assertFalse(result.toString().contains("line-"));
+        verify(matcher, never()).match(eq("other"), any(), any());
+        var requests = sentRequests();
+        assertEquals(2, requests.size());
+        String file = BASE + "/api/v4/projects/11/repository/files/A.java/blame?ref=fix%2Fa";
+        assertEquals(file + "&range[start]=5&range[end]=5", requests.getFirst().uri().toString());
+        assertEquals(file, requests.getLast().uri().toString());
+    }
+
+    @Test
+    void ignoredRangeClipsBothEndsAndNeverAttributesLinesPastEndOfFile() {
+        body = "[" + segment(A, "alpha", "", "2026-12-01", "开头", 3)
+                + "," + segment(B, "beta", "", "2026-12-02", "结尾", 4) + "]";
+        var result = service.blame("BL000001", "scf-order", "A.java", 3, 5, "main");
+        var ranges = result.path("ranges");
+        assertEquals(3, result.path("totalLines").asInt());
+        assertEquals(2, ranges.size());
+        assertEquals(3, ranges.path(0).path("startLine").asInt());
+        assertEquals(3, ranges.path(0).path("endLine").asInt());
+        assertEquals(4, ranges.path(1).path("startLine").asInt());
+        assertEquals(5, ranges.path(1).path("endLine").asInt());
+        assertEquals(2, result.path("authors").path(0).path("lines").asInt());
+        assertEquals(1, result.path("authors").path(1).path("lines").asInt());
+
+        var absent = service.blame("BL000001", "scf-order", "A.java", 8, 8, "main");
+        assertEquals(0, absent.path("totalLines").asInt());
+        assertTrue(absent.path("ranges").isEmpty());
+        assertTrue(absent.path("authors").isEmpty());
+    }
+
+    @Test
+    void inconsistentWholeFileOrMissingLinesCannotProvideAnAuthor() throws Exception {
+        var first = reply(200, "[" + segment(A, "alpha", "", "2026-12-01", "原版本", 3) + "]");
+        var changed = reply(200, "[" + segment(B, "beta", "", "2026-12-02", "新版本", 3) + "]");
+        var incomplete = reply(200, "[{\"commit\":{}}, " + segment(B, "beta", "", "2026-12-02", "未知行号", 1) + "]");
+        doReturn(first, changed, incomplete).when(http).send(any(HttpRequest.class), any());
+
+        assertThrows(IllegalStateException.class, () -> service.blame("BL000001", "scf-order", "A.java", 2, 2, "main"));
+        assertThrows(IllegalStateException.class, () -> service.blame("BL000001", "scf-order", "A.java", 2, 2, "main"));
+        verifyNoInteractions(matcher);
+    }
+
+    @Test
     void defaultBranchFallsBackToHeadAndLineNumbersStopWhereGitLabStops() throws Exception {
         projectStatus = 404;
         // 文件比请求的区间短：GitLab 只回了 3 行（两段），行号累计到 12 为止

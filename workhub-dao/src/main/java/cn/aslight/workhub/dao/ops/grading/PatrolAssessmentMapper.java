@@ -108,6 +108,43 @@ public interface PatrolAssessmentMapper {
     @Select("SELECT * FROM ops_patrol_assessment_event WHERE run_id = #{runId} AND action IN ('REPORT', 'RESTORE_SIGNAL') ORDER BY id")
     List<PatrolEvent> forReport(String runId);
 
+    record TicketLevel(Long id, String businessLineCode, String environmentCode, String signature,
+                       String severity, String sourceType, String initialSeverity, String problemSummary,
+                       Long assessmentId, String stateJson) {}
+
+    @Select("""
+            <script>SELECT t.id, t.business_line_code, t.environment_code, t.signature, t.severity,
+                   t.source_type, t.initial_severity, LEFT(t.problem_summary, 180) AS problem_summary,
+                   t.assessment_id, a.state_json
+              FROM pm_iteration_ticket t LEFT JOIN ops_patrol_assessment a ON a.id = t.assessment_id
+             WHERE t.id IN
+              <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<TicketLevel> ticketLevels(@Param("ids") List<Long> ids);
+
+    record LevelOrigin(Long assessmentId, String action, String stateJson, String beforeJson) {}
+
+    /** 仅取最近一次级别变化的快照。同级补证、较低的重评结果都不能覆盖当时定级的依据。 */
+    @Select("""
+            <script>SELECT e.assessment_id, e.action, e.state_json,
+                    CASE WHEN e.action = 'APPROVE_DOWNGRADE' THEN e.before_json END AS before_json
+              FROM ops_patrol_assessment_event e JOIN (
+                SELECT h.assessment_id, MAX(h.version) AS v
+                  FROM ops_patrol_assessment_event h
+                  LEFT JOIN ops_patrol_assessment_event p
+                    ON p.assessment_id = h.assessment_id AND p.version = h.version - 1
+                 WHERE h.assessment_id IN
+                  <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+                   AND h.current_severity IS NOT NULL
+                   AND (h.version = 1 OR (p.version IS NOT NULL AND
+                        (p.current_severity IS NULL OR p.current_severity != h.current_severity)))
+                 GROUP BY h.assessment_id
+              ) changes ON e.assessment_id = changes.assessment_id AND e.version = changes.v
+            </script>
+            """)
+    List<LevelOrigin> levelOrigins(@Param("ids") List<Long> ids);
+
     record Scope(String line, String env, boolean tickets, boolean signals) {}
     record Filter(String line, String env, String severity, String status, String nature, String owner, Long ticketId,
                   Long incidentId, boolean includeClosed, boolean overdue, List<Scope> scopes, boolean restricted,

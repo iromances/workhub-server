@@ -272,6 +272,29 @@ class SignalFingerprintTest {
                 """, null, "handler", null), null).appFrame(), "全是框架帧时应用帧为空");
     }
 
+    @Test
+    void subjectSplitsOneServiceAndExceptionByTask() {
+        var first = new SignalFingerprint.Input("scf-pay", "PROD", null, STACK, null, "job#23 日终对账", "job#23 日终对账");
+        var same = new SignalFingerprint.Input("scf-pay", "PROD", null, STACK, null, "job#23 日终对账", "job#23 日终对账");
+        var otherTask = new SignalFingerprint.Input("scf-pay", "PROD", null, STACK, null, "job#41 优惠券同步", "job#41 优惠券同步");
+        var otherException = new SignalFingerprint.Input("scf-pay", "PROD", null,
+                STACK.replace("java.lang.IllegalStateException", "java.lang.IllegalArgumentException"), null, "job#23 日终对账", "job#23 日终对账");
+
+        assertEquals(fingerprint.of(first, null), fingerprint.of(same, null), "同一任务同一异常，指纹相同");
+        assertNotEquals(fingerprint.of(first, null), fingerprint.of(otherTask, null), "不同任务，指纹不同");
+        assertNotEquals(fingerprint.of(first, null), fingerprint.of(otherException, null), "同一任务不同异常，指纹不同");
+        assertEquals("job#23 日终对账", fingerprint.parts(first, null).subject());
+        assertNotEquals(fingerprint.degraded(first), fingerprint.degraded(otherTask), "降级指纹同样按任务分开");
+    }
+
+    @Test
+    void blankSubjectCountsAsNoSubject() {
+        var without = input(STACK, null, "pay", null);
+        assertEquals(fingerprint.of(without, null),
+                fingerprint.of(new SignalFingerprint.Input("scf-order", "PROD", null, STACK, null, "pay", "   "), null), "空白任务按没有处理");
+        assertNull(fingerprint.parts(without, null).subject(), "既有来源没有任务成分");
+    }
+
     private static int count(String text, String part) {
         int found = 0;
         for (int at = text.indexOf(part); at >= 0; at = text.indexOf(part, at + part.length())) found++;

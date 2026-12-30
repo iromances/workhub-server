@@ -2,6 +2,7 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
+import cn.aslight.workhub.model.agent.AgentScope;
 import cn.aslight.workhub.service.ops.grading.PatrolReportIntake;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
@@ -17,6 +18,7 @@ import org.springframework.transaction.annotation.AnnotationTransactionAttribute
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 import java.sql.Connection;
 import java.time.LocalDateTime;
@@ -75,6 +77,42 @@ class AgentReportServiceTest {
         AgentReportContract.validate(restored);
         assertNull(service.read("missing"));
     }
+    @Test void impactReadKeepsOnlyTheSourceFindingAndItsOwnProof() throws Exception {
+        var source = AgentReportContractTest.fixture();
+        var primary = (ObjectNode) source.at("/report/findings/0");
+        primary.put("impact", "截至巡检时，未找到 12 月 20 日账期的对账单。");
+        var other = primary.deepCopy().put("key", "findings-2").put("signature", "fixture:two").put("impact", "其他问题");
+        ((ArrayNode) source.at("/report/findings")).add(other);
+        var proof = (ObjectNode) source.at("/report/evidence/0");
+        ((ArrayNode) source.at("/report/evidence")).add(proof.deepCopy().put("key", "evidence-2").put("targetKey", "findings-2"));
+        tx.executeWithoutResult(s -> service.save(run("impact"), source, "raw"));
+        String reportId = mapper.find("impact").id();
+
+        var context = service.findingsForImpact("impact", reportId, "fixture:one");
+        assertFalse(context.has("checks"));
+        assertFalse(context.has("conclusion"));
+        assertEquals(1, context.path("findings").size());
+        assertEquals(1, context.path("evidence").size());
+        assertEquals(primary.path("impact"), context.at("/findings/0/impact"));
+        assertEquals("findings-1", context.at("/evidence/0/targetKey").asText());
+        assertEquals(FindingDecision.Outcome.OPEN, FindingDecision.classify(context, context.at("/findings/0"),
+                new AgentScope("BL000005", "TEST"), "fixture:one", null, LocalDateTime.now()).outcome());
+        assertNull(service.findingsForImpact("wrong", reportId, "fixture:one"));
+        assertNull(service.findingsForImpact("impact", "wrong", "fixture:one"));
+        assertNull(service.findingsForImpact("impact", reportId, "missing"));
+    }
+
+    @Test void malformedImpactSourceDoesNotMarkTheTicketEditForRollback() throws Exception {
+        var source = AgentReportContractTest.fixture();
+        tx.executeWithoutResult(s -> service.save(run("bad"), source, "raw"));
+        String reportId = mapper.find("bad").id();
+        jdbc.update("UPDATE pm_agent_report SET scope_json=? WHERE id=?", "{", reportId);
+        tx.executeWithoutResult(status -> {
+            assertNull(service.findingsForImpact("bad", reportId, "fixture:one"));
+            assertFalse(status.isRollbackOnly());
+        });
+    }
+
     @Test void introducerRoundTripsAndStaysAbsentWhenNotGiven() throws Exception {
         // REQ-2c66af44 v2.2：问题项的「问题引入人」结构原样存为 JSON 文本，读出时还原；显式 null 与不填都不带该字段
         var result=AgentReportContractTest.fixture();
@@ -116,6 +154,8 @@ class AgentReportServiceTest {
         assertEquals(3, mapper.find("v3").schemaVersion());
         assertEquals(3, service.findings("v3").path("schemaVersion").asInt());
         assertEquals(v3.at("/report/findings/0/risk"), service.read("v3").at("/findings/0/risk"));
+        assertEquals(v3.at("/report/findings/0/risk"),
+                service.findingsForImpact("v3", mapper.find("v3").id(), "fixture:one").at("/findings/0/risk"));
         assertEquals("P3", service.read("v3").at("/actions/0/priority").asText());
         assertEquals(false, tx.execute(s -> service.save(run("v2"), v2, "raw")));
         assertEquals(original, mapper.find("v2").payloadHash());

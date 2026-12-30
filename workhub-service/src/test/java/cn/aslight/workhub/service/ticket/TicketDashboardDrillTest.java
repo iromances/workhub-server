@@ -79,6 +79,6 @@ class TicketDashboardDrillTest extends PatrolClosedLoopTestBase {
 
     private IterationTicketPageResponse drill(String status, boolean includeReleased, int page) {
         return tickets.list(status, new IterationTicketFilter("BL000012", "prod", null, "P1", "agent_patrol",
-                null, null, null, false, true, includeReleased), page, 1);
+                null, null, null, false, true, includeReleased), null, page, 1);
     }
 }

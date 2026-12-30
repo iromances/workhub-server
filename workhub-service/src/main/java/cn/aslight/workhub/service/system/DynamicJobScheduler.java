@@ -132,6 +132,14 @@ public class DynamicJobScheduler {
         return execute(job, "MANUAL", params);
     }
 
+    /** 手动唤醒同样遵守实例分工、调度开关与任务启停。 */
+    public boolean scheduledHere(String jobCode) {
+        var state = states.get(jobCode);
+        if (state == null || state.future() == null || state.future().isDone() || !schedules(jobCode)) return false;
+        var config = sysJobMapper.findConfigByCode(jobCode);
+        return config != null && Boolean.TRUE.equals(config.getEnabled());
+    }
+
     public boolean isRunning(String jobCode) {
         JobState state = states.get(jobCode);
         return state != null && state.running().get();

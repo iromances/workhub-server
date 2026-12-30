@@ -1,7 +1,6 @@
 package cn.aslight.workhub.service.system;
 
 import cn.aslight.workhub.dao.system.SysUserMapper;
-import cn.aslight.workhub.dao.system.SysUserRoleMapper;
 import cn.aslight.workhub.dao.system.WecomContactMapper;
 import cn.aslight.workhub.model.system.SysUserEntity;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -24,18 +23,15 @@ public class WecomContactSyncStore {
 
     private final WecomContactMapper contactMapper;
     private final SysUserMapper userMapper;
-    private final SysUserRoleMapper userRoleMapper;
     private final PasswordEncoder passwordEncoder;
     private final SystemAuditService auditService;
 
     public WecomContactSyncStore(WecomContactMapper contactMapper,
                                  SysUserMapper userMapper,
-                                 SysUserRoleMapper userRoleMapper,
                                  PasswordEncoder passwordEncoder,
                                  SystemAuditService auditService) {
         this.contactMapper = contactMapper;
         this.userMapper = userMapper;
-        this.userRoleMapper = userRoleMapper;
         this.passwordEncoder = passwordEncoder;
         this.auditService = auditService;
     }
@@ -66,7 +62,7 @@ public class WecomContactSyncStore {
         }
         String unusablePasswordHash = plan.toCreate().isEmpty() ? null : passwordEncoder.encode(UUID.randomUUID().toString());
         for (NewAccount account : plan.toCreate()) {
-            createAccount(account, plan.defaultRoleId(), unusablePasswordHash);
+            createAccount(account, unusablePasswordHash);
         }
         if (!plan.disableGuarded()) {
             plan.toDisable().forEach(this::disableAccount);
@@ -74,7 +70,7 @@ public class WecomContactSyncStore {
     }
 
     /** 密码是一个随手丢弃的随机串的哈希，密码登录必然失败；账号只能扫码登录，需要密码时由管理员用「修改密码」设置。 */
-    private void createAccount(NewAccount account, Long defaultRoleId, String passwordHash) {
+    private void createAccount(NewAccount account, String passwordHash) {
         if (userMapper.findByUserName(account.userName()) != null) {
             throw new IllegalStateException("同步建号时用户名已被占用：" + account.userName());
         }
@@ -86,9 +82,6 @@ public class WecomContactSyncStore {
         entity.setStatus("ACTIVE");
         entity.setMustChangePassword(false);
         userMapper.insert(entity);
-        if (defaultRoleId != null) {
-            userRoleMapper.insertUserRoles(entity.getId(), List.of(defaultRoleId));
-        }
         auditService.operation(OPERATOR, PERMISSION, "CREATE", "SYS_USER", String.valueOf(entity.getId()), null,
                 "来源=企业微信通讯录同步\n昵称=" + account.name() + "\n企业微信用户 ID=" + account.userid() + "\n状态=启用",
                 "SUCCESS", null, null);

@@ -782,6 +782,7 @@ class McpRuntimeServiceTest {
     void serverInstructionsAndToolDescriptionsPointToTheShortestPath() throws Exception {
         McpRuntimeService runtime = schemaRuntime(coordinateCatalog(), mock(DatabaseDiagnosticService.class));
         runtime.setTroubleshootingContextService(mock(TroubleshootingContextService.class));
+        runtime.setAgentChatBridgeService(mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class));
 
         var initialize = runtime.handleHttp("""
                 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"zcode","version":"0"}}}
@@ -798,6 +799,8 @@ class McpRuntimeServiceTest {
         assertTrue(instructions.indexOf("get_troubleshooting_context") < instructions.indexOf("search_business_logs 实时查询"), instructions);
 
         JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).at("/result/tools");
+        String ticketGuide = toolNamed(tools, "create_issue").path("description").asText();
+        assertTrue(ticketGuide.contains("待核实") && ticketGuide.contains("分条") && ticketGuide.contains("库表"));
         String logs = toolNamed(tools, "search_business_logs").path("description").asText();
         for (String expected : List.of("view=clustered", "countKind", "EXACT", "SAMPLE", "sampleLimit", "errorType",
                 "rejected unless view=clustered", "no query receipt")) {
@@ -2582,6 +2585,44 @@ class McpRuntimeServiceTest {
         assertAnnotation(annotations, "get_requirement_test_context", true, false, true, false);
     }
 
+    /**
+     * 2026-12-25 的故障：report_test_case_results 的入参把 minItems 写成了数组 [1]，上游模型拒收整条请求（AIServer 返回 1210），
+     * 带平台工具的轮次全部失败。上面那条用例没有装测试结果、组织关系与组织任务三个服务，这个工具漏在了检查之外。
+     * 这里装上全部可选服务，逐个核对入参定义的结构。
+     */
+    @Test
+    void everyToolSchema_shouldBeStructurallyValidWithEveryOptionalServiceInstalled() throws Exception {
+        McpRuntimeService runtime = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(),
+                new FakeGitlabRepositoryService(), null, mock(BusinessLogSearchService.class));
+        runtime.setAgentMemoryService(mock(cn.aslight.workhub.service.agent.AgentMemoryService.class));
+        runtime.setAgentChatBridgeService(mock(cn.aslight.workhub.service.agent.AgentChatBridgeService.class));
+        runtime.setAgentOrganizationService(mock(cn.aslight.workhub.service.agent.AgentOrganizationService.class));
+        runtime.setAgentOrgTasks(mock(cn.aslight.workhub.service.agent.AgentOrgTasks.class));
+        runtime.setAgentReportToolService(mock(cn.aslight.workhub.service.agent.AgentReportToolService.class));
+        runtime.setAgentTestCaseResultToolService(mock(cn.aslight.workhub.service.agent.AgentTestCaseResultToolService.class));
+        runtime.setAgentMonitorToolService(mock(cn.aslight.workhub.service.agent.AgentMonitorToolService.class));
+        runtime.setAgentDeliveryService(mock(cn.aslight.workhub.service.agent.AgentDeliveryVerificationService.class));
+        runtime.setAgentDeliverableService(mock(cn.aslight.workhub.service.agent.AgentDeliverableService.class));
+        runtime.setWecomRobotMessageSender(mock(WecomRobotMessageSender.class));
+        runtime.setRepositoryBlameService(mock(cn.aslight.workhub.service.intake.RepositoryBlameService.class));
+
+        JsonNode tools = runtime.handle(objectMapper.readTree("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+                .at("/result/tools");
+        List<String> names = new java.util.ArrayList<>();
+        for (JsonNode tool : tools) {
+            names.add(tool.path("name").asText());
+            assertNull(cn.aslight.workhub.mcp.tool.McpToolSchemas.problem(tool.get("inputSchema"), ""), tool.path("name").asText());
+        }
+        assertTrue(names.containsAll(List.of("report_test_case_results", "assign_subordinate_task", "report_to_superior",
+                "list_org_tasks", "get_agent_organization")), names.toString());
+
+        JsonNode results = toolNamed(tools, "report_test_case_results").at("/inputSchema/properties/results");
+        assertEquals("array", results.path("type").asText());
+        assertTrue(results.path("minItems").isInt(), "minItems 必须是数字 1；写成数组 [1] 时上游拒收整条请求");
+        assertEquals(1, results.path("minItems").asInt());
+        assertEquals("integer", results.at("/items/properties/caseId/type").asText());
+    }
+
     @Test
     void repositoryBlameTool_shouldRenderTheResultAsJsonRatherThanNodeProperties() throws Exception {
         McpRuntimeService runtime = legacyRuntime();
@@ -2733,6 +2774,37 @@ class McpRuntimeServiceTest {
         assertEquals("op", resultOf(callTool(runtime, "memory_delete", "{\"name\":\"b\"}")).path("operationId").asText());
         when(memory.deleteForChatRun("z")).thenThrow(new IllegalArgumentException("SCOPE_DENIED"));
         assertTrue(errorTextOf(callTool(runtime, "memory_delete", "{\"name\":\"z\"}")).contains("SCOPE_DENIED"));
+    }
+
+    /** REQ-79894896（AC-11）：A2A 任务轮次只看得到、也只调得到服务放行清单里的平台工具，默认一个都不放行；别的轮次不受影响。 */
+    @Test
+    void a2aTaskTurnsSeeAndCallOnlyTheToolsTheServiceAllows() throws Exception {
+        McpRuntimeService runtime = legacyRuntime();
+        var tasks = mock(cn.aslight.workhub.service.agent.A2aTasks.class);
+        runtime.setA2aTasks(tasks);
+        var request = new MockHttpServletRequest();
+        var previous = RequestContextHolder.getRequestAttributes();
+        try {
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+            // 不带本轮令牌的调用者不受影响。
+            List<String> everyone = names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools"));
+            assertTrue(everyone.contains("list_mcp_targets"));
+            String outside = everyone.stream().filter(name -> !"list_mcp_targets".equals(name)).findFirst().orElseThrow();
+
+            // 任务轮次默认不放行：清单为空，调用任何平台工具都被拒。
+            request.setParameter("turn", "a2a-turn");
+            when(tasks.toolAllowance("a2a-turn")).thenReturn(Optional.of(Set.of()));
+            assertEquals(List.of(), names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools")));
+            assertTrue(errorTextOf(callTool(runtime, "list_mcp_targets", "{}")).contains("A2A 任务轮次未放行此工具"));
+
+            // 服务放行了哪个工具，清单里就只有它；清单外的调用仍被拒。
+            when(tasks.toolAllowance("a2a-turn")).thenReturn(Optional.of(Set.of("list_mcp_targets")));
+            assertEquals(List.of("list_mcp_targets"),
+                    names(objectMapper.readTree(modern(runtime, "tools/list", null, null).body()).at("/result/tools")));
+            assertTrue(errorTextOf(callTool(runtime, outside, "{}")).contains("A2A 任务轮次未放行此工具"), outside);
+        } finally {
+            RequestContextHolder.setRequestAttributes(previous);
+        }
     }
 
     @Test

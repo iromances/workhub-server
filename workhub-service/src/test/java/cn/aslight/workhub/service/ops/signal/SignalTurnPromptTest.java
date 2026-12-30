@@ -108,6 +108,60 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void xxlJobTaskFailuresSayTaskWhereOtherSourcesSayLogger() {
+        SignalIncidentEntity task = logIncident(3, null, null, null, 0);
+        task.setSourceCode("XXL_JOB_TASK");
+        task.setLoggerName("job#23 日终对账");
+        SignalIncidentEntity elk = logIncident(4, null, null, null, 0);
+        elk.setLoggerName("cn.aslight.pay.PayService");
+
+        String prompt = SignalTurnPrompt.build(batch(7), List.of(task, elk), true);
+
+        assertTrue(prompt.contains("- 任务：job#23 日终对账"), "xxl-job 任务失败的 logger 位是任务，按任务说");
+        assertFalse(prompt.contains("- logger：job#23"));
+        assertTrue(prompt.contains("- logger：cn.aslight.pay.PayService"), "其他来源照旧叫 logger");
+    }
+
+    @Test
+    void productionGuideIsSharedPerBatchAndDoesNotChangeTheReportSchema() {
+        SignalBatchEntity batch = batch(7);
+        List<SignalIncidentEntity> incidents = List.of(stateIncident(1), logIncident(2, null, null, null, 0));
+        String guide = "patrol/severity-standard";
+        for (boolean graded : List.of(false, true)) {
+            String prompt = SignalTurnPrompt.build(batch, incidents, false, "", LINE, graded);
+            assertTrue(prompt.contains("read_workhub_guide") && prompt.contains(guide));
+            assertEquals(prompt.indexOf(guide), prompt.lastIndexOf(guide));
+            assertTrue(prompt.contains("本批只读一次") && prompt.contains("版本、命中条款和本批证据"));
+            assertTrue(prompt.contains("只能命中各级 rules 中列出的条款"));
+            assertFalse(prompt.contains("P0-04") || prompt.contains("docs/"), "当前条款来自标准服务，不能在提示词里写死");
+            assertTrue(prompt.contains(graded ? "report-v3.schema.json" : "report-schema.json"));
+            assertTrue(prompt.contains("verificationStatus=UNVERIFIED"));
+        }
+        batch.setEnvironmentCode("TEST");
+        String nonProd = SignalTurnPrompt.build(batch, incidents, false);
+        assertFalse(nonProd.contains(guide) || nonProd.contains("P0-04"));
+    }
+
+    @Test
+    void aChannelIncidentIsExplainedSoItIsNotVerifiedAsABusinessTaskFailure() {
+        SignalIncidentEntity channel = logIncident(5, null, null, null, 0);
+        channel.setSourceCode("XXL_JOB_TASK");
+        channel.setLoggerName(SignalSupport.XXL_TASK_CHANNEL_TITLE);
+        SignalIncidentEntity task = logIncident(6, null, null, null, 0);
+        task.setSourceCode("XXL_JOB_TASK");
+        task.setLoggerName("job#23 日终对账");
+
+        String prompt = SignalTurnPrompt.build(batch(7), List.of(channel, task), true);
+
+        assertTrue(prompt.contains("- 任务：采集通道不可用"));
+        assertTrue(prompt.contains("- 说明：这是平台自己采集 xxl-job 任务失败的通道不可用，不是业务系统的任务失败。"),
+                "说明这是平台的采集通道，不是业务任务失败，并告诉它怎么核实");
+        assertTrue(prompt.contains("查服务监测里 XXL-JOB 监测的上次检查结果和消息"));
+        assertEquals(1, prompt.split("不是业务系统的任务失败", -1).length - 1, "说明只跟在通道事件后面，业务任务失败没有");
+        assertTrue(prompt.contains("- 任务：job#23 日终对账"));
+    }
+
+    @Test
     void theTitleNamesTheLineTheEnvironmentAndTheBatch() {
         assertEquals("信号核实 " + LINE + " " + ENV + " #7", SignalTurnPrompt.title(LINE, ENV, 7));
     }
@@ -125,6 +179,9 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
         assertTrue(prompt.contains("子代理并行核实"), "开关打开：要求主会话为各事件开子代理");
         assertTrue(prompt.contains("只读"));
         assertTrue(prompt.contains("reportType=INSPECTION") && prompt.contains("domain=SYSTEM_ALERT"));
+        assertTrue(prompt.contains("待核实项") && prompt.contains("result 只写支持结论的事实"));
+        assertTrue(prompt.contains("impact") && prompt.contains("实际影响") && prompt.contains("待核实"));
+        assertTrue(prompt.contains("source、locator、environment") && prompt.contains("库表字段"));
         assertTrue(prompt.contains("signature 原样照抄该事件的指纹"), "签名照抄，后续自动建单才能对上事件");
         int ordinal = 0;
         for (SignalIncidentEntity incident : incidents) {

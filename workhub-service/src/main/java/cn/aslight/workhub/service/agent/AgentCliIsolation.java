@@ -43,7 +43,8 @@ final class AgentCliIsolation implements AgentCliLauncher {
                 if (zcode) {
                     var conversation = (ZCodeChatConversation) launch.conversation();
                     conversation.memoryEnabled(turn.enabled());
-                    prepareZCode(root, staging, relay, model, reasoning == null ? provider.getDefaultReasoningLevel() : reasoning);
+                    prepareZCode(root, staging, relay, model, reasoning == null ? provider.getDefaultReasoningLevel() : reasoning,
+                            turn.aiCredential());
                 } else {
                     relay.bind(new AgentCliRelay.Upstream(provider.getApiBaseUrl(), turn.cliApiKey(), model, "/responses"));
                     prepareCodex(launch.builder(), relay, scoped);
@@ -77,15 +78,28 @@ final class AgentCliIsolation implements AgentCliLauncher {
             ready = true;
             return new Prepared(launch, relay::close);
         } catch (RuntimeException | IOException ex) {
-            org.slf4j.LoggerFactory.getLogger(getClass()).warn("CLI 隔离预检未通过，轮次={}，检查项={}，原因类型={}",
-                    context.runId(), step, ex.getClass().getSimpleName());
+            // 预检的拒绝文案是固定的，不给客户端区分原因；日志里记下具体异常与消息，供排查本机环境
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn("CLI 隔离预检未通过，轮次={}，检查项={}，原因={}（{}）",
+                    context.runId(), step,
+                    ex.getMessage() == null || ex.getMessage().isBlank() ? ex.getClass().getSimpleName() : ex.getMessage(),
+                    ex.getClass().getSimpleName());
             throw isolation();
         } finally {
             if (!ready) relay.close();
         }
     }
 
+    /** 不带解析结果的入口（测试与未装配解析器时）：上游密钥沿用服务器 ZCode 个人配置里的 apiKey。 */
     void prepareZCode(Path root, Path staging, AgentCliRelay relay, String model, String reasoning) {
+        prepareZCode(root, staging, relay, model, reasoning, null);
+    }
+
+    /**
+     * REQ-d3447596：密钥跟人走。credential 带密钥（公共 AI 密钥或归属人的个人 AI 密钥）时用它作本轮中继的上游密钥；
+     * 没有解析结果或来源是服务器配置时，沿用个人配置里的 apiKey。地址、路由、模型不变。
+     */
+    void prepareZCode(Path root, Path staging, AgentCliRelay relay, String model, String reasoning,
+                      cn.aslight.workhub.service.ai.ResolvedAiKey credential) {
         var personal = json.readTree(read(staging, staging.resolve("provider.json"), 2_000_000));
         var selected = AiCliType.selection(model, reasoning, personal);
         String providerId = selected.get("providerId").toString();
@@ -107,8 +121,8 @@ final class AgentCliIsolation implements AgentCliLauncher {
             };
             // 不暴露宿主的登录态或账号文件，尚无可转发 API 地址的账号接入须拒绝。
             if (!"api-key".equals(access.path("type").asText())) throw isolation();
-            relay.bind(new AgentCliRelay.Upstream(api.path("baseUrl").asText(), access.path("apiKey").asText(),
-                    modelId, route));
+            String upstreamKey = credential != null && credential.overrides() ? credential.key() : access.path("apiKey").asText();
+            relay.bind(new AgentCliRelay.Upstream(api.path("baseUrl").asText(), upstreamKey, modelId, route));
             // ZCode 按序列化结果检查是否需要升级配置。无序 Map 会触发改写只读文件，
             // 使客户端回退到空供应商列表。按该版本原生格式逐层固定字段顺序。
             var provider = json.createObjectNode().put("schemaVersion", 1);
@@ -130,7 +144,8 @@ final class AgentCliIsolation implements AgentCliLauncher {
             validateBuiltin(json.readTree(builtin));
             write(root, root.resolve("turn/builtin.json"), builtin);
         }
-        if (matches != 1) throw isolation();
+        // 到这里供应商标识在运行机器上没有可用的供应商规则。客户端仍只看到固定的隔离文案（见 prepare），日志里写明是哪个模型、哪个供应商。
+        if (matches != 1) throw new IllegalArgumentException(AiCliType.unregisteredReason(model, personal));
     }
 
     /** 只允许无认证材料的内置定义。个人供应商配置始终由上面的白名单重建。 */

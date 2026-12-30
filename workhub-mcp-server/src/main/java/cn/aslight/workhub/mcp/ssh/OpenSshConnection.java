@@ -240,19 +240,20 @@ final class OpenSshConnection implements SshConnectionManager.Connection {
         }
     }
 
+    /** 这些话会被原样拼进“数据库查询失败：…”进入信号事件、核实提示和工单，所以要写清楚是哪一步失败。 */
     private static String classify(String output) {
         String normalized = output.toLowerCase(Locale.ROOT);
         if (normalized.contains("permission denied") || normalized.contains("authentication failed")) {
-            return "堡垒机认证失败";
+            return "SSH 隧道认证失败";
         }
         if (normalized.contains("timed out")) {
             return "SSH 隧道建立超时";
         }
         if (normalized.contains("connection refused")) {
-            return "堡垒机连接被拒绝";
+            return "SSH 隧道连接被拒绝";
         }
         if (normalized.contains("could not resolve hostname")) {
-            return "堡垒机地址无法解析";
+            return "SSH 隧道地址无法解析";
         }
         return "SSH 隧道建立失败";
     }

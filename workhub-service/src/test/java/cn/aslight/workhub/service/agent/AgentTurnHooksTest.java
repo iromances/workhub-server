@@ -188,12 +188,12 @@ class AgentTurnHooksTest {
 
     @Test
     void imTaskTurnsAreHandedToTheImSettlementAndOtherSourcesAreNot() {
-        // REQ-f28567e3：IM 群里 @ 数字分身的轮次结束后把结果交回 IM；成功、失败、被取消的轮次都要收口，其他来源的不调
+        // REQ-f28567e3：会话里 @ 数字分身的轮次结束后把结果交回接入平台；成功、失败、被取消的轮次都要收口，其他来源的不调
         var imTasks = mock(cn.aslight.workhub.service.im.ImTaskService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", imTasks);
-        turn("COMPLETED", AgentConversationEntity.IM_TASK);
+        turn("COMPLETED", AgentConversationEntity.AGENT_TASK);
         hooks.afterTurn("run-1");
-        turn("FAILED", AgentConversationEntity.IM_TASK);
+        turn("FAILED", AgentConversationEntity.AGENT_TASK);
         hooks.afterTurn("run-1");
         verify(imTasks, times(2)).settle("run-1");
 
@@ -205,18 +205,42 @@ class AgentTurnHooksTest {
 
     @Test
     void imSettlementFailureIsRetriedThenSwallowedAndIsOptionalWhenNotWired() {
-        // 交回失败只记日志并重试，不能让派发循环受影响；对账另由 IM 连接器兜底
+        // 交回失败只记日志并重试，不能让派发循环受影响；对账另由 Agent 接入连接器兜底
         var imTasks = mock(cn.aslight.workhub.service.im.ImTaskService.class);
         doThrow(new IllegalStateException("数据库不可用")).doNothing().when(imTasks).settle("run-1");
         org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", imTasks);
-        turn("COMPLETED", AgentConversationEntity.IM_TASK);
+        turn("COMPLETED", AgentConversationEntity.AGENT_TASK);
         assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
         verify(imTasks, times(2)).settle("run-1");
 
-        // 没有装配 IM 服务时（裁剪组装）照常结束
+        // 没有装配平台任务服务时（裁剪组装）照常结束
         org.springframework.test.util.ReflectionTestUtils.setField(hooks, "imTasks", null);
         assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
         verify(imTasks, times(2)).settle("run-1");
+    }
+
+    @Test
+    void testExecuteTurnsAreSettledAndNeverIngestPatrolTickets() {
+        // REQ-e28a2785：测试执行的轮次结束后收口轮次（成功、失败都要）；即使员工提交了报告，也不走巡检式的建单和通报
+        var testExecution = mock(cn.aslight.workhub.service.test.TestExecuteSettlement.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "testExecution", testExecution);
+        turn("COMPLETED", AgentConversationEntity.TEST_EXECUTE);
+        when(reports.count("run-1")).thenReturn(1L);
+        hooks.afterTurn("run-1");
+        turn("FAILED", AgentConversationEntity.TEST_EXECUTE);
+        hooks.afterTurn("run-1");
+        verify(testExecution, times(2)).settle("run-1");
+        verifyNoInteractions(notifier, tickets, ticketAutomation);
+
+        // 其他来源的轮次不调
+        turn("COMPLETED", AgentConversationEntity.SCHEDULE);
+        hooks.afterTurn("run-1");
+        verify(testExecution, times(2)).settle("run-1");
+
+        // 没有装配测试收口服务时（裁剪组装）照常结束
+        org.springframework.test.util.ReflectionTestUtils.setField(hooks, "testExecution", null);
+        turn("COMPLETED", AgentConversationEntity.TEST_EXECUTE);
+        assertDoesNotThrow(() -> hooks.afterTurn("run-1"));
     }
 
     private void turn(String status, String conversationSource) {

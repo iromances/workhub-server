@@ -30,6 +30,8 @@ class ZCodeChatConversationTest {
     private static final class Recorded implements ChatConversation.Listener {
         final List<String> deltas = new ArrayList<>();
         final List<String[]> activities = new ArrayList<>();
+        @Override public void steeringAccepted(String id) { progress.add(id + ":accepted"); }
+        @Override public void steeringReceipt(String id, boolean ok) { progress.add(id + ":" + ok); }
         final List<String> progress = new ArrayList<>();
 
         @Override public void publicSummary(String id, String text) { progress.add(id + ":" + text); }
@@ -257,6 +259,23 @@ class ZCodeChatConversationTest {
         var failure = assertThrows(IllegalArgumentException.class, () ->
                 conversation.accept(event(2, "turn.failed", Map.of("error", Map.of("code", "PROVIDER_503"), "inputId", inputId))));
         assertTrue(failure.getMessage().contains("PROVIDER_503"));
+        assertEquals("ZCode 对话执行失败；错误类型 PROVIDER_503", failure.getMessage(), "上游没有给说明时只有错误类型");
+
+        // 上游给了说明时跟在类型后面（供服务端日志定位）：压成一行并截断，去掉两端的空白
+        var explained = new ZCodeChatConversation(json, java.nio.file.Path.of("/srv/workhub/agent-1/work"),
+                null, selection(), "问题", null, null, new Recorded());
+        var explainedOut = new ByteArrayOutputStream();
+        explained.start(stub(explainedOut));
+        assertEquals("session/create", request(explainedOut).path("method").asText());
+        assertNull(explained.accept(parse(createResult())));
+        assertEquals("session/subscribe", request(explainedOut).path("method").asText());
+        assertNull(explained.accept(parse("{\"id\":\"wh-subscribe\",\"result\":{\"sessionId\":\"sess-1\",\"events\":[],\"eventSeq\":0}}")));
+        String explainedInput = request(explainedOut).path("params").path("inputId").asText();
+        assertNull(explained.accept(parse("{\"id\":\"wh-send\",\"result\":{\"sessionId\":\"sess-1\",\"accepted\":true}}")));
+        explained.accept(event(1, "turn.started", Map.of("inputId", explainedInput)));
+        var withDetail = assertThrows(IllegalArgumentException.class, () -> explained.accept(event(2, "turn.failed",
+                Map.of("error", Map.of("code", 1210, "message", "  参数 thinking 非法，\n请检查文档 "), "inputId", explainedInput))));
+        assertEquals("ZCode 对话执行失败；错误类型 1210：参数 thinking 非法， 请检查文档", withDetail.getMessage());
     }
 
     // ---- 后台子代理：主会话先结束本轮时不收口，等 CLI 发起的续接轮次（REQ-8537152e v1.5） ----
@@ -265,6 +284,24 @@ class ZCodeChatConversationTest {
     private static final long LONG_WAIT = 5 * 60 * 1000L;
 
     /** 建会话、订阅并发送消息，返回平台的 inputId；之后处于 RUNNING 之前的 SEND 阶段。 */
+    @Test void guideRequiresDrainOnTheOriginalTurn() throws Exception {
+        var listener = new Recorded();
+        var cli = new ZCodeChatConversation(json,java.nio.file.Path.of("."),null,selection(),"原任务",null,null,listener);
+        var out = new ByteArrayOutputStream();
+        send(cli,out);
+        assertTrue(cli.steer("i1","改查三"));
+        var sent = request(out);
+        assertEquals("v4/command",sent.path("method").asText());
+        assertEquals("guide",sent.path("params").path("payload").path("requestedDelivery").asText());
+        cli.accept(json.valueToTree(Map.of("id","wh-guide-i1","result",Map.of("commandId","i1","status","accepted"))));
+        assertEquals(List.of("i1:accepted"), listener.progress);
+        cli.accept(event(2,"turn.steerDrained",Map.of("targetTurnId","other","pendingInputIds",List.of("queue_i1"))));
+        assertEquals(List.of("i1:accepted"), listener.progress);
+        cli.accept(event(3,"turn.steerDrained",Map.of("targetTurnId","turn-1","pendingInputIds",List.of("queue_i1"))));
+        cli.accept(json.valueToTree(Map.of("id","wh-guide-i1","result",Map.of("commandId","i1","status","accepted"))));
+        assertEquals(List.of("i1:accepted", "i1:true"), listener.progress);
+    }
+
     private String send(ZCodeChatConversation conversation, ByteArrayOutputStream out) throws IOException {
         return send(conversation, out, stub(out));
     }

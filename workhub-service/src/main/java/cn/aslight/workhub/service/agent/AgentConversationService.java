@@ -22,17 +22,19 @@ import java.util.UUID;
  * 员工消息的状态由关联轮次合成（REPLYING/COMPLETED/FAILED/STOPPED/INTERRUPTED），消息表不单独保存状态；
  * 轮次入队经 {@link AgentWorkbenchService#enqueueTurn}，复用排队、租约、心跳与取消。
  * 系统发起的工作（REQ-c051a911：定时、需求 AI 开发、问题修复）由 {@link #startSystemTurn} 建会话并写入第一条使用者消息；
- * IM 群里 @ 数字分身的任务（REQ-f28567e3）由 {@link #startImTurn} 发起，发起人是 @ 的人，不是员工归属人。
+ * 会话里 @ 数字分身的任务（REQ-f28567e3）由 {@link #startImTurn} 发起，发起人是 @ 的人，不是员工归属人。
  */
 @Service
 public class AgentConversationService {
+    @Autowired
+    AgentChatControl control;
     @org.springframework.beans.factory.annotation.Autowired
     private cn.aslight.workhub.service.collaboration.PatrolEvidence patrolEvidence;
     /** REQ-2f35ccc2：删除会话时一并清理它的组织任务；延迟注入，未配置时跳过。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
-    /** REQ-f28567e3：IM 任务的轮次在建好会话后把会话登记到任务记录上，准入据此核对；未装配时发起不了 IM 轮次。 */
+    /** REQ-f28567e3：平台任务的轮次在建好会话后把会话登记到任务记录上，准入据此核对；未装配时发起不了平台任务轮次。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private cn.aslight.workhub.dao.im.AgentImTaskMapper imTasks;
     /** 会话列表摘要长度：最近一条消息截断展示，不落全文。 */
@@ -67,7 +69,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         String owner = actor.has("agent:manage") || agent.ownerName().equals(actor.name()) ? null : actor.name();
         String normalizedKeyword = keyword == null || keyword.isBlank() ? null : keyword.trim();
         int size = pageSize(pageSize);
@@ -81,7 +83,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         if (!agent.enabled()) throw new IllegalArgumentException("数字员工已停用，不能新建会话");
         String title = request == null || request.title() == null || request.title().isBlank() ? "新对话" : request.title().trim();
         if (title.length() > 200) throw new IllegalArgumentException("会话标题过长");
@@ -109,7 +111,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireTurnAccess(actor, agent, conversation);
@@ -129,7 +131,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = requireConversation(agentId, conversationId);
         requireConversationAccess(actor, agent, conversation);
         int size = pageSize(pageSize);
@@ -141,14 +143,15 @@ public class AgentConversationService {
         var thinkingMap = thinkingByRun(runIds);
         var processMap = processByRun(runIds);
         var visible = access.processVisibility(agent);
+        var feedback = control == null ? new java.util.HashMap<String,AgentChatFeedback>() : control.feedbackForPage(rows);
         var messages = rows.subList(0, Math.min(rows.size(), size)).stream()
                 .map(row -> {
                     var thinking = thinkingMap.get(row.runId());
                     var process = processMap.get(row.runId());
-                    boolean allowed = (process == null && thinking == null) || (row.agentId().equals(agentId)
+                    boolean allowed = (!feedback.containsKey(row.runId()) && process == null && thinking == null) || (row.agentId().equals(agentId)
                             && row.conversationId().equals(conversationId) && visible.test(row.processSpecification()));
                     return message(row, deliverables.getOrDefault(row.runId(), List.of()), allowed ? thinking : null,
-                            allowed ? process : null);
+                            allowed ? process : null, allowed ? feedback.get(row.runId()) : null);
                 }).toList();
         return new AgentConversationDetailResponse(conversation.id(), conversation.agentId(), conversation.title(),
                 conversation.nativeSessionId(), conversation.cliType(), conversation.createdBy(),
@@ -163,7 +166,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         // 删除权限：创建人或 agent:manage；员工归属人单独不够，避免误删他人会话。
@@ -178,6 +181,7 @@ public class AgentConversationService {
         audit("CONVERSATION", conversationId, "DELETE", actor.name(), Map.of("title", conversation.title(),
                 "deletedMessages", mapper.countMessages(conversationId),
                 "deletedRuns", mapper.countRunsByConversation(conversationId)));
+        if (control != null) mapper.deleteChatInputs(conversationId);
         monitorRuns.deleteByConversation(conversationId);
         reports.deleteConversation(conversationId);
         // 组织任务随它的会话删除，任务的会话与轮次引用因此不会悬空。
@@ -194,18 +198,27 @@ public class AgentConversationService {
 
     /**
      * 发送消息：写入用户消息与一条空的员工消息并排队对话轮次；requestKey 幂等，重复提交返回同一结果。
-     * 同一会话有进行中的轮次时同样进入队列（REQ-a94537c5），由派发循环按员工串行且按会话消息顺序依次执行。
+     * STEER 只向指定轮次追加。旧客户端继续按会话内消息顺序排队，其他普通会话可并行。
      */
     @Transactional
     public AgentConversationTurnResponse send(String agentId, String conversationId, AgentMessageSendRequest request, String user) {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireTurnAccess(actor, agent, conversation);
         var existing = mapper.findUserMessageByRequestKey(conversationId, request.requestKey());
+        if ("STEER".equals(request.intent())) {
+            if (existing != null || control == null) throw new IllegalArgumentException("该消息不能作为补充发送");
+            var assistant = control.steer(conversation, request, actor.name());
+            return turnResponse(null, assistant);
+        }
+        if ((request.intent() != null && !"START".equals(request.intent())) || request.targetRunId() != null)
+            throw new IllegalArgumentException("无效的发送方式");
+        if (control != null && mapper.chatInput(conversationId, request.requestKey()) != null)
+            throw new IllegalArgumentException("消息标识已用于补充");
         if (existing != null) {
             if (!existing.content().equals(request.content())) {
                 throw new IllegalArgumentException("此消息标识已用于另一条消息，请更换后重试");
@@ -222,6 +235,7 @@ public class AgentConversationService {
         // trigger 由用户消息派生，(agent_id, trigger_key) 唯一键兜底幂等；重试经 retry: 前缀错开。
         var run = workbench.enqueueTurn(agentId, conversationId, assistant.id(), "chat:" + userMessage.id(), content, actor.name());
         checkChanged(mapper.updateMessageRun(assistant.id(), run.id()));
+        if (control != null) control.submitted(conversation, run);
         mapper.touchConversation(conversationId, now());
         // 审计不落正文全文，只落长度与 requestKey。
         audit("CONVERSATION", conversationId, "SEND", actor.name(), Map.of("messageId", userMessage.id(),
@@ -236,7 +250,7 @@ public class AgentConversationService {
         var actor = access.actor(user);
         actor.require("agent:task:operate");
         var agent = mapper.lockAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var conversation = mapper.lockConversation(conversationId);
         if (conversation == null || !agentId.equals(conversation.agentId())) throw new IllegalArgumentException("会话不存在");
         requireTurnAccess(actor, agent, conversation);
@@ -262,6 +276,7 @@ public class AgentConversationService {
                 ? "" : previousUserMessage.content();
         var next = workbench.enqueueTurn(agentId, conversationId, messageId, triggerKey, objective, actor.name());
         checkChanged(mapper.updateMessageRun(messageId, next.id()));
+        if (control != null) control.submitted(conversation, next);
         mapper.touchConversation(conversationId, now());
         audit("CONVERSATION", conversationId, "RETRY", actor.name(), Map.of("messageId", messageId,
                 "requestKey", request.requestKey(), "previousRunId", run.id(), "runId", next.id()));
@@ -283,37 +298,37 @@ public class AgentConversationService {
     }
 
     /**
-     * IM 任务发起一轮（REQ-f28567e3）：群成员在 IM 里 @ 数字分身，平台替数字员工开一轮；发起人是 @ 的人，不是员工归属人。
-     * 每个任务各开一个会话（sourceRef 是 IM 任务号）。会话建好后、入队前写入模型和推理强度——会话级覆盖只在这一步写
+     * 平台任务发起一轮（REQ-f28567e3）：群成员在接入平台里 @ 数字分身，平台替数字员工开一轮；发起人是 @ 的人，不是员工归属人。
+     * 每个任务各开一个会话（sourceRef 是平台任务号）。会话建好后、入队前写入模型和推理强度——会话级覆盖只在这一步写
      * 才赶得上入队时的快照——并把会话登记到任务记录上，入队与执行中的准入据此放行。同一个任务只能发起一次。
      * model 为空表示沿用员工自己的模型。
      */
     @Transactional
     public SystemTurn startImTurn(String agentId, String sourceRef, String title, String content, String requestedBy,
                                   AgentConfigurationModelService.Selection model) {
-        if (sourceRef == null || sourceRef.isBlank()) throw new IllegalArgumentException("IM 任务号不能为空");
-        return startTurn(agentId, AgentConversationEntity.IM_TASK, sourceRef, title, content, requestedBy, null,
+        if (sourceRef == null || sourceRef.isBlank()) throw new IllegalArgumentException("平台任务号不能为空");
+        return startTurn(agentId, AgentConversationEntity.AGENT_TASK, sourceRef, title, content, requestedBy, null,
                 (agent, conversation) -> prepareImTurn(agent, conversation, model));
     }
 
-    /** IM 轮次入队前的两件事：写会话级模型（与页面换模型同一套校验，且须是员工当前接入上的模型），再把会话登记到任务记录上。 */
+    /** 平台任务轮次入队前的两件事：写会话级模型（与页面换模型同一套校验，且须是员工当前接入上的模型），再把会话登记到任务记录上。 */
     private void prepareImTurn(AgentDefinitionEntity agent, AgentConversationEntity conversation,
                                AgentConfigurationModelService.Selection model) {
-        if (imTasks == null) throw new IllegalStateException("IM 任务存储未装配，不能发起 IM 轮次");
+        if (imTasks == null) throw new IllegalStateException("平台任务存储未装配，不能发起平台任务轮次");
         var now = now();
         if (model != null) {
             // 会话级覆盖只换模型名，接入仍是员工自己的：别的接入上的模型在这里写不进去，入队后也跑不起来。
             var current = json.readValue(agent.configurationJson(), AgentConfiguration.class);
             if (model.providerConfigId() != null && !model.providerConfigId().equals(current.providerConfigId())) {
-                throw new IllegalArgumentException("所选模型不在该数字员工当前的 AI 接入上，不能用于 IM 轮次");
+                throw new IllegalArgumentException("所选模型不在该数字员工当前的 AI 接入上，不能用于平台任务轮次");
             }
             var selection = workbench.validateConversationModel(agent, model.model(), model.reasoningLevel());
             checkChanged(mapper.updateConversationModel(conversation.id(), selection.model(), selection.reasoningLevel(), now));
         }
         var task = imTasks.findByImTaskId(conversation.sourceRef());
-        if (task == null) throw new IllegalArgumentException("IM 任务不存在: " + conversation.sourceRef());
+        if (task == null) throw new IllegalArgumentException("平台任务不存在: " + conversation.sourceRef());
         if (imTasks.bindConversation(task.getId(), conversation.id(), now) != 1) {
-            throw new IllegalStateException("IM 任务已发起过轮次或已不在待发起状态");
+            throw new IllegalStateException("平台任务已发起过轮次或已不在待发起状态");
         }
     }
 
@@ -325,7 +340,7 @@ public class AgentConversationService {
 
     /**
      * 系统发起的共用流程：建会话或按来源对象复用会话，写入使用者消息与空的员工消息，入队并留审计。
-     * prepared 在会话建好（或复用）之后、写入消息和入队之前执行；IM 轮次用它写会话级模型并登记任务，定时与巡检不传。
+     * prepared 在会话建好（或复用）之后、写入消息和入队之前执行；平台任务轮次用它写会话级模型并登记任务，定时与巡检不传。
      */
     private SystemTurn startTurn(String agentId,String source,String sourceRef,String title,String content,
                                  String requestedBy,AgentScope scope,
@@ -412,15 +427,16 @@ public class AgentConversationService {
         var deliverables = deliverablesByRun(runIds);
         var thinkingMap = thinkingByRun(runIds);
         var process = processByRun(runIds);
-        if (run != null && (!thinkingMap.isEmpty() || !process.isEmpty())) {
+        if (run != null && (control != null || !thinkingMap.isEmpty() || !process.isEmpty())) {
             if (!run.messageId().equals(assistant.id()) || !run.conversationId().equals(assistant.conversationId())
                     || !run.agentId().equals(assistant.agentId())) throw new AccessDeniedException("消息与轮次不匹配");
             access.requireProcessScope(mapper.findAgent(run.agentId()), run);
         }
-        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of(), null, null),
+        return new AgentConversationTurnResponse(userMessage == null ? null : message(row(userMessage, run, 0), List.of(), null, null, null),
                 assistant == null ? null : message(row(assistant, run, run == null ? 0 : reportCount(run.id())),
                         deliverables.getOrDefault(assistant.runId(), List.of()), thinkingMap.get(assistant.runId()),
-                        process.get(assistant.runId())),
+                        process.get(assistant.runId()), control == null || run == null ? null
+                                : control.feedback(run.id(),run.status())),
                 run == null ? null : workbench.runResponse(run));
     }
 
@@ -437,7 +453,7 @@ public class AgentConversationService {
 
     /** 员工消息状态按轮次合成：QUEUED/RUNNING/CANCELLING→回复中，COMPLETED→完成，FAILED→失败（可重发），CANCELLED→已停止（可重发），其余→已中断。 */
     private AgentMessageResponse message(AgentMapper.MessageRow row, List<AgentDeliverableResponse> deliverables,
-                                         ThinkingView thinking, AgentChatProcess.Summary process) {
+                                         ThinkingView thinking, AgentChatProcess.Summary process, AgentChatFeedback feedback) {
         String status = null;
         boolean retryAllowed = false;
         String thinkingText = null;
@@ -452,7 +468,7 @@ public class AgentConversationService {
         }
         return new AgentMessageResponse(row.id(), row.conversationId(), row.agentId(), row.ordinal(), row.role(),
                 row.content(), row.runId(), status, retryAllowed, row.runReportAvailable() > 0,
-                row.runErrorMessage(), deliverables, row.createdAt(), thinkingText, thinkingDurationMs, process);
+                row.runErrorMessage(), deliverables, row.createdAt(), thinkingText, thinkingDurationMs, process, feedback);
     }
 
     private Map<String, AgentChatProcess.Summary> processByRun(List<String> runIds) {

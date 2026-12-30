@@ -17,6 +17,7 @@ import java.util.regex.Pattern;
  * <pre>
  * 指纹 = SHA-256(服务 + 环境 + 顶层异常 + 根因异常 + 消息模板 + 第一个应用帧)
  * 没有堆栈时：顶层异常、根因异常、应用帧 三项换成 logger
+ * 按任务归并的来源（REQ-c7c6b289）：末尾再加任务；其余来源没有这一项，拼接串与以前逐字相同
  * </pre>
  *
  * 消息模板把每次都不一样的部分换成占位符。替换顺序是先具体后一般：先网址与路径，再标识、时间、数字、长单号，
@@ -85,13 +86,19 @@ public final class SignalFingerprint {
         this.excludeFrameworks = this.appPackages.isEmpty();
     }
 
-    /** 一条日志类信号的输入。errorType、stackTrace、message、logger 都可以为空。 */
-    public record Input(String service, String environment, String errorType, String stackTrace, String message, String logger) {
+    /**
+     * 一条日志类信号的输入。errorType、stackTrace、message、logger 都可以为空。
+     * subject 是“任务”一类的归并单位（REQ-c7c6b289）：只有按任务归并的来源有值，有值时参与指纹；其余来源留空，指纹与以前相同。
+     */
+    public record Input(String service, String environment, String errorType, String stackTrace, String message, String logger, String subject) {
+        public Input(String service, String environment, String errorType, String stackTrace, String message, String logger) {
+            this(service, environment, errorType, stackTrace, message, logger, null);
+        }
     }
 
-    /** 指纹的各个组成部分，供页面展示与排查归并问题；最后由它们算出指纹。 */
+    /** 指纹的各个组成部分，供页面展示与排查归并问题；最后由它们算出指纹。subject 为空表示这个来源不按任务归并。 */
     public record Parts(String service, String environment, String topException, String rootCause, String appFrame,
-                        String logger, String messageTemplate, boolean fromStack) {
+                        String logger, String messageTemplate, boolean fromStack, String subject) {
     }
 
     /** 追加替换：对指定 logger 或异常类的消息模板再执行一组正则替换；fixedTemplate 不为空时直接用它当消息模板。 */
@@ -115,11 +122,12 @@ public final class SignalFingerprint {
         List<MergeRule> rules = rulesFor(mergeRules, input.logger(), top);
         String template = fixedTemplate(rules);
         if (template == null) template = messageTemplate(rawMessage(parsed.messages(), input.message()), rules);
+        String subject = subjectOf(input);
         if (stack.isEmpty()) {
-            return new Parts(input.service(), input.environment(), null, null, null, input.logger(), template, false);
+            return new Parts(input.service(), input.environment(), null, null, null, input.logger(), template, false, subject);
         }
         String frame = parsed.firstAppFrame(appPackages, excludeFrameworks);
-        return new Parts(input.service(), input.environment(), top, root, frame, null, template, true);
+        return new Parts(input.service(), input.environment(), top, root, frame, null, template, true, subject);
     }
 
     /** 基数超限时的降级指纹：只按“异常 + 应用帧”归并，不看消息模板。 */
@@ -128,13 +136,21 @@ public final class SignalFingerprint {
         ParsedStack parsed = parse(stack);
         String top = firstNonBlank(input.errorType(), parsed.topException());
         String root = parsed.rootException() != null ? parsed.rootException() : top;
-        return hash(new Parts(input.service(), input.environment(), top, root, parsed.firstAppFrame(appPackages, excludeFrameworks), null, null, true));
+        return hash(new Parts(input.service(), input.environment(), top, root, parsed.firstAppFrame(appPackages, excludeFrameworks), null, null, true,
+                subjectOf(input)));
+    }
+
+    /** 任务成分为空白时按没有处理。 */
+    private static String subjectOf(Input input) {
+        return input.subject() == null || input.subject().isBlank() ? null : input.subject().strip();
     }
 
     private static String hash(Parts parts) {
         String joined = String.join(SEPARATOR,
                 safe(parts.service()), safe(parts.environment()), safe(parts.topException()), safe(parts.rootCause()),
                 safe(parts.messageTemplate()), safe(parts.appFrame()), parts.fromStack() ? "1" : "0", safe(parts.logger()));
+        // 任务成分只在有值时追加：其余来源的拼接串与以前逐字相同，指纹不变
+        if (parts.subject() != null) joined = joined + SEPARATOR + safe(parts.subject());
         return HexFormat.of().formatHex(sha256(joined.getBytes(StandardCharsets.UTF_8)));
     }
 

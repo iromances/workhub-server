@@ -425,6 +425,17 @@ class WecomApprovalServiceTest {
     }
 
     @Test
+    void stopsBeforeInsertWhenAnotherImportHasAlreadyReleasedTheDeletedKey() {
+        when(records.findDeletedWecomApprovalId(EXTERNAL)).thenReturn(java.util.Optional.of(7L));
+        when(records.releaseDeletedWecomApproval(7L, EXTERNAL)).thenReturn(0);
+        var selection = selection();
+        var failure = assertThrows(IllegalArgumentException.class, () -> service.importApproval(selection, OPERATOR));
+        assertTrue(failure.getMessage().contains("收录状态已变化"));
+        verify(records, never()).insert(any());
+        verifyNoInteractions(attachments, enrichment);
+    }
+
+    @Test
     void reportsConcurrentUniqueKeyCollisionAfterTransaction() {
         var selection = selection();
         when(records.existsApproval(EXTERNAL, CODE)).thenReturn(false, false, true);

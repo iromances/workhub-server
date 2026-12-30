@@ -12,6 +12,7 @@ import org.apache.ibatis.annotations.Update;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * 待整理箱数据访问接口。
@@ -117,6 +118,9 @@ public interface IntakeMapper {
             """;
 
     // 总数与分页共用条件；所有输入都使用参数绑定，关键词按字面子串匹配。
+    // keyword 是页面的关键词框：一个词命中编号、名称、摘要、备注、提出人、研发负责人（账号或显示名）任一字段。
+    // 需求表的账号列与 sys_user.user_name 的排序规则不同（utf8mb4_unicode_ci 对 utf8mb4_0900_ai_ci），直接关联会报
+    // Illegal mix of collations，所以两边都转成二进制再比；子查询不关联外层，只执行一次。
     String LIST_WHERE = """
             <where>
                 deleted = 0
@@ -133,12 +137,20 @@ public interface IntakeMapper {
                 <if test="query.proposerName != null">
                     AND LOCATE(CAST(#{query.proposerName} AS BINARY), CAST(proposer_name AS BINARY)) &gt; 0
                 </if>
+                <if test="query.developmentOwnerUserName != null">
+                    AND LOCATE(CAST(#{query.developmentOwnerUserName} AS BINARY), CAST(development_owner_user_name AS BINARY)) &gt; 0
+                </if>
                 <if test="query.keyword != null">
                     AND (LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(approval_code) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_name) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_digest) AS BINARY)) &gt; 0
                          OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(requirement_summary) AS BINARY)) &gt; 0
-                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(remark) AS BINARY)) &gt; 0)
+                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(remark) AS BINARY)) &gt; 0
+                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(proposer_name) AS BINARY)) &gt; 0
+                         OR LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(development_owner_user_name) AS BINARY)) &gt; 0
+                         OR CAST(development_owner_user_name AS BINARY) IN (
+                             SELECT CAST(su.user_name AS BINARY) FROM sys_user su
+                             WHERE LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(su.display_name) AS BINARY)) &gt; 0))
                 </if>
                 <if test="query.businessLine != null">
                     AND (CAST(business_line_code AS BINARY) = CAST(#{query.businessLine} AS BINARY)
@@ -405,13 +417,29 @@ public interface IntakeMapper {
             """)
     int updateFieldValueByLabel(@Param("id") Long id, @Param("label") String label, @Param("value") String value);
 
-    /** 已删除的来源键仍受唯一约束保护。历史手工录入只比对有效单据。 */
+    /** 已删除的企微审批可重新收录。其他来源（如工作台需求单）仍按来源键永久去重。 */
     @Select("""
             SELECT EXISTS (SELECT 1 FROM pm_intake_record
-                           WHERE external_message_id = #{externalId}
+                           WHERE (external_message_id = #{externalId}
+                                  AND (deleted = 0 OR source_type != '企微审批导入'))
                               OR (approval_code = #{approvalCode} AND deleted = 0))
             """)
     boolean existsApproval(@Param("externalId") String externalId, @Param("approvalCode") String approvalCode);
+
+    /** 按唯一键定位历史记录，首次导入无需对不存在的键执行 UPDATE。 */
+    @Select("""
+            SELECT id FROM pm_intake_record
+             WHERE external_message_id = #{externalId} AND deleted = 1 AND source_type = '企微审批导入'
+            """)
+    Optional<Long> findDeletedWecomApprovalId(@Param("externalId") String externalId);
+
+    /** 仅在重新收录事务内释放唯一键，保留原审批编号和删除历史。 */
+    @Update("""
+            UPDATE pm_intake_record SET external_message_id = NULL
+             WHERE id = #{id} AND external_message_id = #{externalId}
+               AND deleted = 1 AND source_type = '企微审批导入'
+            """)
+    int releaseDeletedWecomApproval(@Param("id") Long id, @Param("externalId") String externalId);
 
     /** 企微单据只回写派生信息，不能覆盖用户和原单提供的事实。 */
     @Update("""

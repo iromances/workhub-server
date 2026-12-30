@@ -19,6 +19,10 @@ public interface ChatConversation extends CliTaskConversation {
     interface Listener {
         void delta(String text);
 
+        default void started() {}
+        default void steeringAccepted(String id) {}
+        default void steeringReceipt(String id, boolean delivered) {}
+
         void activity(String kind, String label, String detail);
 
         /** CLI 明确供用户阅读的已完成摘要或进展段落，不接收原始 reasoning_delta。 */

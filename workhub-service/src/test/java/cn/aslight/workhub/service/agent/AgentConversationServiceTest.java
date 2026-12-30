@@ -200,7 +200,7 @@ class AgentConversationServiceTest {
         assertEquals(turn1.assistantMessage().id(), replayFirst.assistantMessage().id());
         // 会话的活跃轮次与排队顺序以第一条为先
         assertEquals(turn1.run().id(), mapper.findActiveRunByConversation(first.id()).id());
-        assertEquals(List.of(turn1.run().id(), turn2.run().id()), mapper.findQueuedRunIds());
+        assertEquals(List.of(turn1.run().id(), turn2.run().id()), mapper.findQueuedRunIds(5));
         // 同一员工的其他会话同样排队
         var second = service.create(agent.id(), new AgentConversationCreateRequest("第二会话"), "owner");
         var turn3 = service.send(agent.id(), second.id(), send("另一个会话的问题", "k3"), "owner");

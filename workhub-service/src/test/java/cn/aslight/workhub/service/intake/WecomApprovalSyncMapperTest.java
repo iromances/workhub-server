@@ -102,8 +102,8 @@ class WecomApprovalSyncMapperTest extends WecomApprovalSyncTestBase {
         seedApprover(b, "u1");
         seedApprover(c, "u2");
         seedApprover(d, "u3");
-        // 来源键命中（即使该行已删除）或审批编号命中且未删除，都算已收录。
-        seedIntake("WECOM:" + CORP + ":B", "legacy-B", 1);
+        // 有效记录按来源键或审批编号命中都算已收录。
+        seedIntake("WECOM:" + CORP + ":B", "legacy-B", 0);
         seedIntake(null, "C", 0);
         var all = List.of("DEVELOPMENT", "OPERATIONS");
 

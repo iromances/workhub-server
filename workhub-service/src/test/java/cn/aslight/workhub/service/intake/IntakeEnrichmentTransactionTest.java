@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.intake;
 import cn.aslight.workhub.dao.intake.IntakeHistoryMapper;
 import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.IntakeStructuredFieldMapper;
+import cn.aslight.workhub.dao.intake.IntakeTodoMapper;
+import cn.aslight.workhub.dao.intake.IntakeWorkItemRelationMapper;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeUploadRequest;
 import cn.aslight.workhub.model.intake.IntakeStructuredField;
@@ -35,6 +37,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -139,8 +142,7 @@ class IntakeEnrichmentTransactionTest {
         keepAlive.close();
     }
 
-    @Test
-    void approvalSecondFileFailureRollsBackFirstFileAndRecordBeforeQueueing() {
+    private IntakeService approvalIntakeService() {
         var lines = mock(BusinessLineMapper.class);
         var users = mock(UserMapper.class);
         var line = new BusinessLineEntity();
@@ -149,10 +151,15 @@ class IntakeEnrichmentTransactionTest {
         line.setBusinessLineName("示例业务线");
         when(lines.findByCode("BL_TEST")).thenReturn(line);
         when(users.findActiveUsers()).thenReturn(List.of(new UserOptionResponse("owner", "示例", null)));
-        var intake = new IntakeService(mapper, mock(IntakeHistoryMapper.class), null,
-                mock(cn.aslight.workhub.dao.intake.IntakeTodoMapper.class), mock(IntakeStructuredFieldMapper.class),
+        return new IntakeService(mapper, mock(IntakeHistoryMapper.class), mock(IntakeWorkItemRelationMapper.class),
+                mock(IntakeTodoMapper.class), mock(IntakeStructuredFieldMapper.class),
                 lines, attachments, new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(),
                 service(queued::add), null, null, new ObjectMapper(), null, users, null);
+    }
+
+    @Test
+    void approvalSecondFileFailureRollsBackFirstFileAndRecordBeforeQueueing() {
+        var intake = approvalIntakeService();
         var summary = new WecomApproval.Summary("001", "DEVELOPMENT", "研发", 1710000023, 2, "示例提出人", false);
         var preview = new WecomApproval.Preview(summary, "示例部门", List.of(new IntakeStructuredField("需求名称", "原始需求")),
                 List.of(), List.of(), List.of("a.txt", "b.txt"), "test");
@@ -178,9 +185,64 @@ class IntakeEnrichmentTransactionTest {
     }
 
     @Test
-    void approvalSqlDetectsHistoricalNumbersAndDeletedKeysAndOnlyFillsGaps() {
+    void reimportReleasesOnlyTheDeletedKeyAndRollsBackWithAttachments() {
         jdbc.execute("""
                 ALTER TABLE pm_intake_record ADD (external_message_id VARCHAR(128) UNIQUE, approval_code VARCHAR(64),
+                    source_type VARCHAR(32), deleted INT DEFAULT 0, deleted_at TIMESTAMP, deleted_by VARCHAR(64))
+                """);
+        String key = "WECOM:demo:001";
+        jdbc.update("""
+                INSERT INTO pm_intake_record (id, source_type, external_message_id, approval_code)
+                VALUES (1, '企微审批导入', ?, '001')
+                """, key);
+        assertEquals(1, stateSqlMapper.markDeleted(1L, LocalDateTime.now(), "original"));
+        // 查重、释放和删除跑生产 SQL，插入只写本测试所需的列，保留来源键唯一约束。
+        doAnswer(delegatesTo(stateSqlMapper)).when(mapper).existsApproval(anyString(), anyString());
+        doAnswer(delegatesTo(stateSqlMapper)).when(mapper).findDeletedWecomApprovalId(anyString());
+        doAnswer(delegatesTo(stateSqlMapper)).when(mapper).releaseDeletedWecomApproval(anyLong(), anyString());
+        doAnswer(call -> {
+            IntakeRecordEntity row = call.getArgument(0);
+            row.setId(19L);
+            return jdbc.update("""
+                    INSERT INTO pm_intake_record (id, source_type, external_message_id, approval_code, raw_content)
+                    VALUES (19, ?, ?, ?, ?)
+                    """, row.getSourceType(), row.getExternalMessageId(), row.getApprovalCode(), row.getRawContent());
+        }).when(mapper).insert(any());
+        var intake = approvalIntakeService();
+        var summary = new WecomApproval.Summary("001", "DEVELOPMENT", "研发", 1710000023, 1, "提出人", false);
+        var preview = new WecomApproval.Preview(summary, "部门", List.of(), List.of(), List.of(), List.of("a.txt"), "test");
+        var source = new WecomApprovalService.Source(key, preview, List.of());
+        var request = new WecomApproval.Import("001", "test", "BL_TEST", "owner", "SDD", null);
+        var files = List.of(new WecomApprovalClient.Download("a.txt", "text/plain", IMAGE));
+        doThrow(new IllegalStateException("附件失败")).doNothing()
+                .when(attachments).saveIntakeAttachment(eq(19L), anyString(), anyString(), any());
+        assertThrows(IllegalStateException.class, () -> saveTransaction.execute(
+                status -> intake.saveApproval(request, "receiver", source, files)));
+        assertEquals(1, committedCount("pm_intake_record"));
+        assertEquals(1L, stateSqlMapper.findDeletedWecomApprovalId(key).orElseThrow());
+        assertTrue(queued.isEmpty());
+
+        var result = saveTransaction.execute(status -> intake.saveApproval(request, "receiver", source, files));
+        assertEquals(19L, result.id());
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM pm_intake_record WHERE id=1 AND deleted=1 AND deleted_by='original'
+                AND deleted_at IS NOT NULL AND approval_code='001' AND external_message_id IS NULL
+                """, Integer.class));
+        assertTrue(stateSqlMapper.existsApproval(key, "001"));
+        assertEquals(0, stateSqlMapper.releaseDeletedWecomApproval(19L, key));
+        assertThrows(IllegalArgumentException.class, () -> saveTransaction.execute(
+                status -> intake.saveApproval(request, "receiver", source, files)));
+        assertEquals(2, committedCount("pm_intake_record"));
+        assertEquals(1, stateSqlMapper.markDeleted(19L, LocalDateTime.now(), "receiver"));
+        assertFalse(stateSqlMapper.existsApproval(key, "001"));
+        assertEquals(19L, stateSqlMapper.findDeletedWecomApprovalId(key).orElseThrow());
+    }
+
+    @Test
+    void approvalSqlIgnoresDeletedWecomImportsAndOnlyFillsGaps() {
+        jdbc.execute("""
+                ALTER TABLE pm_intake_record ADD (external_message_id VARCHAR(128) UNIQUE, approval_code VARCHAR(64),
+                    source_type VARCHAR(32) DEFAULT '企微审批导入',
                     deleted INT DEFAULT 0, requirement_summary VARCHAR(300), requirement_digest VARCHAR(255),
                     development_branch_name VARCHAR(128))
                 """);
@@ -197,7 +259,9 @@ class IntakeEnrichmentTransactionTest {
         jdbc.update("UPDATE pm_intake_record SET deleted=1");
         assertFalse(stateSqlMapper.existsApproval("WECOM:demo:001", "001"));
         jdbc.update("UPDATE pm_intake_record SET external_message_id='WECOM:demo:001'");
-        assertTrue(stateSqlMapper.existsApproval("WECOM:demo:001", "001"));
+        assertFalse(stateSqlMapper.existsApproval("WECOM:demo:001", "001"));
+        jdbc.update("UPDATE pm_intake_record SET source_type='工作台需求单', external_message_id='INTAKE_REQUEST:001'");
+        assertTrue(stateSqlMapper.existsApproval("INTAKE_REQUEST:001", null));
     }
 
     @Test

@@ -47,17 +47,17 @@ class McpServerConnectionTesterTest {
         assertTrue(result.success());
         assertEquals("BASTION", result.connectionMode());
         assertNull(result.failureStage());
-        assertEquals("经堡垒机连接服务器成功", result.message());
+        assertEquals("经 SSH 隧道连接服务器成功", result.message());
     }
 
     @Test
     void test_shouldClassifyBastionFailure() {
         McpServerConnectionTester tester = new McpServerConnectionTester(
                 input -> {
-                    throw new IOException("堡垒机认证失败");
+                    throw new IOException("SSH 隧道认证失败");
                 },
                 (host, port, username, password, identityFile) -> {
-                    throw new AssertionError("堡垒机失败后不应测试目标服务器");
+                    throw new AssertionError("SSH 隧道失败后不应测试目标服务器");
                 }
         );
 
@@ -65,7 +65,7 @@ class McpServerConnectionTesterTest {
 
         assertFalse(result.success());
         assertEquals("BASTION", result.failureStage());
-        assertEquals("堡垒机认证失败", result.message());
+        assertEquals("SSH 隧道认证失败", result.message(), "隧道层报认证失败时保留具体原因，不退成笼统的“SSH 隧道建立失败”");
     }
 
     @Test

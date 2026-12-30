@@ -14,6 +14,7 @@ public class MonitorStatusTransitionEntity {
     private String toStatus;
     private String message;
     private LocalDateTime occurredAt;
+    private LocalDateTime confirmedAt;
     private Long incidentId;
     private LocalDateTime processedAt;
     private LocalDateTime createdAt;
@@ -38,6 +39,8 @@ public class MonitorStatusTransitionEntity {
     public void setMessage(String message) { this.message = message; }
     public LocalDateTime getOccurredAt() { return occurredAt; }
     public void setOccurredAt(LocalDateTime occurredAt) { this.occurredAt = occurredAt; }
+    public LocalDateTime getConfirmedAt() { return confirmedAt; }
+    public void setConfirmedAt(LocalDateTime confirmedAt) { this.confirmedAt = confirmedAt; }
     public Long getIncidentId() { return incidentId; }
     public void setIncidentId(Long incidentId) { this.incidentId = incidentId; }
     public LocalDateTime getProcessedAt() { return processedAt; }

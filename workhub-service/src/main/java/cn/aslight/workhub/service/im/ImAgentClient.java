@@ -40,7 +40,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * IM 平台「Agent Access v1.0」的出站客户端（REQ-f28567e3，字段按 2026-12-23 实测整理）。
+ * 接入平台「Agent Access v1.0」的出站客户端（REQ-f28567e3，字段按 2026-12-23 实测整理）。
  * WorkHub 主动调平台，每个分身用自己的接入密钥（{@code Authorization: Bearer}）。网关地址和密钥由调用方从绑定里取，
  * 任何一个方法都不发日志、不回显密钥。
  *
@@ -124,7 +124,7 @@ public class ImAgentClient {
         JsonNode data = get(root(gateway), token(token), "/tasks?status=pending&limit=" + limit);
         JsonNode items = data.isArray() ? data : data.path("items");
         if (!items.isArray()) {
-            throw bad("IM 平台返回的任务列表里没有 items 数组");
+            throw bad("接入平台返回的任务列表里没有 items 数组");
         }
         List<ImTask> tasks = new ArrayList<>();
         for (JsonNode item : items) {
@@ -154,7 +154,7 @@ public class ImAgentClient {
         JsonNode context = object(get(root(gateway), token(token), "/tasks/" + encode(taskId(taskId)) + "/context"), "群上下文");
         JsonNode messages = context.path("messages");
         if (!messages.isArray()) {
-            throw bad("IM 平台返回的群上下文里没有 messages 数组");
+            throw bad("接入平台返回的群上下文里没有 messages 数组");
         }
         return ImTaskContext.from(context, messages);
     }
@@ -221,7 +221,7 @@ public class ImAgentClient {
         try {
             return LocalDateTime.parse(text).toInstant(ZoneOffset.UTC);
         } catch (RuntimeException ignored) {
-            throw new IllegalArgumentException("认不出的 IM 平台时间格式");
+            throw new IllegalArgumentException("认不出的接入平台时间格式");
         }
     }
 
@@ -429,11 +429,11 @@ public class ImAgentClient {
         } catch (TimeoutException timeout) {
             pending.cancel(true);
             throw new ImAgentClientException(Category.TIMEOUT,
-                    "IM 平台响应超时：" + requestTimeout.toMillis() + " 毫秒内没有返回完整响应", 0, null, null);
+                    "接入平台响应超时：" + requestTimeout.toMillis() + " 毫秒内没有返回完整响应", 0, null, null);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             pending.cancel(true);
-            throw new ImAgentClientException(Category.UNREACHABLE, "等待 IM 平台响应时被中断", 0, null, null);
+            throw new ImAgentClientException(Category.UNREACHABLE, "等待接入平台响应时被中断", 0, null, null);
         } catch (ExecutionException failure) {
             throw transportFailure(failure.getCause());
         }
@@ -444,9 +444,9 @@ public class ImAgentClient {
         Category category = status == 401 || status == 403 ? Category.TOKEN_INVALID
                 : status == 409 ? Category.ALREADY_TAKEN : Category.REMOTE_ERROR;
         String message = switch (category) {
-            case TOKEN_INVALID -> "IM 平台拒绝了分身密钥（HTTP " + status + "），密钥已失效或被撤销";
-            case ALREADY_TAKEN -> "IM 平台返回冲突（HTTP 409）：任务已被接单或已是终态，不再接受这次操作";
-            default -> "IM 平台返回错误（HTTP " + status + (error.code() == null ? "" : "，" + error.code()) + "）";
+            case TOKEN_INVALID -> "接入平台拒绝了分身密钥（HTTP " + status + "），密钥已失效或被撤销";
+            case ALREADY_TAKEN -> "接入平台返回冲突（HTTP 409）：任务已被接单或已是终态，不再接受这次操作";
+            default -> "接入平台返回错误（HTTP " + status + (error.code() == null ? "" : "，" + error.code()) + "）";
         };
         return new ImAgentClientException(category, scrub(message, token), status, scrub(error.code(), token),
                 scrub(error.message(), token));
@@ -454,14 +454,14 @@ public class ImAgentClient {
 
     private static ImAgentClientException transportFailure(Throwable cause) {
         if (carries(cause, FileTooLarge.class)) {
-            return new ImAgentClientException(Category.BAD_RESPONSE, "IM 平台返回的附件超过大小上限", 0, null, null);
+            return new ImAgentClientException(Category.BAD_RESPONSE, "接入平台返回的附件超过大小上限", 0, null, null);
         }
         // 连接超时是 HttpTimeoutException 的子类，要先判
         if (carries(cause, HttpConnectTimeoutException.class)) {
-            return new ImAgentClientException(Category.UNREACHABLE, "IM 平台不可达：连接超时", 0, null, null);
+            return new ImAgentClientException(Category.UNREACHABLE, "接入平台不可达：连接超时", 0, null, null);
         }
         if (carries(cause, HttpTimeoutException.class)) {
-            return new ImAgentClientException(Category.TIMEOUT, "IM 平台响应超时：限定时间内没有返回", 0, null, null);
+            return new ImAgentClientException(Category.TIMEOUT, "接入平台响应超时：限定时间内没有返回", 0, null, null);
         }
         String detail;
         if (carries(cause, UnresolvedAddressException.class)) {
@@ -473,7 +473,7 @@ public class ImAgentClient {
         } else {
             detail = "请求没有发出（" + (cause == null ? "未知原因" : cause.getClass().getSimpleName()) + "）";
         }
-        return new ImAgentClientException(Category.UNREACHABLE, "IM 平台不可达：" + detail, 0, null, null);
+        return new ImAgentClientException(Category.UNREACHABLE, "接入平台不可达：" + detail, 0, null, null);
     }
 
     private record RemoteError(String code, String message) {
@@ -497,19 +497,19 @@ public class ImAgentClient {
         byte[] body = response.body();
         if (body == null || body.length == 0 || blank(body)) {
             if (bodyRequired) {
-                throw bad("IM 平台返回了空正文");
+                throw bad("接入平台返回了空正文");
             }
             return null;
         }
         try {
             JsonNode node = JSON.readTree(body);
             if (node == null || !(node.isObject() || node.isArray())) {
-                throw bad("IM 平台返回的正文不是 JSON 对象或数组");
+                throw bad("接入平台返回的正文不是 JSON 对象或数组");
             }
             return envelope(node);
         } catch (JacksonException malformed) {
             // 不带上原始异常：它的消息里会摘一段正文，可能带着群消息原文
-            throw bad("IM 平台返回的正文不是合法的 JSON");
+            throw bad("接入平台返回的正文不是合法的 JSON");
         }
     }
 
@@ -525,7 +525,7 @@ public class ImAgentClient {
 
     private static JsonNode requireObject(JsonNode node, String what) {
         if (!node.isObject()) {
-            throw bad("IM 平台返回的" + what + "不是 JSON 对象");
+            throw bad("接入平台返回的" + what + "不是 JSON 对象");
         }
         return node;
     }
@@ -583,9 +583,9 @@ public class ImAgentClient {
 
     /** 网关的根地址：去掉末尾的斜杠和 /agent/v1，剩下的部分再拼接口路径。 */
     private static String root(String gateway) {
-        String value = require(gateway, "IM 网关地址为空");
+        String value = require(gateway, "平台网关地址为空");
         if (!value.startsWith("http://") && !value.startsWith("https://")) {
-            throw new IllegalArgumentException("IM 网关地址必须以 http:// 或 https:// 开头");
+            throw new IllegalArgumentException("平台网关地址必须以 http:// 或 https:// 开头");
         }
         String root = value.replaceAll("/+$", "");
         if (root.endsWith(API_PREFIX)) {
@@ -612,11 +612,11 @@ public class ImAgentClient {
 
     /** 编号里不能有空白和控制字符：任务号会进幂等键的请求头，任务号和附件编号会进路径。 */
     private static String id(String value, String label) {
-        String text = require(value, "IM " + label + "为空");
+        String text = require(value, "平台" + label + "为空");
         for (int index = 0; index < text.length(); index++) {
             char symbol = text.charAt(index);
             if (Character.isWhitespace(symbol) || Character.isISOControl(symbol)) {
-                throw new IllegalArgumentException("IM " + label + "含有空白或控制字符");
+                throw new IllegalArgumentException("平台" + label + "含有空白或控制字符");
             }
         }
         return text;
@@ -664,7 +664,7 @@ public class ImAgentClient {
     private static String requiredText(JsonNode node, String field, String what) {
         String value = text(node, field);
         if (value == null) {
-            throw bad("IM 平台返回的" + what + "缺少 " + field);
+            throw bad("接入平台返回的" + what + "缺少 " + field);
         }
         return value;
     }

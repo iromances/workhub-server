@@ -57,7 +57,7 @@ import static org.mockito.Mockito.when;
  */
 final class ImTaskExecutionFixture implements AutoCloseable {
     static final LocalDateTime NOW = ImServiceFixture.NOW;
-    static final String IM_AGENT = "agt_shihao_001";
+    static final String PLATFORM_AGENT = "agt_shihao_001";
     static final Duration SETTLE_DELAY = Duration.ofSeconds(11);
     private static final Set<String> TERMINAL = Set.of("COMPLETED", "FAILED", "CANCELLED");
 
@@ -148,7 +148,7 @@ final class ImTaskExecutionFixture implements AutoCloseable {
         when(providers.requireExisting(anyLong())).thenReturn(provider);
         when(providers.getEnabledById(anyLong())).thenReturn(provider);
         var configs = mock(SysConfigService.class);
-        when(configs.findPlainValues("agent.im")).thenReturn(f.configValues);
+        when(configs.findPlainValues("agent.integration")).thenReturn(f.configValues);
         settings = new ImAgentSettings(configs);
 
         processor = new ImTaskExecutionService(f.tasks, f.bindings, f.agents, f.bindingService, f.client, settings, masker,
@@ -170,7 +170,7 @@ final class ImTaskExecutionFixture implements AutoCloseable {
     /** 建一个归属人是 owner 的员工，并绑到假平台的分身上。 */
     void bound(String owner) {
         agentId = f.agent("石浩分身", owner, true, "替归属人回答同事的日常问题");
-        binding = f.bound(agentId, IM_AGENT, null);
+        binding = f.bound(agentId, PLATFORM_AGENT, null);
     }
 
     /** 连接器跑一轮，时钟往前拨 1 秒。 */
@@ -270,7 +270,7 @@ final class ImTaskExecutionFixture implements AutoCloseable {
         run.status(runStatus);
         if ("COMPLETED".equals(runStatus)) run.resultText = text;
         else run.errorMessage = text;
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET run_id=? WHERE id=?", run.id, task.getId());
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET run_id=? WHERE id=?", run.id, task.getId());
         return run;
     }
 
@@ -286,7 +286,7 @@ final class ImTaskExecutionFixture implements AutoCloseable {
 
     /** 某个状态下的任务号，按插入顺序。 */
     List<String> tasksWithStatus(String status) {
-        return f.db.jdbc.query("SELECT im_task_id FROM pm_agent_im_task WHERE status=? ORDER BY id", (row, index) -> row.getString(1), status);
+        return f.db.jdbc.query("SELECT platform_task_id FROM pm_agent_integration_task WHERE status=? ORDER BY id", (row, index) -> row.getString(1), status);
     }
 
     JsonNode lastBody(String method, String path) {

@@ -11,7 +11,18 @@ public record McpResourceCatalog(List<BusinessLine> businessLines,
                                  List<DatabaseTarget> databaseTargets,
                                  List<ServerTarget> serverTargets,
                                  Map<String, Object> knowledge,
-                                 Map<String, Object> gitlab) {
+                                 Map<String, Object> gitlab,
+                                 List<KubernetesTarget> kubernetesTargets) {
+
+    /** 没有登记 K8s 目标时的形式；独立 MCP 进程与既有调用方继续使用。 */
+    public McpResourceCatalog(List<BusinessLine> businessLines,
+                              List<Environment> environments,
+                              List<DatabaseTarget> databaseTargets,
+                              List<ServerTarget> serverTargets,
+                              Map<String, Object> knowledge,
+                              Map<String, Object> gitlab) {
+        this(businessLines, environments, databaseTargets, serverTargets, knowledge, gitlab, List.of());
+    }
 
     public List<BusinessLine> businessLines() {
         return businessLines == null ? List.of() : businessLines;
@@ -29,12 +40,57 @@ public record McpResourceCatalog(List<BusinessLine> businessLines,
         return serverTargets == null ? List.of() : serverTargets;
     }
 
+    public List<KubernetesTarget> kubernetesTargets() {
+        return kubernetesTargets == null ? List.of() : kubernetesTargets;
+    }
+
     public Map<String, Object> knowledge() {
         return knowledge == null ? Map.of() : knowledge;
     }
 
     public Map<String, Object> gitlab() {
         return gitlab == null ? Map.of() : gitlab;
+    }
+
+    public KubernetesTarget requireKubernetesTarget(String targetKey) {
+        return kubernetesTargets().stream()
+                .filter(target -> target.key().equals(targetKey))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("K8s 目标不存在：" + targetKey));
+    }
+
+    /**
+     * K8s 目标：一个命名空间里登记的工作负载。集群令牌不进目录，调用时由服务端按 clusterId 解密。
+     */
+    public record KubernetesTarget(String key,
+                                   Long clusterId,
+                                   String clusterName,
+                                   List<String> businessLineCodes,
+                                   String environmentCode,
+                                   String name,
+                                   String namespace,
+                                   String apiBaseUrl,
+                                   String caCertPem,
+                                   List<String> workloads,
+                                   List<KubernetesProfile> profiles) {
+        public KubernetesTarget {
+            businessLineCodes = businessLineCodes == null ? List.of() : List.copyOf(businessLineCodes);
+            workloads = workloads == null ? List.of() : List.copyOf(workloads);
+            profiles = profiles == null ? List.of() : List.copyOf(profiles);
+        }
+
+        public List<KubernetesProfile> profiles() {
+            return profiles == null ? List.of() : profiles;
+        }
+
+        public KubernetesProfile requireProfile(String profileKey) {
+            String wanted = profileKey == null || profileKey.isBlank() ? "diagnostic" : profileKey.trim();
+            return profiles().stream().filter(profile -> profile.key().equals(wanted)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("K8s 目标的权限 profile 不存在：" + key + "." + wanted));
+        }
+    }
+
+    public record KubernetesProfile(String key, int maxLines, int timeoutSeconds, int maxBytes, int maxEvents) {
     }
 
     /**

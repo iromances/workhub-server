@@ -24,6 +24,8 @@ public class CorsConfig {
         configuration.setMaxAge(3600L);
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        // REQ-79894896：A2A 对外入口只供服务端之间调用，不参与跨域。先于 /** 登记，带 Origin 的请求按无效的跨域请求拒绝。
+        source.registerCorsConfiguration("/a2a/**", new CorsConfiguration());
         source.registerCorsConfiguration("/**", configuration);
         return source;
     }

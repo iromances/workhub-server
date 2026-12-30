@@ -54,10 +54,11 @@ class SignalIncidentControllerTest {
     }
 
     private static SignalModels.SignalIncidentResponse incident(long id) {
-        return new SignalModels.SignalIncidentResponse(id, "LOG", "ELK", null, null, "fp-" + id, "BL000012", "PROD", "demo-pay",
+        return new SignalModels.SignalIncidentResponse(id, new SignalModels.SignalEventSummary(1L, 5L, 3L, 1L, 11L, 2L, T0),
+                "LOG", "ELK", null, null, "fp-" + id, "BL000012", "PROD", "demo-pay",
                 "ACTIVE", "NEW", T0, T0, 3L, 2, 10L, "订单 123 扣款失败", "java.lang.IllegalStateException", "com.demo.pay.PayService.deduct",
                 "cn.demo.PayService", "订单 <N> 扣款失败", null, 99L, null, null, null, null, true, 1, null, null, null, null,
-                null, null, null, T0);
+                null, null, null, T0, "ACTIVE", 0, 0, null, null, null, null, null, null);
     }
 
     @Test
@@ -70,6 +71,9 @@ class SignalIncidentControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(11))
                 .andExpect(jsonPath("$.data.items[0].id").value(5))
+                .andExpect(jsonPath("$.data.items[0].summary.eventId").value(1))
+                .andExpect(jsonPath("$.data.items[0].summary.totalSignalCount").value(11))
+                .andExpect(jsonPath("$.data.items[0].summary.mergedCount").value(1))
                 .andExpect(jsonPath("$.data.items[0].fingerprint").value("fp-5"))
                 .andExpect(jsonPath("$.data.items[0].pendingDispatch").value(true))
                 .andExpect(jsonPath("$.data.items[0].messageTemplate").value("订单 <N> 扣款失败"));
@@ -81,13 +85,27 @@ class SignalIncidentControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(0));
 
-        var detail = new SignalModels.SignalIncidentDetail(incident(5), List.of(), List.of(incident(4)), List.of(), null);
+        var detail = new SignalModels.SignalIncidentDetail(incident(5), List.of(), List.of(incident(4)), List.of(), null, 1L);
         when(service.incident(5L)).thenReturn(detail);
         mockMvc.perform(get("/api/ops/signal-incidents/5"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.incident.id").value(5))
                 .andExpect(jsonPath("$.data.history[0].id").value(4))
                 .andExpect(jsonPath("$.data.currentBatch").doesNotExist());
+
+        when(service.history(5L, 2)).thenReturn(new SignalModels.Page<>(21, List.of(incident(1))));
+        mockMvc.perform(get("/api/ops/signal-incidents/5/history").param("page", "2"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(21))
+                .andExpect(jsonPath("$.data.items[0].id").value(1));
+    }
+
+    @Test
+    void resolvePassesCurrentOperatorAndReason() throws Exception {
+        when(service.resolve(5L, "已修复", "ops")).thenReturn(incident(5));
+        mockMvc.perform(post("/api/ops/signal-incidents/5/resolve").principal(new TestingAuthenticationToken("ops", null))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"已修复\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.phase").value("ACTIVE"));
+        verify(service).resolve(5L, "已修复", "ops");
     }
 
     @Test
@@ -187,7 +205,7 @@ class SignalIncidentControllerTest {
     private static SignalModels.SignalBatchResponse batch(Long id) {
         return new SignalModels.SignalBatchResponse(id, "BL000012", "PROD", "agent-1", "巡检员工甲", "conv-1",
                 "SIGNAL:BL000012:PROD:1:1", 1, "QUEUED", false, T0, null, null, "run-1", null, null, null, null, null,
-                List.of(new SignalModels.SignalBatchResponse.SignalBatchItem(1L, 5L, 1, "e1", "fp-5", "demo-pay", "ACTIVE", null, null)));
+                List.of(new SignalModels.SignalBatchResponse.SignalBatchItem(1L, 5L, 1, "e1", "fp-5", "demo-pay", "ACTIVE", null, null, "ACTIVE")));
     }
 
     @Test
@@ -240,6 +258,7 @@ class SignalIncidentControllerTest {
                 + " or hasAuthority('agent:signal-incident:view')";
         assertPermission("incidents", view, String.class, String.class, String.class, String.class, String.class, String.class, int.class, int.class);
         assertPermission("incident", view, long.class);
+        assertPermission("history", view, long.class, int.class);
         assertPermission("batches", view, String.class, String.class, String.class, int.class, int.class);
         assertPermission("batch", view, long.class);
         assertPermission("tasks", view, String.class, String.class, String.class, String.class, int.class, int.class);

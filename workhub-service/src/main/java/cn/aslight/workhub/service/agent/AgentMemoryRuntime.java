@@ -21,6 +21,10 @@ import static cn.aslight.workhub.service.agent.AgentMemoryFiles.*;
 /** 执行实例只持有本次投影及暂存区。数据库租约、版本、会话边界始终是授权依据。 */
 @Service
 public class AgentMemoryRuntime {
+    /** 写进降级轮次的指引：没有长期记忆可用，也不要尝试保存。 */
+    static final String DEGRADED_NOTICE = "本轮记忆存储不可用：不读取也不保存长期记忆，依据任务材料完成本轮。";
+    private static final String STORE_UNAVAILABLE = "MEMORY_STORE_UNAVAILABLE";
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(AgentMemoryRuntime.class);
     private final AgentMemoryStore store;
     private final AgentMapper mapper;
     private final AgentMemoryGrants grants;
@@ -106,6 +110,7 @@ public class AgentMemoryRuntime {
         try {
             return activate(run, tools, channel, guide);
         } catch (RuntimeException ex) {
+            if (storageUnavailable(ex)) storageState(run.id());
             // 激活事务已回滚，不把非法请求材料或授权凭证写进失败记录。
             try {
                 store.transaction(() -> {
@@ -123,9 +128,22 @@ public class AgentMemoryRuntime {
                     return null;
                 });
             } catch (RuntimeException ignored) {
-                org.slf4j.LoggerFactory.getLogger(getClass()).warn("记忆拒绝审计未提交，轮次={}", run.id());
+                log.warn("记忆拒绝审计未提交，轮次={}", run.id());
             }
             throw ex;
+        }
+    }
+
+    private static boolean storageUnavailable(RuntimeException error) {
+        return error instanceof AgentMemoryException memory && STORE_UNAVAILABLE.equals(memory.code());
+    }
+
+    /** 核验没通过时记一条存储状态：只有固定词和计数，用来区分标识缺失、登记未过期还是清单不符。 */
+    private void storageState(String runId) {
+        try {
+            log.warn("记忆存储核验未通过。runId={}, state={}", runId, store.storageState());
+        } catch (RuntimeException ex) {
+            log.warn("记忆存储核验未通过。runId={}, state=未取到({})", runId, ex.getClass().getSimpleName());
         }
     }
 
@@ -146,23 +164,36 @@ public class AgentMemoryRuntime {
         var message = mapper.findMessage(run.conversationId(), run.messageId());
         if (message == null || !run.id().equals(message.runId()) || !"ASSISTANT".equals(message.role())
                 || !run.agentId().equals(message.agentId())) throw denied();
-        Inputs inputs = inputs(queued);
+        // 存储核验不过时降级为不带记忆执行，只发生在启动这一刻；执行中途失效仍按原规则中止。
+        Context effective = queued;
+        Inputs inputs;
+        try {
+            inputs = inputs(queued);
+        } catch (AgentMemoryException unavailable) {
+            if (!queued.canRead() || !STORE_UNAVAILABLE.equals(unavailable.code())) throw unavailable;
+            storageState(run.id());
+            effective = queued.withoutMemory();
+            inputs = inputs(effective);
+            guide = guide + "\n\n" + DEGRADED_NOTICE;
+        }
         String policy = policy(tools, channel, guide);
-        String boundary = boundary(run, queued, policy, inputs);
+        String boundary = boundary(run, effective, policy, inputs);
         Context last = binding.lastRunId() == null ? null : mapper.memoryContext(binding.lastRunId());
         boolean reuse = last != null && "COMMITTED".equals(last.status())
                 && binding.conversationId().equals(last.conversationId())
                 && boundary.equals(binding.boundaryHash()) && boundary.equals(last.boundaryHash());
         int from = reuse ? binding.safeFromOrdinal() : Math.max(0, message.ordinal() - 1);
-        var ctx = new Context(run.id(), run.conversationId(), run.agentId(), queued.actorId(), queued.source(),
-                queued.sourceRef(), queued.memoryMode(), queued.lineCode(), queued.envCode(), boundary,
-                store.json.writeValueAsString(inputs.refs()), from, queued.canRead() ? inputs.snapshot().head().generation() : 0,
+        var ctx = new Context(run.id(), run.conversationId(), run.agentId(), effective.actorId(), effective.source(),
+                effective.sourceRef(), effective.memoryMode(), effective.lineCode(), effective.envCode(), boundary,
+                store.json.writeValueAsString(inputs.refs()), from, effective.canRead() ? inputs.snapshot().head().generation() : 0,
                 "ACTIVE", id(), lease(run));
-        var turn = new Turn(tools, ctx, binding, inputs, policy, channel, guide, reuse);
+        boolean degraded = effective != queued;
+        var turn = new Turn(tools, ctx, binding, inputs, policy, channel, guide, reuse, degraded);
         store.transaction(() -> {
             turn.lock();
             if (!queued.equals(mapper.memoryContext(run.id())) || mapper.activateMemoryContext(ctx) != 1) throw denied();
             turn.check();
+            if (degraded) turn.degraded(queued.memoryMode().name());
             return null;
         });
         return turn;
@@ -239,6 +270,8 @@ public class AgentMemoryRuntime {
         private final String channel;
         private final String guide;
         private final boolean reuse;
+        /** 存储核验不过而降级：本轮按 NONE 执行，记忆工具的写入按存储不可用拒绝。 */
+        private final boolean degraded;
         private final Map<String, Staged> staged = new LinkedHashMap<>();
         private AgentMemoryWorkspace workspace;
         private volatile String attempt;
@@ -248,7 +281,7 @@ public class AgentMemoryRuntime {
         private volatile String rejected;
 
         Turn(AgentToolContext tools, Context ctx, Binding binding, Inputs inputs, String policy, String channel,
-             String guide, boolean reuse) {
+             String guide, boolean reuse, boolean degraded) {
             this.tools = tools;
             this.ctx = ctx;
             this.binding = binding;
@@ -257,7 +290,11 @@ public class AgentMemoryRuntime {
             this.channel = channel;
             this.guide = guide;
             this.reuse = reuse;
+            this.degraded = degraded;
         }
+
+        /** 本轮实际使用的指引：降级轮次的指引末尾带一句说明。 */
+        String guide() { return guide; }
 
         private void lock() {
             for (String agentId : inputs.employees()) if (mapper.lockAgent(agentId) == null) throw denied();
@@ -275,7 +312,11 @@ public class AgentMemoryRuntime {
         /** 每次请求和工具操作都重新验证当前授权。撤销、到期、换租约或版本变化一律中止。 */
         void check() {
             progress();
-            if (!inputs.refs().equals(inputs(ctx).refs())) throw denied();
+            var now = inputs(ctx);
+            if (!inputs.refs().equals(now.refs())) {
+                concurrentSnapshot(now.snapshot());
+                if (!inputs.shared().equals(now.shared())) throw denied();
+            }
         }
 
         /** 流式输出仍逐次检查租约、账号、委派、源修订和到期时间，无需按字符重复解析全库清单。 */
@@ -283,6 +324,7 @@ public class AgentMemoryRuntime {
             try {
                 validateProgress();
             } catch (RuntimeException ex) {
+                if (storageUnavailable(ex)) storageState(ctx.runId());
                 rejected = failureCode(ex);
                 throw ex;
             }
@@ -295,7 +337,30 @@ public class AgentMemoryRuntime {
             if (!ctx.equals(mapper.memoryContext(ctx.runId())) || !lease(run).equals(ctx.leaseHash())
                     || !binding.equals(current) || !policy.equals(policy(tools, channel, guide))) throw denied();
             for (var shared : inputs.shared()) grants.requireCurrent(shared);
-            if (ctx.canRead() && !inputs.snapshot().head().equals(store.head(ctx.agentId()))) throw conflict("STALE_VERSION");
+            if (ctx.canRead() && !inputs.snapshot().head().equals(store.head(ctx.agentId()))) {
+                concurrentSnapshot(store.current(ctx.agentId()));
+            }
+        }
+
+        /** 只接受同员工普通会话的并发提交。跨代删除、迁移、管理端修订、授权变化仍拒绝。 */
+        private void concurrentSnapshot(Snapshot now) {
+            if (!AgentConversationEntity.USER.equals(ctx.source()) || now == null || inputs.snapshot() == null)
+                throw conflict("STALE_VERSION");
+            String version = now.head().currentVersionId();
+            String base = inputs.snapshot().head().currentVersionId();
+            for (int count = 0; !Objects.equals(version,base); count++) {
+                if (version == null || count >= 100) throw conflict("STALE_VERSION");
+                var edit = mapper.memoryVersion(ctx.agentId(),version);
+                if (edit == null || !"CHAT".equals(edit.origin()) || edit.runId() == null) throw conflict("STALE_VERSION");
+                var other = mapper.memoryContext(edit.runId());
+                if (other == null || !AgentConversationEntity.USER.equals(other.source())
+                        || !ctx.agentId().equals(other.agentId()) || !"COMMITTED".equals(other.status()))
+                    throw conflict("STALE_VERSION");
+                version = edit.parentId();
+            }
+            for (var old : inputs.snapshot().visible(ctx.scope())) {
+                if (now.byId(old.entry().entryId()) == null) throw denied();
+            }
         }
 
         String selection(String question, int baseLength) {
@@ -335,6 +400,9 @@ public class AgentMemoryRuntime {
         Path root() { return workspace.root(); }
         Path socketDirectory() throws java.io.IOException { return workspace.socketDirectory(); }
 
+        /** 技能清单由上层在建本轮目录之前解析好，目录建好之后、启动 CLI 之前写进去。 */
+        void skills(List<AgentMemoryWorkspace.Skill> skills) { if (!skills.isEmpty()) workspace.skills(skills); }
+
         synchronized void started(String attempt) {
             check();
             this.attempt = attempt;
@@ -357,6 +425,9 @@ public class AgentMemoryRuntime {
         }
 
         String cliApiKey() { check(); return runs.cliApiKey(ctx.runId()); }
+
+        /** REQ-d3447596：本轮实际使用的密钥来源；未装配解析器时为空，沿用通道原有的密钥。 */
+        cn.aslight.workhub.service.ai.ResolvedAiKey aiCredential() { check(); return runs.aiCredential(ctx.runId()); }
 
         void authorizeRequest() { checkAttempt(mapper.findRun(ctx.runId())); }
 
@@ -382,6 +453,7 @@ public class AgentMemoryRuntime {
 
         private synchronized Map<String, Object> stage(String name, Body body) {
             checkAttempt(mapper.findRun(ctx.runId()));
+            if (degraded) throw unavailable();
             if (!workspace.writable()) throw denied();
             if (body == null && inputs.snapshot().find(ctx.scope(), name) == null) throw missing();
             Staged op = staged.computeIfAbsent(name, key -> new Staged(id(), body));
@@ -403,10 +475,9 @@ public class AgentMemoryRuntime {
             return changes;
         }
 
-        private Candidate prepare(Map<String, Body> changes) {
+        private Candidate prepare(Map<String, Body> changes, Snapshot snapshot) {
             if (changes.isEmpty()) return null;
             if (!workspace.writable()) throw denied();
-            var snapshot = inputs.snapshot();
             var next = new ArrayList<>(snapshot.items());
             changes.forEach((name, body) -> {
                 Item old = snapshot.find(ctx.scope(), name);
@@ -422,32 +493,54 @@ public class AgentMemoryRuntime {
             check();
             try {
                 var changes = changes();
-                var candidate = prepare(changes);
-                pendingSession = workspace == null || candidate != null ? null : workspace.saveSession();
-                store.transaction(() -> {
-                    lock();
-                    check();
-                    long generation = candidate == null ? ctx.generation() : store.publish(candidate,
-                            Map.of("operationId", ctx.executionId(), "source", ctx.source(), "scope", scopeKey(ctx.scope()),
-                                    "changedCount", changes.size()));
-                    Binding next = new Binding(binding.conversationId(), binding.agentId(), binding.lineCode(),
-                            binding.envCode(), ctx.runId(), ctx.boundaryHash(), ctx.safeFromOrdinal(), pendingSession, binding.version());
-                    if (mapper.updateMemoryBinding(next) != 1
-                            || mapper.finishMemoryContext(ctx.runId(), ctx.executionId(), "COMMITTED") != 1) {
-                        throw conflict("STALE_VERSION");
-                    }
-                    event("MEMORY_COMMITTED", generation, changes.size(), "OK");
-                    finishChat.run();
-                    var completed = mapper.findRun(ctx.runId());
-                    if (completed == null || !"COMPLETED".equals(completed.status())) throw conflict("INVALID_STATE");
-                    return null;
-                });
+                pendingSession = workspace == null || !changes.isEmpty() ? null : workspace.saveSession();
+                // 文件准备在事务外。提交时发现指针前移，只重新合并记忆，不重跑模型或业务动作。
+                for (int retry = 0; ; retry++) {
+                    if (retry > 10) throw conflict("STALE_VERSION");
+                    var current = changes.isEmpty() ? inputs.snapshot() : store.current(ctx.agentId());
+                    if (!changes.isEmpty() && !current.head().equals(inputs.snapshot().head())) concurrentSnapshot(current);
+                    var merged = new LinkedHashMap<>(changes);
+                    merged.keySet().removeIf(name -> !Objects.equals(inputs.snapshot().find(ctx.scope(), name),
+                            current.find(ctx.scope(),name)));
+                    var candidate = prepare(merged, current);
+                    boolean saved = store.transaction(() -> {
+                        lock();
+                        if (!changes.isEmpty() && !current.head().equals(mapper.lockMemoryHead(ctx.agentId()))) return false;
+                        check();
+                        long generation = candidate == null ? ctx.generation() : store.publish(candidate,
+                                Map.of("operationId", ctx.executionId(), "source", ctx.source(), "scope", scopeKey(ctx.scope()),
+                                        "changedCount", merged.size()));
+                        if (merged.size() != changes.size()) {
+                            runs.recordToolEvent(ctx.runId(), AgentChatControl.PARTIAL, "CHAT_PARTIAL",
+                                    Map.of("reason","MEMORY_CONFLICT","notice","另一会话更新了同一条记忆。已保留对方版本，本次冲突内容未写入。"));
+                        }
+                        Binding next = new Binding(binding.conversationId(), binding.agentId(), binding.lineCode(),
+                                binding.envCode(), ctx.runId(), ctx.boundaryHash(), ctx.safeFromOrdinal(), pendingSession, binding.version());
+                        if (mapper.updateMemoryBinding(next) != 1
+                                || mapper.finishMemoryContext(ctx.runId(), ctx.executionId(), "COMMITTED") != 1) {
+                            throw conflict("STALE_VERSION");
+                        }
+                        event("MEMORY_COMMITTED", generation, merged.size(), "OK");
+                        finishChat.run();
+                        var completed = mapper.findRun(ctx.runId());
+                        if (completed == null || !"COMPLETED".equals(completed.status())) throw conflict("INVALID_STATE");
+                        return true;
+                    });
+                    if (saved) break;
+                }
                 committed = true;
                 AgentMemoryWorkspace.removeSession(store, ctx, binding.sessionStore());
             } catch (RuntimeException ex) {
                 rejected = ex instanceof AgentMemoryException memory ? memory.code() : "COMMIT_ABORTED";
                 throw ex;
             }
+        }
+
+        /** 降级留痕：记下入队时的模式和原因码，不带条目名称或正文。 */
+        private void degraded(String mode) {
+            event("MEMORY_DEGRADED", ctx.generation(), 0, STORE_UNAVAILABLE);
+            store.audit(ctx.agentId(), "MEMORY_DEGRADED", tools.requestedBy(),
+                    Map.of("runId", ctx.runId(), "reasonCode", STORE_UNAVAILABLE, "mode", mode));
         }
 
         private void event(String kind, long generation, int count, String reason) {

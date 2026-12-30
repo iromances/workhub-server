@@ -20,6 +20,10 @@ public final class AiUseCaseDefinitions {
     public static final String AGENT_CHAT_CONTEXT = "agent.chat.context";
     public static final String MCP_RISK_REVIEW = "mcp.risk.review";
     public static final String PROVIDER_SMOKE = "system.provider.smoke";
+    /** REQ-e28a2785：按需求和技能提取测试点；专业经验在技能里（{@code skills} 变量）。 */
+    public static final String TEST_POINT_GENERATE = "intake.test-point.generate";
+    /** REQ-e28a2785：按需求和已确认的测试点编写用例。 */
+    public static final String TEST_CASE_GENERATE = "intake.test-case.generate";
 
     private static final Set<String> STRUCTURED_EXTRACT_VARIABLES = Set.of(
             "sourceChannel", "manualNotes", "attachmentList", "attachmentSummaries");
@@ -43,6 +47,10 @@ public final class AiUseCaseDefinitions {
     private static final Set<String> MCP_RISK_REVIEW_VARIABLES = Set.of(
             "callerName", "clientName", "clientTier", "toolName", "capabilityGroup",
             "businessLine", "environment", "argumentsJson", "customPolicy");
+    private static final Set<String> TEST_POINT_GENERATE_VARIABLES = Set.of(
+            "requirementTitle", "requirementSummary", "clarification", "workItems", "involvedSystems", "skills");
+    private static final Set<String> TEST_CASE_GENERATE_VARIABLES = Set.of(
+            "requirementTitle", "requirementSummary", "clarification", "workItems", "involvedSystems", "testPoints", "skills");
 
     private static final Map<String, Definition> DEFINITIONS;
 
@@ -67,6 +75,11 @@ public final class AiUseCaseDefinitions {
                 Set.of("API", "CLI"), allCliTypes, AGENT_CHAT_CONTEXT_VARIABLES));
         definitions.put(MCP_RISK_REVIEW, new Definition(MCP_RISK_REVIEW, "MCP 高风险调用审查", Capability.MODEL_ONLY,
                 Set.of("API", "CLI"), allCliTypes, MCP_RISK_REVIEW_VARIABLES));
+        // REQ-e28a2785：两个场景都不需要工具，只看模型；提示词里留了 ${skills}，由技能中心解析后填进去
+        definitions.put(TEST_POINT_GENERATE, new Definition(TEST_POINT_GENERATE, "测试点提取", Capability.MODEL_ONLY,
+                Set.of("API", "CLI"), allCliTypes, TEST_POINT_GENERATE_VARIABLES));
+        definitions.put(TEST_CASE_GENERATE, new Definition(TEST_CASE_GENERATE, "用例编写", Capability.MODEL_ONLY,
+                Set.of("API", "CLI"), allCliTypes, TEST_CASE_GENERATE_VARIABLES));
         DEFINITIONS = Map.copyOf(definitions);
     }
 

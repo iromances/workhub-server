@@ -113,7 +113,7 @@ public class AgentOrganizationService {
         var actor = access.actor(user);
         actor.require("agent:view");
         var agent = requireAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentManage(actor, agent);
         // 能读到这段关系的归属人与 agent:manage 都可以解除；添加下属还要对所选员工有管理权，由添加接口另行校验。
         boolean editable = agent.ownerName().equals(actor.name()) || actor.has("agent:manage");
         return new AgentOrganizationResponse(superiorViews(agentId), subordinateViews(agentId),
@@ -129,8 +129,8 @@ public class AgentOrganizationService {
         var subordinate = requireAgent(request.agentId());
         if (superior.id().equals(subordinate.id())) throw new IllegalArgumentException("不能把自己设为自己的下属");
         // 没有管理权的归属人只能在自己名下的员工之间建立关系，不能单方面让自己的员工成为别人的上级或下属。
-        access.requireAgent(actor, superior);
-        access.requireAgent(actor, subordinate);
+        access.requireAgentManage(actor, superior);
+        access.requireAgentManage(actor, subordinate);
         // 按标识升序锁定两名员工，同一对员工的并发添加因此串行。
         for (String id : Stream.of(superior.id(), subordinate.id()).sorted().toList()) {
             if (agents.lockAgent(id) == null) throw new IllegalArgumentException("数字员工不存在");
@@ -181,7 +181,7 @@ public class AgentOrganizationService {
     public void remove(String agentId, String relationId, String user) {
         var actor = access.actor(user);
         actor.require("agent:view");
-        access.requireAgent(actor, requireAgent(agentId));
+        access.requireAgentManage(actor, requireAgent(agentId));
         var relation = relations.find(relationId);
         if (relation == null || !(agentId.equals(relation.superiorAgentId()) || agentId.equals(relation.subordinateAgentId()))) {
             throw new IllegalArgumentException("组织关系不存在");

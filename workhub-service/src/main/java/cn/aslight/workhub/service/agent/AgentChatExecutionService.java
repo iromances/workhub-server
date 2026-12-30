@@ -2,6 +2,9 @@ package cn.aslight.workhub.service.agent;
 
 import cn.aslight.workhub.config.McpProperties;
 import cn.aslight.workhub.dao.agent.AgentMapper;
+import cn.aslight.workhub.mcp.security.ServerFileContentMasker;
+import cn.aslight.workhub.model.agent.AgentChatFeedback.Input;
+import cn.aslight.workhub.service.ai.AiGatewayResult;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentProviderBinding;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
@@ -14,6 +17,7 @@ import cn.aslight.workhub.service.ai.CliTaskLaunch;
 import cn.aslight.workhub.service.ai.ZCodeCliClient;
 import cn.aslight.workhub.service.ai.ZCodeChatConversation;
 import cn.aslight.workhub.service.collaboration.PatrolExecution;
+import cn.aslight.workhub.service.skill.SkillResolveService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -28,6 +32,11 @@ import java.net.UnknownHostException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ExecutionException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -69,6 +78,9 @@ public class AgentChatExecutionService {
     private final AgentCliLauncher launcher;
     private PatrolExecution patrol;
     private AgentChatProgress progress;
+    @Autowired
+    AgentChatControl control;
+    private SkillResolveService skills;
 
     @Autowired
     void setProgress(AgentChatProgress progress) {
@@ -78,6 +90,12 @@ public class AgentChatExecutionService {
     @Autowired
     void setPatrolExecution(PatrolExecution patrol) {
         this.patrol = patrol;
+    }
+
+    /** 技能中心（REQ-e28a2785）。没有接入时这一轮不带技能，和引入技能之前的行为一致。 */
+    @Autowired
+    void setSkillResolver(SkillResolveService skills) {
+        this.skills = skills;
     }
 
     @Autowired
@@ -142,10 +160,14 @@ public class AgentChatExecutionService {
         if (controlled) {
             if (!"API".equals(provider.getChannelType())) throw new IllegalStateException("受控执行不可使用共享工位");
             if (patrol == null || !patrol.start(run)) throw new IllegalStateException("受控执行缺少有效协作轮次");
-            apiTurn(run, owner, context, patrol.prompt(run, context.spec().objective()), null);
+            apiTurn(run, owner, context, patrol.prompt(run, context.spec().objective()), null, List.of());
             return;
         }
         boolean api = "API".equals(provider.getChannelType());
+        boolean interactive = control != null && !conversation.isSystem();
+        if (interactive && !control.ready(runId, owner)) return;
+        var extra = interactive ? control.take(runId, owner)
+                : List.<Input>of();
         if (!api && !"CLI".equals(provider.getChannelType())) {
             store.finish(runId, owner, "WAITING_RESOURCE", null, "对话执行不支持所选 AI 通道");
             return;
@@ -155,11 +177,14 @@ public class AgentChatExecutionService {
         String guide = workspaces.prepareAgentsMd(agent, context, channel);
         String identity = api ? "API" : cliTypeOf(provider) + "/" + channel;
         try (var turn = memory.runtime().open(run, context, identity, guide)) {
-            if (!conversation.isSystem() && progress != null) progress.begin(run, api);
+            if (!conversation.isSystem() && progress != null) progress.begin(run, api || !"ZCODE".equals(cliTypeOf(provider)));
+            // 存储核验不过时本轮降级为不带记忆，指引末尾带一句说明
+            String effective = turn.guide();
             if (api) {
-                apiTurn(run, owner, context, prompt(context, turn, guide, true), turn);
+                apiTurn(run, owner, context, prompt(context, turn, effective, true)
+                        + AgentChatControl.additions(extra), turn, extra);
             } else {
-                cliTurn(run, owner, provider, conversation, guide, context, turn);
+                cliTurn(run, owner, provider, conversation, effective, context, turn, extra);
             }
         }
     }
@@ -179,7 +204,7 @@ public class AgentChatExecutionService {
 
     /** 两类 API 轮次共用模型快照校验与回执，只有受控轮次按协作契约提交成果。 */
     private void apiTurn(AgentRunEntity run, String owner, AgentToolContext context, String prompt,
-                         AgentMemoryRuntime.Turn turn) {
+                         AgentMemoryRuntime.Turn turn, List<Input> extra) {
         String runId = run.id();
         if (prompt.length() > 180_000) {
             store.finish(runId, owner, "FAILED", null, "对话上下文超过上限，请开启新会话或精简历史");
@@ -197,9 +222,21 @@ public class AgentChatExecutionService {
                 throw denied;
             }
         }
-        var answer = gateway.executeAgentApi(new AiAgentApiRequest(context.configuration().providerConfigId(),
+        // REQ-d3447596：执行开始时解析一次本轮的密钥；来源是公共或个人密钥时覆盖接入配置的密钥，与发起人是谁无关。
+        var credential = store.aiCredential(runId);
+        var apiRequest = new AiAgentApiRequest(context.configuration().providerConfigId(),
                 context.configuration().model(), prompt, timeout, binding.configurationVersion(), binding.apiProtocol(),
-                context.spec().reasoningLevel()));
+                context.spec().reasoningLevel(), credential != null && credential.overrides() ? credential.key() : null);
+        AiGatewayResult answer;
+        try {
+            answer = turn == null || control == null || !control.ordinary(run) ? gateway.executeAgentApi(apiRequest)
+                    : streamReply(run,owner,apiRequest,turn,extra);
+        } catch (RuntimeException failure) {
+            boolean interrupted = Thread.interrupted();
+            try { store.endModel(runId, owner, step, Map.of("succeeded", false, "reasonCode", "STREAM_INTERRUPTED")); }
+            finally { if (interrupted) Thread.currentThread().interrupt(); }
+            throw failure;
+        }
         Map<String, Object> receipt = new LinkedHashMap<>();
         receipt.put("succeeded", answer.succeeded());
         receipt.put("model", answer.model());
@@ -227,10 +264,70 @@ public class AgentChatExecutionService {
         else turn.finish(finish);
     }
 
+    /** 普通纯文本 API 没有外部工具副作用。收到补充时关闭旧推理流，以更新后的输入继续本轮。 */
+    private AiGatewayResult streamReply(AgentRunEntity run, String owner,
+            AiAgentApiRequest request, AgentMemoryRuntime.Turn turn,
+            List<Input> extra) {
+        var prompt = new StringBuilder(request.prompt());
+        var pending = new ArrayList<>(extra);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            while (true) {
+                var inputs = List.copyOf(pending);
+                var active = new AtomicBoolean(true);
+                var received = new AtomicBoolean();
+                var fragment = new AtomicReference<String>();
+                var startedAt = Instant.now();
+                var next = new AiAgentApiRequest(request.providerConfigId(),request.model(),prompt.toString(),
+                        request.timeoutSeconds(),request.expectedProviderVersion(),request.expectedApiProtocol(),
+                        request.reasoningLevel(),request.apiKeyOverride());
+                var future = executor.submit(() -> gateway.streamAgentApi(next, text -> {
+                    if (!active.get()) return;
+                    turn.progress();
+                    if (received.compareAndSet(false,true))
+                        for (var input : inputs) control.receipt(run.id(),owner,input.id(),true);
+                    if (active.get()) {
+                        fragment.set(text);
+                        broadcaster.publish(run.id(), AgentRunEventBroadcaster.ChatEvent.delta(run.messageId(), text));
+                    }
+                }));
+                try {
+                    while (true) {
+                        try {
+                            var answer = future.get(250,TimeUnit.MILLISECONDS);
+                            if (answer.succeeded() && !received.get())
+                                for (var input : inputs) control.receipt(run.id(),owner,input.id(),true);
+                            return answer;
+                        } catch (TimeoutException waiting) {
+                            turn.progress();
+                            if (mapper.pendingChatInputs(run.id()) == 0) continue;
+                            var more = control.take(run.id(),owner);
+                            if (more.isEmpty()) continue;
+                            active.set(false);
+                            future.cancel(true);
+                            if (progress != null) progress.interruptedReply(run, startedAt, fragment.get());
+                            prompt.append(AgentChatControl.additions(more));
+                            if (prompt.length() > 180_000) throw new IllegalArgumentException("补充后上下文超出长度限制");
+                            pending.addAll(more);
+                            break;
+                        }
+                    }
+                } finally {
+                    active.set(false);
+                    future.cancel(true);
+                }
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AgentRunStore.StopRequested("已停止模型响应");
+        } catch (ExecutionException ex) {
+            throw new IllegalStateException("模型响应未完成", ex);
+        }
+    }
+
     /** CLI 通道：续接或回放重建；取消/失败异常上抛，由协调器按既有口径 finish。 */
     private void cliTurn(AgentRunEntity run, String owner, AiProviderConfigEntity provider,
                          AgentConversationEntity conversation, String agentsMd, AgentToolContext context,
-                         AgentMemoryRuntime.Turn turn) {
+                         AgentMemoryRuntime.Turn turn, List<Input> extra) {
         String runId = run.id();
         var matches = protocols.stream().filter(protocol -> protocol.supports(provider)).toList();
         if (matches.size() != 1) {
@@ -239,6 +336,8 @@ public class AgentChatExecutionService {
         }
         AgentCliProtocol protocol = matches.getFirst();
         store.requireActive(runId, owner);
+        // REQ-d3447596：私有员工的密钥在执行开始前解析；归属人未登记（NONE）在这里失败，不启动 CLI 进程与中继。
+        store.aiCredential(runId);
         if (mcpToken() == null) {
             // 未配置 workhub.mcp.access-token / WORKHUB_MCP_ACCESS_TOKEN：本轮不接入 workhub_task，模型只能用 CLI 原生能力。
             log.info("Agent chat turn runs without workhub_task MCP: no access token configured. runId={}", runId);
@@ -250,16 +349,32 @@ public class AgentChatExecutionService {
             preflightFailed(runId, owner, ex.getMessage());
             return;
         }
+        // 技能要在建本轮目录之前解析好（Design 3.5 ①）：员工绑定的，加这次运行来源自带的。
+        var skillFiles = resolveSkills(run, conversation);
         String nativeSessionId = conversation.nativeSessionId();
         if (StringUtils.hasText(nativeSessionId) && cliType.equals(conversation.cliType())
                 && turn.canResume() && turn.workspace(cliType, true)) {
+            turn.skills(skillFiles);
             if (launchCliTurn(context, owner, protocol, provider, nativeSessionId,
-                    context.spec().objective(), turn) == Outcome.DONE) return;
+                    context.spec().objective(), turn, extra) == Outcome.DONE) return;
         }
         turn.workspace(cliType, false);
+        turn.skills(skillFiles);
         String message = prompt(context, turn, agentsMd, !"ZCODE".equals(cliType));
-        if (launchCliTurn(context, owner, protocol, provider, null, message, turn) != Outcome.DONE) {
+        if (launchCliTurn(context, owner, protocol, provider, null, message, turn, extra) != Outcome.DONE) {
             throw new IllegalStateException("CLI 未能创建对话会话");
+        }
+    }
+
+    /** 技能是锦上添花：解析出错不让整轮运行失败，记一笔后照常运行。 */
+    private List<AgentMemoryWorkspace.Skill> resolveSkills(AgentRunEntity run, AgentConversationEntity conversation) {
+        if (skills == null) return List.of();
+        try {
+            return skills.forRun(run.agentId(), conversation.source(), conversation.sourceRef(), run.requestedBy()).stream()
+                    .map(skill -> new AgentMemoryWorkspace.Skill(skill.skillCode(), SkillResolveService.toFile(skill))).toList();
+        } catch (RuntimeException ex) {
+            log.warn("技能解析失败，本轮不带技能。runId={}, agentId={}, 原因类型={}", run.id(), run.agentId(), ex.getClass().getSimpleName());
+            return List.of();
         }
     }
 
@@ -268,20 +383,40 @@ public class AgentChatExecutionService {
      * 平台不重试、消息不能重发，定时巡检的任务会一直排队（2026-12-20 保费分期 08:00 的轮次）。
      */
     private void preflightFailed(String runId, String owner, String reason) {
+        log.warn("Agent chat turn failed before the CLI started. runId={}, reason={}", runId, reason);
         store.finish(runId, owner, "FAILED", null, reason);
     }
 
     private enum Outcome { DONE, RESUME_FALLBACK }
 
     private static void logCliFailure(ChatConversation chat, String cause, long started, Integer exit) {
-        String phase = chat instanceof ZCodeChatConversation zcode ? zcode.protocolPhase() : "OTHER";
-        log.warn("Agent CLI failure cause={} phase={} exit={} elapsedMs={}", cause, phase, exit,
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        logCliFailure(chat, cause, started, exit, null);
+    }
+
+    /** failure 是协议读写线程抛出的异常：只记异常类别和脱敏、截断后的说明，不记 CLI 原文。 */
+    private static void logCliFailure(ChatConversation chat, String cause, long started, Integer exit, Exception failure) {
+        log.warn("Agent CLI failure cause={} phase={} exit={} elapsedMs={} reason={}", cause, protocolPhase(chat), exit,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), failureReason(failure));
+    }
+
+    /** 协议走到哪一步失败的：建会话、发消息还是运行中。 */
+    private static String protocolPhase(ChatConversation chat) {
+        return chat instanceof ZCodeChatConversation zcode ? zcode.protocolPhase() : "OTHER";
+    }
+
+    /** 说明是 WorkHub 自己的固定文案或 JSON 解析错误；仍过一遍掩码器并截断，避免带出临时凭据或整段输出。 */
+    private static String failureReason(Exception failure) {
+        if (failure == null) return "";
+        String detail = failure.getMessage() == null ? "" : failure.getMessage();
+        detail = new ServerFileContentMasker().mask(detail).replaceAll("\\s+", " ").trim();
+        if (detail.length() > 160) detail = detail.substring(0, 160) + "…";
+        return failure.getClass().getSimpleName() + (detail.isBlank() ? "" : "：" + detail);
     }
 
     /** 单次 CLI 轮次生命周期：beginNative→启动→读写循环→endNative→finishChat；resume 失败返回兜底信号。 */
     private Outcome launchCliTurn(AgentToolContext context, String owner, AgentCliProtocol protocol, AiProviderConfigEntity provider,
-                                  String resumeSessionId, String message, AgentMemoryRuntime.Turn turn) {
+                                  String resumeSessionId, String message, AgentMemoryRuntime.Turn turn,
+                                  List<Input> extra) {
         String runId = context.runId();
         String attempt = "chat:" + java.util.UUID.randomUUID();
         AgentCliLauncher.Prepared prepared = null;
@@ -294,13 +429,25 @@ public class AgentChatExecutionService {
         try {
             var run = store.get(runId);
             events = new CliEvents(run, owner, attempt, turn);
+            boolean interactive = control != null && control.ordinary(run);
+            if (interactive) {
+                events.initial = extra;
+                String guidance = events.timeline && "ZCODE".equals(cliTypeOf(provider)) && mcpToken() != null
+                        ? "需要使用工具时（包括只读查询），若提供了 report_chat_progress，第一步必须单独调用它，"
+                        + "用一句自然中文向用户说明马上要做什么，然后再执行其他工具。收到用户补充后，"
+                        + "在下一次操作前用它简短说明计划的变化。只报告关键进展，报告失败或工具不可用时继续任务，不重试。"
+                        : "复杂任务在首次操作前用一句简短的公开说明告知用户下一步，有实质进展或收到补充时及时回应。";
+                message = guidance + "不要输出内部推理、凭据或命令细节。无需工具时直接回答。\n"
+                        + message + AgentChatControl.additions(extra);
+            }
             try {
                 prepared = launcher.prepare(protocol, provider, context, turn, resumeSessionId, message,
                         mcpUrl(run.toolToken()), AgentMcpAuthentication.issue(mcpToken(), run), events);
             } catch (IOException | IllegalArgumentException ex) {
                 turn.reject(ex instanceof AgentMemoryException memoryError ? memoryError.code() : "CLI_PREFLIGHT");
-                preflightFailed(runId, owner, ex instanceof AgentMemoryException ? ex.getMessage()
-                        : "CLI 预检失败，未启动本轮进程");
+                // 预检异常里是真实原因（例如 Node 版本不满足、Provider 定义缺失），要写进失败原因，不能只剩一句“预检失败”
+                preflightFailed(runId, owner, ex instanceof AgentMemoryException memoryError ? memoryError.getMessage()
+                        : AgentFailureReason.describe("CLI 预检失败，未启动本轮进程", ex));
                 return Outcome.DONE;
             }
             CliTaskLaunch launch = prepared.launch();
@@ -330,29 +477,44 @@ public class AgentChatExecutionService {
                 } catch (Exception ex) { readerFailure.set(ex); }
             });
             // CLI 轮次不设截止时间：运行到进程自行结束或使用者停止（停止请求经心跳中断本线程，finally 停掉进程树）。
-            while (process.isAlive()) {
-                process.descendants().forEach(child -> descendants.put(child.pid(), child));
-                turn.progress();
-                if (readerFailure.get() != null) {
-                    logCliFailure(conversation, "PROTOCOL", started, null);
-                    if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
-                    throw new IllegalStateException("CLI 协议执行失败");
+            // 同机补充提交后立即唤醒，合并突发信号。保留轮询以覆盖跨实例提交与订阅前的竞态。
+            var wake = new java.util.concurrent.ArrayBlockingQueue<Boolean>(1);
+            try (var subscription = interactive && conversation instanceof ZCodeChatConversation
+                    ? broadcaster.subscribe(runId, event -> {
+                        if ("feedback".equals(event.name())) wake.offer(true);
+                    }) : null) {
+                while (process.isAlive()) {
+                    process.descendants().forEach(child -> descendants.put(child.pid(), child));
+                    turn.progress();
+                    if (interactive && conversation instanceof ZCodeChatConversation z && z.canSteer()
+                            && mapper.pendingChatInputs(runId) > 0) {
+                        for (var item : control.take(runId, owner)) {
+                            if (!z.steer(item.id(), item.content())) control.receipt(runId,owner,item.id(),false);
+                        }
+                    }
+                    if (readerFailure.get() != null) {
+                        logCliFailure(conversation, "PROTOCOL", started, null, readerFailure.get());
+                        if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
+                        // 读协议线程的异常才是真实原因（例如上游限流），挂在 cause 上，由最外层写进轮次的失败原因
+                        throw new IllegalStateException("CLI 协议执行失败", readerFailure.get());
+                    }
+                    if (subscription == null) process.waitFor(200, TimeUnit.MILLISECONDS);
+                    else wake.poll(200, TimeUnit.MILLISECONDS);
                 }
-                process.waitFor(200, TimeUnit.MILLISECONDS);
             }
             processConfirmedStopped = AgentCliProcessProbe.stopTree(process, descendants);
             reader.join(1000);
             writer.join(1000);
             if (!processConfirmedStopped || reader.isAlive() || writer.isAlive()) throw new IllegalStateException("CLI 的停止结果尚未确认");
-            if (readerFailure.get() != null) {
-                logCliFailure(conversation, "PROTOCOL", started, process.exitValue());
-                if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
-                throw new IllegalStateException("CLI 未返回有效协议结果");
-            }
-            if (process.exitValue() != 0) {
-                logCliFailure(conversation, "EXIT", started, process.exitValue());
-                throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue());
-            }
+                if (readerFailure.get() != null) {
+                    logCliFailure(conversation, "PROTOCOL", started, process.exitValue(), readerFailure.get());
+                    if (conversation.resumeFailed()) throw new ResumeFallbackSignal(readerFailure.get());
+                    throw new IllegalStateException("CLI 未返回有效协议结果", readerFailure.get());
+                }
+                if (process.exitValue() != 0) {
+                    logCliFailure(conversation, "EXIT", started, process.exitValue());
+                    throw new IllegalStateException("CLI 执行失败，退出码 " + process.exitValue() + "（阶段 " + protocolPhase(conversation) + "）");
+                }
             String text = conversation.resultText();
             turn.stopped(true);
             prepared.close();
@@ -409,12 +571,21 @@ public class AgentChatExecutionService {
     private String replayTranscript(AgentMemoryRuntime.Turn turn) {
         var accepted = new ArrayList<String>();
         int total = 0;
-        for (var pair : turn.history()) {
+        var history = turn.history();
+        var inputs = new HashMap<String, List<Input>>();
+        if (control != null && !history.isEmpty()) {
+            for (var input : mapper.inputsForRuns(history.stream().map(pair -> pair.runId()).toList())) {
+                if ("DELIVERED".equals(input.status())) inputs.computeIfAbsent(input.runId(), k -> new ArrayList<>()).add(input);
+            }
+        }
+        for (var pair : history) {
             if (!StringUtils.hasText(pair.question()) || !StringUtils.hasText(pair.answer())) continue;
-            int length = pair.question().length() + pair.answer().length() + 64;
+            String question = pair.question();
+            question += AgentChatControl.additions(inputs.getOrDefault(pair.runId(),List.of()));
+            int length = question.length() + pair.answer().length() + 64;
             if (total + length > REPLAY_BUDGET_CHARS) break;
             total += length;
-            accepted.add("使用者：" + pair.question() + "\n\n数字员工：" + pair.answer() + "\n\n");
+            accepted.add("使用者：" + question + "\n\n数字员工：" + pair.answer() + "\n\n");
         }
         return String.join("", accepted.reversed());
     }
@@ -478,6 +649,21 @@ public class AgentChatExecutionService {
             this.owner = owner;
             this.attempt = attempt;
             this.messageId = run.messageId();
+        }
+
+        private List<Input> initial = List.of();
+
+        @Override public void started() {
+            if (timeline) progress.modelStarted(run, attempt);
+            for (var input : initial) steeringReceipt(input.id(), true);
+        }
+
+        @Override public void steeringAccepted(String id) {
+            if (control != null) control.accepted(runId, owner, id);
+        }
+
+        @Override public void steeringReceipt(String id, boolean delivered) {
+            if (control != null) control.receipt(runId,owner,id,delivered);
         }
 
         @Override public void publicSummary(String id, String text) {

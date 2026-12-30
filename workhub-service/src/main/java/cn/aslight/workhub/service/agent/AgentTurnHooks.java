@@ -15,7 +15,8 @@ import org.springframework.stereotype.Service;
  *    自动建成迭代工单（v2.2，{@link IterationTicketService#ingestReport}）；
  * 2. TICKET_DEV——迭代工单开启自动 AI 开发后，按本轮交付核验结果自动回写分支/Commit/MR 并推进至「开发完成」；
  * 3. INTAKE_DEV——仍由需求提测的进度回写任务处理；
- * 4. IM_TASK（REQ-f28567e3）——把最终文本交回 IM 群（{@link cn.aslight.workhub.service.im.ImTaskService#settle}）。
+ * 4. AGENT_TASK（REQ-f28567e3）——把最终文本交回会话（{@link cn.aslight.workhub.service.im.ImTaskService#settle}）；
+ * 5. TEST_EXECUTE（REQ-e28a2785）——测试轮次自动执行结束后收口轮次（{@link cn.aslight.workhub.service.test.TestExecuteSettlement#settle}）。
  * 钩子在轮次完成事务之外尽力执行，失败只记日志，重试三次；各钩子对同一轮次幂等。
  */
 @Service
@@ -26,6 +27,10 @@ public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private AgentOrgTasks orgTasks;
+    /** REQ-79894896：A2A 任务的轮次结束后收尾；延迟注入，未配置时跳过（对账另由派发循环兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private A2aTasks a2aTasks;
     /** REQ-8537152e：信号核实批次的收口；延迟注入，未配置时跳过（对账另由归并任务兜底）。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
@@ -38,10 +43,14 @@ public class AgentTurnHooks {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private cn.aslight.workhub.service.ticket.TicketRecheckService ticketRecheck;
-    /** REQ-f28567e3：IM 任务的轮次结束后把结果交回 IM 群；延迟注入，未配置时跳过（对账另由 IM 连接器兜底）。 */
+    /** REQ-f28567e3：平台任务的轮次结束后把结果交回会话；延迟注入，未配置时跳过（对账另由 Agent 接入连接器兜底）。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private cn.aslight.workhub.service.im.ImTaskService imTasks;
+    /** REQ-e28a2785：测试轮次自动执行的运行结束后收口轮次；延迟注入，未配置时跳过（对账另由派发循环兜底）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.test.TestExecuteSettlement testExecution;
     private static final Logger log = LoggerFactory.getLogger(AgentTurnHooks.class);
     private final AgentMapper mapper;
     private final AgentReportService reports;
@@ -64,9 +73,12 @@ public class AgentTurnHooks {
         if (run == null) return;
         if (patrolEvidence != null) patrolEvidence.finish(run);
         if (orgTasks != null) bestEffort("org task settlement", runId, orgTasks::afterTurn);
+        if (a2aTasks != null) bestEffort("a2a task settlement", runId, a2aTasks::afterTurn);
         var conversation = mapper.findConversation(run.conversationId());
         boolean recheck = conversation != null && AgentConversationEntity.TICKET_RECHECK.equals(conversation.source());
-        if (!recheck && "COMPLETED".equals(run.status()) && reports.count(runId) > 0
+        // 测试执行只认用例结果回写，不走巡检式的报告建单与通报
+        boolean testExecute = conversation != null && AgentConversationEntity.TEST_EXECUTE.equals(conversation.source());
+        if (!recheck && !testExecute && "COMPLETED".equals(run.status()) && reports.count(runId) > 0
                 && bestEffort("inspection ticket ingest", runId, tickets::ingestReport)) {
             bestEffort("report notification", runId, notifier::notifyCompletion);
         }
@@ -83,9 +95,13 @@ public class AgentTurnHooks {
         if (recheck && ticketRecheck != null) {
             bestEffort("ticket recheck settlement", runId, ticketRecheck::afterTurn);
         }
-        // REQ-f28567e3：IM 群里 @ 数字分身的轮次结束后，取最终文本交回 IM；不是 IM 任务的轮次什么都不做
-        if (conversation != null && AgentConversationEntity.IM_TASK.equals(conversation.source()) && imTasks != null) {
-            bestEffort("im task settlement", runId, imTasks::settle);
+        // REQ-f28567e3：会话里 @ 数字分身的轮次结束后，取最终文本交回接入平台；不是平台任务的轮次什么都不做
+        if (conversation != null && AgentConversationEntity.AGENT_TASK.equals(conversation.source()) && imTasks != null) {
+            bestEffort("platform task settlement", runId, imTasks::settle);
+        }
+        // REQ-e28a2785：测试轮次自动执行的运行结束后，把没回写的用例标成执行出错并收口轮次；不是测试执行的轮次什么都不做
+        if (conversation != null && AgentConversationEntity.TEST_EXECUTE.equals(conversation.source()) && testExecution != null) {
+            bestEffort("test execute settlement", runId, testExecution::settle);
         }
     }
 

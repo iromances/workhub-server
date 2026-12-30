@@ -107,12 +107,8 @@ public class RepositoryBlameService {
         // GitLab 的 blame 接口要求 ref 不能为空：未给分支时先查项目默认分支，查不到再用 HEAD
         String reference = trimToNull(ref);
         if (reference == null) reference = defaultBranch(project, connection);
-        StringBuilder query = new StringBuilder("ref=").append(encode(reference));
-        if (ranged) {
-            query.append("&range[start]=").append(start).append("&range[end]=").append(end);
-        }
-        JsonNode segments = get(connection, "/projects/" + project.id() + "/repository/files/" + encode(path) + "/blame"
-                + "?" + query);
+        String blamePath = "/projects/" + project.id() + "/repository/files/" + encode(path) + "/blame?ref=" + encode(reference);
+        JsonNode segments = get(connection, ranged ? blamePath + "&range[start]=" + start + "&range[end]=" + end : blamePath);
         if (segments == null || !segments.isArray()) {
             throw new IllegalArgumentException("仓库 " + project.pathWithNamespace() + " 里找不到文件"
                     + "（分支 " + reference + " 上）：" + path);
@@ -121,12 +117,19 @@ public class RepositoryBlameService {
         Map<String, Author> authors = new LinkedHashMap<>();
         ArrayNode ranges = json.createArrayNode();
         long totalLines = 0;
-        // GitLab 返回的 lines 是该段各行的内容（不带行号）：行号从区间起始行起按段顺序累计
-        int nextLine = ranged ? start : 1;
+        long nextLine = ranged ? firstReturnedLine(connection, blamePath, segments, start, end) : 1;
         for (JsonNode segment : segments) {
             JsonNode commit = segment.path("commit");
             JsonNode lines = segment.path("lines");
-            int count = lines.isArray() ? lines.size() : 0;
+            long first = nextLine;
+            nextLine += lines.isArray() ? lines.size() : 0;
+            long last = nextLine - 1;
+            if (ranged) {
+                first = Math.max(first, start);
+                last = Math.min(last, end);
+            }
+            if (first > last) continue;
+            long count = last - first + 1;
             totalLines += count;
             Author author = authors.computeIfAbsent(text(commit, "author_name") + "\n" + text(commit, "author_email"),
                     ignored -> new Author(text(commit, "author_name"), text(commit, "author_email")));
@@ -136,17 +139,16 @@ public class RepositoryBlameService {
                 author.lastCommitAt = committedAt;
                 author.lastCommit = text(commit, "id");
             }
-            if (ranged && count > 0) {
+            if (ranged) {
                 ObjectNode range = ranges.addObject();
-                range.put("startLine", nextLine);
-                range.put("endLine", nextLine + count - 1);
+                range.put("startLine", (int) first);
+                range.put("endLine", (int) last);
                 putText(range, "commit", text(commit, "id"));
                 putText(range, "committedAt", committedAt);
                 putText(range, "authorName", author.name);
                 putText(range, "authorEmail", author.email);
                 putText(range, "summary", truncate(text(commit, "title"), 200));
             }
-            nextLine += count;
         }
         if (!ranged && totalLines > MAX_WHOLE_FILE_LINES) {
             throw new IllegalArgumentException("文件共 " + totalLines + " 行，超过 " + MAX_WHOLE_FILE_LINES
@@ -184,6 +186,22 @@ public class RepositoryBlameService {
         log.info("Repository blame finished. businessLine={}, project={}, file={}, ranged={}, authors={}",
                 line, project.pathWithNamespace(), path, ranged, ordered.size());
         return result;
+    }
+
+    /** 有些 GitLab 实例忽略行区间。只有与同一 ref 的整份归属结果相同时，才能从第 1 行重新计数。 */
+    private int firstReturnedLine(GitlabSettingsService.Connection connection, String path, JsonNode segments,
+                                  int start, int end) {
+        long received = 0;
+        for (JsonNode segment : segments) {
+            JsonNode lines = segment.path("lines");
+            if (!lines.isArray()) throw new IllegalStateException("GitLab 返回的归属记录缺少行信息，无法核实行号");
+            received += lines.size();
+        }
+        if (received <= (long) end - start + 1) return start;
+        if (!segments.equals(get(connection, path))) {
+            throw new IllegalStateException("GitLab 行区间与整份文件的归属记录不一致，无法核实行号");
+        }
+        return 1;
     }
 
     /**

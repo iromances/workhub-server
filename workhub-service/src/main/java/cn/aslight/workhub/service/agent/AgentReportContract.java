@@ -122,6 +122,19 @@ public final class AgentReportContract {
         return false;
     }
 
+    /** 工单只展示本项已注明来源的核验结果。原报告保留来源、定位和观测范围，供核验与追溯。 */
+    public static String findingEvidence(JsonNode report, String findingKey) {
+        var facts = new LinkedHashSet<String>();
+        for (var proof : report.path("evidence")) {
+            if (!"FINDING".equals(proof.path("targetType").asText())
+                    || !findingKey.equals(proof.path("targetKey").asText())
+                    || proof.path("source").asText("").isBlank()) continue;
+            String fact = proof.path("result").asText("").strip();
+            if (!fact.isEmpty()) facts.add(fact);
+        }
+        return String.join("\n", facts);
+    }
+
     public static JsonNode problems(JsonNode result) {
         if (!isStructured(result)) return result.path("problems");
         if (!"INSPECTION".equals(result.path("report").path("reportType").asText())) return tools.jackson.databind.node.MissingNode.getInstance();
@@ -130,11 +143,7 @@ public final class AgentReportContract {
             if (!ticketable(f)) continue;
             var p = JSON.createObjectNode();
             for (String name : List.of("domain", "signature", "title", "severity")) p.set(name, f.path(name));
-            var evidence = new StringBuilder();
-            for (var e : result.path("report").path("evidence"))
-                if ("FINDING".equals(e.path("targetType").asText()) && f.path("key").equals(e.path("targetKey")))
-                    evidence.append(e.path("source").asText()).append("：").append(e.path("result").asText()).append("\n");
-            p.put("evidence", evidence.toString());
+            p.put("evidence", findingEvidence(result.path("report"), f.path("key").asText()));
             p.set("analysis", JSON.createObjectNode().put("repro", f.path("trigger").asText())
                     .put("rootCause", f.path("analysis").asText()).put("impactVerification", f.path("impact").asText())
                     .put("fixDirection", f.path("recommendation").asText()));

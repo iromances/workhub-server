@@ -50,8 +50,21 @@ public class AgentChatProgress {
         this.enabled = enabled;
     }
 
-    void begin(AgentRunEntity run, boolean api) {
-        if (enabled) write(run, null, AgentProcessEvent.note(api ? "等待模型响应" : "正在处理", false, false));
+    void begin(AgentRunEntity run, boolean waitingForModel) {
+        if (enabled) write(run, null, AgentProcessEvent.note(waitingForModel ? "等待模型响应" : "正在启动执行器", false, false));
+    }
+
+    void modelStarted(AgentRunEntity run, String attempt) {
+        if (enabled) write(run, attempt, AgentProcessEvent.note("已启动，等待模型回复", false, false));
+    }
+
+    /** 被补充打断的公开正文只保留经过相同安全检查的摘要，不混入最终回答。 */
+    void interruptedReply(AgentRunEntity run, Instant startedAt, String text) {
+        if (!enabled || text == null || text.isBlank()) return;
+        String label = description(text);
+        if (label == null) return;
+        write(run, null, new AgentProcessEvent(AgentProcessEvent.id('s'), "SUMMARY", "MODEL", "SUCCEEDED",
+                label, null, startedAt, null, null, null, label.endsWith("…"), null, 0));
     }
 
     boolean active(AgentRunEntity run) {
@@ -85,6 +98,34 @@ public class AgentChatProgress {
     }
 
     /** 入口必须是已经认证的内部 MCP 请求，绝不按“唯一活跃轮次”猜测。 */
+    public boolean canReport(String token, String id) {
+        if (!enabled || token == null || id == null) return false;
+        var run = mapper.findActiveRunByToolToken(token);
+        if (run == null || !id.equals(run.id()) || !token.equals(run.toolToken())
+                || !"RUNNING".equals(run.status()) || run.cancelRequested() || run.externalHandle() == null) return false;
+        var chat = mapper.findConversation(run.conversationId());
+        return chat != null && !chat.isSystem() && chat.agentId().equals(run.agentId())
+                && "CLI".equals(json.readTree(run.externalHandle()).path("kind").asText()) && active(run);
+    }
+
+    /** 调用方显式提交的一段用户可见说明。不记录请求内容或工具参数。 */
+    public boolean report(String token, String id, String updateId, String text) {
+        if (!canReport(token,id) || !updateId.matches("[a-zA-Z0-9_-]{1,64}") || text.codePointCount(0,text.length()) > 300)
+            return false;
+        var label = description(text);
+        if (label == null) return false;
+        var run = mapper.findActiveRunByToolToken(token);
+        if (run == null || !id.equals(run.id()) || run.externalHandle() == null) return false;
+        store.requireActive(id,run.ownerToken());
+        String attempt = json.readTree(run.externalHandle()).path("key").asText("");
+        if (attempt.isBlank()) return false;
+        String key = "s" + java.util.UUID.nameUUIDFromBytes(updateId.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString().replace("-", "");
+        var event = new AgentProcessEvent(key,"SUMMARY","MODEL","SUCCEEDED",label,null,Instant.now(),null,
+                null,null,false,null,0);
+        return write(run,attempt,event);
+    }
+
     public Call startMcp(String name, String token) {
         return observeMcp(name, token, true);
     }
@@ -215,10 +256,10 @@ public class AgentChatProgress {
         }
     }
 
-    private void write(AgentRunEntity run, String attempt, AgentProcessEvent event) {
+    private boolean write(AgentRunEntity run, String attempt, AgentProcessEvent event) {
         try {
             var saved = store.recordProgress(run.id(), run.ownerToken(), attempt, event);
-            if (saved == null) return;
+            if (saved == null) return false;
             if (AgentProcessEvent.INCOMPLETE.equals(saved.eventKey())) AgentProcessMetric.INCOMPLETE.increment();
             else if ("SUMMARY".equals(event.kind())) AgentProcessMetric.SUMMARY.increment();
             else if ("TOOL".equals(event.kind())) {
@@ -230,7 +271,7 @@ public class AgentChatProgress {
                 }
             }
             broadcaster.publish(run.id(), new AgentRunEventBroadcaster.ChatEvent("stepReady", Map.of()));
-            if (AgentProcessEvent.INCOMPLETE.equals(saved.eventKey())) return;
+            if (AgentProcessEvent.INCOMPLETE.equals(saved.eventKey())) return false;
             // 旧客户端只使用已提交的公开投影，每次调用只发一条活动。
             if ("SUMMARY".equals(event.kind())) {
                 broadcaster.publish(run.id(), AgentRunEventBroadcaster.ChatEvent.thinking(run.messageId(), event.label(), 0L));
@@ -238,12 +279,14 @@ public class AgentChatProgress {
                 broadcaster.publish(run.id(), AgentRunEventBroadcaster.ChatEvent.activity(run.messageId(),
                         "TOOL", event.label(), event.resultSummary()));
             }
+            return true;
         } catch (RuntimeException failure) {
             AgentProcessMetric.WRITE_FAILURE.increment();
             log.warn("会话过程记录失败 runId={}, type={}", run.id(), failure.getClass().getSimpleName());
             try {
                 store.recordProgress(run.id(), run.ownerToken(), attempt, AgentProcessEvent.incomplete());
             } catch (RuntimeException ignored) { /* 租约丢失或持久层不可用，不介入工具执行。 */ }
+            return false;
         }
     }
 }

@@ -47,6 +47,13 @@ public class PatrolAssessmentController {
                 handlingStatus, nature, mine, includeClosed, overdue, ticketId, incidentId, page, pageSize, lane, incidentIds), auth.getName()));
     }
 
+    @GetMapping("/ticket-severities")
+    @PreAuthorize("hasAuthority('demand:ticket:view')")
+    public ApiResponse<List<PatrolQueryService.TicketSeverity>> ticketSeverities(
+            @RequestParam List<Long> ticketIds, Authentication auth) {
+        return ApiResponse.success(queries.ticketSeverities(ticketIds, auth.getName()));
+    }
+
     @GetMapping("/metrics")
     @PreAuthorize(READ)
     public ApiResponse<List<PatrolMetrics>> metrics(@RequestParam(required = false) String businessLineCode,

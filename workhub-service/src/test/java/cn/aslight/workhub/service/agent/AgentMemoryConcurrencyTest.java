@@ -126,6 +126,58 @@ class AgentMemoryConcurrencyTest extends AgentMemoryFixture {
         assertEquals("已发布", service.list(agent.id(), "owner").getFirst().content());
     }
 
+    /** 另一块磁盘上的持有者留下的登记：库里有牌子，本机没有它的校验文件。secondsAgo 是最后一次续期距今的秒数。 */
+    private void registrationLeftElsewhere(int secondsAgo) {
+        mapper.registerStorageProbe("foreign-holder", AgentMemoryFiles.hash("nonce"), store.head(agent.id()).storeId());
+        jdbc.update("UPDATE pm_agent_memory_operation SET created_at = DATEADD('SECOND', -?, CURRENT_TIMESTAMP)"
+                + " WHERE operation_id = 'foreign-holder'", secondsAgo);
+    }
+
+    @Test void registrationLeftByACrashedHolderOnAnotherDiskIsReclaimedOnlyAfterNinetySeconds() throws Exception {
+        service.create(agent.id(), new CreateRequest("probe", "", null, "已发布"), "owner");
+        store.close();
+        assertNull(mapper.storageProbe());
+        registrationLeftElsewhere(30);
+        try (var successor = node(dataSource, root)) {
+            assertEquals(503, assertThrows(AgentMemoryException.class, () -> successor.current(agent.id())).status());
+            assertEquals("foreign-holder", mapper.storageProbe().operationId(), "登记仍在续期窗口内，持有者可能还活着");
+            jdbc.update("UPDATE pm_agent_memory_operation SET created_at = DATEADD('SECOND', -120, CURRENT_TIMESTAMP)"
+                    + " WHERE operation_id = 'foreign-holder'");
+            assertEquals("已发布", successor.body(successor.current(agent.id()).items().getFirst()).content());
+            assertNotEquals("foreign-holder", mapper.storageProbe().operationId(), "过期登记已被本机的新登记取代");
+        }
+        assertEquals("已发布", service.list(agent.id(), "owner").getFirst().content());
+    }
+
+    @Test void reclaimingAStaleRegistrationStillRequiresEveryPublishedManifest() throws Exception {
+        service.create(agent.id(), new CreateRequest("probe", "", null, "已发布"), "owner");
+        store.close();
+        registrationLeftElsewhere(120);
+        AgentMemoryFiles.removeTree(root.resolve(".memory-store").resolve(agent.id()).resolve("versions"));
+        try (var incomplete = node(dataSource, root)) {
+            assertEquals(503, assertThrows(AgentMemoryException.class, () -> incomplete.current(agent.id())).status());
+            assertNull(mapper.storageProbe(), "缺已发布清单的存储不能占用登记");
+        }
+    }
+
+    @Test void storageStateNamesWhatFailedUsingOnlyFixedWordsAndCounts() throws Exception {
+        service.create(agent.id(), new CreateRequest("probe", "", null, "已发布"), "owner");
+        store.renewStorageProbe();
+        String healthy = store.storageState();
+        assertTrue(healthy.contains("标识=存在，登记=续期中") && healthy.contains("凭证文件=在本机"), healthy);
+        assertTrue(healthy.contains("正式存储数=1，清单总数=1，缺失=0，不符=0"), healthy);
+
+        // 与 2026-12-26 开发机的状态相同：另一台机器的持有者停了，本机没有标识和版本目录
+        store.close();
+        registrationLeftElsewhere(37200);
+        Files.delete(root.resolve(".memory-store/.identity"));
+        AgentMemoryFiles.removeTree(root.resolve(".memory-store").resolve(agent.id()).resolve("versions"));
+        String broken = store.storageState();
+        assertTrue(broken.contains("标识=缺失，登记=已过期(37200秒前)，凭证文件=不在本机"), broken);
+        assertTrue(broken.contains("正式存储数=1，清单总数=1，缺失=1，不符=0"), broken);
+        for (String state : List.of(healthy, broken)) assertFalse(state.contains(root.toString()), state);
+    }
+
     @Test void oldPageAndLateWorkerCannotOverwriteCommittedRevisions() {
         var delayed = prepare(store, agent.id(), "late");
         service.create(agent.id(), new CreateRequest("probe", "", null, "first"), "owner", null, 0L, "create");

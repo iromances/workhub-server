@@ -61,11 +61,12 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
 
     @Test
     void anUnresolvedIncidentThatCameBackWithinADayIsNotStoppedWhenTheBatchSettles() {
-        // v1.14：批次收口时「安静就停止」也要认回来的问题。先把这条线停用，第一段才会按停止时间停下来、第二段才会另建
+        // 前一轮需明确解决，随后同一问题才进入复现。
         String message = "订单 123 扣款失败";
         jdbc.update("UPDATE ops_patrol_signal_config SET enabled = 0 WHERE business_line_code = ?", LINE);
         signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
         merge.ingest();
+        queries.resolve(incidentMapper.list(LINE, ENV, null, null, null, null, 1, 0).getFirst().getId(), "已解决", "ops");
         clock.advance(31 * 60);
         merge.ingest();
         signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
@@ -94,12 +95,12 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         assertTrue(cameBack.getPendingDispatch(), "仍未解决：隔重派间隔再派");
         for (SignalIncidentEntity member : members) {
             if (member.getId() == secondId) continue;
-            assertEquals(SignalSupport.STOPPED, incidentMapper.findById(member.getId()).getStatus(), "只出现过一次的事件照旧：安静超过停止时间就停止");
+            assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(member.getId()).getStatus(), "只出现过一次的 ELK 也保留");
         }
     }
 
     @Test
-    void resolvedFindingsStopTheIncidentsAndMarkTheFingerprintsVerified() {
+    void resolvedFindingsOnlyVerifyTheFingerprintAndDoNotStopElk() {
         SignalBatchEntity batch = dispatchedBatch(2);
         List<SignalIncidentEntity> members = incidentMapper.listByBatch(batch.getId());
         reportCovering(members, "RESOLVED");
@@ -117,7 +118,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         assertNull(stored.getFailureReason());
         for (SignalIncidentEntity member : members) {
             SignalIncidentEntity incident = incidentMapper.findById(member.getId());
-            assertEquals(SignalSupport.STOPPED, incident.getStatus(), "报告判定已解决：事件停止");
+            assertEquals(SignalSupport.ACTIVE, incident.getStatus(), "报告不改变 ELK 事件状态");
             assertFalse(incident.getPendingDispatch());
             assertNull(incident.getNextDispatchAt());
             assertNull(incident.getCurrentBatchId());
@@ -201,17 +202,18 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         var id = members.getFirst().getId();
         var report = reportCovering(members, "RESOLVED");
         ((ObjectNode) report.path("findings").get(0)).put("verificationStatus", "UNVERIFIED");
-        incidentMapper.stop(id, nowUtc());
+        incidentMapper.stop(id, nowUtc(), "tester", "已解决", nowUtc(), "MANUAL");
         batchService.settle(batch.getId(), true, null);
         var row = incidentMapper.findById(id);
         assertEquals("STOPPED", row.getStatus());
-        assertTrue(row.getPendingDispatch());
+        assertFalse(row.getPendingDispatch());
+        assertNull(row.getCurrentBatchId());
         assertNull(row.getVerifiedAt());
-        assertEquals(1, queries.incidents(LINE, ENV, "UNVERIFIED", null, null, null, 1, 20).total());
+        assertEquals(0, queries.incidents(LINE, ENV, "UNVERIFIED", null, null, null, 1, 20).total());
     }
 
     @Test
-    void onlyVerifiedRecoveryOfTheBoundIncidentMayStopIt() {
+    void onlyVerifiedRecoveryOfTheBoundIncidentMayMarkItVerified() {
         SignalBatchEntity batch = dispatchedBatch(8);
         var members = incidentMapper.listByBatch(batch.getId());
         var report = reportCovering(members, "RESOLVED");
@@ -240,8 +242,8 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         var pending = queries.incidents(LINE, ENV, "UNVERIFIED", null, null, null, 1, 20);
         assertEquals(7, pending.total());
         assertEquals(7, pending.items().size());
-        assertTrue(pending.items().stream().allMatch(row -> SignalSupport.STOPPED.equals(row.status())),
-                "物理信号已安静，仍能按待核实筛选");
+        assertTrue(pending.items().stream().allMatch(row -> SignalSupport.ACTIVE.equals(row.status())),
+                "ELK 保持未解决，仍能按待核实筛选");
     }
 
     @Test

@@ -11,12 +11,12 @@ import java.util.List;
  */
 @Mapper
 public interface AgentMapper extends AgentMemoryMapper {
-    String AGENT_COLUMNS = "id, name, configuration_json, enabled, owner_name, version, created_at, updated_at, "
+    String AGENT_COLUMNS = "id, name, configuration_json, enabled, owner_name, agent_type, version, created_at, updated_at, "
             + "schedule_mode, cron_expression, zone_id, misfire_policy, schedule_enabled, next_run_at, "
             + "schedule_instruction, last_scheduled_at, schedule_version";
     String RUN_COLUMNS = "id, agent_id, trigger_key, requested_by, configuration_json, specification_json, provider_binding_json, "
             + "status, step_count, elapsed_millis, cancel_requested, owner_token, lease_until, external_handle, "
-            + "result_text, error_message, version, created_at, updated_at, conversation_id, message_id, tool_token";
+            + "result_text, error_message, version, created_at, updated_at, conversation_id, message_id, tool_token, ai_credential_json";
     String CONVERSATION_COLUMNS = "id, agent_id, title, native_session_id, cli_type, context_version, created_by, version, "
             + "created_at, updated_at, source, source_ref, model, reasoning_level";
     String MESSAGE_COLUMNS = "id, conversation_id, agent_id, ordinal, role, content, run_id, request_key, created_by, created_at";
@@ -29,24 +29,30 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Select("SELECT " + AGENT_COLUMNS + " FROM pm_agent_definition WHERE id=#{id} FOR UPDATE")
     AgentDefinitionEntity lockAgent(String id);
 
-    @Select("SELECT " + AGENT_COLUMNS + " FROM pm_agent_definition WHERE (#{owner} IS NULL OR owner_name=#{owner}) ORDER BY created_at DESC,id LIMIT #{limit} OFFSET #{offset}")
+    /**
+     * 员工清单的范围（REQ-d3447596）：owner 为空即管理员取全部；否则是自己名下的全部员工，加上启用的平台数字员工。
+     * 列表与计数用同一个条件。
+     */
+    String VISIBLE_AGENTS = "((#{owner} IS NULL OR owner_name=#{owner}) OR (agent_type='" + AgentDefinitionEntity.PLATFORM + "' AND enabled=1))";
+
+    @Select("SELECT " + AGENT_COLUMNS + " FROM pm_agent_definition WHERE " + VISIBLE_AGENTS + " ORDER BY created_at DESC,id LIMIT #{limit} OFFSET #{offset}")
     List<AgentDefinitionEntity> listAgents(@Param("owner") String owner, @Param("offset") int offset, @Param("limit") int limit);
 
-    @Select("SELECT COUNT(*) FROM pm_agent_definition WHERE (#{owner} IS NULL OR owner_name=#{owner})")
-    long countAgents(String owner);
+    @Select("SELECT COUNT(*) FROM pm_agent_definition WHERE " + VISIBLE_AGENTS)
+    long countAgents(@Param("owner") String owner);
 
-    /** 新建员工即“手动、无定时”：定时字段按实体显式写入，不依赖列默认值。 */
+    /** 新建员工即“手动、无定时”：定时字段与员工类型按实体显式写入，不依赖列默认值（列默认值只用于迁移存量）。 */
     @Insert("""
-            INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,version,created_at,updated_at,
+            INSERT INTO pm_agent_definition(id,name,configuration_json,enabled,owner_name,agent_type,version,created_at,updated_at,
               schedule_mode,cron_expression,zone_id,misfire_policy,schedule_enabled,schedule_version)
-            VALUES (#{id},#{name},#{configurationJson},#{enabled},#{ownerName},#{version},#{createdAt},#{updatedAt},
+            VALUES (#{id},#{name},#{configurationJson},#{enabled},#{ownerName},#{agentType},#{version},#{createdAt},#{updatedAt},
               #{scheduleMode},#{cronExpression},#{zoneId},#{misfirePolicy},#{scheduleEnabled},#{scheduleVersion})
             """)
     int insertAgent(AgentDefinitionEntity entity);
 
-    /** 配置保存：名称、配置、启停与配置版本一起写入，定时字段不动。 */
+    /** 配置保存：名称、类型、配置、启停与配置版本一起写入，定时字段不动。 */
     @Update("""
-            UPDATE pm_agent_definition SET name=#{name},configuration_json=#{configurationJson},enabled=#{enabled},
+            UPDATE pm_agent_definition SET name=#{name},agent_type=#{agentType},configuration_json=#{configurationJson},enabled=#{enabled},
               version=version+1,updated_at=#{updatedAt}
             WHERE id=#{id} AND version=#{version}
             """)
@@ -58,18 +64,18 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Delete("DELETE FROM pm_agent_definition WHERE id=#{id} AND version=#{version}")
     int deleteAgentById(@Param("id") String id, @Param("version") long version);
 
-    // ---- 开放到 IM（REQ-f28567e3） ----
+    // ---- 开放给接入平台（REQ-f28567e3） ----
 
-    /** 是否开放到 IM：开放的是公共数字员工，出现在所有人的可用员工清单里。员工不存在时返回 null。 */
-    @Select("SELECT im_shared FROM pm_agent_definition WHERE id=#{agentId}")
+    /** 是否开放给接入平台：开放的是公共数字员工，出现在所有人的可用员工清单里。员工不存在时返回 null。 */
+    @Select("SELECT integration_shared FROM pm_agent_definition WHERE id=#{agentId}")
     Boolean findImShared(@Param("agentId") String agentId);
 
-    /** 开放或关闭到 IM。im_shared 不在员工配置实体里，不参与配置保存的乐观锁，所以不递增 version。 */
-    @Update("UPDATE pm_agent_definition SET im_shared=#{shared},updated_at=#{now} WHERE id=#{id}")
+    /** 开放或关闭到接入平台。integration_shared 不在员工配置实体里，不参与配置保存的乐观锁，所以不递增 version。 */
+    @Update("UPDATE pm_agent_definition SET integration_shared=#{shared},updated_at=#{now} WHERE id=#{id}")
     int updateImShared(@Param("id") String id, @Param("shared") boolean shared, @Param("now") LocalDateTime now);
 
-    /** 已开放到 IM 且启用的公共数字员工编号，建立时间新的在前。 */
-    @Select("SELECT id FROM pm_agent_definition WHERE im_shared=1 AND enabled=1 ORDER BY created_at DESC,id")
+    /** 已开放给接入平台且启用的公共数字员工编号，建立时间新的在前。 */
+    @Select("SELECT id FROM pm_agent_definition WHERE integration_shared=1 AND enabled=1 ORDER BY created_at DESC,id")
     List<String> listSharedEnabledAgentIds();
 
     // ---- 员工定时 ----
@@ -104,10 +110,71 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Select("SELECT COUNT(*) FROM pm_agent_definition WHERE id=#{agentId} AND schedule_enabled=1")
     int countEnabledSchedulesByAgent(@Param("agentId") String agentId);
 
+    // ---- 普通会话补充，在会话、轮次锁内分配序号 ----
+    String INPUT_COLUMNS = "id,run_id,ordinal,sender,content,status,created_at";
+
+    @Select("SELECT " + INPUT_COLUMNS + " FROM pm_agent_chat_input WHERE conversation_id=#{chat} AND request_key=#{key}")
+    cn.aslight.workhub.model.agent.AgentChatFeedback.Input chatInput(@Param("chat") String chat, @Param("key") String key);
+
+    @Select("SELECT " + INPUT_COLUMNS + " FROM pm_agent_chat_input WHERE run_id=#{id} ORDER BY ordinal")
+    List<cn.aslight.workhub.model.agent.AgentChatFeedback.Input> chatInputs(String id);
+
+    @Select("""
+            <script>
+            SELECT id, run_id, ordinal, sender, content, status, created_at FROM pm_agent_chat_input
+            WHERE run_id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            ORDER BY run_id, ordinal
+            </script>
+            """)
+    List<AgentChatFeedback.Input> inputsForRuns(@Param("ids") List<String> ids);
+
+    @Select("""
+            <script>
+            SELECT id,run_id,event_key,ordinal,kind,payload_json,actor,created_at FROM pm_agent_event
+            WHERE event_key IN ('chat:blocked','chat:partial') AND run_id IN
+            <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<AgentEventEntity> chatOutcomes(@Param("ids") List<String> ids);
+
+    // 输入只追加、状态只前进。跨实例轮询只读计数，不在每个心跳反复拉取整轮正文。
+    @Select("""
+            SELECT COALESCE(SUM(CASE status WHEN 'RECEIVED' THEN 1 WHEN 'SENDING' THEN 2 WHEN 'ACCEPTED' THEN 3 ELSE 4 END),0)
+                + (SELECT COUNT(*) FROM pm_agent_event WHERE run_id=#{id} AND event_key IN ('chat:blocked','chat:partial'))
+            FROM pm_agent_chat_input WHERE run_id=#{id}
+            """)
+    long feedbackRevision(String id);
+
+    @Select("SELECT COUNT(*) FROM pm_agent_chat_input WHERE run_id=#{id} AND status IN ('SENDING','ACCEPTED')")
+    int sendingChatInputs(String id);
+
+    @Select("SELECT COUNT(*) FROM pm_agent_chat_input WHERE run_id=#{id} AND status='RECEIVED'")
+    int pendingChatInputs(String id);
+
+    @Insert("""
+            INSERT INTO pm_agent_chat_input(id,conversation_id,run_id,request_key,ordinal,sender,content,status,created_at)
+            VALUES (#{input.id},#{chat},#{input.runId},#{key},#{input.ordinal},#{input.sender},#{input.content},#{input.status},#{input.createdAt})
+            """)
+    int insertChatInput(@Param("chat") String chat, @Param("key") String key,
+                        @Param("input") cn.aslight.workhub.model.agent.AgentChatFeedback.Input input);
+
+    @Update("UPDATE pm_agent_chat_input SET status=#{next} WHERE run_id=#{run} AND id=#{id} AND status=#{prior}")
+    int transitionInput(@Param("run") String run, @Param("id") String id, @Param("prior") String prior, @Param("next") String next);
+
+    @Delete("DELETE FROM pm_agent_chat_input WHERE conversation_id=#{id}")
+    int deleteChatInputs(String id);
+
+    @Update("UPDATE pm_agent_run SET status='FAILED',error_message=#{notice},version=version+1 WHERE id=#{id} AND status='QUEUED'")
+    int rejectQueued(@Param("id") String id, @Param("notice") String notice);
+
     // ---- 对话轮次 ----
 
     @Select("SELECT " + RUN_COLUMNS + " FROM pm_agent_run WHERE id=#{id}")
     AgentRunEntity findRun(String id);
+
+    /** REQ-d3447596：写入本轮实际使用的密钥来源快照（来源、掩码与版本，不含密钥）。执行开始时写一次。 */
+    @Update("UPDATE pm_agent_run SET ai_credential_json=#{credential} WHERE id=#{id}")
+    int updateAiCredential(@Param("id") String id, @Param("credential") String credential);
 
     @Select("SELECT " + RUN_COLUMNS + " FROM pm_agent_run WHERE id=#{id} FOR UPDATE")
     AgentRunEntity lockRun(String id);
@@ -154,18 +221,32 @@ public interface AgentMapper extends AgentMemoryMapper {
     String lockDispatcher();
 
     /**
-     * 待领取的轮次。同一员工串行：员工已有执行中的轮次时，它排队中的轮次不被领取（定时与系统发起的轮次、同会话排队消息因此顺序执行）。
+     * 待领取的轮次。同一员工最多同时执行 concurrency 个轮次，超出的排队（REQ-d3447596）。有三处仍然串行，
+     * 因为并行会出错或改变语义：同一会话（续聊目录与消息顺序）、涉及系统任务的记忆轮次（普通会话使用独立快照）、定时任务（每次的时间窗从上一次执行时间算起，重叠会重复检查同一段数据）。
      * 按 created_at、消息序号（同会话固定时钟/同微秒下保序）、id 排序。
      */
     @Select("""
             SELECT r.id FROM pm_agent_run r
             LEFT JOIN pm_agent_message m ON m.id=r.message_id
+            LEFT JOIN pm_agent_conversation c ON c.id=r.conversation_id
             WHERE r.status='QUEUED' AND r.owner_token IS NULL AND r.external_handle IS NULL AND r.cancel_requested=0
               AND EXISTS (SELECT 1 FROM pm_agent_definition a WHERE a.id=r.agent_id AND a.enabled=1)
-              AND NOT EXISTS (SELECT 1 FROM pm_agent_run active WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING'))
+              AND (SELECT COUNT(*) FROM pm_agent_run active
+                   WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING')) < #{concurrency}
+              AND NOT EXISTS (
+                SELECT 1 FROM pm_agent_run active
+                LEFT JOIN pm_agent_conversation ca ON ca.id=active.conversation_id
+                WHERE active.agent_id=r.agent_id AND active.status IN ('RUNNING','CANCELLING')
+                  AND (active.conversation_id=r.conversation_id
+                       OR (c.source='SCHEDULE' AND ca.source='SCHEDULE')
+                       OR ((COALESCE(c.source,'')!='USER' OR COALESCE(ca.source,'')!='USER')
+                           AND EXISTS (SELECT 1 FROM pm_agent_memory_context am
+                                   WHERE am.run_id=active.id AND am.memory_mode IN ('PRIVATE','SCOPED'))
+                           AND EXISTS (SELECT 1 FROM pm_agent_memory_context rm
+                                       WHERE rm.run_id=r.id AND rm.memory_mode IN ('PRIVATE','SCOPED')))))
             ORDER BY r.created_at, COALESCE(m.ordinal, 0), r.id LIMIT 100
             """)
-    List<String> findQueuedRunIds();
+    List<String> findQueuedRunIds(@Param("concurrency") int concurrency);
 
     /** 领取：写入租约持有者与本轮工具令牌。 */
     @Update("""
@@ -445,7 +526,7 @@ public interface AgentMapper extends AgentMemoryMapper {
     @Delete("DELETE FROM pm_agent_message WHERE agent_id=#{agentId}")
     int deleteMessagesByAgent(@Param("agentId") String agentId);
 
-    /** 员工维度进行中的轮次：同一员工同时只跑一个轮次（Design §3 幂等与并发）。 */
+    /** 员工维度进行中的轮次（排队、执行中、停止中）。用作「员工是否空闲」的判断：记忆迁移、初始化等要求没有进行中的轮次。 */
     @Select("SELECT COUNT(*) FROM pm_agent_run WHERE agent_id=#{agentId} AND status IN ('QUEUED','RUNNING','CANCELLING')")
     int countActiveRuns(@Param("agentId") String agentId);
 

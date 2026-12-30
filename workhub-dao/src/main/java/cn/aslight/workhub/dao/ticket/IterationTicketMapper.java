@@ -99,6 +99,8 @@ public interface IterationTicketMapper {
                    peak_severity = #{peakSeverity}, first_seen_at = #{firstSeenAt}, first_seen_source = #{firstSeenSource},
                    occurrence_count = #{occurrenceCount}, last_seen_at = #{lastSeenAt},
                    source_run_id = #{sourceRunId}, source_report_id = #{sourceReportId},
+                   dev_owner = COALESCE(dev_owner, #{devOwner}), introducer_json = #{introducerJson},
+                   repo_name = COALESCE(repo_name, #{repoName}),
                    evidence_summary = #{evidenceSummary}, acknowledged_at = #{acknowledgedAt},
                    acknowledged_by = #{acknowledgedBy}, respond_due_at = #{respondDueAt}, resolve_due_at = #{resolveDueAt},
                    updated_at = #{updatedAt}, version = version + 1
@@ -114,6 +116,8 @@ public interface IterationTicketMapper {
                    first_seen_at = #{ticket.firstSeenAt}, first_seen_source = #{ticket.firstSeenSource},
                    source_run_id = #{ticket.sourceRunId}, source_report_id = #{ticket.sourceReportId},
                    severity = #{ticket.severity}, peak_severity = #{ticket.peakSeverity},
+                   dev_owner = COALESCE(dev_owner, #{ticket.devOwner}), introducer_json = #{ticket.introducerJson},
+                   repo_name = COALESCE(repo_name, #{ticket.repoName}),
                    evidence_summary = #{ticket.evidenceSummary}, respond_due_at = #{ticket.respondDueAt},
                    resolve_due_at = #{ticket.resolveDueAt}, updated_at = #{ticket.updatedAt},
                    version = version + 1
@@ -136,8 +140,9 @@ public interface IterationTicketMapper {
     @Select("SELECT MAX(ticket_no) FROM pm_iteration_ticket WHERE ticket_no LIKE CONCAT(#{prefix}, '%')")
     String findMaxTicketNoByPrefix(@Param("prefix") String prefix);
 
-    /** 概览、清单和页签计数都拼入这段条件，只有分页清单和总数额外应用选中状态。 */
+    /** 概览、清单和页签计数都拼入这段条件，只有分页清单和总数额外应用选中状态。ticketId 是信号事件等入口的精确跳转。 */
     String FILTER = """
+            <if test="ticketId != null"> AND id = #{ticketId}</if>
             <if test="filter.businessLineCode != null"> AND business_line_code = #{filter.businessLineCode}</if>
             <if test="filter.environmentCode != null"> AND environment_code = #{filter.environmentCode}</if>
             <if test="filter.systemName != null"> AND system_name = #{filter.systemName}</if>
@@ -179,7 +184,8 @@ public interface IterationTicketMapper {
     String PAGE_FILTER = "<where>" + FILTER + "<if test='status != null'> AND status = #{status}</if></where>";
 
     @Select("<script>SELECT COUNT(*) FROM pm_iteration_ticket " + PAGE_FILTER + "</script>")
-    long count(@Param("status") String status, @Param("filter") IterationTicketFilter filter);
+    long count(@Param("status") String status, @Param("filter") IterationTicketFilter filter,
+               @Param("ticketId") Long ticketId);
 
     @Select("<script>SELECT " + COLUMNS + " FROM pm_iteration_ticket " + PAGE_FILTER + """
              ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END, updated_at DESC, id DESC
@@ -187,14 +193,14 @@ public interface IterationTicketMapper {
             </script>
             """)
     List<IterationTicketEntity> list(@Param("status") String status, @Param("filter") IterationTicketFilter filter,
-                                     @Param("offset") long offset, @Param("limit") int limit);
+                                     @Param("ticketId") Long ticketId, @Param("offset") long offset, @Param("limit") int limit);
 
     /** 状态聚合统计行，避免 Map 键名在 H2/MySQL 间的大小写差异。 */
     record StatusCount(String status, long cnt) { }
 
     @Select("<script>SELECT status, COUNT(*) AS cnt FROM pm_iteration_ticket <where>" + FILTER
             + "</where> GROUP BY status</script>")
-    List<StatusCount> countByStatus(@Param("filter") IterationTicketFilter filter);
+    List<StatusCount> countByStatus(@Param("filter") IterationTicketFilter filter, @Param("ticketId") Long ticketId);
 
     @Select("<script>SELECT " + COLUMNS + """
              FROM pm_iteration_ticket
@@ -257,6 +263,15 @@ public interface IterationTicketMapper {
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insert(IterationTicketEntity entity);
+
+    /**
+     * REQ-e28a2785：给测试缺陷工单记下来源（需求、测试轮次、轮次用例）。这四列由 V20261225_010300 加，
+     * 只在提测试缺陷时写；通用的 INSERT 和列清单不动，其他来源的工单不受影响。
+     */
+    @Update("UPDATE pm_iteration_ticket SET intake_id = #{intakeId}, test_round_id = #{testRoundId}, test_case_id = #{testRoundCaseId}"
+            + " WHERE id = #{id}")
+    int linkTestSource(@Param("id") Long id, @Param("intakeId") Long intakeId,
+                       @Param("testRoundId") Long testRoundId, @Param("testRoundCaseId") Long testRoundCaseId);
 
     @Update("""
             UPDATE pm_iteration_ticket SET
@@ -352,7 +367,8 @@ public interface IterationTicketMapper {
               FROM pm_iteration_ticket
             """ + "<where>" + FILTER + "</where> GROUP BY severity</script>")
     List<SeveritySlaCount> countOpenBySeverity(@Param("now") java.time.LocalDateTime now,
-                                               @Param("filter") IterationTicketFilter filter);
+                                               @Param("filter") IterationTicketFilter filter,
+                                               @Param("ticketId") Long ticketId);
 
     /** 工单变更按写入时间和日志 ID 排序。老单未记录快照时按建单、关闭和上线时间近似还原。 */
     record TrendRow(Long id, String severity, String status, String initialSeverity,
@@ -375,7 +391,8 @@ public interface IterationTicketMapper {
             """)
     List<TrendRow> listForTrend(@Param("since") java.time.LocalDateTime since,
                                 @Param("until") java.time.LocalDateTime until,
-                                @Param("filter") IterationTicketFilter filter);
+                                @Param("filter") IterationTicketFilter filter,
+                                @Param("ticketId") Long ticketId);
 
     @Select("SELECT MIN(created_at) FROM pm_iteration_ticket_log WHERE action_type = 'PATROL_BASELINE'")
     java.time.LocalDateTime historyCutover();

@@ -191,6 +191,134 @@ public final class FuncCallSqlSeeds {
             LIMIT 20
             """,
                     "参数：databaseName, silentGraceCutoff；silentGraceCutoff=静默宽限线时间字面量", "OPS_XXL"),
+            // REQ-c7c6b289：xxl-job 任务失败信号与恢复的只读模板（XxlJobTaskSignalCollector）
+            new Seed("OPS_XXL_TASK_SIGNAL_MAX_ID", "OPS-XXL-TASK-SIGNAL-MAX-ID", 1, "XXL-JOB 任务信号读取上界", "当前最大日志 ID：任务失败采集每轮读到它为止，之后写入的留给下一轮",
+            """
+            SELECT COALESCE(MAX(l.id), 0) AS maxLogId
+            FROM :databaseName.`xxl_job_log` l
+            """,
+                    "参数：databaseName", "OPS_XXL"),
+            new Seed("OPS_XXL_TASK_SIGNAL_PAGE", "OPS-XXL-TASK-SIGNAL-PAGE", 1, "XXL-JOB 任务失败信号增量页", "水位之后的异常及尚未结束的执行日志，带任务与执行器",
+            """
+            SELECT
+              l.id AS logId,
+              i.id AS jobId,
+              i.job_desc AS jobDesc,
+              g.app_name AS executorAppName,
+              l.executor_param AS executorParam,
+              l.trigger_time AS triggerTime,
+              l.trigger_code AS triggerCode,
+              l.trigger_msg AS triggerMsg,
+              l.handle_time AS handleTime,
+              l.handle_code AS handleCode,
+              l.handle_msg AS handleMsg
+            FROM :databaseName.`xxl_job_log` l
+            JOIN :databaseName.`xxl_job_info` i ON i.id = l.job_id
+            JOIN :databaseName.`xxl_job_group` g ON g.id = i.job_group
+            WHERE l.id > :afterId AND l.id <= :maxId
+              AND (l.trigger_code IS NULL OR l.trigger_code <> 200 OR l.handle_code IS NULL OR l.handle_code <> 200)
+              :executorFilter
+            ORDER BY l.id
+            LIMIT :limit
+            """,
+                    "参数：databaseName, afterId, maxId, executorFilter, limit；afterId/maxId=日志 ID 水位与上界；executorFilter=白名单片段，可为空串；limit=行数", "OPS_XXL"),
+            new Seed("OPS_XXL_TASK_CALLBACK_PAGE", "OPS-XXL-TASK-CALLBACK-PAGE", 1, "XXL-JOB 异步执行结果", "按未结束日志编号复查调度和执行结果",
+            """
+            SELECT l.id AS logId, i.id AS jobId, i.job_desc AS jobDesc, g.app_name AS executorAppName,
+                   l.trigger_time AS triggerTime, l.trigger_code AS triggerCode, l.trigger_msg AS triggerMsg,
+                   l.handle_time AS handleTime, l.handle_code AS handleCode, l.handle_msg AS handleMsg
+              FROM :databaseName.`xxl_job_log` l
+              JOIN :databaseName.`xxl_job_info` i ON i.id = l.job_id
+              JOIN :databaseName.`xxl_job_group` g ON g.id = i.job_group
+             WHERE l.id IN (:logIds)
+               :executorFilter
+             LIMIT :limit
+            """,
+                    "参数：databaseName, logIds, executorFilter, limit。logIds 为采集期间未完成日志的数值列表", "OPS_XXL"),
+            new Seed("OPS_XXL_TASK_STUCK_PAGE", "OPS-XXL-TASK-STUCK-PAGE", 1, "XXL-JOB 任务卡死信号页", "触发成功、超过卡死阈值仍没有执行结果的日志（卡死的日志刚写入时还是执行中，按 ID 增量读不到）",
+            """
+            SELECT
+              l.id AS logId,
+              i.id AS jobId,
+              i.job_desc AS jobDesc,
+              g.app_name AS executorAppName,
+              l.executor_param AS executorParam,
+              l.trigger_time AS triggerTime,
+              l.trigger_code AS triggerCode,
+              l.trigger_msg AS triggerMsg
+            FROM :databaseName.`xxl_job_log` l
+            JOIN :databaseName.`xxl_job_info` i ON i.id = l.job_id
+            JOIN :databaseName.`xxl_job_group` g ON g.id = i.job_group
+            WHERE l.trigger_code = 200 AND (l.handle_code = 0 OR l.handle_code IS NULL)
+              AND l.trigger_time < ':staleCutoff' AND l.trigger_time >= ':fromCutoff'
+              :executorFilter
+            ORDER BY l.trigger_time
+            LIMIT :limit
+            """,
+                    "参数：databaseName, staleCutoff, fromCutoff, executorFilter, limit；staleCutoff/fromCutoff=卡死阈值线与回看起点的时间字面量；其余同任务失败信号增量页", "OPS_XXL"),
+            new Seed("OPS_XXL_TASK_SILENT_PAGE", "OPS-XXL-TASK-SILENT-PAGE", 1, "XXL-JOB 静默任务信号页", "启用中但调度停摆的任务（全部，按停摆程度排序）",
+            """
+            SELECT
+              i.id AS jobId,
+              i.job_desc AS jobDesc,
+              g.app_name AS executorAppName,
+              i.trigger_next_time AS triggerNextTime
+            FROM :databaseName.`xxl_job_info` i
+            JOIN :databaseName.`xxl_job_group` g ON g.id = i.job_group
+            WHERE i.trigger_status = 1
+              AND (i.trigger_next_time IS NULL OR i.trigger_next_time < ':silentGraceCutoff')
+              :executorFilter
+            ORDER BY i.trigger_next_time ASC
+            LIMIT :limit
+            """,
+                    "参数：databaseName, silentGraceCutoff, executorFilter, limit；silentGraceCutoff=静默宽限线时间字面量；其余同任务失败信号增量页", "OPS_XXL"),
+            new Seed("OPS_XXL_TASK_RECOVERY", "OPS-XXL-TASK-RECOVERY", 1, "XXL-JOB 单任务恢复依据", "仅查询存在活跃异常的任务，区分触发、调度成功和执行成功",
+            """
+            SELECT i.id AS jobId, i.trigger_status AS enabled, i.trigger_next_time AS triggerNextTime,
+                   g.app_name AS executorAppName,
+                   MAX(l.trigger_time) AS lastTrigger,
+                   MAX(CASE WHEN l.trigger_code = 200 THEN l.id END) AS dispatchId,
+                   MAX(CASE WHEN l.trigger_code = 200 THEN l.trigger_time END) AS dispatchedAt,
+                   MAX(CASE WHEN l.trigger_code = 200 AND l.handle_code = 200 THEN l.id END) AS executionId,
+                   MAX(CASE WHEN l.trigger_code = 200 AND l.handle_code = 200 THEN l.handle_time END) AS executedAt
+              FROM :databaseName.`xxl_job_info` i
+              JOIN :databaseName.`xxl_job_group` g ON g.id = i.job_group
+              JOIN :databaseName.`xxl_job_log` l ON l.job_id = i.id
+             WHERE i.id IN (:jobIds) AND l.trigger_time >= ':since' AND l.id <= :maxId
+               :executorFilter
+             GROUP BY i.id, i.trigger_status, i.trigger_next_time, g.app_name
+             LIMIT :limit
+            """,
+                    "参数：databaseName, jobIds, since, maxId, executorFilter, limit。jobIds 为数值列表，查询截止本轮已采日志上界", "OPS_XXL"),
+            new Seed("OPS_XXL_TASK_STUCK_RESULTS", "OPS-XXL-TASK-STUCK-RESULTS", 1, "XXL-JOB 卡死实例最终结果", "核对原日志回调，并检查同任务是否还有其他超时实例",
+            """
+            SELECT l.id AS logId, i.id AS jobId, i.job_desc AS jobDesc, g.app_name AS executorAppName,
+                   l.trigger_time AS triggerTime, l.trigger_code AS triggerCode, l.handle_code AS handleCode,
+                   l.handle_time AS handleTime, l.handle_msg AS handleMsg,
+                   EXISTS (SELECT 1 FROM :databaseName.`xxl_job_log` pending
+                            WHERE pending.job_id = i.id AND pending.trigger_code = 200
+                              AND (pending.handle_code = 0 OR pending.handle_code IS NULL)
+                              AND pending.trigger_time < ':staleCutoff') AS stillStuck
+              FROM :databaseName.`xxl_job_log` l
+              JOIN :databaseName.`xxl_job_info` i ON i.id = l.job_id
+              JOIN :databaseName.`xxl_job_group` g ON g.id = i.job_group
+             WHERE l.id IN (:logIds)
+               :executorFilter
+             LIMIT :limit
+            """,
+                    "参数：databaseName, logIds, staleCutoff, executorFilter, limit。logIds 为原卡死日志的数值列表", "OPS_XXL"),
+            new Seed("OPS_XXL_TASK_POOL_RECOVERY", "OPS-XXL-TASK-POOL-RECOVERY", 1, "XXL-JOB 整库静默恢复依据", "仍启用的任务不再静默且实际重新触发",
+            """
+            SELECT COUNT(DISTINCT CASE WHEN l.trigger_time > ':since' THEN i.id END) AS resumed,
+                   COUNT(DISTINCT CASE WHEN i.trigger_next_time IS NULL OR i.trigger_next_time < ':silentCutoff' THEN i.id END) AS silent,
+                   MAX(l.trigger_time) AS lastTrigger
+              FROM :databaseName.`xxl_job_info` i
+              JOIN :databaseName.`xxl_job_group` g ON g.id = i.job_group
+              LEFT JOIN :databaseName.`xxl_job_log` l ON l.job_id = i.id AND l.trigger_time > ':since' AND l.id <= :maxId
+             WHERE i.trigger_status = 1
+               :executorFilter
+            """,
+                    "参数：databaseName, since, silentCutoff, maxId, executorFilter", "OPS_XXL"),
             new Seed("OPS_XXL_LOG_STATS", "OPS-XXL-LOG-STATS", 1, "XXL-JOB 日志页统计", "日志分页统计（单 SELECT 统计与明细共享读取视图）",
             """
             SELECT COUNT(:matching) AS failedJobTotal,

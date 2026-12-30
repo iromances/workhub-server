@@ -49,6 +49,23 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void trendIncludesEarlyErrorButDoesNotCountARecoverySample() {
+        flip("ERROR", "首次异常");
+        merge.ingest();
+        long id = hardIncident().getId();
+        var received = nowUtc().minusSeconds(75);
+        jdbc.update("UPDATE ops_monitor_status_transition SET created_at = ? WHERE incident_id = ?", received, id);
+        flip("UP", "已恢复");
+        flip("UP", "再次确认恢复");
+        merge.ingest();
+
+        var trend = queries.trend(id);
+        assertEquals(received, trend.start());
+        assertEquals(1L, trend.expectedCount());
+        assertEquals(List.of(1L, 0L), trend.counts());
+    }
+
+    @Test
     void failedDeliveryCannotBeRecordedAsSentOrTriggerRecovery() {
         org.mockito.Mockito.doThrow(new IllegalStateException("模拟投递失败")).when(notifications)
                 .createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
@@ -56,6 +73,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         merge.ingest();
         assertNull(hardIncident().getDirectNotifiedAt());
         flip("OK", "恢复");
+        flip("OK", "恢复复核");
         merge.ingest();
         verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
                 anyString(), anyString(), anyString(), anyString());
@@ -84,6 +102,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
                 anyString(), anyString(), anyString(), anyString());
 
         flip("OK", "恢复");
+        flip("OK", "恢复复核");
         assertEquals(1, merge.ingest().transitions());
 
         assertEquals(SignalSupport.STOPPED, incidentMapper.findById(incident.getId()).getStatus());
@@ -118,10 +137,13 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
                 anyString(), anyString(), anyString(), anyString());
         flip("UP", "生产恢复");
+        flip("UP", "生产恢复复核");
         merge.ingest();
         assertEquals(SignalSupport.STOPPED, incidentMapper.findById(prod.getId()).getStatus());
         assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(test.getId()).getStatus());
+        assertEquals(1L, queries.trend(prod.getId()).counts().stream().mapToLong(Long::longValue).sum());
         queries.dismiss(prod.getId(), "仅生产噪声", "ops");
+        assertEquals("AUTO", incidentMapper.findById(prod.getId()).getDisposition());
         assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(test.getId()).getStatus());
         assertEquals(SignalSupport.CATEGORY_UNKNOWN, dictionaryMapper.find(LINE, "TEST", "job-1", fp).getCategory());
     }
@@ -183,6 +205,80 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
     }
 
     @Test
+    void aReplayOrFailedCheckIsNotASecondNormalSampleAndRecoveryCancelsDispatch() {
+        var fp = SignalSupport.stateFingerprint("XXL_JOB", "job-1");
+        var ticket = ticket(LINE, fp, "PENDING_DEV");
+        var start = nowUtc();
+        java.util.function.BiConsumer<String, Integer> sample = (status, seconds) ->
+                ingest.recordTransition(new SignalIngestService.TransitionInput("XXL_JOB", "XXL_JOB", 7L,
+                        "job-1", LINE, ENV, status, "测试采样", start.plusSeconds(seconds)));
+        sample.accept("ERROR", 0);
+        merge.ingest();
+        long id = hardIncident().getId();
+        sample.accept("ERROR", 1);
+        merge.ingest();
+        assertEquals("ACTIVE", incidentMapper.findById(id).getPhase());
+        sample.accept("OK", 2);
+        sample.accept("OK", 2);
+        clock.advance(5);
+        merge.ingest();
+        assertEquals("ACTIVE", incidentMapper.findById(id).getStatus());
+        sample.accept("CHECK_FAILED", 3);
+        sample.accept("OK", 4);
+        merge.ingest();
+        assertEquals("PENDING_DEV", ticketMapper.findById(ticket.getId()).getStatus());
+        sample.accept("OK", 5);
+        merge.ingest();
+        var stopped = incidentMapper.findById(id);
+        assertEquals("STOPPED", stopped.getStatus());
+        assertFalse(stopped.getPendingDispatch());
+        assertNull(stopped.getCurrentBatchId());
+        assertEquals("CLOSED", ticketMapper.findById(ticket.getId()).getStatus());
+        sample.accept("ERROR", 6);
+        clock.advance(1);
+        merge.ingest();
+        var next = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals("RECURRENT", next.getPhase());
+        assertEquals(1, next.getRecurrenceCount());
+        assertEquals(id, next.getPreviousIncidentId());
+        assertEquals("HARD_SIGNAL", next.getReason());
+    }
+
+    @Test
+    void serviceRecoveryRequiresTwoDistinctHealthySamplesForOnlyTheAffectedService() {
+        jdbc.update("UPDATE ops_signal_source SET enabled=1 WHERE source_code='SERVICE'");
+        var fp = SignalSupport.stateFingerprint("SERVICE", "pay");
+        var ticket = ticket(LINE, fp, "PENDING_DEV");
+        var start = nowUtc();
+        java.util.function.BiConsumer<String, Integer> sample = (status, offset) ->
+                ingest.recordTransition(new SignalIngestService.TransitionInput("SERVICE", "SERVICE", 8L,
+                        "pay", LINE, ENV, status, "服务探测", start.plusSeconds(offset)));
+        sample.accept("UNAVAILABLE", 0);
+        merge.ingest();
+        var failure = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals("DISCOVERED", failure.getPhase());
+        sample.accept("DOWN", 1);
+        sample.accept("AVAILABLE", 2);
+        sample.accept("HEALTHY", 2);
+        clock.advance(60);
+        merge.ingest();
+        assertEquals("ACTIVE", incidentMapper.findById(failure.getId()).getPhase(), "同一检查时间只计一次");
+        sample.accept("CHECK_FAILED", 3);
+        sample.accept("UP", 4);
+        merge.ingest();
+        assertEquals("PENDING_DEV", ticketMapper.findById(ticket.getId()).getStatus());
+        sample.accept("AVAILABLE", 5);
+        sample.accept("DOWN", 6);
+        merge.ingest();
+        assertEquals("STOPPED", incidentMapper.findById(failure.getId()).getPhase());
+        assertEquals("CLOSED", ticketMapper.findById(ticket.getId()).getStatus());
+        var next = incidentMapper.findOpen(LINE, ENV, fp);
+        assertEquals("RECURRENT", next.getPhase());
+        assertNull(next.getRelatedTicketId());
+        assertEquals(failure.getId(), next.getPreviousIncidentId());
+    }
+
+    @Test
     void twoFlipsBetweenScansAreBothKept() {
         jdbc.update("""
                 INSERT INTO ops_monitor_config(monitor_type, monitor_key, business_line_code, environment_code, name, enabled, last_status)
@@ -192,6 +288,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         // 两次扫描之间翻转两次：失败、恢复、又失败
         monitorStatus.recordResult(monitorId, "XXL_JOB", "job-2", LINE, ENV, "ERROR", "第一次失败");
         monitorStatus.recordResult(monitorId, "XXL_JOB", "job-2", LINE, ENV, "OK", "恢复");
+        monitorStatus.recordResult(monitorId, "XXL_JOB", "job-2", LINE, ENV, "OK", "确认恢复");
         monitorStatus.recordResult(monitorId, "XXL_JOB", "job-2", LINE, ENV, "ERROR", "第二次失败");
         assertEquals(3, count("ops_monitor_status_transition"));
 
@@ -220,6 +317,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         flip("ERROR", "执行失败：连接超时");
         merge.ingest();
         flip("OK", "恢复");
+        flip("OK", "恢复复核");
         merge.ingest();
 
         verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains("状态翻转为 ERROR"),

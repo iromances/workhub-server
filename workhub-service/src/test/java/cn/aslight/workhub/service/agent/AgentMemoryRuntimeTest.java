@@ -1,5 +1,8 @@
 package cn.aslight.workhub.service.agent;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import cn.aslight.workhub.model.agent.*;
 import cn.aslight.workhub.model.agent.AgentMemoryRequests.*;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
@@ -7,6 +10,7 @@ import cn.aslight.workhub.service.ai.*;
 import cn.aslight.workhub.service.ops.grading.PatrolGradingSettings;
 import cn.aslight.workhub.service.ops.grading.PatrolReportIntake;
 import org.junit.jupiter.api.*;
+import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -216,6 +220,31 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
         assertEquals("不应读写", Files.readString(flag));
     }
 
+    /** REQ-e28a2785 T-14：技能写进本轮目录的工作目录和用户目录各一份；没有技能时不建 .zcode；目录名不合法不写。 */
+    @Test void skillsAreWrittenUnderWorkAndHomeOnlyWhenThereAreAny() throws Exception {
+        useCliChannel();
+        String agent = enabledAgent("owner", "CLI").id();
+        var run = send(agent, chat(agent, null), "带技能的一轮");
+        try (var turn = memory.runtime().open(run, store.context(run), "ZCODE/CLI_WITH_MCP", "指引")) {
+            assertTrue(turn.workspace("ZCODE", false));
+            turn.skills(List.of());
+            assertFalse(Files.exists(turn.root().resolve("work/.zcode")), "没有技能时不出现 .zcode 目录");
+            assertFalse(Files.exists(turn.root().resolve("home/.zcode")));
+
+            turn.skills(List.of(new AgentMemoryWorkspace.Skill("testing-expert", "---\nname: testing-expert\n---\n\n# 测试专家\n"),
+                    new AgentMemoryWorkspace.Skill("test-case-review", "---\nname: test-case-review\n---\n\n# 评审\n")));
+            for (String base : List.of("work", "home")) {
+                Path dir = turn.root().resolve(base).resolve(".zcode/skills");
+                assertEquals("---\nname: testing-expert\n---\n\n# 测试专家\n", Files.readString(dir.resolve("testing-expert/SKILL.md")));
+                assertEquals("---\nname: test-case-review\n---\n\n# 评审\n", Files.readString(dir.resolve("test-case-review/SKILL.md")));
+            }
+            // 目录名不合法就不写：不能借技能目录名写到本轮目录外面
+            assertThrows(AgentMemoryException.class, () -> turn.skills(List.of(new AgentMemoryWorkspace.Skill("../escape", "x"))));
+            assertThrows(AgentMemoryException.class, () -> turn.skills(List.of(new AgentMemoryWorkspace.Skill(null, "x"))));
+            assertFalse(Files.exists(turn.root().resolve("work/escape")));
+        }
+    }
+
     @Test void movedRootServesTheSameRowsToPageApiAndBothCliProjectionsAfterEveryEdit() throws Exception {
         var id = multi().id();
         String first = UUID.randomUUID().toString(), last = UUID.randomUUID().toString();
@@ -395,6 +424,111 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
         assertTrue(prompts.getLast().contains("用户亲自确认"));
     }
 
+    /** 与 2026-12-26 开发机的状态相同：正式存储的标识文件不在本机，库里的记忆头仍指向它。返回留作恢复的副本。 */
+    private Path loseStorage() throws Exception {
+        Path identity = memoryStore.root.resolve(".memory-store").resolve(".identity");
+        Path kept = Files.createTempFile(workspaceRoot, "identity-", ".keep");
+        Files.copy(identity, kept, StandardCopyOption.REPLACE_EXISTING);
+        Files.delete(identity);
+        return kept;
+    }
+
+    private String mode(AgentRunEntity run) {
+        return jdbc.queryForObject("SELECT memory_mode FROM pm_agent_memory_context WHERE run_id=?", String.class, run.id());
+    }
+
+    private int degradedAudits() {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_audit WHERE object_type='MEMORY' AND action='MEMORY_DEGRADED'",
+                Integer.class);
+    }
+
+    /** 运行时在核验未通过时写的那条告警，取格式化后的文字便于断言。 */
+    private String loggedStorageState(Runnable action) {
+        var logger = (Logger) LoggerFactory.getLogger(AgentMemoryRuntime.class);
+        var capture = new ListAppender<ILoggingEvent>();
+        capture.start();
+        logger.addAppender(capture);
+        try {
+            action.run();
+        } finally {
+            logger.detachAppender(capture);
+            capture.stop();
+        }
+        return capture.list.stream().map(ILoggingEvent::getFormattedMessage)
+                .filter(message -> message.startsWith("记忆存储核验未通过")).collect(java.util.stream.Collectors.joining("\n"));
+    }
+
+    @Test void storageLossDegradesTheTurnToRunWithoutMemoryAndReadingResumesWhenStorageReturns() throws Exception {
+        String agent = multi().id();
+        write(agent, test, "item", "仅限测试环境的材料");
+        String conversation = chat(agent, test);
+        execute(send(agent, conversation, "带上记忆回答"), "首轮");
+        assertTrue(prompts.getLast().contains("仅限测试环境的材料"));
+
+        Path kept = loseStorage();
+        int degraded = degradedAudits();
+        var run = send(agent, conversation, "存储不可用后继续回答");
+        String logged = loggedStorageState(() -> execute(run, "降级后的回复"));
+        assertTrue(logged.contains("runId=" + run.id() + ", state=标识=缺失，登记=续期中"), logged);
+        assertTrue(logged.contains("清单总数=1，缺失=0，不符=0"), logged);
+        assertFalse(logged.contains(workspaceRoot.toString()));
+        assertFalse(prompts.getLast().contains("仅限测试环境的材料"));
+        assertTrue(prompts.getLast().contains(AgentMemoryRuntime.DEGRADED_NOTICE));
+        assertEquals("NONE", mode(run));
+        assertEquals(degraded + 1, degradedAudits());
+        assertTrue(store.events(run.id()).stream().anyMatch(e -> e.kind().equals("MEMORY_DEGRADED")));
+        assertEquals(1, memoryStore.head(agent).generation());
+        // 记忆管理不降级：存储核验不过时照旧拒绝，不把丢失说成空记忆
+        assertEquals("MEMORY_STORE_UNAVAILABLE", assertThrows(AgentMemoryException.class,
+                () -> memory.list(agent, "owner", test)).code());
+
+        Files.copy(kept, memoryStore.root.resolve(".memory-store").resolve(".identity"));
+        Files.delete(kept);
+        execute(send(agent, conversation, "存储恢复后再读"), "已读");
+        assertTrue(prompts.getLast().contains("仅限测试环境的材料"));
+        assertFalse(prompts.getLast().contains(AgentMemoryRuntime.DEGRADED_NOTICE));
+        assertEquals(degraded + 1, degradedAudits());
+    }
+
+    @Test void degradedCliTurnGetsNoMemoryCopyAndRefusesMemoryToolsAsUnavailable() throws Exception {
+        useCliChannel();
+        String agent = multi().id();
+        write(agent, test, "item", "仅限测试环境的材料");
+        var run = send(agent, chat(agent, test), "存储不可用时执行");
+        Path kept = loseStorage();
+        try (var turn = begin(run)) {
+            assertFalse(turn.enabled());
+            assertTrue(Files.readString(turn.root().resolve("AGENTS.md")).contains(AgentMemoryRuntime.DEGRADED_NOTICE));
+            try (var files = Files.walk(turn.root())) {
+                assertTrue(files.noneMatch(path -> path.getFileName().toString().equals("item.md")));
+            }
+            assertEquals("MEMORY_STORE_UNAVAILABLE", assertThrows(AgentMemoryException.class,
+                    () -> memory.saveForChatRun("memo", "", null, "降级期间不能保存")).code());
+            commit(run, turn);
+        } finally {
+            Files.copy(kept, memoryStore.root.resolve(".memory-store").resolve(".identity"));
+            Files.delete(kept);
+        }
+        assertEquals("COMPLETED", store.get(run.id()).status());
+        assertEquals("NONE", mode(run));
+        assertEquals(1, memoryStore.head(agent).generation());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM pm_agent_memory_version WHERE agent_id=?", Integer.class, agent));
+    }
+
+    @Test void reasonsOtherThanStorageLossStillStopTheTurn() throws Exception {
+        String agent = multi().id();
+        write(agent, test, "item", "材料");
+        var run = send(agent, chat(agent, test), "迁移未完成时不能降级");
+        jdbc.update("UPDATE pm_agent_memory_head SET state='MIGRATING' WHERE agent_id=?", agent);
+        int degraded = degradedAudits();
+        var gateway = mock(AiGatewayClient.class);
+        // 只有存储核验不过才降级：迁移未完成等其余拒绝原因照旧中止本轮
+        assertEquals("MIGRATION_CONFLICT", assertThrows(AgentMemoryException.class,
+                () -> dispatcher(null, gateway, workspaces, memory).execute(run.id(), run.ownerToken())).code());
+        verifyNoInteractions(gateway);
+        assertEquals(degraded, degradedAudits());
+    }
+
     @Test void actualRequestKeepsTheWholeQuestionAtTheGlobalLimitAndSkipsOversizedCalls() {
         String id = multi().id();
         write(id, null, "a", "一条参考");
@@ -492,6 +626,29 @@ class AgentMemoryRuntimeTest extends AgentChatExecutionFixture {
                     || prompt.contains("撤回时的问题") || prompt.contains("上次的问题"));
         }
         assertTrue(prompts.getLast().contains("新的回复"));
+    }
+
+    @Test void concurrentUserTurnsMergeDisjointWritesAndKeepFirstConflictingValue() {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI").id();
+        var first = send(agent, chat(agent,null), "任务一");
+        var second = send(agent, chat(agent,null), "任务二");
+        try (var a = begin(first); var b = begin(second)) {
+            assertNotEquals(a.root(), b.root());
+            token(first.toolToken());
+            memory.saveForChatRun("first", "", "fact", "甲");
+            memory.saveForChatRun("common", "", "fact", "先发布");
+            token(second.toolToken());
+            memory.saveForChatRun("second", "", "fact", "乙");
+            memory.saveForChatRun("common", "", "fact", "后发布");
+            commit(first, a);
+            b.check();
+            commit(second, b);
+        }
+        assertEquals(3, memory.list(agent,"owner").size());
+        assertEquals("COMPLETED",store.get(second.id()).status());
+        assertNotNull(store.event(second.id(),AgentChatControl.PARTIAL));
+        assertEquals("先发布",memoryStore.body(memoryStore.current(agent).find(null,"common")).content());
     }
 
     @Test void nativeAndMcpWritesCommitTogetherAndConflictOrRollbackLeavesNoChange() throws Exception {

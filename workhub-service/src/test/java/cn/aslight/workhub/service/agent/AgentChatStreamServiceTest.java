@@ -126,6 +126,9 @@ class AgentChatStreamServiceTest {
         proxy.addAdvice(interceptor);
         store = (AgentRunStore) proxy.getProxy();
         process = new AgentProcessStream(mapper, service, broadcaster, json, true);
+        var control = new AgentChatControl(mapper, store, access, mock(AgentExecutionCoordinator.class), broadcaster,
+                mock(cn.aslight.workhub.service.mcp.AgentChatPreflight.class), json);
+        org.springframework.test.util.ReflectionTestUtils.setField(process, "control", control);
         progress = progressWith(broadcaster);
     }
 
@@ -188,6 +191,17 @@ class AgentChatStreamServiceTest {
         var active = mapper.findRun(run.id());
         progress.begin(active, false);
         return active;
+    }
+
+    @Test void progressReportIsBoundFilteredAndIdempotent() {
+        var run = running();
+        assertFalse(progress.canReport(run.toolToken(),"another"));
+        assertFalse(progress.report(run.toolToken(),run.id(),"u0","SELECT * FROM secret"));
+        assertTrue(progress.report(run.toolToken(),run.id(),"u1","先核对任务范围。"));
+        assertFalse(progress.report(run.toolToken(),run.id(),"u1","先核对任务范围。"));
+        var steps = page(run,0,10,null).steps();
+        assertEquals(1,steps.stream().filter(step -> "SUMMARY".equals(step.kind())).count());
+        assertFalse(steps.toString().contains("SELECT"));
     }
 
     private AgentChatProcess.Page page(AgentRunEntity run, long after, int size, Long upper) {

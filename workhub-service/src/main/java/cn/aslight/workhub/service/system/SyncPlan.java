@@ -26,7 +26,6 @@ record SyncPlan(List<WecomDepartmentEntity> newDepartments,
                 List<SuggestedLink> suggestedLinks,
                 /** 与未关联账号同名但对应关系不唯一的成员，不建号，交给管理员手工关联。 */
                 List<WecomSyncResponse.Preview> ambiguous,
-                Long defaultRoleId,
                 int previousActiveCount,
                 boolean disableGuarded,
                 int departmentCount,

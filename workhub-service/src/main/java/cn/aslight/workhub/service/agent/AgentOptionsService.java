@@ -98,13 +98,13 @@ public class AgentOptionsService {
 
     /**
      * 对话页可选模型与推理强度（REQ-a94537c5）：仅 CLI 接入返回可选列表；API 接入或停用接入返回 selectable=false 且不拉起 CLI 子进程。
-     * 不返回 CLI 路径、命令或认证材料。
+     * 不返回 CLI 路径、命令或认证材料。平台数字员工对全员开放，其他使用者也照常可以切换模型与推理强度（REQ-d3447596）。
      */
     public AgentModelOptionsResponse modelOptions(String agentId, boolean forceRefresh, String user) {
         var actor = access.actor(user);
         actor.require("agent:task:view");
         var agent = mapper.findAgent(agentId);
-        access.requireAgent(actor, agent);
+        access.requireAgentUse(actor, agent);
         var configuration = json.readValue(agent.configurationJson(), AgentConfiguration.class);
         var provider = providers.requireExisting(configuration.providerConfigId());
         String defaultModel = configuration.model() == null || configuration.model().isBlank()

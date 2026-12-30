@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.system;
 
-import cn.aslight.workhub.dao.system.SysRoleMapper;
 import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.dao.system.WecomContactMapper;
 import cn.aslight.workhub.integration.wecom.WecomContactClient;
@@ -41,10 +40,9 @@ class WecomContactSyncServiceTest {
     private final WecomContactClient client = mock(WecomContactClient.class);
     private final WecomContactMapper contactMapper = mock(WecomContactMapper.class);
     private final SysUserMapper userMapper = mock(SysUserMapper.class);
-    private final SysRoleMapper roleMapper = mock(SysRoleMapper.class);
     private final WecomContactSyncStore store = mock(WecomContactSyncStore.class);
     private final WecomContactSyncService service = new WecomContactSyncService(
-            credentialSource, client, contactMapper, userMapper, roleMapper, store);
+            credentialSource, client, contactMapper, userMapper, store);
 
     @Test
     void firstSyncClassifiesEveryEmployedMember() {
@@ -64,7 +62,7 @@ class WecomContactSyncServiceTest {
                 List.of(department(1L, "总部", null), department(2L, "研发", 1L)),
                 List.of(member("20163", "蔡锐", 1, 1L, 2L), member("20001", "尹军", 1, 2L), member("20002", "王五", 4),
                         member("w001", "赵六", 1), member("20003", "张伟", 1), member("20004", "钱七", 1)),
-                state, 8L, NOW);
+                state, NOW);
 
         assertEquals(List.of(1L, 2L), plan.newDepartments().stream().map(WecomDepartmentEntity::getId).toList());
         assertEquals(6, plan.newMembers().size(), "已关联的成员同样第一次进入镜像表");
@@ -90,7 +88,7 @@ class WecomContactSyncServiceTest {
     void runningTheSameDataAgainPlansNoWrites() {
         SyncPlan first = WecomContactSyncService.plan(List.of(department(1L, "总部", null)),
                 List.of(member("20001", "尹军", 1, 1L), member("20002", "王五", 1, 1L)), emptyState(List.of(
-                        account(5, "yinjun", "尹军", null, "ACTIVE", false)), List.of("admin", "yinjun")), 8L, NOW);
+                        account(5, "yinjun", "尹军", null, "ACTIVE", false)), List.of("admin", "yinjun")), NOW);
 
         List<SysUserEntity> accounts = new ArrayList<>(List.of(
                 account(5, "yinjun", "尹军", null, "ACTIVE", false), account(100, "w20002", "王五", "20002", "ACTIVE", false)));
@@ -98,7 +96,7 @@ class WecomContactSyncServiceTest {
                 Map.of("20002", accounts.get(1)), List.of(accounts.get(0)), Set.of("admin", "yinjun", "w20002"));
 
         SyncPlan second = WecomContactSyncService.plan(List.of(department(1L, "总部", null)),
-                List.of(member("20001", "尹军", 1, 1L), member("20002", "王五", 1, 1L)), afterFirstRun, 8L, NOW.plusMinutes(10));
+                List.of(member("20001", "尹军", 1, 1L), member("20002", "王五", 1, 1L)), afterFirstRun, NOW.plusMinutes(10));
 
         assertTrue(second.newDepartments().isEmpty());
         assertTrue(second.changedDepartments().isEmpty());
@@ -120,7 +118,7 @@ class WecomContactSyncServiceTest {
                 Map.of("20001", Set.of(1L)), Map.of(), List.of(), Set.of());
 
         SyncPlan plan = WecomContactSyncService.plan(List.of(department(1L, "新名称", null)),
-                List.of(member("20001", "新名字", 1, 2L)), state, 8L, NOW);
+                List.of(member("20001", "新名字", 1, 2L)), state, NOW);
 
         assertEquals("新名称", plan.changedDepartments().getFirst().getName());
         WecomMemberEntity changed = plan.changedMembers().getFirst();
@@ -144,10 +142,10 @@ class WecomContactSyncServiceTest {
         }
         SyncPlan.State state = new SyncPlan.State(List.of(), previous, Map.of(), byUserid, List.of(), Set.of());
 
-        SyncPlan guarded = WecomContactSyncService.plan(List.of(), List.of(), state, 8L, NOW);
+        SyncPlan guarded = WecomContactSyncService.plan(List.of(), List.of(), state, NOW);
         SyncPlan small = WecomContactSyncService.plan(List.of(),
                 previous.subList(1, 10).stream().map(row -> member(row.getWecomUserid(), row.getName(), 1)).toList(),
-                state, 8L, NOW);
+                state, NOW);
 
         assertTrue(guarded.disableGuarded(), "10 人全部消失达到 max(5, 30%×10) 的保护线");
         assertEquals(0, guarded.disabledCount());
@@ -167,7 +165,7 @@ class WecomContactSyncServiceTest {
         SyncPlan plan = WecomContactSyncService.plan(List.of(),
                 List.of(member("zhangsan", "张三", 1), member("20009", "张三", 1), member("20010", "李四", 1),
                         member("20011", "张伟", 1), member("20012", "张伟", 1)),
-                state, 8L, NOW);
+                state, NOW);
 
         assertEquals(List.of(new SyncPlan.SuggestedLink("zhangsan", "张三", 3L, "zhangsan")), plan.suggestedLinks(),
                 "账号名等于企微 userid 时不需要姓名唯一");
@@ -186,7 +184,7 @@ class WecomContactSyncServiceTest {
         SyncPlan.State state = new SyncPlan.State(List.of(), List.of(member("20001", "管理员", true)),
                 Map.of(), Map.of("20001", boundAdmin), List.of(admin), Set.of("admin"));
 
-        SyncPlan plan = WecomContactSyncService.plan(List.of(), List.of(member("20002", "张三", 1)), state, 8L, NOW);
+        SyncPlan plan = WecomContactSyncService.plan(List.of(), List.of(member("20002", "张三", 1)), state, NOW);
 
         assertTrue(plan.suggestedLinks().isEmpty(), "admin 不参与候选");
         assertEquals(List.of(new WecomContactSyncStore.NewAccount("20002", "张三", "w20002")), plan.toCreate());
@@ -209,7 +207,6 @@ class WecomContactSyncServiceTest {
         assertEquals(0, response.disabled());
         assertEquals(List.of("CREATE", "CREATE"), response.preview().stream().map(WecomSyncResponse.Preview::action).toList());
         verifyNoInteractions(store);
-        verify(roleMapper).findByCode("NORMAL_USER");
     }
 
     @Test

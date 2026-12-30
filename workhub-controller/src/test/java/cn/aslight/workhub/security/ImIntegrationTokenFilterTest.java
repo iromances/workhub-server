@@ -25,9 +25,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** REQ-f28567e3 T-03：IM 系统间入口的密钥过滤器。约定密钥放行并换成固定的系统主体，其余一律 401，默认拒绝。 */
+/** REQ-f28567e3 T-03：Agent 接入系统间入口的密钥过滤器。约定密钥放行并换成固定的系统主体，其余一律 401，默认拒绝。 */
 class ImIntegrationTokenFilterTest {
-    private static final String SECRET = "im-inbound-secret";
+    private static final String SECRET = "integration-inbound-secret";
 
     private final SysConfigService configs = mock(SysConfigService.class);
     private final ImIntegrationTokenFilter filter = new ImIntegrationTokenFilter(configs, new ObjectMapper());
@@ -39,14 +39,14 @@ class ImIntegrationTokenFilterTest {
 
     @Test
     void passesWithTheConfiguredSecretAndSetsTheSystemPrincipal() throws Exception {
-        when(configs.requireSecretValue("im.integration", "inboundToken")).thenReturn(SECRET);
+        when(configs.requireSecretValue("agent.integration", "serviceToken")).thenReturn(SECRET);
 
         // 认证方式的名称不分大小写，密钥首尾的空白不算密钥的一部分
         for (String header : List.of("Bearer " + SECRET, "bearer   " + SECRET + "  ")) {
             AtomicReference<Authentication> seen = new AtomicReference<>();
             var response = new MockHttpServletResponse();
 
-            filter.doFilter(request("POST", "/api/im/integration/agents", header), response,
+            filter.doFilter(request("POST", "/api/agent/integration/agents", header), response,
                     (req, res) -> seen.set(SecurityContextHolder.getContext().getAuthentication()));
 
             assertEquals(200, response.getStatus(), header);
@@ -58,50 +58,50 @@ class ImIntegrationTokenFilterTest {
 
     @Test
     void rejectsMissingWrongAndUnconfiguredSecretTheSameWay() throws Exception {
-        when(configs.requireSecretValue("im.integration", "inboundToken")).thenReturn(SECRET);
+        when(configs.requireSecretValue("agent.integration", "serviceToken")).thenReturn(SECRET);
 
         // 没带密钥：不去读配置，直接拒绝
-        assertRejected(request("POST", "/api/im/integration/agents", null));
-        assertRejected(request("POST", "/api/im/integration/agents", "Basic aW06c2VjcmV0"));
-        assertRejected(request("POST", "/api/im/integration/agents", "Bearer   "));
+        assertRejected(request("POST", "/api/agent/integration/agents", null));
+        assertRejected(request("POST", "/api/agent/integration/agents", "Basic aW06c2VjcmV0"));
+        assertRejected(request("POST", "/api/agent/integration/agents", "Bearer   "));
         verify(configs, never()).requireSecretValue(any(), any());
 
         // 密钥不对
-        assertRejected(request("POST", "/api/im/integration/agents", "Bearer wrong"));
-        assertRejected(request("POST", "/api/im/integration/agents", "Bearer " + SECRET + "x"));
-        assertRejected(request("POST", "/api/im/integration/agents", "Bearer x" + SECRET));
+        assertRejected(request("POST", "/api/agent/integration/agents", "Bearer wrong"));
+        assertRejected(request("POST", "/api/agent/integration/agents", "Bearer " + SECRET + "x"));
+        assertRejected(request("POST", "/api/agent/integration/agents", "Bearer x" + SECRET));
 
         // 系统里没有配置密钥：不存在、未启用、不是加密类型时 requireSecretValue 抛错，带着“正确”的密钥也拒绝
-        when(configs.requireSecretValue("im.integration", "inboundToken"))
-                .thenThrow(new IllegalArgumentException("密钥配置不存在、未启用或不是加密类型：im.integration.inboundToken"));
-        assertRejected(request("POST", "/api/im/integration/agents", "Bearer " + SECRET));
+        when(configs.requireSecretValue("agent.integration", "serviceToken"))
+                .thenThrow(new IllegalArgumentException("密钥配置不存在、未启用或不是加密类型：agent.integration.serviceToken"));
+        assertRejected(request("POST", "/api/agent/integration/agents", "Bearer " + SECRET));
         // 配置了但值是空白，等于没有配置（上一句桩会抛错，这里换一种写法重设）
-        doReturn("   ").when(configs).requireSecretValue("im.integration", "inboundToken");
-        assertRejected(request("POST", "/api/im/integration/agents", "Bearer " + SECRET));
+        doReturn("   ").when(configs).requireSecretValue("agent.integration", "serviceToken");
+        assertRejected(request("POST", "/api/agent/integration/agents", "Bearer " + SECRET));
     }
 
     @Test
     void guardsOnlyTheIntegrationPrefix() throws Exception {
-        // 前缀之外：不看密钥，原样放行，也不去读配置（含同一批需求里登录态的 /api/agents/im/...）
-        for (String path : List.of("/api/agents/agent-1", "/api/agents/im/identities", "/api/mcp/runtime", "/api/system/ping",
-                "/api/im", "/api/im/integrations", "/api/im/integrationx", "/API/IM/INTEGRATION/agents")) {
+        // 前缀之外：不看密钥，原样放行，也不去读配置（含同一批需求里登录态的 /api/agents/integration/...）
+        for (String path : List.of("/api/agents/agent-1", "/api/agents/integration/identities", "/api/mcp/runtime", "/api/system/ping",
+                "/api/agent", "/api/agent/integrations", "/api/agent/integrationx", "/API/AGENT/INTEGRATION/agents")) {
             assertTrue(passes(request("POST", path, null)), path);
             assertTrue(passes(request("POST", path, "Bearer " + SECRET)), path);
         }
 
         // 前缀之内：前缀本身、带斜杠的子路径、路径参数、编码过的字符、连续斜杠、带应用上下文路径的，都算
-        for (String path : List.of("/api/im/integration", "/api/im/integration/", "/api/im/integration/agents/agt-1/bind",
-                "/api/im/integration;x=1/agents", "/api/im/integration/%61gents", "/api/im//integration/agents",
-                "/api/im/integration/%zz")) {
+        for (String path : List.of("/api/agent/integration", "/api/agent/integration/", "/api/agent/integration/agents/agt-1/bind",
+                "/api/agent/integration;x=1/agents", "/api/agent/integration/%61gents", "/api/agent//integration/agents",
+                "/api/agent/integration/%zz")) {
             assertEquals(401, status(request("POST", path, null)), path);
         }
-        var contextual = request("POST", "/workhub/api/im/integration/agents", null);
+        var contextual = request("POST", "/workhub/api/agent/integration/agents", null);
         contextual.setContextPath("/workhub");
         assertEquals(401, status(contextual));
 
         // 原样路径看不出来、容器规范化后落在前缀里的，也要拦
-        var disguised = request("POST", "/api/mcp/../im/integration/agents", null);
-        disguised.setServletPath("/api/im/integration/agents");
+        var disguised = request("POST", "/api/mcp/../agent/integration/agents", null);
+        disguised.setServletPath("/api/agent/integration/agents");
         assertEquals(401, status(disguised));
 
         verify(configs, never()).requireSecretValue(any(), any());
@@ -113,17 +113,17 @@ class ImIntegrationTokenFilterTest {
                 new UsernamePasswordAuthenticationToken("shihao", "pw", List.of()));
 
         // 带的是登录令牌而不是约定密钥：拒绝，并且不留下那个登录态
-        assertEquals(401, status(request("POST", "/api/im/integration/agents", "Bearer user-jwt")));
+        assertEquals(401, status(request("POST", "/api/agent/integration/agents", "Bearer user-jwt")));
         assertNull(SecurityContextHolder.getContext().getAuthentication());
     }
 
     @Test
     void readsTheSecretOnEveryRequestSoChangesTakeEffectImmediately() throws Exception {
-        when(configs.requireSecretValue("im.integration", "inboundToken")).thenReturn("old-secret", "new-secret");
+        when(configs.requireSecretValue("agent.integration", "serviceToken")).thenReturn("old-secret", "new-secret");
 
-        assertEquals(200, status(request("POST", "/api/im/integration/agents", "Bearer old-secret")));
-        assertEquals(401, status(request("POST", "/api/im/integration/agents", "Bearer old-secret")));
-        verify(configs, times(2)).requireSecretValue("im.integration", "inboundToken");
+        assertEquals(200, status(request("POST", "/api/agent/integration/agents", "Bearer old-secret")));
+        assertEquals(401, status(request("POST", "/api/agent/integration/agents", "Bearer old-secret")));
+        verify(configs, times(2)).requireSecretValue("agent.integration", "serviceToken");
     }
 
     private static MockHttpServletRequest request(String method, String path, String authorization) {
@@ -145,7 +145,7 @@ class ImIntegrationTokenFilterTest {
         assertEquals("Bearer", response.getHeader("WWW-Authenticate"));
         assertTrue(response.getContentType().startsWith("application/json"));
         assertEquals("{\"code\":1,\"message\":\"" + ImIntegrationTokenFilter.UNAUTHORIZED_MESSAGE
-                + "\",\"data\":{\"errorCode\":\"IM_UNAUTHORIZED\"}}", response.getContentAsString());
+                + "\",\"data\":{\"errorCode\":\"AGENT_UNAUTHORIZED\"}}", response.getContentAsString());
         assertFalse(reached.get(), "请求没有继续往下走");
         assertNull(SecurityContextHolder.getContext().getAuthentication());
     }

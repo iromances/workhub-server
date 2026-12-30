@@ -34,6 +34,8 @@ public final class AgentConversationSchema {
     }
 
     static void apply(Connection connection) throws Exception {
+        ScriptUtils.executeSqlScript(connection, new org.springframework.core.io.FileSystemResource(
+                "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261229_190000__agent_chat_input.sql"));
         String sql = migrationText();
         String ddl = sql.substring(0, sql.indexOf(SCENE_MARKER));
         StringBuilder rewritten = new StringBuilder();

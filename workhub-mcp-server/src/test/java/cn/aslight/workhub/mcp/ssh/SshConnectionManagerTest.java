@@ -149,7 +149,7 @@ class SshConnectionManagerTest {
         try (var manager = new SshConnectionManager(credentials -> {
             attempts.incrementAndGet();
             if ("bad".equals(credentials.password)) {
-                throw new IOException("堡垒机认证失败");
+                throw new IOException("SSH 隧道认证失败");
             }
             return new FakeConnection();
         }, time::get, false)) {
@@ -333,7 +333,7 @@ class SshConnectionManagerTest {
         AtomicInteger attempts = new AtomicInteger();
         try (var manager = new SshConnectionManager(credentials -> {
             attempts.incrementAndGet();
-            throw new IOException("堡垒机认证失败");
+            throw new IOException("SSH 隧道认证失败");
         }, time::get, false)) {
             for (int i = 0; i < 10; i++) {
                 assertThrows(IOException.class, () -> manager.acquire(bastion, "db", 3306));

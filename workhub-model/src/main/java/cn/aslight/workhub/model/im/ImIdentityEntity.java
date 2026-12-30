@@ -2,7 +2,7 @@ package cn.aslight.workhub.model.im;
 
 import java.time.LocalDateTime;
 
-/** IM 用户与 WorkHub 账号的对应（REQ-f28567e3）。source 取 CREATE（新建分身时建立）、ADMIN（管理员对应）、AUTO（自动）。两边都唯一：一个 IM 用户只对应一个账号，一个账号也只对应一个 IM 用户。 */
+/** 平台用户与 WorkHub 账号的对应（REQ-f28567e3）。source 取 CREATE（新建分身时建立）、ADMIN（管理员对应）、AUTO（自动）。两边都唯一：一个平台用户只对应一个账号，一个账号也只对应一个平台用户。 */
 public class ImIdentityEntity {
 
     public static final String SOURCE_CREATE = "CREATE";
@@ -10,9 +10,9 @@ public class ImIdentityEntity {
     public static final String SOURCE_AUTO = "AUTO";
 
     private Long id;
-    private String imUserId;
-    private String imDisplayName;
-    private String imEmail;
+    private String platformUserId;
+    private String platformDisplayName;
+    private String platformEmail;
     private String username;
     private String source;
     private String boundBy;
@@ -27,27 +27,27 @@ public class ImIdentityEntity {
     }
 
     public String getImUserId() {
-        return imUserId;
+        return platformUserId;
     }
 
     public void setImUserId(String imUserId) {
-        this.imUserId = imUserId;
+        this.platformUserId = imUserId;
     }
 
     public String getImDisplayName() {
-        return imDisplayName;
+        return platformDisplayName;
     }
 
     public void setImDisplayName(String imDisplayName) {
-        this.imDisplayName = imDisplayName;
+        this.platformDisplayName = imDisplayName;
     }
 
     public String getImEmail() {
-        return imEmail;
+        return platformEmail;
     }
 
     public void setImEmail(String imEmail) {
-        this.imEmail = imEmail;
+        this.platformEmail = imEmail;
     }
 
     public String getUsername() {

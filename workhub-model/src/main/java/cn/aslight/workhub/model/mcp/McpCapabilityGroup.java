@@ -15,6 +15,7 @@ public enum McpCapabilityGroup {
     INTAKE_ATTACHMENT_DOWNLOAD("需求附件原件下载", "按块获取需求附件或 ZIP 成员的原始字节，需单独授权", false, false),
     ZENTAO_READ("禅道只读", "查询禅道缺陷、需求、任务与迭代", false, false),
     JENKINS_READ("Jenkins 只读", "查看 Jenkins 任务、构建详情与控制台日志", false, false),
+    K8S_READ("K8s 只读", "查看已登记工作负载的状态、事件与 Pod 日志（只读，不执行任何操作）", false, false),
     WRITE_AND_EXTERNAL("写操作与外部动作", "代码同步、外发企微群消息、创建缺陷、提交交付物（默认对外部关闭）", true, false),
     INTERNAL_AGENT_ONLY("数字员工内部专用", "数字员工对话托管工具（记忆、日程、报告、监测），永不对外部 AI 开放", true, true);
 

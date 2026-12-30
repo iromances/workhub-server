@@ -50,7 +50,7 @@ class OpenSshConnectionTest {
         launcher.createSocket = false;
         launcher.master = new FakeProcess(false, 255, "Permission denied (password). private diagnostic");
         IOException error = assertThrows(IOException.class, () -> OpenSshConnection.open(credentials, launcher, 100, () -> 12345));
-        assertEquals("堡垒机认证失败", error.getMessage());
+        assertEquals("SSH 隧道认证失败", error.getMessage());
         assertFalse(error.getMessage().contains("private diagnostic"));
         assertFalse(Files.exists(launcher.socket.getParent()));
         assertEquals(1, launcher.master.destroyed);

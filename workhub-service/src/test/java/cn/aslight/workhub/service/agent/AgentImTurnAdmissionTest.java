@@ -4,6 +4,7 @@ import cn.aslight.workhub.dao.agent.AgentMapper;
 import cn.aslight.workhub.dao.agent.AgentMonitorRunMapper;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.dao.im.AgentImTaskMapper;
+import cn.aslight.workhub.dao.im.ImAgentIntegrationSchema;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentConversationCreateRequest;
@@ -63,13 +64,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-06：IM_TASK 来源与准入。数字员工的真实迁移加一期迁移里的 IM 任务表建在 H2（MODE=MySQL）上，
+ * REQ-f28567e3 T-06：AGENT_TASK 来源与准入。数字员工的真实迁移加一期迁移里的平台任务表建在 H2（MODE=MySQL）上，
  * 用生产 Mapper 与事务；不连接业务数据库、不调用 AI。
- * 口径：owner 是管理员；member 是 IM 里 @ 的普通同事（没有 agent:task:operate，也没有 agent:manage）；
+ * 口径：owner 是管理员；member 是接入平台里 @ 的普通同事（没有 agent:task:operate，也没有 agent:manage）；
  * operator 有 agent:task:operate 但不是任何员工的归属人；bare 是只持 agent:view 的归属人；noview 没有 agent:view。
  */
 class AgentImTurnAdmissionTest {
-    private static final String IM_MIGRATION =
+    /** 一期迁移（已执行过，文件不改）：这里的平台任务表从它建出来，再走改名迁移。 */
+    private static final String PHASE_ONE_MIGRATION =
             "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261224_093500__im_agent_integration.sql";
     private static final AgentScope SCOPE = new AgentScope("BL000012", "TEST");
     private final ObjectMapper json = new ObjectMapper();
@@ -99,10 +101,11 @@ class AgentImTurnAdmissionTest {
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
         AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
-        // IM 任务表：一期迁移里那一条建表语句，结构与真实库一致
-        PermissionTestSchema.statements(IM_MIGRATION).stream()
+        // 平台任务表：一期迁移里那一条建表语句（旧名字），再执行改名迁移里与它有关的语句，表名列名和真实库一致
+        PermissionTestSchema.statements(PHASE_ONE_MIGRATION).stream()
                 .filter(statement -> statement.startsWith("CREATE TABLE IF NOT EXISTS pm_agent_im_task"))
                 .forEach(jdbc::execute);
+        ImAgentIntegrationSchema.applyNamingMigrationFor(jdbc, "pm_agent_im_task");
 
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
@@ -144,7 +147,7 @@ class AgentImTurnAdmissionTest {
         line.setSupportedEnvironments("TEST,PROD");
         when(lines.findByCode("BL000012")).thenReturn(line);
 
-        // 生产环境里 IM 任务表是字段注入的，这里按同样的方式装配到访问口径上
+        // 生产环境里平台任务表是字段注入的，这里按同样的方式装配到访问口径上
         access = new AgentAccessService(permissions, lines, mapper, json);
         ReflectionTestUtils.setField(access, "imTasks", imTasks);
         var providers = mock(AiProviderConfigService.class);
@@ -174,19 +177,19 @@ class AgentImTurnAdmissionTest {
         keepAlive.close();
     }
 
-    /** 非归属人发起的 IM_TASK 轮次可以入队并运行；发起人没有 agent:task:operate 也能入队；模型在入队前写进了会话。 */
+    /** 非归属人发起的 AGENT_TASK 轮次可以入队并运行；发起人没有 agent:task:operate 也能入队；模型在入队前写进了会话。 */
     @Test
     void groupMemberWithoutTaskOperateStartsAnImTurnThatKeepsRunning() {
         useCliChannel();
         var agent = enabledAgent("owner");
         imTask("im_t001", "member", STATUS_ACCEPTED);
 
-        var turn = service.startImTurn(agent.id(), "im_t001", "IM 群聊", "@分身 这个需求几号上线？", "member",
+        var turn = service.startImTurn(agent.id(), "im_t001", "会话", "@分身 这个需求几号上线？", "member",
                 new AgentConfigurationModelService.Selection(1L, "new-provider/glm-5.4", "high"));
 
         var conversation = mapper.findConversation(turn.conversationId());
-        assertEquals(AgentConversationEntity.IM_TASK, conversation.source());
-        assertTrue(AgentConversationEntity.isKnownSource(AgentConversationEntity.IM_TASK));
+        assertEquals(AgentConversationEntity.AGENT_TASK, conversation.source());
+        assertTrue(AgentConversationEntity.isKnownSource(AgentConversationEntity.AGENT_TASK));
         assertEquals("im_t001", conversation.sourceRef());
         assertEquals("member", conversation.createdBy(), "会话与轮次的发起人都是 @ 的人，不是归属人");
         // 会话建好后、入队前写入了模型，入队快照取到的就是这个值
@@ -211,50 +214,50 @@ class AgentImTurnAdmissionTest {
         store.requireActive(active.id(), owner(active));
         store.toolContext(active.id());
         // 任务收口后这一轮不再继续：回落到原有准入，非归属人被拒
-        jdbc.update("UPDATE pm_agent_im_task SET status='COMPLETED' WHERE id=?", stored.getId());
+        jdbc.update("UPDATE pm_agent_integration_task SET status='COMPLETED' WHERE id=?", stored.getId());
         assertThrows(AccessDeniedException.class, () -> store.requireActive(active.id(), owner(active)));
         assertThrows(AccessDeniedException.class, () -> store.toolContext(active.id()));
     }
 
-    /** 伪造的 IM_TASK 会话去入队被拒绝：没有任务记录、任务记录对不上、任务已不在待发起状态，都不留会话和轮次。 */
+    /** 伪造的 AGENT_TASK 会话去入队被拒绝：没有任务记录、任务记录对不上、任务已不在待发起状态，都不留会话和轮次。 */
     @Test
     void forgedImTaskConversationsAreRejected() {
         var agent = enabledAgent("owner");
-        // 没有任务记录：非归属人把 IM_TASK 当系统来源去入队
+        // 没有任务记录：非归属人把 AGENT_TASK 当系统来源去入队
         var noTask = assertThrows(AccessDeniedException.class, () -> service.startSystemTurn(agent.id(),
-                AgentConversationEntity.IM_TASK, "im_ghost", "伪造", "帮我查数据", "member"));
-        assertEquals("IM 任务的会话只能由对应的 IM 任务发起轮次", noTask.getMessage());
-        // 归属人自己也不行：IM_TASK 会话只能由对应的 IM 任务发起
+                AgentConversationEntity.AGENT_TASK, "im_ghost", "伪造", "帮我查数据", "member"));
+        assertEquals("平台任务的会话只能由对应的平台任务发起轮次", noTask.getMessage());
+        // 归属人自己也不行：AGENT_TASK 会话只能由对应的平台任务发起
         assertThrows(AccessDeniedException.class, () -> service.startSystemTurn(agent.id(),
-                AgentConversationEntity.IM_TASK, "im_ghost", "伪造", "帮我查数据", "owner"));
+                AgentConversationEntity.AGENT_TASK, "im_ghost", "伪造", "帮我查数据", "owner"));
         assertEquals(0L, mapper.countRunsByAgent(agent.id()));
         assertEquals(0L, mapper.countConversationsByAgent(agent.id()), "被拒绝的发起不留会话");
 
         // 任务记录在，但轮次的发起人不是任务记录里的发起人：会话登记随入队一起回滚
         imTask("im_t002", "third", STATUS_ACCEPTED);
-        var otherRequester = assertThrows(AccessDeniedException.class, () -> service.startImTurn(agent.id(), "im_t002", "IM", "问题", "member", null));
-        assertEquals("IM 任务的会话只能由对应的 IM 任务发起轮次", otherRequester.getMessage());
+        var otherRequester = assertThrows(AccessDeniedException.class, () -> service.startImTurn(agent.id(), "im_t002", "群", "问题", "member", null));
+        assertEquals("平台任务的会话只能由对应的平台任务发起轮次", otherRequester.getMessage());
         assertEquals(0L, mapper.countRunsByAgent(agent.id()));
         assertNull(imTasks.findByImTaskId("im_t002").getConversationId(), "入队被拒时会话登记一并回滚");
         assertEquals(0L, mapper.countConversationsByAgent(agent.id()));
 
-        // 任务记录登记的是另一个会话：直接拿一个 IM_TASK 会话去入队，被拒
+        // 任务记录登记的是另一个会话：直接拿一个 AGENT_TASK 会话去入队，被拒
         var elsewhere = imTask("im_t003", "member", STATUS_ACCEPTED);
-        jdbc.update("UPDATE pm_agent_im_task SET conversation_id=? WHERE id=?", UUID.randomUUID().toString(), elsewhere.getId());
+        jdbc.update("UPDATE pm_agent_integration_task SET conversation_id=? WHERE id=?", UUID.randomUUID().toString(), elsewhere.getId());
         var stray = conversationRow(agent.id(), "im_t003", "member");
         var mismatch = assertThrows(AccessDeniedException.class, () ->
                 workbench.enqueueTurn(agent.id(), stray, null, "system:stray", "目标", "member"));
-        assertEquals("IM 任务的会话只能由对应的 IM 任务发起轮次", mismatch.getMessage());
+        assertEquals("平台任务的会话只能由对应的平台任务发起轮次", mismatch.getMessage());
 
         // 任务已不在待发起状态，或根本没有这个任务
         for (String status : List.of(STATUS_RECEIVED, STATUS_REJECTED, STATUS_COMPLETED, STATUS_REPORTED, STATUS_EXPIRED, STATUS_DUPLICATE)) {
             imTask("im_s_" + status, "member", status);
-            assertEquals("IM 任务已发起过轮次或已不在待发起状态", assertThrows(IllegalStateException.class, () ->
-                    service.startImTurn(agent.id(), "im_s_" + status, "IM", "问题", "member", null), status).getMessage(), status);
+            assertEquals("平台任务已发起过轮次或已不在待发起状态", assertThrows(IllegalStateException.class, () ->
+                    service.startImTurn(agent.id(), "im_s_" + status, "群", "问题", "member", null), status).getMessage(), status);
         }
-        assertEquals("IM 任务不存在: im_missing", assertThrows(IllegalArgumentException.class, () ->
-                service.startImTurn(agent.id(), "im_missing", "IM", "问题", "member", null)).getMessage());
-        assertThrows(IllegalArgumentException.class, () -> service.startImTurn(agent.id(), " ", "IM", "问题", "member", null));
+        assertEquals("平台任务不存在: im_missing", assertThrows(IllegalArgumentException.class, () ->
+                service.startImTurn(agent.id(), "im_missing", "群", "问题", "member", null)).getMessage());
+        assertThrows(IllegalArgumentException.class, () -> service.startImTurn(agent.id(), " ", "群", "问题", "member", null));
         assertEquals(0L, mapper.countRunsByAgent(agent.id()));
     }
 
@@ -263,9 +266,9 @@ class AgentImTurnAdmissionTest {
     void anImTaskStartsOnlyOneTurn() {
         var agent = enabledAgent("owner");
         imTask("im_t005", "member", STATUS_ACCEPTED);
-        var first = service.startImTurn(agent.id(), "im_t005", "IM", "第一次", "member", null);
+        var first = service.startImTurn(agent.id(), "im_t005", "群", "第一次", "member", null);
         imTasks.markQueued(imTasks.findByImTaskId("im_t005").getId(), first.conversationId(), first.run().id(), null, now.plusSeconds(1));
-        assertThrows(IllegalStateException.class, () -> service.startImTurn(agent.id(), "im_t005", "IM", "第二次", "member", null));
+        assertThrows(IllegalStateException.class, () -> service.startImTurn(agent.id(), "im_t005", "群", "第二次", "member", null));
         assertEquals(1L, mapper.countRunsByAgent(agent.id()));
         assertEquals(1L, mapper.countConversationsByAgent(agent.id()));
         assertEquals(2L, mapper.countMessages(first.conversationId()));
@@ -278,24 +281,24 @@ class AgentImTurnAdmissionTest {
         var agent = enabledAgent("owner");
         imTask("im_d001", "disabled", STATUS_ACCEPTED);
         assertEquals("账号已停用", assertThrows(IllegalArgumentException.class, () ->
-                service.startImTurn(agent.id(), "im_d001", "IM", "问题", "disabled", null)).getMessage());
+                service.startImTurn(agent.id(), "im_d001", "群", "问题", "disabled", null)).getMessage());
         imTask("im_d002", "missing", STATUS_ACCEPTED);
         assertEquals("用户不存在", assertThrows(IllegalArgumentException.class, () ->
-                service.startImTurn(agent.id(), "im_d002", "IM", "问题", "missing", null)).getMessage());
+                service.startImTurn(agent.id(), "im_d002", "群", "问题", "missing", null)).getMessage());
         assertEquals(0L, mapper.countRunsByAgent(agent.id()));
 
         // 员工停用
         imTask("im_d003", "member", STATUS_ACCEPTED);
         var off = workbench.setEnabled(agent.id(), mapper.findAgent(agent.id()).version(), false, "owner");
         assertEquals("数字员工已停用，不能开始对话轮次", assertThrows(IllegalArgumentException.class, () ->
-                service.startImTurn(agent.id(), "im_d003", "IM", "问题", "member", null)).getMessage());
+                service.startImTurn(agent.id(), "im_d003", "群", "问题", "member", null)).getMessage());
         workbench.setEnabled(agent.id(), off.version(), true, "owner");
 
         // 归属人没有 agent:view：入队不拦（沿用），执行中的复核拦下
         var bare = enabledAgent("bare");
         jdbc.update("UPDATE pm_agent_definition SET owner_name='noview' WHERE id=?", bare.id());
         imTask("im_d004", "member", STATUS_ACCEPTED);
-        var turn = service.startImTurn(bare.id(), "im_d004", "IM", "问题", "member", null);
+        var turn = service.startImTurn(bare.id(), "im_d004", "群", "问题", "member", null);
         var active = activate(turn.run());
         assertEquals("缺少权限: agent:view", assertThrows(AccessDeniedException.class, () ->
                 store.requireActive(active.id(), owner(active))).getMessage());
@@ -306,25 +309,25 @@ class AgentImTurnAdmissionTest {
     void imTurnMemoryIsPrivateForTheOwnerAndNoneForAnyoneElse() {
         var agent = enabledAgent("owner");
         imTask("im_m001", "member", STATUS_ACCEPTED);
-        var theirs = service.startImTurn(agent.id(), "im_m001", "IM", "别人问", "member", null);
+        var theirs = service.startImTurn(agent.id(), "im_m001", "群", "别人问", "member", null);
         assertEquals(Mode.NONE, memoryMode(theirs.run()));
-        assertEquals(AgentConversationEntity.IM_TASK, mapper.memoryContext(theirs.run().id()).source());
+        assertEquals(AgentConversationEntity.AGENT_TASK, mapper.memoryContext(theirs.run().id()).source());
 
         imTask("im_m002", "owner", STATUS_ACCEPTED);
-        var mine = service.startImTurn(agent.id(), "im_m002", "IM", "主人自己问", "owner", null);
+        var mine = service.startImTurn(agent.id(), "im_m002", "群", "主人自己问", "owner", null);
         assertEquals(Mode.PRIVATE, memoryMode(mine.run()));
 
         // 只持 agent:view 的归属人自己 @：不需要 agent:task:operate
         var bare = enabledAgent("bare");
         imTask("im_m003", "bare", STATUS_ACCEPTED);
-        var own = service.startImTurn(bare.id(), "im_m003", "IM", "问题", "bare", null);
+        var own = service.startImTurn(bare.id(), "im_m003", "群", "问题", "bare", null);
         assertEquals(Mode.PRIVATE, memoryMode(own.run()));
         // 执行中的复核同样通过：发起人就是归属人，持 agent:view 即可
         var active = activate(own.run());
         assertDoesNotThrow(() -> store.requireActive(active.id(), owner(active)));
     }
 
-    /** 记忆模式对各来源的取值：IM_TASK 之外一行没变。 */
+    /** 记忆模式对各来源的取值：AGENT_TASK 之外一行没变。 */
     @Test
     void memoryModeKeepsEveryExistingSourceUnchanged() {
         var agent = mapper.findAgent(enabledAgent("owner").id());
@@ -345,8 +348,8 @@ class AgentImTurnAdmissionTest {
         assertEquals(Mode.SCOPED, AgentMemoryPolicy.mode(chat(AgentConversationEntity.TICKET_RECHECK, "7", "owner"), agent, "owner", SCOPE));
         assertEquals(Mode.NONE, AgentMemoryPolicy.mode(chat("SOMETHING_ELSE", "x", "owner"), agent, "owner", SCOPE), "清单外的来源一律不读不写");
         // 新增的分支
-        assertEquals(Mode.PRIVATE, AgentMemoryPolicy.mode(chat(AgentConversationEntity.IM_TASK, "im_1", "owner"), agent, "owner", null));
-        assertEquals(Mode.NONE, AgentMemoryPolicy.mode(chat(AgentConversationEntity.IM_TASK, "im_1", "member"), agent, "member", null));
+        assertEquals(Mode.PRIVATE, AgentMemoryPolicy.mode(chat(AgentConversationEntity.AGENT_TASK, "im_1", "owner"), agent, "owner", null));
+        assertEquals(Mode.NONE, AgentMemoryPolicy.mode(chat(AgentConversationEntity.AGENT_TASK, "im_1", "member"), agent, "member", null));
     }
 
     /** 轮次记录里的模型是传入的值，运行记录里能看到；不传沿用员工自己的模型；写不进去的模型在入队前就拒绝。 */
@@ -356,19 +359,19 @@ class AgentImTurnAdmissionTest {
         var agent = enabledAgent("owner");
         // 不指定模型：沿用员工自己的模型，会话上不写覆盖值
         imTask("im_p001", "member", STATUS_ACCEPTED);
-        var plain = service.startImTurn(agent.id(), "im_p001", "IM", "问题", "member", null);
+        var plain = service.startImTurn(agent.id(), "im_p001", "群", "问题", "member", null);
         assertNull(mapper.findConversation(plain.conversationId()).model());
         assertEquals("first-model", json.readValue(plain.run().configurationJson(), AgentConfiguration.class).model());
 
         // 会话级覆盖只换模型名，接入仍是员工自己的：别的接入上的模型写不进去
         imTask("im_p002", "member", STATUS_ACCEPTED);
-        assertEquals("所选模型不在该数字员工当前的 AI 接入上，不能用于 IM 轮次", assertThrows(IllegalArgumentException.class, () ->
-                service.startImTurn(agent.id(), "im_p002", "IM", "问题", "member",
+        assertEquals("所选模型不在该数字员工当前的 AI 接入上，不能用于平台任务轮次", assertThrows(IllegalArgumentException.class, () ->
+                service.startImTurn(agent.id(), "im_p002", "群", "问题", "member",
                         new AgentConfigurationModelService.Selection(2L, "new-provider/glm-5.4", "high"))).getMessage());
         assertNull(imTasks.findByImTaskId("im_p002").getConversationId());
         // 与页面换模型同一套格式校验
         imTask("im_p003", "member", STATUS_ACCEPTED);
-        assertThrows(IllegalArgumentException.class, () -> service.startImTurn(agent.id(), "im_p003", "IM", "问题", "member",
+        assertThrows(IllegalArgumentException.class, () -> service.startImTurn(agent.id(), "im_p003", "群", "问题", "member",
                 new AgentConfigurationModelService.Selection(1L, "bad model$", "high")));
         assertNull(imTasks.findByImTaskId("im_p003").getConversationId());
 
@@ -376,10 +379,10 @@ class AgentImTurnAdmissionTest {
         provider.setChannelType("API");
         provider.setCliType(null);
         imTask("im_p004", "member", STATUS_ACCEPTED);
-        assertThrows(IllegalArgumentException.class, () -> service.startImTurn(agent.id(), "im_p004", "IM", "问题", "member",
+        assertThrows(IllegalArgumentException.class, () -> service.startImTurn(agent.id(), "im_p004", "群", "问题", "member",
                 new AgentConfigurationModelService.Selection(1L, "new-provider/glm-5.4", "high")));
         imTask("im_p005", "member", STATUS_ACCEPTED);
-        var api = service.startImTurn(agent.id(), "im_p005", "IM", "问题", "member", null);
+        var api = service.startImTurn(agent.id(), "im_p005", "群", "问题", "member", null);
         assertEquals("QUEUED", api.run().status());
         assertEquals("first-model", json.readValue(api.run().configurationJson(), AgentConfiguration.class).model());
     }
@@ -390,19 +393,19 @@ class AgentImTurnAdmissionTest {
         // 发起人是管理员（有权限），但员工的归属人 third 没有这项权限：拒绝
         var third = enabledAgent("third");
         imTask("im_e001", "owner", STATUS_ACCEPTED);
-        var adminAsked = service.startImTurn(third.id(), "im_e001", "IM", "问题", "owner", null);
+        var adminAsked = service.startImTurn(third.id(), "im_e001", "群", "问题", "owner", null);
         var denied = assertThrows(AccessDeniedException.class, () -> access.requireExecution(context(adminAsked.run()),
                 "monitor.scenario.execute", Set.of("ops:accounting:run")));
         assertEquals("无权使用工具: monitor.scenario.execute", denied.getMessage());
         // 普通同事发起的轮次：企业工具照旧要求发起人是归属人或 agent:manage
         var agent = enabledAgent("owner");
         imTask("im_e002", "member", STATUS_ACCEPTED);
-        var theirs = service.startImTurn(agent.id(), "im_e002", "IM", "问题", "member", null);
+        var theirs = service.startImTurn(agent.id(), "im_e002", "群", "问题", "member", null);
         assertEquals("无权访问该数字员工", assertThrows(AccessDeniedException.class, () -> access.requireExecution(context(theirs.run()),
                 "monitor.scenario.execute", Set.of("ops:accounting:run"))).getMessage());
     }
 
-    /** 回归：IM 分支装上以后，USER、SCHEDULE、SIGNAL、INTAKE_DEV、ISSUE_FIX 的准入与执行中复核都不变。 */
+    /** 回归：接入平台分支装上以后，USER、SCHEDULE、SIGNAL、INTAKE_DEV、ISSUE_FIX 的准入与执行中复核都不变。 */
     @Test
     void existingSourcesKeepTheirAdmission() {
         var agent = enabledAgent("owner");
@@ -431,13 +434,13 @@ class AgentImTurnAdmissionTest {
                 "SIGNAL:BL000012:TEST:20806:2", "信号核实", "核实任务", "operator", SCOPE)).getMessage());
         assertEquals(Mode.SCOPED, memoryMode(signal.run()));
 
-        // INTAKE_DEV：照旧按关联对象复用会话；sourceRef 撞上 IM 任务号也不会被当成 IM 轮次
+        // INTAKE_DEV：照旧按关联对象复用会话；sourceRef 撞上平台任务号也不会被当成平台任务轮次
         var dev = service.startSystemTurn(agent.id(), INTAKE_DEV, "277", "需求 AI 开发", "开发指令", "owner");
         assertEquals(dev.conversationId(), service.startSystemTurn(agent.id(), INTAKE_DEV, "277", "需求 AI 开发", "重试", "owner").conversationId());
         assertEquals("无权访问该数字员工", assertThrows(AccessDeniedException.class, () ->
                 service.startSystemTurn(agent.id(), INTAKE_DEV, "278", "需求 AI 开发", "开发指令", "operator")).getMessage());
         imTask("im_x001", "member", STATUS_ACCEPTED);
-        jdbc.update("UPDATE pm_agent_im_task SET conversation_id=? WHERE im_task_id='im_x001'", conversation.id());
+        jdbc.update("UPDATE pm_agent_integration_task SET conversation_id=? WHERE platform_task_id='im_x001'", conversation.id());
         assertEquals("缺少权限: agent:task:operate", assertThrows(AccessDeniedException.class, () ->
                 service.startSystemTurn(agent.id(), INTAKE_DEV, "im_x001", "需求 AI 开发", "开发指令", "member")).getMessage());
         assertEquals(Mode.NONE, memoryMode(dev.run()));
@@ -488,8 +491,8 @@ class AgentImTurnAdmissionTest {
 
     private String conversationRow(String agentId, String sourceRef, String createdBy) {
         String id = UUID.randomUUID().toString();
-        mapper.insertConversation(new AgentConversationEntity(id, agentId, "伪造的 IM 会话", null, null, 0, createdBy, 0, now, now,
-                AgentConversationEntity.IM_TASK, sourceRef));
+        mapper.insertConversation(new AgentConversationEntity(id, agentId, "伪造的平台任务会话", null, null, 0, createdBy, 0, now, now,
+                AgentConversationEntity.AGENT_TASK, sourceRef));
         return id;
     }
 

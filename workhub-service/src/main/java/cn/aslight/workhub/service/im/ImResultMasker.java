@@ -4,7 +4,7 @@ import cn.aslight.workhub.service.mcp.McpExternalOutputMasker;
 import org.springframework.stereotype.Component;
 
 /**
- * 交回 IM 的结果脱敏与截断（REQ-f28567e3，Design 3.6「交回结果」）。
+ * 交回接入平台的结果脱敏与截断（REQ-f28567e3，Design 3.6「交回结果」）。
  *
  * <p>脱敏不看强制脱敏开关：手机号、身份证、银行卡、邮箱、凭据片段和管理员在治理配置里加的额外规则始终生效。
  * 以左花括号或左方括号开头的结果先加一行说明再脱敏，不解析成 JSON 重新排版，群里看到的就是数字员工给出的原文。
@@ -51,7 +51,7 @@ public class ImResultMasker {
         return cut(text, maxLength - TRUNCATION_NOTICE.length()) + TRUNCATION_NOTICE;
     }
 
-    /** 交回 IM 前的处理：先脱敏，再截到 maxLength。 */
+    /** 交回接入平台前的处理：先脱敏，再截到 maxLength。 */
     public String maskAndTruncate(String text, int maxLength) {
         return truncate(mask(text), maxLength);
     }

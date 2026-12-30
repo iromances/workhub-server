@@ -92,7 +92,7 @@ public class McpExternalOutputMasker {
     /**
      * 不看强制脱敏开关的纯文本脱敏（REQ-f28567e3）：凭据片段、手机号、身份证、银行卡、邮箱和管理员配置的额外规则始终生效，
      * {@code forceMaskExternal} 关闭也一样。只按纯文本处理，不解析 JSON、不按字段名屏蔽，原文的换行与排版保持不变。
-     * 供 IM 交回结果这类无论开关如何都必须脱敏的场合使用。
+     * 供交回接入平台结果这类无论开关如何都必须脱敏的场合使用。
      */
     public String maskTextAlways(String input) {
         if (input == null || input.isEmpty()) {

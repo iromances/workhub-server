@@ -24,14 +24,15 @@ public interface WecomApprovalSyncMapper {
             """;
 
     /**
-     * 收录判定与 IntakeMapper.existsApproval 相同：来源键命中（含已删除的行）或审批编号命中且未删除。
+     * 收录判定与 IntakeMapper.existsApproval 相同：已删除的企微导入不占来源键，审批编号只比对有效记录。
      * pm_intake_record 建表时没声明字符集，排序规则随各环境库的默认值走（开发库是 utf8mb4_unicode_ci），
      * 与同步表的 utf8mb4_0900_ai_ci 不同，两列直接用等号比较会报 1267。编号只有 ASCII，
      * 两边都转成十六进制文本再比，只看字节是否一致，不受排序规则影响。
      */
     String IMPORTED = """
             EXISTS (SELECT 1 FROM pm_intake_record r
-                     WHERE HEX(r.external_message_id) = HEX(CONCAT('WECOM:', a.corp_id, ':', a.approval_code))
+                     WHERE (HEX(r.external_message_id) = HEX(CONCAT('WECOM:', a.corp_id, ':', a.approval_code))
+                            AND (r.deleted = 0 OR r.source_type != '企微审批导入'))
                         OR (HEX(r.approval_code) = HEX(a.approval_code) AND r.deleted = 0))
             """;
 

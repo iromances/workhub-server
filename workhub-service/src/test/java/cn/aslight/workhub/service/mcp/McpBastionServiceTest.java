@@ -32,7 +32,7 @@ class McpBastionServiceTest {
         McpBastionMapper mapper = mock(McpBastionMapper.class);
         McpBastionEntity existing = entity();
         when(mapper.findById(1L)).thenReturn(existing);
-        when(mapper.findByName("生产堡垒机")).thenReturn(existing);
+        when(mapper.findByName("生产 SSH 隧道")).thenReturn(existing);
         when(mapper.update(any())).thenReturn(1);
         McpBastionSaveRequest changed = request();
         changed.setHost("changed-host");
@@ -56,7 +56,7 @@ class McpBastionServiceTest {
         McpBastionMapper mapper = mock(McpBastionMapper.class);
         McpBastionEntity existing = entity();
         when(mapper.findById(1L)).thenReturn(existing);
-        when(mapper.findByName("生产堡垒机")).thenReturn(existing);
+        when(mapper.findByName("生产 SSH 隧道")).thenReturn(existing);
         when(mapper.update(any())).thenReturn(1);
         try (var connections = mockStatic(SshConnectionManager.class)) {
             TransactionSynchronizationManager.initSynchronization();
@@ -76,7 +76,7 @@ class McpBastionServiceTest {
         McpBastionMapper mapper = mock(McpBastionMapper.class);
         McpBastionEntity existing = entity();
         when(mapper.findById(1L)).thenReturn(existing);
-        when(mapper.findByName("生产堡垒机")).thenReturn(existing);
+        when(mapper.findByName("生产 SSH 隧道")).thenReturn(existing);
         when(mapper.update(any())).thenReturn(1);
         McpBastionSaveRequest changed = request();
         changed.setPassword(null);
@@ -100,7 +100,7 @@ class McpBastionServiceTest {
         McpBastionMapper mapper = mock(McpBastionMapper.class);
         McpBastionService service = new McpBastionService(mapper, cryptoService());
         AtomicReference<McpBastionEntity> saved = new AtomicReference<>();
-        when(mapper.findByName("生产堡垒机")).thenReturn(null);
+        when(mapper.findByName("生产 SSH 隧道")).thenReturn(null);
         org.mockito.Mockito.doAnswer(invocation -> {
             McpBastionEntity entity = invocation.getArgument(0);
             entity.setId(1L);
@@ -116,7 +116,7 @@ class McpBastionServiceTest {
         assertNotEquals("plain-password", captor.getValue().getPasswordEncrypted());
         assertTrue(captor.getValue().getPasswordEncrypted().startsWith("mcp:v1:"));
         assertTrue(response.passwordConfigured());
-        assertEquals("生产堡垒机", response.name());
+        assertEquals("生产 SSH 隧道", response.name());
     }
 
     @Test
@@ -127,7 +127,7 @@ class McpBastionServiceTest {
         String existingCipherText = existing.getPasswordEncrypted();
         AtomicReference<McpBastionEntity> saved = new AtomicReference<>(existing);
         when(mapper.findById(1L)).thenAnswer(invocation -> saved.get());
-        when(mapper.findByName("生产堡垒机")).thenReturn(existing);
+        when(mapper.findByName("生产 SSH 隧道")).thenReturn(existing);
         when(mapper.update(any())).thenAnswer(invocation -> {
             saved.set(invocation.getArgument(0));
             return 1;
@@ -147,7 +147,7 @@ class McpBastionServiceTest {
         McpBastionService service = new McpBastionService(mapper, cryptoService());
         McpBastionEntity existing = entity();
         when(mapper.findById(1L)).thenReturn(existing);
-        when(mapper.findByName("生产堡垒机")).thenReturn(existing);
+        when(mapper.findByName("生产 SSH 隧道")).thenReturn(existing);
         when(mapper.countDatabaseReferences(1L)).thenReturn(1);
         McpBastionSaveRequest request = request();
         request.setEnabled(false);
@@ -157,7 +157,7 @@ class McpBastionServiceTest {
                 () -> service.update(1L, request, "admin", "127.0.0.1")
         );
 
-        assertEquals("堡垒机已被数据库目标引用，解除引用后才能停用", exception.getMessage());
+        assertEquals("SSH 隧道已被数据库目标引用，解除引用后才能停用", exception.getMessage());
     }
 
     @Test
@@ -215,7 +215,7 @@ class McpBastionServiceTest {
 
     private McpBastionSaveRequest request() {
         McpBastionSaveRequest request = new McpBastionSaveRequest();
-        request.setName("生产堡垒机");
+        request.setName("生产 SSH 隧道");
         request.setHost("10.10.0.8");
         request.setPort(22);
         request.setUsername("workhub");
@@ -227,7 +227,7 @@ class McpBastionServiceTest {
     private McpBastionEntity entity() {
         McpBastionEntity entity = new McpBastionEntity();
         entity.setId(1L);
-        entity.setName("生产堡垒机");
+        entity.setName("生产 SSH 隧道");
         entity.setHost("10.10.0.8");
         entity.setPort(22);
         entity.setUsername("workhub");

@@ -13,6 +13,46 @@ import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
 
 class AgentExecutionCoordinatorTest {
+    private static final String RATE_LIMIT = "ZCode 对话执行失败；错误类型 rate_limit_error：Upstream rate limit exceeded, please retry later";
+
+    /** 协议失败时外层只是一句固定文案：写进轮次失败原因的要带上 cause 链最里层的真实原因（例如上游限流）。 */
+    @Test
+    void failureReasonCarriesTheRootCauseOfAWrappedError() {
+        var store = mock(AgentRunStore.class);
+        var run = mock(AgentRunEntity.class);
+        when(run.id()).thenReturn("run-1");
+        when(run.ownerToken()).thenReturn("owner-1");
+        when(store.claim()).thenReturn(run, (AgentRunEntity) null);
+        when(store.get("run-1")).thenReturn(run);
+        var chat = mock(AgentChatExecutionService.class);
+        doThrow(new IllegalStateException("CLI 协议执行失败", new IllegalArgumentException(RATE_LIMIT))).when(chat).execute("run-1", "owner-1");
+        var coordinator = new AgentExecutionCoordinator(mock(AgentMapper.class), store, mock(AgentScheduleDispatcher.class),
+                chat, mock(AgentTurnHooks.class));
+        try {
+            coordinator.tick();
+            verify(store, timeout(5000)).finish("run-1", "owner-1", "FAILED", null, "CLI 协议执行失败；原因：" + RATE_LIMIT);
+        } finally { coordinator.close(); }
+    }
+
+    /** 没有 cause 的异常照旧只记它自己的消息。 */
+    @Test
+    void failureReasonWithoutACauseIsTheMessageItself() {
+        var store = mock(AgentRunStore.class);
+        var run = mock(AgentRunEntity.class);
+        when(run.id()).thenReturn("run-2");
+        when(run.ownerToken()).thenReturn("owner-2");
+        when(store.claim()).thenReturn(run, (AgentRunEntity) null);
+        when(store.get("run-2")).thenReturn(run);
+        var chat = mock(AgentChatExecutionService.class);
+        doThrow(new IllegalStateException("对话上下文超过上限")).when(chat).execute("run-2", "owner-2");
+        var coordinator = new AgentExecutionCoordinator(mock(AgentMapper.class), store, mock(AgentScheduleDispatcher.class),
+                chat, mock(AgentTurnHooks.class));
+        try {
+            coordinator.tick();
+            verify(store, timeout(5000)).finish("run-2", "owner-2", "FAILED", null, "对话上下文超过上限");
+        } finally { coordinator.close(); }
+    }
+
     @Test
     void drainsMoreThanOldGlobalMaximumInOneTick() {
         var store = mock(AgentRunStore.class);

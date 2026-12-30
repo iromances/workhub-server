@@ -45,8 +45,8 @@ final class AgentMemoryPolicy {
             if (!actor.equals(agent.ownerName()) || !actor.equals(chat.createdBy())) return Mode.NONE;
             return scope == null ? Mode.PRIVATE : Mode.SCOPED;
         }
-        // REQ-f28567e3：IM 任务轮次，主人自己 @ 时带私人记忆，别人 @ 时不读不写。
-        if (IM_TASK.equals(chat.source())) return actor.equals(agent.ownerName()) ? Mode.PRIVATE : Mode.NONE;
+        // REQ-f28567e3：平台任务轮次，主人自己 @ 时带私人记忆，别人 @ 时不读不写。
+        if (AGENT_TASK.equals(chat.source())) return actor.equals(agent.ownerName()) ? Mode.PRIVATE : Mode.NONE;
         if (ORG_TASK.equals(chat.source()) || SIGNAL.equals(chat.source()) || TICKET_RECHECK.equals(chat.source())) {
             if (scope == null) return Mode.NONE; // 已由入队入口确认的人工追问
             if (chat.sourceRef() == null || chat.sourceRef().isBlank()) {
@@ -54,6 +54,7 @@ final class AgentMemoryPolicy {
             }
             return Mode.SCOPED;
         }
+        // REQ-79894896：外部系统的任务与外部对端的回报不读写业务记忆。
         return Mode.NONE;
     }
 
@@ -67,6 +68,7 @@ final class AgentMemoryPolicy {
                 scope == null ? null : scope.environmentCode(), null, null, 0, 0, "QUEUED", null, null));
     }
 
+    /** 模式只允许收窄：存储核验不过而降级的轮次按 NONE 执行，其余来源、发起人和范围仍须与入队时一致。 */
     static void validate(AgentAccessService access, AgentToolContext tools, AgentConversationEntity chat,
                          AgentDefinitionEntity agent, Context ctx, Binding binding) {
         if (ctx == null || agent == null || chat == null || binding == null
@@ -77,7 +79,8 @@ final class AgentMemoryPolicy {
                 || ctx.memoryMode() != Mode.NONE && !Objects.equals(binding.scope(), ctx.scope())
                 || !Objects.equals(chat.sourceRef(), ctx.sourceRef()) || !chat.source().equals(ctx.source())
                 || ctx.actorId() != access.accountId(tools.requestedBy())
-                || mode(chat, agent, tools.requestedBy(), ctx.scope()) != ctx.memoryMode()) {
+                || mode(chat, agent, tools.requestedBy(), ctx.scope()) != ctx.memoryMode()
+                && ctx.memoryMode() != Mode.NONE) {
             throw new AccessDeniedException("记忆授权上下文不再有效");
         }
         access.requireRunAuthorization(tools);

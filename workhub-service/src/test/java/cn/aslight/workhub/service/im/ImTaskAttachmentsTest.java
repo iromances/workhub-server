@@ -32,7 +32,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-09：IM 任务触发消息的附件。下载到员工工作区的 im/&lt;任务号&gt;/、核对平台给的校验值、
+ * REQ-f28567e3 T-09：平台任务触发消息的附件。下载到员工工作区的 im/&lt;任务号&gt;/、核对平台给的校验值、
  * 文本类的内容取出来、任务结束后清理。平台用本地的假服务（{@link ImFakePlatform}），工作区是临时目录。
  */
 class ImTaskAttachmentsTest {

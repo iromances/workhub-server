@@ -182,11 +182,11 @@ public class McpBastionConnectionTester {
         }
         if (normalized.contains("could not resolve hostname")
                 || normalized.contains("name or service not known")) {
-            return "堡垒机地址无法解析";
+            return "SSH 隧道地址无法解析";
         }
         if (normalized.contains("no route to host")
                 || normalized.contains("network is unreachable")) {
-            return "堡垒机网络不可达";
+            return "SSH 隧道网络不可达";
         }
         if (normalized.contains("host key verification failed")) {
             return "主机密钥校验失败";

@@ -5,6 +5,8 @@
 适用范围为工作台 #319、SDD v1.0 第三阶段（C12～C15）。本文记录代码已实现的隔离互通范围，连接治理也涉及第四阶段。参见[平台演进路线图](../业务线/BL000000-工作台/WorkHub企业级Agent协作平台演进路线图.md)和[协作工具与恢复](协作工具与恢复.md)。
 
 > **接入状态**　已用独立进程和合成数据验证双向收发。只支持受信回环地址和 `check-evidence` 技能。默认不开启连接，不自动监听协议端口。生产接入需要另行授权、实现和验收。
+>
+> **数字员工直连（REQ-79894896）**　外部系统可以把任务直接交给数字员工，数字员工也可以把任务委派给对端。入口开在门户主端口的 `/a2a/**`，按内网通讯设计，开关默认关闭。见第 7 节。对外约定见 [WorkHub A2A 对接规范](WorkHub-A2A对外对接规范.md)。
 
 ## 1. 什么时候走 A2A
 
@@ -14,6 +16,8 @@
 | 数字员工在本轮授权范围内查看收件箱或复查成果 | 受控 MCP 工具 | 工具复用平台服务，校验本轮身份、权限和范围 |
 | 由另一套服务独立接单、维护执行上下文、返回成果 | A2A 出站委派 | 对端维护远程任务，WorkHub 保留本地事项及映射 |
 | 其他平台请求 WorkHub 核对材料 | A2A 入站受理 | 按预设身份和范围处理，配置了本地映射才创建子事项 |
+| 其他平台把任务直接交给某个数字员工 | A2A 数字员工服务（入站） | `pm_a2a_task` 记任务，对应员工的一个会话和一轮执行，不建协作事项 |
+| 数字员工把任务委派给对端，取回结果 | A2A 数字员工服务（出站） | `pm_a2a_delegation` 记委派，结果回报到员工的会话 |
 
 ### 一份交付从 V1 到 V2
 
@@ -180,7 +184,59 @@ sequenceDiagram
 
 **生产接入另行评审。** 需明确获准的对端、技能和可传字段，设计生产监听与网络隔离、证书信任、密钥托管和轮换，验证真实对端的任务历史、幂等和取消语义，完成存量迁移、容量、恢复与回退演练。当前回环适配器和演示技能不支持直接替换为生产地址。停用时先停止新增派发，核对在途消息、回执与订阅，再按[停用与回退](协作工具与恢复.md#停用与回退)处理。
 
-## 7. 代码导航
+## 7. 数字员工直连（REQ-79894896）
+
+### 7.1 与试点通道的分工
+
+数字员工服务是正式的对外通道，试点通道保持原样。两者协议相同，记录互不引用：数字员工服务不建协作事项，试点事项也不会变成员工任务。
+
+| 项目 | 试点通道（#319） | 数字员工服务 |
+| --- | --- | --- |
+| 监听 | 独立监听器，只接受回环地址 | 门户主端口上的 `/a2a/**`，内网可达 |
+| 身份 | 宿主注入的连接与身份 | 员工的 A2A 设置页上签发的调用凭据 |
+| 处理 | 固定的核对器，不启动数字员工 | 启动数字员工的一轮执行 |
+| 记录 | `pm_collab_*`：连接、事项、执行、成果版本 | `pm_a2a_*`：服务、技能、凭据、任务、委派、事件 |
+| 发起出站 | 具备权限的人员，治理开启时先审批 | 数字员工在允许的轮次里调用内部工具 |
+
+开关是 `workhub.collaboration.enabled`、`workhub.collaboration.a2a`，以及本需求新增的 `workhub.collaboration.a2aPublic`（对外入口）和 `workhub.collaboration.a2aDelegation`（员工委派），默认全部关闭。部署说明见[对接规范第 15 章](WorkHub-A2A对外对接规范.md#15-数字员工服务的部署与启用)。
+
+员工归属人和持有 `agent:manage` 的管理员可查看与管理本员工的 A2A 服务。委派按员工归集，可能包含其他会话的结果。平台数字员工的普通使用者不能查询或操作这些委派，平台任务轮次也不能使用这五个内部工具。
+
+### 7.2 入口与鉴权
+
+`A2aCredentialAuthenticationFilter` 挂在门户的 JWT 过滤器和 MCP 令牌过滤器之后，只处理 `/a2a/**`，这些路径不走门户登录，`/a2a/**` 也不参与跨域。
+
+1. 对外入口开关关闭时一律 404，不区分服务是否存在。
+2. 来源地址不在白名单时 403。白名单留空时不限制，回环地址始终放行。
+3. 入口并发按单个实例计，默认 20，占满时立即 429。
+4. Agent Card 公开。其余接口要求 `Authorization: Bearer wh_a2a_…`，凭据只保存 SHA-256，缺失、错误、过期或已吊销都是 401。
+5. 按凭据限流：5 个并发，超出立即 429；每秒 10 个请求，超出最多等 1.2 秒。名额记在 `pm_a2a_slot`，多实例共享。
+6. 鉴权通过后把调用方写进安全上下文，角色 `ROLE_A2A`。路由在 `A2aProtocolController` 里按原始路径解析，版本、内容类型、报文大小和阻塞等待都在这里校验。
+
+每个入口请求写一行审计日志（`logs/a2a-audit.jsonl`），只有凭据名、服务码、方法、操作名、状态码、耗时、来源地址和原因代码，不含凭据明文和报文正文。同一分钟被拒绝或限流超过 30 次时打告警日志。
+
+### 7.3 入站任务怎么执行
+
+入站任务不建协作事项。`A2aTasks.accept` 在一个事务里复核凭据和服务、校验报文、按「服务、凭据、消息号」幂等、检查每日配额和员工是否可用，然后以服务的经办人和范围调用 `startPatrolTurn`，为员工新开一个来源为 `A2A_TASK` 的会话并排入一轮。之后走普通的轮次管线，只在下面几处加了边界：
+
+| 环节 | 做法 |
+| --- | --- |
+| 入队准入 | `AgentWorkbenchService.enqueueScoped` 对 `A2A_TASK` 会话调用 `validateDispatch`：按会话的来源标识找到任务，核对任务未结束、服务启用中、员工、范围和发起人与轮次一致，并且是首轮或待重试状态。准入按任务校验，不要求经办人是员工的归属人 |
+| 执行中复核 | `AgentAccessService.requireRunAuthorization` 调用 `delegated`，与受控协作轮次、组织任务轮次的例外并列：A2A 任务轮次不要求发起人是员工的归属人，改为按任务与服务准入。任务已结束、服务已停用或范围被改时拒绝，本轮按失败收尾 |
+| 工具 | `McpRuntimeService` 在列出和调用工具时，都取当前轮次权限与服务放行清单的交集。清单在保存和开启时校验，只能选存在且只读的非内部工具，默认为空。任务结束或服务停用后不再放行工具 |
+| 记忆 | `AgentMemoryPolicy` 对 `A2A_TASK` 和 `A2A_REPORT` 两种来源一律返回 `NONE`，不读也不写员工的长期记忆 |
+| 结果 | `AgentTurnHooks` 在轮次结束后调用 `afterTurn` 收尾。文本回复脱敏后保存，超过 256 KiB 截断。结构化任务从回复里取出 JSON 对象，按输出约定校验，不通过时另开会话自动重试一轮，最多一次 |
+| 收尾兜底 | `AgentExecutionCoordinator.tick` 每个周期调用 `reconcile`：超过时限的任务请求取消并记 `TIMEOUT`；运行已到终态而任务没收尾的补收尾；服务停用后在途的任务记 `SERVICE_DISABLED`。行锁加状态条件保证重复触发只生效一次 |
+| 取消 | 与 `AgentMapper.requestCancel` 同一口径：未领取的轮次直接取消，执行中的置为取消中。运行先一步完成时任务照常交付成果，另记一条 `CANCEL_LOST` 事件 |
+| 员工停用 | `AgentWorkbenchService.setEnabled(false)` 调用 `agentDisabled`，服务自动停用并留事件和审计。读和更新在同一个新事务里完成，避免和调用方的外层事务互相等锁 |
+
+状态只有 `SUBMITTED`、`WORKING`、`COMPLETED`、`FAILED`、`CANCELED` 五种，后三种是终态。收尾之前任务停在 `SUBMITTED`，对外按运行的实际状态显示为 `WORKING`。失败原因只有 `RUN_FAILED`、`EMPTY_RESULT`、`INVALID_RESULT`、`TIMEOUT`、`SERVICE_DISABLED`，错误详情不对外返回。每次状态变化写一条只追加的 `pm_a2a_event`。
+
+### 7.4 验证范围
+
+入站侧的协议、受理、执行边界、结果、取消和故障收尾由单元测试覆盖：`A2aEntryTest`（入口与协议）、`A2aTasksTest`（H2 上跑真实的轮次管线）、`A2aServicesTest`（服务、技能、凭据、卡片）、`A2aMigrationTest`、`A2aPropertiesTest`、`JsonSchemaValidatorTest`、`SecurityConfigTest`（安全链）。真实 MySQL 上的迁移执行、跨机器联调和真实模型的输出稳定性尚未验证。
+
+## 8. 代码导航
 
 | 关注点 | 阅读入口 |
 | --- | --- |
@@ -188,4 +244,6 @@ sequenceDiagram
 | 连接、审批与执行 | [PeerRegistry](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/PeerRegistry.java)、[Governance](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/Governance.java)、[QuotaLedger](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/QuotaLedger.java) |
 | 协议与双向映射 | [EvidenceProtocol](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/EvidenceProtocol.java)、[EvidenceEndpoint](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/EvidenceEndpoint.java) |
 | 回调、轮询与流量 | [PeerCallbacks](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/PeerCallbacks.java)、[PeerTraffic](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/PeerTraffic.java) |
+| 数字员工服务的入口 | [A2aCredentialAuthenticationFilter](../../workhub-controller/src/main/java/cn/aslight/workhub/security/A2aCredentialAuthenticationFilter.java)、[A2aProtocolController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/agent/A2aProtocolController.java)、[A2aServiceController](../../workhub-controller/src/main/java/cn/aslight/workhub/controller/agent/A2aServiceController.java)、[A2aTraffic](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/A2aTraffic.java) |
+| 数字员工服务的受理与执行 | [A2aTasks](../../workhub-service/src/main/java/cn/aslight/workhub/service/agent/A2aTasks.java)、[A2aServices](../../workhub-service/src/main/java/cn/aslight/workhub/service/collaboration/A2aServices.java)、[A2aStore](../../workhub-dao/src/main/java/cn/aslight/workhub/dao/collaboration/A2aStore.java)、[A2a](../../workhub-model/src/main/java/cn/aslight/workhub/model/collaboration/A2a.java) |
 | 前端工作台 | `workhub-web/src/views/agent/` 下的 `CollaborationControls.vue`、`CollaborationSetup.vue`、`CollaborationView.vue` |

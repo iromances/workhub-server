@@ -123,6 +123,7 @@ public abstract class PatrolSignalTestBase {
     protected SignalIngestService ingest;
     protected MonitorStatusService monitorStatus;
     protected SignalNotifier notifier;
+    protected SignalLifecycleService lifecycle;
     protected SignalMergeService merge;
     protected SignalBatchService batchService;
     protected PatrolTaskService patrolTasks;
@@ -175,6 +176,8 @@ public abstract class PatrolSignalTestBase {
             for (String sql : slowSqlSourceStatements()) statement.execute(sql);
             for (String sql : slowSqlIncidentCleanupStatements()) statement.execute(sql);
             for (String sql : slowSqlTicketCleanupStatements()) statement.execute(sql);
+            for (String sql : migrationStatements("V20261227_100000__signal_incident_lifecycle.sql")) statement.execute(sql);
+            for (String sql : migrationStatements("V20261227_210000__signal_incident_disposition.sql")) statement.execute(sql);
         }
 
         var configuration = new Configuration();
@@ -228,8 +231,10 @@ public abstract class PatrolSignalTestBase {
         ingest = new SignalIngestService(rowMapper, transitionMapper, sources);
         monitorStatus = new MonitorStatusService(monitorMapper, transitionMapper);
         routingAndNotifier();
+        lifecycle = new SignalLifecycleService(incidentMapper, ticketMapper, ticketLogMapper,
+                mock(cn.aslight.workhub.service.ops.grading.PatrolDecisionService.class), notifier);
         merge = new SignalMergeService(rowMapper, transitionMapper, dictionaryMapper, ruleMapper, incidentMapper, cursorMapper, ticketMapper,
-                sources, configs, defaults, notifier, relationMapper, manager, json, clock);
+                sources, configs, defaults, notifier, relationMapper, manager, json, lifecycle, clock);
         batchService = new SignalBatchService(batchMapper, incidentMapper, dictionaryMapper, taskMapper, agentMapper, reportMapper, reportService,
                 ticketMapper, configs, defaults, notifier, manager, clock);
         patrolTasks = new PatrolTaskService(taskMapper, requiredCheckMapper, reportService, reportMapper, agentMapper, json, manager, clock);
@@ -241,7 +246,7 @@ public abstract class PatrolSignalTestBase {
         dispatch = new SignalDispatchService(incidentMapper, batchMapper, taskMapper, configs, defaults, agentMapper, relationMapper, notifier,
                 batchService, patrolTasks, manager, clock);
         queries = new SignalQueryService(incidentMapper, batchMapper, dictionaryMapper, ruleMapper, rowMapper, taskMapper, agentMapper,
-                reportMapper, audit, json);
+                reportMapper, audit, json, lifecycle, clock);
     }
 
     private void stubAgentSide() {
@@ -301,6 +306,20 @@ public abstract class PatrolSignalTestBase {
     protected long slowSql(String line, String service, String message) {
         LocalDateTime createdAt = clock.instant().atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
         return insertSignal(line, ENV, service, "com.alibaba.druid.filter.stat.StatFilter", message, null, null, "ELK", createdAt, "SLOW_SQL");
+    }
+
+    /** 写一行 xxl-job 任务失败信号（REQ-c7c6b289）：来源 XXL_JOB_TASK，标题是任务，分类 XXL_JOB_FAILURE。 */
+    protected long taskSignal(String service, String title, String message, String stack) {
+        LocalDateTime createdAt = clock.instant().atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
+        return insertSignal(LINE, ENV, service, title, message, stack, null, "XXL_JOB_TASK", createdAt, "XXL_JOB_FAILURE");
+    }
+
+    /**
+     * REQ-c7c6b289 的来源迁移：登记任务失败来源并停用整库状态来源。建表时默认不执行——状态类链路的既有用例要验证
+     * XXL_JOB 启用时的行为——用到的测试自己执行。
+     */
+    protected void applyXxlJobTaskSourceMigration() throws Exception {
+        for (String sql : migrationStatements("V20261226_180000__patrol_xxl_job_task_signal_source.sql")) jdbc.execute(sql);
     }
 
     private long insertSignal(String line, String environment, String service, String title, String message, String stack, String errorType,
@@ -502,7 +521,7 @@ public abstract class PatrolSignalTestBase {
         return migrationStatements("V20261221_010000__patrol_signal_slow_sql_ticket_cleanup.sql");
     }
 
-    private static List<String> migrationStatements(String file) throws Exception {
+    protected static List<String> migrationStatements(String file) throws Exception {
         List<String> statements = new ArrayList<>();
         Path path = Path.of("..", "workhub-bootstrap", "src", "main", "resources", "db", "schema", "mysql", file);
         if (!Files.isRegularFile(path)) {

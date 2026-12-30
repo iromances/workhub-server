@@ -119,7 +119,7 @@ public class PatrolAccess {
         var run = runs.findRun(runId);
         if (run == null) throw PatrolException.missing();
         try {
-            agents.requireAgent(new AgentAccessService.Actor(viewer.name(), viewer.permissions()), runs.findAgent(run.agentId()));
+            agents.requireAgentManage(new AgentAccessService.Actor(viewer.name(), viewer.permissions()), runs.findAgent(run.agentId()));
         } catch (AccessDeniedException | IllegalArgumentException ex) {
             throw PatrolException.missing();
         }

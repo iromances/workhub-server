@@ -100,15 +100,19 @@ public class McpAuthorizationService {
             throw new AccessDeniedException("当前已关闭外部 AI 写操作能力，禁止调用 " + toolName);
         }
         McpRolePolicyService.EffectiveRoleGrant grant = grantFor(caller);
-        if (grant == null || !grant.authorized() || !grant.allowedTools().contains(toolName)) {
+        if (grant == null || !grant.authorized()) {
+            // 2026-12-26 用户结论：令牌允许在没有客户端授权时创建，使用时的提示在这里给出
+            throw new AccessDeniedException("当前账号所属角色未配置 MCP 客户端授权，此令牌暂时无法调用工具；请联系管理员在 MCP 角色策略里为该角色授权");
+        }
+        if (!grant.allowedTools().contains(toolName)) {
             throw new AccessDeniedException("当前账号所属角色未获授 MCP 工具权限: " + toolName);
         }
         return authorizeGrantedToolCall(grant, toolName, arguments, catalog, meta);
     }
 
     /**
-     * REQ-f28567e3：IM 轮次每次调用工具前的授权，按 @ 的人（发起人）的角色判定，不看「外部 MCP 开放」总开关和外部写操作开关
-     * （IM 渠道有自己的开关，IM 轮次也没有写工具）。写工具和内部专用工具直接拒绝；发起人和归属人的角色都必须获授这个工具
+     * REQ-f28567e3：平台任务轮次每次调用工具前的授权，按 @ 的人（发起人）的角色判定，不看「外部 MCP 开放」总开关和外部写操作开关
+     * （接入渠道有自己的开关，平台任务轮次也没有写工具）。写工具和内部专用工具直接拒绝；发起人和归属人的角色都必须获授这个工具
      * （同事借不到分身主人没有的权限，归属人被收回的权限别人也用不到）；然后按发起人的 grant 走与外部调用相同的一段校验：
      * 需求附件的归属、代码读取的业务线与环境、业务线与生产环境、数据库与服务器目标。
      * 归属人的 grant 只用来看这个工具有没有获授，不用来放宽或收紧数据范围。
@@ -123,7 +127,7 @@ public class McpAuthorizationService {
             throw new AccessDeniedException("工具 " + toolName + " 仅限 WorkHub 数字员工内部调用");
         }
         if (meta.writeOperation()) {
-            throw new AccessDeniedException("IM 轮次仅允许使用只读工具，禁止调用 " + toolName);
+            throw new AccessDeniedException("平台任务轮次仅允许使用只读工具，禁止调用 " + toolName);
         }
         if (requesterGrant == null || !requesterGrant.authorized() || !requesterGrant.allowedTools().contains(toolName)) {
             throw new AccessDeniedException("@ 的人所属角色未获授 MCP 工具权限: " + toolName);
@@ -134,7 +138,7 @@ public class McpAuthorizationService {
         return authorizeGrantedToolCall(requesterGrant, toolName, arguments, catalog, meta);
     }
 
-    /** 角色获授之后的调用校验：附件归属、代码读取的业务线与环境、其余工具的业务线与环境及目标范围。外部调用方与 IM 轮次共用。 */
+    /** 角色获授之后的调用校验：附件归属、代码读取的业务线与环境、其余工具的业务线与环境及目标范围。外部调用方与平台任务轮次共用。 */
     private AuthorizedScope authorizeGrantedToolCall(McpRolePolicyService.EffectiveRoleGrant grant,
                                                     String toolName,
                                                     JsonNode arguments,
@@ -250,8 +254,8 @@ public class McpAuthorizationService {
     }
 
     /**
-     * REQ-f28567e3：按一个角色获授过滤目录，外部调用方与 IM 轮次共用。角色看不到的业务线、环境、数据库与服务器目标不出现；
-     * 未授权的 grant 得到空目录。IM 轮次传的是 @ 的人的 grant。
+     * REQ-f28567e3：按一个角色获授过滤目录，外部调用方与平台任务轮次共用。角色看不到的业务线、环境、数据库与服务器目标不出现；
+     * 未授权的 grant 得到空目录。平台任务轮次传的是 @ 的人的 grant。
      */
     public McpResourceCatalog filterCatalogForGrant(McpRolePolicyService.EffectiveRoleGrant grant,
                                                     McpResourceCatalog fullCatalog) {
@@ -273,7 +277,11 @@ public class McpAuthorizationService {
         List<McpResourceCatalog.ServerTarget> servers = fullCatalog.serverTargets().stream()
                 .filter(server -> allowsTarget(grant, server.publicResource(), server.businessLineCodes(), server.environmentCode()))
                 .toList();
-        return new McpResourceCatalog(lines, envs, dbs, servers, fullCatalog.knowledge(), fullCatalog.gitlab());
+        // K8s 目标不是公共资源：角色看得到它的业务线与环境才出现
+        List<McpResourceCatalog.KubernetesTarget> kubernetes = fullCatalog.kubernetesTargets().stream()
+                .filter(target -> allowsTarget(grant, false, target.businessLineCodes(), target.environmentCode()))
+                .toList();
+        return new McpResourceCatalog(lines, envs, dbs, servers, fullCatalog.knowledge(), fullCatalog.gitlab(), kubernetes);
     }
 
     private void enforceDataScope(McpRolePolicyService.EffectiveRoleGrant grant,
@@ -306,6 +314,13 @@ public class McpAuthorizationService {
             if (server != null) {
                 if (!allowsTarget(grant, server.publicResource(), server.businessLineCodes(), server.environmentCode())) {
                     throw new AccessDeniedException("当前角色无权访问服务器目标: " + targetKey);
+                }
+                return;
+            }
+            McpResourceCatalog.KubernetesTarget kubernetes = kubernetesTarget(catalog, targetKey);
+            if (kubernetes != null) {
+                if (!allowsTarget(grant, false, kubernetes.businessLineCodes(), kubernetes.environmentCode())) {
+                    throw new AccessDeniedException("当前角色无权访问 K8s 目标: " + targetKey);
                 }
                 return;
             }
@@ -386,10 +401,27 @@ public class McpAuthorizationService {
                     if (businessLineCode == null && server.businessLineCodes() != null && !server.businessLineCodes().isEmpty()) {
                         businessLineCode = server.businessLineCodes().get(0);
                     }
+                } else {
+                    McpResourceCatalog.KubernetesTarget kubernetes = kubernetesTarget(catalog, targetKey);
+                    if (kubernetes != null) {
+                        if (environmentCode == null) {
+                            environmentCode = kubernetes.environmentCode();
+                        }
+                        if (businessLineCode == null && !kubernetes.businessLineCodes().isEmpty()) {
+                            businessLineCode = kubernetes.businessLineCodes().get(0);
+                        }
+                    }
                 }
             }
         }
         return new AuthorizedScope(meta.capabilityGroup().name(), businessLineCode, environmentCode);
+    }
+
+    private static McpResourceCatalog.KubernetesTarget kubernetesTarget(McpResourceCatalog catalog, String targetKey) {
+        return catalog.kubernetesTargets().stream()
+                .filter(item -> item.key().equals(targetKey))
+                .findFirst()
+                .orElse(null);
     }
 
     private String resolveBusinessLineCode(McpResourceCatalog catalog, String input) {

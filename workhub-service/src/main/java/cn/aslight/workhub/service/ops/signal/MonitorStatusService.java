@@ -59,8 +59,11 @@ public class MonitorStatusService {
         String previous = latest == null ? monitorPrevious : latest.getToStatus();
         String toStatus = checkFailed ? CHECK_FAILED : status;
         boolean flipped = previous == null ? ERROR.equals(toStatus) : !previous.equals(toStatus);
-        if (!flipped || monitorType == null) return false;
-        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        if (!flipped || monitorType == null) {
+            if (latest != null && latest.getConfirmedAt() == null && !checkFailed) transitions.confirm(latest.getId(), now);
+            return false;
+        }
         MonitorStatusTransitionEntity row = new MonitorStatusTransitionEntity();
         row.setMonitorType(monitorType);
         row.setMonitorId(monitorId);

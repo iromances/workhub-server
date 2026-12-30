@@ -6,6 +6,9 @@ import cn.aslight.workhub.model.system.SysUserEntity;
 import cn.aslight.workhub.model.system.WecomLinkResponse;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -149,6 +152,46 @@ class WecomUserLinkServiceTest {
         assertDoesNotThrow(() -> service.requireAvailable(null, 7L));
         assertDoesNotThrow(() -> service.requireAvailable("free", 7L));
         verify(userMapper, never()).findByWecomUserid(null);
+    }
+
+    @Test
+    void readOnlyProfilesRecheckLocalBindingsAndOnlyReturnRequestedEmployedMembers() {
+        configured();
+        when(userMapper.findLinkedUseridsWithoutMirror(List.of(1L, 2L))).thenReturn(List.of("u1", "u2"));
+        when(userMapper.findLinkedUseridsWithoutMirror(List.of(1L))).thenReturn(List.of("u1"), List.of());
+        when(client.departments("corp", "secret")).thenReturn(List.of(
+                new WecomContactClient.Department(1L, "研发", null, 20),
+                new WecomContactClient.Department(2L, "平台组", 1L, 10)));
+        when(client.members("corp", "secret")).thenReturn(List.of(
+                new WecomContactClient.Member("u1", "张三", "工程师", 1, 1L, List.of(2L, 2L)),
+                new WecomContactClient.Member("u2", "李四", null, 5, 2L, List.of(2L)),
+                new WecomContactClient.Member("other", "其他成员", null, 1, 1L, List.of(1L))));
+
+        var result = service.linkedProfiles(List.of(1L, 2L));
+        assertEquals(1, result.size());
+        assertEquals("u1", result.getFirst().userid());
+        assertEquals("工程师", result.getFirst().position());
+        assertEquals(List.of("平台组", "研发"), result.getFirst().departmentNames());
+        assertEquals(result, service.linkedProfiles(List.of(1L)));
+        assertTrue(service.linkedProfiles(List.of(1L)).isEmpty(), "解绑后不复用原人员资料");
+        verify(client).members("corp", "secret");
+        verify(client).departments("corp", "secret");
+
+        when(settings.requireSecretValue(GROUP, "secret")).thenReturn("new");
+        assertTrue(service.linkedProfiles(List.of(1L, 2L)).isEmpty(), "凭据变化后不沿用原应用可见范围");
+        verify(client).members("corp", "new");
+    }
+
+    @Test
+    void noUnrestrictedDirectoryLookupWhenPageIsInvalidOrHasNoBindings() {
+        assertThrows(IllegalArgumentException.class, () -> service.linkedProfiles(Collections.nCopies(101, 1L)));
+        assertThrows(IllegalArgumentException.class, () -> service.linkedProfiles(List.of(0L)));
+        assertTrue(service.linkedProfiles(List.of()).isEmpty());
+        assertTrue(service.linkedProfiles(List.of(8L)).isEmpty());
+        verifyNoInteractions(client, settings);
+        when(userMapper.findLinkedUseridsWithoutMirror(List.of(8L))).thenReturn(List.of("u8"));
+        assertTrue(service.linkedProfiles(List.of(8L)).isEmpty(), "无可用凭据时只展示绑定");
+        verifyNoInteractions(client);
     }
 
     private void assertNotConfigured() {

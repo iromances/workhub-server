@@ -48,7 +48,49 @@ public class AgentJenkinsClient {
     /** Pipeline 参数通常在 property 下；读取实际参数和选择范围，不以空列表放行。 */
     public JsonNode testJobDefinition(Target target) {
         return get(target, target.jobUri("api/json?tree=" + encode("name,fullName,buildable,"
-                + "actions[parameterDefinitions[name,type,choices]],property[parameterDefinitions[name,type,choices]]")), false);
+                + "actions[parameterDefinitions[name,type,choices,description,defaultParameterValue[value]]],"
+                + "property[parameterDefinitions[name,type,choices,description,defaultParameterValue[value]]]")), false);
+    }
+
+    /** 默认值不该外带的参数类型：密码、凭据与文件。 */
+    private static final java.util.regex.Pattern SENSITIVE_PARAMETER =
+            java.util.regex.Pattern.compile("Password|Credential|File", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final int MAX_DEFINITION_TEXT = 300;
+    private static final int MAX_DEFINITION_CHOICES = 200;
+
+    /**
+     * Job 的参数定义（名称、类型、选项、默认值、说明），供登记提测绑定时核对参数映射与可选值。
+     * 密码、凭据与文件类参数只给名称和类型；与构建回执里实际参数的取舍一致。
+     */
+    public List<Map<String, Object>> parameterDefinitions(Target target) {
+        return parameterDefinitions(testJobDefinition(target));
+    }
+
+    /** 同上，入参是 {@link #testJobDefinition(Target)} 的返回，免得同一次查询取两遍。 */
+    public static List<Map<String, Object>> parameterDefinitions(JsonNode value) {
+        List<Map<String, Object>> definitions = new ArrayList<>();
+        for (String section : List.of("actions", "property"))
+            for (var action : value.path(section)) for (var parameter : action.path("parameterDefinitions")) {
+                if (!parameter.path("name").isString()) continue;
+                String type = parameter.path("type").asText("");
+                Map<String, Object> definition = new LinkedHashMap<>();
+                definition.put("name", parameter.path("name").asText());
+                definition.put("type", type);
+                if (parameter.path("choices").isArray()) {
+                    List<String> choices = new ArrayList<>();
+                    for (var choice : parameter.path("choices")) {
+                        if (choices.size() >= MAX_DEFINITION_CHOICES) break;
+                        if (choice.isValueNode()) choices.add(choice.asText());
+                    }
+                    definition.put("choices", choices);
+                }
+                var defaultValue = parameter.path("defaultParameterValue").path("value");
+                if (defaultValue.isValueNode() && !SENSITIVE_PARAMETER.matcher(type).find()) definition.put("defaultValue", defaultValue.asText());
+                String description = parameter.path("description").asText("");
+                if (!description.isBlank()) definition.put("description", description.substring(0, Math.min(description.length(), MAX_DEFINITION_TEXT)));
+                definitions.add(definition);
+            }
+        return definitions;
     }
 
     /** 按已持久化队列号回查构建，避免队列过期后使用最近一次构建误认回执。 */
@@ -129,6 +171,26 @@ public class AgentJenkinsClient {
         return new BuildState(state, number, result, matches(value, expected), value.path("queueId").isIntegralNumber() ? value.path("queueId").asLong() : null);
     }
 
+    /** 只读列出 Job 最近 100 次构建的编号、结果和参数，供按环境参数区分同一 Job 发到了哪里；不触发构建。 */
+    public JsonNode recentBuilds(Target target) {
+        return get(target, target.jobUri("api/json?tree="
+                + encode("builds[number,result,building,actions[parameters[name,value]]]{0,100}")), false);
+    }
+
+    /** 构建或队列记录里某个参数的实际取值；没有、类型不符或重复出现时返回 null。 */
+    public static String parameterValue(JsonNode value, String name) {
+        String found = null;
+        boolean duplicate = false;
+        for (var action : value.path("actions")) for (var parameter : action.path("parameters")) {
+            if (!name.equals(parameter.path("name").asText())) continue;
+            JsonNode actual = parameter.get("value");
+            if (actual == null || !(actual.isString() || actual.isBoolean() || actual.isIntegralNumber())) return null;
+            if (found != null) duplicate = true;
+            found = actual.asText();
+        }
+        return duplicate ? null : found;
+    }
+
     /** 队列回执丢失或已过期时按持久化关联参数查找；零命中不能证明从未触发。 */
     public SearchResult find(Target target, String correlationParameter, String requestId, Map<String, String> expected) {
         validateParameters(expected);
@@ -192,7 +254,7 @@ public class AgentJenkinsClient {
     public JsonNode buildDetail(Target target, long number) {
         positive(number);
         return get(target, target.jobUri(number + "/api/json?tree=" + encode(
-                "number,url,building,result,timestamp,duration,queueId,actions[parameters[name,value]]")), false);
+                "number,url,building,result,timestamp,duration,queueId,actions[parameters[_class,name,value]]")), false);
     }
 
     /** 只读尾读构建控制台日志：以 progressiveText 两跳定位末尾 maxBytes 字节。 */

@@ -31,7 +31,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return McpAccessTokenAuthenticationFilter.MCP_RUNTIME_PATH.equals(request.getRequestURI());
+        // A2A 对外入口（REQ-79894896）用专用凭据，由 A2aCredentialAuthenticationFilter 鉴权，这里不把 wh_a2a_ 令牌当 JWT 解析。
+        return McpAccessTokenAuthenticationFilter.MCP_RUNTIME_PATH.equals(request.getRequestURI())
+                || request.getRequestURI().startsWith(A2aCredentialAuthenticationFilter.ROOT);
     }
 
     @Override

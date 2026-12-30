@@ -81,7 +81,23 @@ public class AgentDatabaseGateway {
             }
         }
         return new McpResourceCatalog(catalog.businessLines(), catalog.environments(), visible,
-                catalog.serverTargets(), catalog.knowledge(), catalog.gitlab());
+                catalog.serverTargets(), catalog.knowledge(), catalog.gitlab(), catalog.kubernetesTargets());
+    }
+
+    /** 只核对目录、授权与绑定，不执行 SQL，不创建连接。 */
+    int availableCount(AgentToolContext context, McpResourceCatalog catalog, String targetKey) {
+        int count = 0;
+        var permissions = new HashMap<AgentScope,Boolean>();
+        for (var target : catalog.databaseTargets()) {
+            if (targetKey != null && !target.key().equals(targetKey)) continue;
+            try {
+                resolve(context, target, permissions);
+                count++;
+            } catch (AgentQueryException unavailable) {
+                if (targetKey != null) return 0;
+            }
+        }
+        return count;
     }
 
     public String execute(McpCallerContext caller, String turn, Supplier<McpResourceCatalog> catalog,

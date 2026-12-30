@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.intake;
 import cn.aslight.workhub.model.project.BusinessLineLabels;
 import cn.aslight.workhub.model.attachment.AttachmentResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
+import cn.aslight.workhub.service.test.TestRoundGateService;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.intake.DevelopmentAnalysisDraft;
 import cn.aslight.workhub.model.intake.DevelopmentWorkItemDraft;
@@ -222,6 +223,8 @@ public class IntakeService {
     private final IntakeAiDevelopmentService intakeAiDevelopmentService;
     /** 阶段处理人（REQ-d4ba7da5）；旧构造器不接，不接时不校验处理人，与放开前一致。 */
     private final IntakeStageHandlerService intakeStageHandlerService;
+    /** 「测试通过」的测试门禁（REQ-e28a2785）；旧构造器不接，不接时不卡门禁，与放开前一致。 */
+    private final TestRoundGateService testRoundGateService;
 
     public IntakeService(IntakeMapper intakeMapper,
                          IntakeHistoryMapper intakeHistoryMapper,
@@ -308,7 +311,7 @@ public class IntakeService {
                 intakeAiDevelopmentService, null);
     }
 
-    @Autowired
+    /** 兼容既有调用：不接测试门禁，此时「测试通过」不卡，与放开前一致。 */
     public IntakeService(IntakeMapper intakeMapper,
                          IntakeHistoryMapper intakeHistoryMapper,
                          IntakeWorkItemRelationMapper intakeWorkItemRelationMapper,
@@ -326,6 +329,32 @@ public class IntakeService {
                          UserMapper userMapper,
                          IntakeAiDevelopmentService intakeAiDevelopmentService,
                          IntakeStageHandlerService intakeStageHandlerService) {
+        this(intakeMapper, intakeHistoryMapper, intakeWorkItemRelationMapper, intakeTodoMapper,
+                intakeStructuredFieldMapper, businessLineMapper, attachmentService, intakeStructuredDataExtractor,
+                intakeStructuredFieldNormalizer, intakeEnrichmentService, codexCliSqlDraftGenerator,
+                intakeClarificationAnalysisService, objectMapper, requirementFolderService, userMapper,
+                intakeAiDevelopmentService, intakeStageHandlerService, null);
+    }
+
+    @Autowired
+    public IntakeService(IntakeMapper intakeMapper,
+                         IntakeHistoryMapper intakeHistoryMapper,
+                         IntakeWorkItemRelationMapper intakeWorkItemRelationMapper,
+                         IntakeTodoMapper intakeTodoMapper,
+                         IntakeStructuredFieldMapper intakeStructuredFieldMapper,
+                         BusinessLineMapper businessLineMapper,
+                         AttachmentService attachmentService,
+                         IntakeStructuredDataExtractor intakeStructuredDataExtractor,
+                         IntakeStructuredFieldNormalizer intakeStructuredFieldNormalizer,
+                         IntakeEnrichmentService intakeEnrichmentService,
+                         CodexCliSqlDraftGenerator codexCliSqlDraftGenerator,
+                         IntakeClarificationAnalysisService intakeClarificationAnalysisService,
+                         ObjectMapper objectMapper,
+                         RequirementFolderService requirementFolderService,
+                         UserMapper userMapper,
+                         IntakeAiDevelopmentService intakeAiDevelopmentService,
+                         IntakeStageHandlerService intakeStageHandlerService,
+                         TestRoundGateService testRoundGateService) {
         this.intakeMapper = intakeMapper;
         this.intakeHistoryMapper = intakeHistoryMapper;
         this.intakeWorkItemRelationMapper = intakeWorkItemRelationMapper;
@@ -343,6 +372,7 @@ public class IntakeService {
         this.userMapper = userMapper;
         this.intakeAiDevelopmentService = intakeAiDevelopmentService;
         this.intakeStageHandlerService = intakeStageHandlerService;
+        this.testRoundGateService = testRoundGateService;
     }
 
     IntakeService(IntakeMapper intakeMapper,
@@ -493,6 +523,7 @@ public class IntakeService {
                                    String requirementName,
                                    String approvalCode,
                                    String proposerName,
+                                   String developmentOwnerUserName,
                                    String businessLine,
                                    String requirementType,
                                    String demandStatus,
@@ -500,16 +531,21 @@ public class IntakeService {
                                    String releasedEndDate,
                                    int page,
                                    int pageSize) {
-        return page(status, requirementName, approvalCode, proposerName, businessLine, requirementType, demandStatus,
-                releasedStartDate, releasedEndDate, page, pageSize, null);
+        return page(status, requirementName, approvalCode, proposerName, developmentOwnerUserName, businessLine,
+                requirementType, demandStatus, releasedStartDate, releasedEndDate, page, pageSize, null, null);
     }
 
-    /** operatorUserName 是当前登录人：有它才算得出这一行 TA 能做哪些阶段动作（REQ-d4ba7da5）。 */
+    /**
+     * operatorUserName 是当前登录人：有它才算得出这一行 TA 能做哪些阶段动作（REQ-d4ba7da5）。
+     * keyword 是页面的关键词框：一个词命中编号、名称、摘要、备注、提出人、研发负责人（账号或显示名）任一字段，
+     * 不区分大小写；和其余条件是「并且」关系。
+     */
     @Transactional(readOnly = true)
     public IntakePageResponse page(String status,
                                    String requirementName,
                                    String approvalCode,
                                    String proposerName,
+                                   String developmentOwnerUserName,
                                    String businessLine,
                                    String requirementType,
                                    String demandStatus,
@@ -517,16 +553,18 @@ public class IntakeService {
                                    String releasedEndDate,
                                    int page,
                                    int pageSize,
-                                   String operatorUserName) {
+                                   String operatorUserName,
+                                   String keyword) {
         int normalizedPage = Math.max(page, 1);
         int normalizedPageSize = Math.max(pageSize, 1);
         IntakeListQuery query = new IntakeListQuery(
                 trimToNull(status), trimToNull(requirementName), trimToNull(approvalCode),
-                trimToNull(proposerName), trimToNull(businessLine), trimToNull(requirementType),
+                trimToNull(proposerName), trimToNull(developmentOwnerUserName),
+                trimToNull(businessLine), trimToNull(requirementType),
                 trimToNull(demandStatus),
                 parseFilterDate(releasedStartDate, "上线开始日期"),
                 parseFilterDate(releasedEndDate, "上线结束日期"),
-                (long) (normalizedPage - 1) * normalizedPageSize, normalizedPageSize);
+                (long) (normalizedPage - 1) * normalizedPageSize, normalizedPageSize, trimToNull(keyword));
         long total = intakeMapper.count(query);
         if (query.offset() >= total) {
             return new IntakePageResponse(total, List.of());
@@ -578,7 +616,7 @@ public class IntakeService {
 
     public List<IntakeSummaryResponse> search(String approvalCode, String requirementName, String keyword, int limit) {
         IntakeListQuery query = new IntakeListQuery(null, trimToNull(requirementName), trimToNull(approvalCode),
-                null, null, null, null, null, null, 0, Math.max(1, Math.min(limit, 50)), trimToNull(keyword));
+                null, null, null, null, null, null, null, 0, Math.max(1, Math.min(limit, 50)), trimToNull(keyword));
         return intakeMapper.findPage(query).stream()
                 .map(entity -> toSummaryResponse(entity, true))
                 .toList();
@@ -1424,6 +1462,12 @@ public class IntakeService {
         if (intakeMapper.existsApproval(source.externalId(), request.approvalCode())) {
             throw new IllegalArgumentException("该审批单已录入，请勿重复导入");
         }
+        // 兼容历史删除。与新记录一起提交，收录失败时旧来源键也会回滚。
+        intakeMapper.findDeletedWecomApprovalId(source.externalId()).ifPresent(deletedId -> {
+            if (intakeMapper.releaseDeletedWecomApproval(deletedId, source.externalId()) != 1) {
+                throw new IllegalArgumentException("该审批单的收录状态已变化，请刷新后重试");
+            }
+        });
         IntakeRecordEntity entity = new IntakeRecordEntity();
         entity.setSourceType(WecomApprovalMaterial.SOURCE);
         entity.setSourceChannel("企业微信审批");
@@ -1660,6 +1704,11 @@ public class IntakeService {
             intakeAiDevelopmentService.validateBeforeDesignConfirmed(id, operatorUserName);
         }
         IntakeStructuredData nextStructuredData = applyStageAction(currentStructuredData, request, action);
+        // REQ-e28a2785：「测试通过」再过测试门禁（最近一轮已关闭、P0/P1 测试缺陷已关闭或填了理由）。
+        // 放在必填项校验之后——先让处理人把表单补齐；放在任何写入之前——被拦时需求字段和附件都没有变化。
+        if (IntakeDemandStatusRules.ACTION_PASS_TESTING.equals(action) && testRoundGateService != null) {
+            testRoundGateService.requirePassable(id, request.getTestWaiverReason(), operatorUserName);
+        }
 
         List<String> uploadedFileNames = saveStageActionFiles(id, action, dataFiles);
         String historyDetail = buildStageActionHistory(

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -126,15 +127,33 @@ class IntegrationQueryServiceTest {
     }
 
     @Test
-    void getJenkinsJobMergesParameterNamesFromProbe() {
+    void getJenkinsJobFlattensParameterDefinitionsAndKeepsNamesSorted() {
         when(jenkinsClient.jobDetail(any())).thenReturn(jsonNode("{\"fullName\":\"folder/job\",\"buildable\":true}"));
-        when(jenkinsClient.probe(any())).thenReturn(new AgentJenkinsClient.Probe("folder/job", true, List.of("ENV")));
+        when(jenkinsClient.testJobDefinition(any())).thenReturn(jsonNode("""
+                {"actions": [], "property": [{"parameterDefinitions": [
+                  {"name": "BRANCH", "type": "GitParameterDefinition", "description": "选分支"},
+                  {"name": "NAMESPACE", "type": "ChoiceParameterDefinition", "choices": ["test-ol", "sit-ol"],
+                   "defaultParameterValue": {"value": "test-ol"}},
+                  {"name": "ENV", "type": "StringParameterDefinition", "defaultParameterValue": {"value": "a"}}
+                ]}]}
+                """));
 
         Map<String, Object> result = service.getJenkinsJob("i1", "folder/job");
 
         @SuppressWarnings("unchecked")
         Map<String, Object> job = (Map<String, Object>) result.get("job");
-        assertEquals(List.of("ENV"), job.get("parameterNames"));
+        List<?> parameters = (List<?>) job.get("parameters");
+        assertEquals(List.of("BRANCH", "ENV", "NAMESPACE"), job.get("parameterNames"));
+        assertEquals(3, parameters.size());
+        Map<?, ?> branch = (Map<?, ?>) parameters.getFirst();
+        Map<?, ?> namespace = (Map<?, ?>) parameters.get(1);
+        Map<?, ?> env = (Map<?, ?>) parameters.get(2);
+        assertEquals("BRANCH", branch.get("name"));
+        assertEquals("选分支", branch.get("description"));
+        assertEquals("NAMESPACE", namespace.get("name"));
+        assertEquals(List.of("test-ol", "sit-ol"), namespace.get("choices"));
+        assertEquals("test-ol", namespace.get("defaultValue"));
+        assertEquals("a", env.get("defaultValue"), "默认值只拍平 value，不带嵌套结构");
         assertEquals(Boolean.TRUE, job.get("buildable"));
     }
 
@@ -153,6 +172,32 @@ class IntegrationQueryServiceTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> build = (Map<String, Object>) result.get("build");
         assertEquals("SUCCESS", build.get("result"));
+        // 没有参数的构建不增加 parameters 字段，输出与原来一致
+        assertFalse(result.containsKey("parameters"));
+    }
+
+    @Test
+    void getJenkinsBuildFlattensParametersButNeverReturnsPasswordOrFileValues() {
+        when(jenkinsClient.buildDetail(any(), eq(41L))).thenReturn(jsonNode("""
+            {"number":41,"result":"SUCCESS","actions":[{"parameters":[
+             {"_class":"hudson.model.StringParameterValue","name":"BRANCH","value":"feature/x"},
+             {"_class":"hudson.model.ChoiceParameterValue","name":"NAMESPACE","value":"test-ol"},
+             {"_class":"hudson.model.BooleanParameterValue","name":"CHECK_ONLY","value":false},
+             {"_class":"hudson.model.PasswordParameterValue","name":"DB_PASS","value":"s3cr3t-value"},
+             {"_class":"hudson.model.FileParameterValue","name":"FILE"},
+             {"_class":"hudson.model.TextParameterValue","name":"LONG","value":"%s"}]}]}
+            """.formatted("y".repeat(4100))));
+
+        Map<String, Object> result = service.getJenkinsBuild("i1", "folder/job", "41");
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> parameters = (List<Map<String, Object>>) result.get("parameters");
+        assertEquals(List.of("BRANCH", "NAMESPACE", "CHECK_ONLY", "LONG"), parameters.stream().map(p -> p.get("name")).toList());
+        assertEquals("test-ol", parameters.get(1).get("value"));
+        assertEquals("false", parameters.get(2).get("value"));
+        assertTrue(((String) parameters.get(3).get("value")).endsWith("…[字段截断]"));
+        String text = String.valueOf(result);
+        assertFalse(text.contains("s3cr3t-value")); assertFalse(text.contains("DB_PASS")); assertFalse(text.contains("FILE"));
     }
 
     @Test

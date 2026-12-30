@@ -33,6 +33,7 @@ import cn.aslight.workhub.service.ops.patrol.PatrolCheckService;
 import cn.aslight.workhub.service.ops.signal.SignalConfigService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import cn.aslight.workhub.service.ops.signal.SignalLifecycleService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.dao.DuplicateKeyException;
@@ -68,6 +69,8 @@ import java.util.Set;
  */
 @Service
 public class TicketRecheckService {
+    @Autowired
+    private SignalLifecycleService signalLifecycle;
     private static final Logger log = LoggerFactory.getLogger(TicketRecheckService.class);
     static final String QUEUED = "QUEUED";
     static final String RUNNING = "RUNNING";
@@ -420,10 +423,12 @@ public class TicketRecheckService {
             JsonNode report = "COMPLETED".equals(run.status()) && ticket != null ? reports.findings(run.id()) : null;
             JsonNode finding = ticket == null ? null : findingOf(report, ticket.getSignature());
             String outcome;
+            LocalDateTime observedThrough = null;
             String summary = null;
             String reason = null;
             if (finding != null) {
                 var decision = recheckDecision(run, recheck, ticket, report, finding, now);
+                observedThrough = decision.lastObservation();
                 outcome = decision.outcome() == FindingDecision.Outcome.RESOLVED ? RESOLVED : UNRESOLVED;
                 summary = decision.reason() == null
                         ? abbreviate(finding.path("title").asText() + "：" + finding.path("analysis").asText(), 1000)
@@ -444,6 +449,10 @@ public class TicketRecheckService {
                 record(ticket.getId(), "第 " + ordinal + " 轮复查（" + trigger + "）通过：" + findingTitle);
                 // 已上线是终态：上线后的复查通过即结案，这时把签名沉淀成应检项的提议
                 if (IterationTicketStateRules.RELEASED.equals(recheck.getTriggerStatus())) {
+                    if (IterationTicketStateRules.RELEASED.equals(ticket.getStatus()) && ticket.getReleasedAt() != null
+                            && observedThrough != null && !observedThrough.isBefore(ticket.getReleasedAt())) {
+                        signalLifecycle.ticketResolved(ticket, "system", "上线后原环境复查通过", observedThrough, now);
+                    }
                     try {
                         backflow(ticket.getId(), null);
                     } catch (RuntimeException ex) {

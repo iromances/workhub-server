@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.mcp;
 import cn.aslight.workhub.model.mcp.McpCapabilityGroup;
 import cn.aslight.workhub.model.mcp.McpPluginBundleResponse;
 import cn.aslight.workhub.model.mcp.McpToolMetadata;
+import cn.aslight.workhub.service.collaboration.A2aTools;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -26,6 +27,9 @@ public class McpCapabilityCatalog {
     public static final String INTAKE_ATTACHMENT_DOWNLOAD_TOOL = "download_intake_attachment";
     public static final String TROUBLESHOOTING_CONTEXT_TOOL = "get_troubleshooting_context";
     public static final String BUSINESS_SCHEMA_TOOL = "describe_business_schema";
+    public static final String K8S_WORKLOAD_STATUS_TOOL = "get_k8s_workload_status";
+    public static final String K8S_EVENTS_TOOL = "list_k8s_events";
+    public static final String K8S_POD_LOGS_TOOL = "read_k8s_pod_logs";
 
     static boolean isIntakeAttachmentTool(String name) {
         return INTAKE_ATTACHMENT_TOOL.equals(name) || INTAKE_ATTACHMENT_DOWNLOAD_TOOL.equals(name);
@@ -92,6 +96,11 @@ public class McpCapabilityCatalog {
         register(map, "get_jenkins_build", McpCapabilityGroup.JENKINS_READ, "查询 Jenkins 构建详情", false, false, "LOW");
         register(map, "get_jenkins_build_log", McpCapabilityGroup.JENKINS_READ, "尾读 Jenkins 控制台日志", false, false, "LOW");
 
+        // K8s 只读：只访问目标里登记过的 Deployment，令牌不出服务端（REQ-78c9b901）
+        register(map, K8S_WORKLOAD_STATUS_TOOL, McpCapabilityGroup.K8S_READ, "查看 K8s 工作负载状态与 Pod 概况", false, false, "LOW");
+        register(map, K8S_EVENTS_TOOL, McpCapabilityGroup.K8S_READ, "查看 K8s 工作负载及其 Pod 的事件", false, false, "MEDIUM");
+        register(map, K8S_POD_LOGS_TOOL, McpCapabilityGroup.K8S_READ, "尾读 K8s Pod 日志并脱敏", false, false, "MEDIUM");
+
         // 写操作与外部动作（默认对外部关闭）
         register(map, "sync_gitlab_group_repositories", McpCapabilityGroup.WRITE_AND_EXTERNAL, "同步 GitLab 业务线代码仓库", true, false, "HIGH");
         register(map, "send_wecom_robot_markdown", McpCapabilityGroup.WRITE_AND_EXTERNAL, "发送企业微信群机器人消息", true, false, "HIGH");
@@ -99,6 +108,7 @@ public class McpCapabilityCatalog {
         register(map, "submit_deliverable", McpCapabilityGroup.WRITE_AND_EXTERNAL, "提交交付物", true, false, "HIGH");
 
         // 数字员工内部专用（永不对外部 AI 暴露）
+        register(map, "report_chat_progress", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "报告本轮公开进展", true, true, "LOW");
         register(map, "update_schedule", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "调整数字员工定时计划", true, true, "HIGH");
         register(map, "list_issues", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出迭代工单", false, true, "LOW");
         register(map, "repository_blame", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "查询仓库文件提交归属", false, true, "LOW");
@@ -106,11 +116,13 @@ public class McpCapabilityCatalog {
                 register(map,name,McpCapabilityGroup.INTERNAL_AGENT_ONLY,"受控协作 "+action,
                         cn.aslight.workhub.service.collaboration.CollaborationTools.writes(name),true,"HIGH"));
         register(map, "submit_report", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工报告", true, true, "HIGH");
+        // REQ-e28a2785：测试轮次自动执行里回写用例结果的工具，只对员工自己的运行开放
+        register(map, "report_test_case_results", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "回写测试用例执行结果", true, true, "HIGH");
         register(map, "run_business_monitor", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "触发数字员工业务监测", true, true, "HIGH");
         register(map, "submit_delivery", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "提交数字员工交付验证", true, true, "HIGH");
         register(map, "memory_save", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "保存数字员工记忆", true, true, "HIGH");
         register(map, "memory_delete", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "删除数字员工记忆", true, true, "HIGH");
-        // REQ-f28567e3：IM 轮次里把需要归属人本人处理的问题转达给他。只对 IM 轮次开放，同样不对外部开放。
+        // REQ-f28567e3：平台任务轮次里把需要归属人本人处理的问题转达给他。只对平台任务轮次开放，同样不对外部开放。
         register(map, cn.aslight.workhub.service.im.ImTurnToolPolicy.NOTIFY_OWNER_TOOL, McpCapabilityGroup.INTERNAL_AGENT_ONLY,
                 "转达问题给数字员工归属人", true, true, "HIGH");
         // REQ-2f35ccc2：组织关系。只说明责任分工，沿关系派发与汇报会消耗对方的模型调用，同样不对外部开放。
@@ -119,6 +131,12 @@ public class McpCapabilityCatalog {
         register(map, "list_org_tasks", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出数字员工的组织任务", false, true, "LOW");
         register(map, "assign_subordinate_task", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向直接下属派发任务", true, true, "HIGH");
         register(map, "report_to_superior", McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向直接上级汇报", true, true, "HIGH");
+        // REQ-79894896：数字员工发起 A2A 委派。内容会离开 WorkHub，同样不对外部开放；查询只读。
+        register(map, A2aTools.DELEGATE, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向外部对端发起 A2A 委派", true, true, "HIGH");
+        register(map, A2aTools.LIST, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "列出数字员工发起的 A2A 委派", false, true, "LOW");
+        register(map, A2aTools.GET, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "读取数字员工发起的 A2A 委派", false, true, "LOW");
+        register(map, A2aTools.SUPPLY, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "向外部对端补交 A2A 委派的输入", true, true, "HIGH");
+        register(map, A2aTools.CANCEL, McpCapabilityGroup.INTERNAL_AGENT_ONLY, "取消数字员工发起的 A2A 委派", true, true, "HIGH");
 
         this.tools = Collections.unmodifiableMap(map);
     }

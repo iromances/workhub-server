@@ -15,6 +15,27 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PatrolDecisionIntegrationTest extends PatrolWorkflowFixture {
+    @Test void gradedTicketsUseTheVerifiedIntroducerInsteadOfTheDutyOwner() {
+        String sha = "a".repeat(40);
+        when(reportRows.findIntroducer("source", "source", "f1", "disk")).thenReturn(
+                "{\"repository\":\"disk-service\",\"commit\":\"" + sha + "\",\"authorName\":\"primary\"}");
+        when(blame.commitAuthor(LINE, "disk-service", sha)).thenReturn(java.util.Optional.of(
+                new cn.aslight.workhub.service.intake.RepositoryBlameService.CommitAuthor(sha, "author", "code@example.test", null, null)));
+        when(users.findActiveUserIdentities()).thenReturn(List.of(
+                new cn.aslight.workhub.model.system.UserIdentity("developer", "作者", "code@example.test")));
+        assertTrue(accept(graded("source", "P1", "SEVERE"), PROD));
+        var ticket = ticketMapper.findById(active().ticketId);
+        assertEquals("developer", ticket.getDevOwner());
+        assertTrue(ticket.getIntroducerJson().contains("VERIFIED"));
+        assertEquals("disk-service", ticket.getRepoName());
+        ticket.setDevOwner("manual");
+        ticketMapper.updateWithVersion(ticket);
+        clock.advance(10);
+        accept(graded("second", "P1", "SEVERE"), PROD);
+        assertEquals("manual", ticketMapper.findById(ticket.getId()).getDevOwner());
+        verify(reportRows, never()).findIntroducer(eq("second"), any(), any(), any());
+    }
+
     @org.junit.jupiter.api.RepeatedTest(4) void duplicateAndConcurrentUpgradeIsAtomic() throws Exception {
         assertTrue(accept(report("low", "P2"), PROD));
         var first = active();

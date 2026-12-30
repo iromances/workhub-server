@@ -1,6 +1,7 @@
 package cn.aslight.workhub.service.intake;
 
 import cn.aslight.workhub.dao.attachment.AttachmentMapper;
+import cn.aslight.workhub.dao.intake.IntakeMapper;
 import cn.aslight.workhub.dao.intake.WecomApprovalSyncMapper;
 import cn.aslight.workhub.model.attachment.AttachmentEntity;
 import cn.aslight.workhub.model.intake.WecomApproval;
@@ -47,6 +48,7 @@ public abstract class WecomApprovalSyncTestBase {
     private Connection keepAlive;
     protected JdbcTemplate jdbc;
     protected WecomApprovalSyncMapper mapper;
+    protected IntakeMapper intakeRecords;
     protected AttachmentMapper attachmentMapper;
     protected PlatformTransactionManager transactions;
 
@@ -79,7 +81,8 @@ public abstract class WecomApprovalSyncTestBase {
         jdbc.execute("""
                 CREATE TABLE pm_intake_record (
                   id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                  external_message_id VARCHAR(200),
+                  source_type VARCHAR(32) NOT NULL DEFAULT '企微审批导入',
+                  external_message_id VARCHAR(128) UNIQUE,
                   approval_code VARCHAR(64),
                   deleted INT NOT NULL DEFAULT 0)
                 """);
@@ -94,12 +97,14 @@ public abstract class WecomApprovalSyncTestBase {
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(WecomApprovalSyncMapper.class);
+        configuration.addMapper(IntakeMapper.class);
         configuration.addMapper(AttachmentMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(dataSource);
         factory.setConfiguration(configuration);
         var session = new SqlSessionTemplate(factory.getObject());
         mapper = session.getMapper(WecomApprovalSyncMapper.class);
+        intakeRecords = session.getMapper(IntakeMapper.class);
         attachmentMapper = session.getMapper(AttachmentMapper.class);
         transactions = new DataSourceTransactionManager(dataSource);
     }

@@ -60,7 +60,7 @@ class BeanConstructorWiringTest {
             AnnotationMetadata metadata = readers.getMetadataReader(resource).getAnnotationMetadata();
             String name = metadata.getClassName();
             if (name.contains("$") || metadata.isInterface() || metadata.isAbstract()) continue;
-            if (!metadata.hasMetaAnnotation(Component.class.getName())) continue;
+            if (!metadata.isAnnotated(Component.class.getName())) continue;
             types.add(Class.forName(name, false, BeanConstructorWiringTest.class.getClassLoader()));
         }
         return types;

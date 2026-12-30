@@ -13,6 +13,7 @@ import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.PatrolTaskResponse;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchEntity;
 import cn.aslight.workhub.model.ops.signal.SignalBatchItemEntity;
+import cn.aslight.workhub.model.ops.signal.SignalEventView;
 import cn.aslight.workhub.model.ops.signal.SignalFingerprintEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
@@ -24,8 +25,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -42,6 +45,7 @@ import java.util.regex.Pattern;
 @Service
 public class SignalQueryService {
     static final int MAX_PAGE_SIZE = 200;
+    private static final Set<String> INCIDENT_PHASES = Set.of("DISCOVERED", "RECURRENT", "LIVE", "SPIKE", "FALLING", "STOPPED");
     private static final Set<String> CATEGORIES = Set.of(SignalSupport.CATEGORY_UNKNOWN, SignalSupport.CATEGORY_NOISE, SignalSupport.CATEGORY_KNOWN_ISSUE);
     private static final Set<String> MATCH_TYPES = Set.of("LOGGER", "EXCEPTION");
     /** 消息模板里的占位符，与 {@link SignalFingerprint} 的替换结果一致。 */
@@ -58,10 +62,22 @@ public class SignalQueryService {
     private final AgentReportMapper reports;
     private final SystemAuditService audit;
     private final ObjectMapper json;
+    private final SignalLifecycleService lifecycle;
 
+    private final Clock clock;
+
+    @org.springframework.beans.factory.annotation.Autowired
     public SignalQueryService(SignalIncidentMapper incidents, SignalBatchMapper batches, SignalFingerprintMapper dictionary,
                               SignalMergeRuleMapper rules, SignalRowMapper rows, PatrolTaskMapper tasks, AgentMapper agents,
-                              AgentReportMapper reports, SystemAuditService audit, ObjectMapper json) {
+                              AgentReportMapper reports, SystemAuditService audit, ObjectMapper json, SignalLifecycleService lifecycle) {
+        this(incidents, batches, dictionary, rules, rows, tasks, agents, reports, audit, json, lifecycle, Clock.systemUTC());
+    }
+
+    SignalQueryService(SignalIncidentMapper incidents, SignalBatchMapper batches, SignalFingerprintMapper dictionary,
+                              SignalMergeRuleMapper rules, SignalRowMapper rows, PatrolTaskMapper tasks, AgentMapper agents,
+                              AgentReportMapper reports, SystemAuditService audit, ObjectMapper json, SignalLifecycleService lifecycle, Clock clock) {
+        this.clock = clock;
+        this.lifecycle = lifecycle;
         this.incidents = incidents;
         this.batches = batches;
         this.dictionary = dictionary;
@@ -76,30 +92,106 @@ public class SignalQueryService {
 
     // ---- 事件 ----
 
+    static final int HISTORY_SIZE = 20;
+
+    @Transactional(readOnly = true)
     public SignalModels.Page<SignalModels.SignalIncidentResponse> incidents(String line, String environment, String status, String reason,
                                                                            String service, String keyword, int page, int pageSize) {
+        if (status != null && status.contains(",")) {
+            String[] phases = status.split(",", -1);
+            if (phases.length > INCIDENT_PHASES.size() || !INCIDENT_PHASES.containsAll(List.of(phases))) {
+                throw new IllegalArgumentException("事件状态组合无效");
+            }
+        }
         int size = size(pageSize);
-        int offset = Math.max(page - 1, 0) * size;
-        return new SignalModels.Page<>(incidents.count(line, environment, status, reason, service, keyword),
-                incidents.list(line, environment, status, reason, service, keyword, size, offset).stream().map(SignalQueryService::toResponse).toList());
+        long offset = Math.max(page - 1L, 0) * size;
+        return new SignalModels.Page<>(incidents.countEvents(line, environment, status, reason, service, keyword),
+                incidents.listEvents(line, environment, status, reason, service, keyword, size, offset).stream()
+                        .map(SignalQueryService::toResponse).toList());
     }
 
+    @Transactional(readOnly = true)
     public SignalModels.SignalIncidentDetail incident(long id) {
-        SignalIncidentEntity entity = requireIncident(id);
-        List<SignalModels.SignalRow> signals = rows.findByFingerprint(entity.getBusinessLineCode(), entity.getEnvironmentCode(),
-                entity.getFingerprint(), 50).stream().map(SignalQueryService::toRow).toList();
-        List<SignalModels.SignalIncidentResponse> history = incidents.listRelated(entity.getBusinessLineCode(), entity.getEnvironmentCode(),
-                entity.getFingerprint(), entity.getId(), 20).stream().map(SignalQueryService::toResponse).toList();
+        SignalEventView entity = eventMember(id);
+        List<SignalModels.SignalRow> signals = rows.findByIncident(id, 50).stream().map(SignalQueryService::toRow).toList();
+        List<SignalModels.SignalIncidentResponse> history = historyRows(entity, 1);
         List<SignalModels.SignalIncidentResponse> otherLines = incidents.listOtherLines(entity.getFingerprint(), entity.getBusinessLineCode(), 10)
                 .stream().map(SignalQueryService::toResponse).toList();
         SignalModels.SignalBatchResponse current = entity.getCurrentBatchId() == null ? null : batch(entity.getCurrentBatchId());
-        return new SignalModels.SignalIncidentDetail(toResponse(entity), signals, history, otherLines, current);
+        return new SignalModels.SignalIncidentDetail(toResponse(entity), signals, history, otherLines, current, entity.getHistoryTotal());
+    }
+
+    @Transactional(readOnly = true)
+    public SignalModels.Page<SignalModels.SignalIncidentResponse> history(long id, int page) {
+        var entity = eventMember(id);
+        return new SignalModels.Page<>(entity.getHistoryTotal(), historyRows(entity, page));
+    }
+
+    private List<SignalModels.SignalIncidentResponse> historyRows(SignalIncidentEntity entity, int page) {
+        return incidents.listHistory(entity.getBusinessLineCode(), entity.getEnvironmentCode(), entity.getFingerprint(),
+                        entity.getId(), HISTORY_SIZE, Math.max(0, page - 1L) * HISTORY_SIZE).stream()
+                .map(SignalQueryService::toResponse).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public SignalModels.IncidentTrend trend(long id) {
+        // 范围统计已限定到选定轮次，避免为单张趋势图再聚合全表事件摘要。
+        var event = incidents.findById(id);
+        if (event == null) throw new IllegalArgumentException("事件不存在: " + id);
+        var range = incidents.activityRange(event);
+        // 日志入库时间使用平台本地时间，状态流水和事件登记时间使用 UTC。
+        ZoneId zone = SignalSupport.STATE.equals(event.getSignalType()) ? ZoneOffset.UTC : ZoneId.systemDefault();
+        var start = range.firstSeenAt();
+        if (range.firstSampleAt() != null) {
+            var firstSample = range.firstSampleAt().atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
+            if (firstSample.isBefore(start)) start = firstSample;
+        }
+        var end = SignalSupport.ACTIVE.equals(event.getStatus()) ? now() : event.getStoppedAt();
+        if (end == null) end = event.getLastSeenAt();
+        if (end.isBefore(start)) end = start;
+        long seconds = java.time.Duration.between(start, end).getSeconds();
+        long step = 60;
+        for (long candidate : new long[]{60, 300, 900, 3600, 21600, 86400, 604800}) {
+            step = candidate;
+            if (seconds / step < 240) break;
+        }
+        if (seconds / step >= 240) step = (seconds / 240 / 86400 + 1) * 86400;
+        int size = (int) (seconds / step) + 1;
+        var counts = new ArrayList<>(java.util.Collections.nCopies(size, 0L));
+        var from = start.atOffset(ZoneOffset.UTC).atZoneSameInstant(zone).toLocalDateTime();
+        var to = end.atOffset(ZoneOffset.UTC).atZoneSameInstant(zone).toLocalDateTime();
+        for (var bucket : incidents.activityCounts(event, from, to, step)) {
+            if (bucket.slot() >= 0 && bucket.slot() < size) counts.set(bucket.slot(), bucket.hits());
+        }
+        return new SignalModels.IncidentTrend(start, end, step, counts, range.expectedCount());
+    }
+
+    private SignalEventView eventMember(long id) {
+        SignalEventView member = incidents.findEventMember(id);
+        if (member == null) throw new IllegalArgumentException("事件不存在: " + id);
+        return member;
+    }
+
+    @Transactional
+    public SignalModels.SignalIncidentResponse resolve(long id, String reason, String operator) {
+        if (reason == null || reason.isBlank() || reason.strip().length() > 1000) {
+            throw new IllegalArgumentException("请填写解决说明，最多 1000 字");
+        }
+        var event = incidents.lockById(id);
+        if (event == null) throw new IllegalArgumentException("事件不存在");
+        if (SignalSupport.STOPPED.equals(event.getStatus())) return toResponse(event);
+        lifecycle.resolve(event, operator, reason.strip(), now());
+        var result = incidents.findById(id);
+        record(operator, "RESOLVE", "SIGNAL_INCIDENT", id, event, result);
+        return toResponse(result);
     }
 
     /** 标为噪声：同指纹的字典归为噪声，未结束的事件关闭，之后同一指纹的新信号不再生成事件。 */
     @Transactional
     public SignalModels.SignalIncidentResponse dismiss(long id, String reason, String operator) {
-        SignalIncidentEntity entity = requireIncident(id);
+        SignalIncidentEntity entity = incidents.lockById(id);
+        if (entity == null) throw new IllegalArgumentException("事件不存在");
+        if (!Long.valueOf(0L).equals(entity.getActiveKey())) throw new IllegalArgumentException("该事件已结束，请在最新一轮操作");
         LocalDateTime now = now();
         List<SignalFingerprintEntity> entries = dictionary.listByFingerprint(entity.getBusinessLineCode(), entity.getEnvironmentCode(), entity.getFingerprint());
         for (SignalFingerprintEntity entry : entries) {
@@ -119,6 +211,9 @@ public class SignalQueryService {
         SignalIncidentEntity entity = requireIncident(id);
         if (feedback.action() == null || feedback.targetIncidentId() == null) throw new IllegalArgumentException("请选择反馈类型与对照的事件");
         SignalIncidentEntity target = requireIncident(feedback.targetIncidentId());
+        if ("MERGED".equals(entity.getStatus()) || "MERGED".equals(target.getStatus())) {
+            throw new IllegalArgumentException("已并入的记录仅供回看，请选择当前轮次");
+        }
         if (!Objects.equals(entity.getBusinessLineCode(), target.getBusinessLineCode())
                 || !Objects.equals(entity.getEnvironmentCode(), target.getEnvironmentCode())) {
             throw new IllegalArgumentException("只能对同一业务线、同一环境的事件提交归并反馈");
@@ -135,6 +230,9 @@ public class SignalQueryService {
         rule.setUpdatedAt(now);
         switch (feedback.action().toUpperCase(java.util.Locale.ROOT)) {
             case "MERGE" -> {
+                if (Objects.equals(entity.getFingerprint(), target.getFingerprint())) {
+                    throw new IllegalArgumentException("两条记录已属于同一事件，无需重复生成归并特例");
+                }
                 if (target.getMessageTemplate() == null) throw new IllegalArgumentException("对照事件没有消息模板，无法生成合并特例");
                 if (!Objects.equals(entity.getExceptionClass(), target.getExceptionClass())
                         || !Objects.equals(entity.getAppFrame(), target.getAppFrame()) || !Objects.equals(entity.getServiceName(), target.getServiceName())) {
@@ -342,7 +440,7 @@ public class SignalQueryService {
                 entity.getReportId(), entity.getFallbackNotifiedAt(), entity.getFallbackReason(), entity.getResultSummary(), entity.getFailureReason(),
                 members.stream().map(incident -> new SignalModels.SignalBatchResponse.SignalBatchItem(items.get(incident.getId()).getId(),
                         incident.getId(), items.get(incident.getId()).getPosition(), items.get(incident.getId()).getFindingKey(), incident.getFingerprint(),
-                        incident.getServiceName(), incident.getStatus(), incident.getVerificationResult(), incident.getVerificationSummary())).toList());
+                        incident.getServiceName(), incident.getStatus(), incident.getVerificationResult(), incident.getVerificationSummary(), incident.getPhase())).toList());
     }
 
     private String agentName(String agentId) {
@@ -351,13 +449,16 @@ public class SignalQueryService {
     }
 
     static SignalModels.SignalIncidentResponse toResponse(SignalIncidentEntity e) {
-        return new SignalModels.SignalIncidentResponse(e.getId(), e.getSignalType(), e.getSourceCode(), e.getMonitorType(), e.getObjectKey(),
+        return new SignalModels.SignalIncidentResponse(e.getId(), e instanceof SignalEventView event ? event.summary() : null,
+                e.getSignalType(), e.getSourceCode(), e.getMonitorType(), e.getObjectKey(),
                 e.getFingerprint(), e.getBusinessLineCode(), e.getEnvironmentCode(), e.getServiceName(), e.getStatus(), e.getReason(),
                 e.getFirstSeenAt(), e.getLastSeenAt(), e.getSignalCount(), e.getPeakPerMinute(), e.getRepresentativeSignalId(),
                 e.getRepresentativeMessage(), e.getExceptionClass(), e.getAppFrame(), e.getLoggerName(), e.getMessageTemplate(),
                 e.getPreviousIncidentId(), e.getRelatedTicketId(), e.getCurrentBatchId(), e.getLastBatchId(), e.getLastDispatchedAt(),
                 e.getNextDispatchAt(), e.getPendingDispatch(), e.getDispatchCount(), e.getDirectNotifiedAt(), e.getVerificationResult(),
-                e.getVerificationSummary(), e.getVerifiedAt(), e.getDismissedBy(), e.getDismissedAt(), e.getDismissReason(), e.getCreatedAt());
+                e.getVerificationSummary(), e.getVerifiedAt(), e.getDismissedBy(), e.getDismissedAt(), e.getDismissReason(), e.getCreatedAt(),
+                e.getPhase(), e.getRecurrenceCount(), e.getSpikeCount(), e.getSpikedAt(), e.getFellAt(), e.getStoppedAt(), e.getStoppedBy(),
+                e.getStopReason(), e.getDisposition());
     }
 
     private static SignalModels.SignalRow toRow(SignalRowEntity row) {
@@ -407,7 +508,7 @@ public class SignalQueryService {
         return pageSize <= 0 ? 20 : Math.min(pageSize, MAX_PAGE_SIZE);
     }
 
-    private static LocalDateTime now() {
-        return LocalDateTime.now(ZoneOffset.UTC);
+    private LocalDateTime now() {
+        return LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
     }
 }

@@ -2,8 +2,21 @@ package cn.aslight.workhub.model.ops.signal;
 
 import java.time.LocalDateTime;
 
-/** 信号事件行（REQ-8537152e）。signalType 取 LOG、STATE；status 取 ACTIVE、STOPPED、CLOSED、DISMISSED；reason 取 NEW、SPIKE、RECURRENT、HARD_SIGNAL、KNOWN、STEADY、NONE。activeKey 为 0 时占住“同范围同指纹只有一个未结束事件”的位置。 */
+/** 信号事件行（REQ-8537152e）。signalType 取 LOG、STATE；status 取 ACTIVE、STOPPED；reason 取 NEW、SPIKE、RECURRENT、HARD_SIGNAL、KNOWN、STEADY、NONE。activeKey 为 0 时占住“同范围同指纹只有一个未结束事件”的位置。 */
 public class SignalIncidentEntity {
+    private String activity = "NORMAL";
+    private Integer spikeCount = 0;
+    private LocalDateTime spikedAt;
+    private LocalDateTime belowSince;
+    private LocalDateTime fellAt;
+    private Integer recurrenceCount = 0;
+    private LocalDateTime stoppedAt;
+    private String disposition;
+    private String stopReason;
+    private String stoppedBy;
+    private LocalDateTime lastObservedAt;
+    private LocalDateTime recoveredThrough;
+    private Integer normalCount = 0;
     private Long id;
     private String signalType;
     private String sourceCode;
@@ -46,6 +59,40 @@ public class SignalIncidentEntity {
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
 
+    /** 展示阶段与原有的派发原因、核实结论相互独立。 */
+    public String getPhase() {
+        if (!"ACTIVE".equals(status)) return status;
+        if ("SPIKE".equals(activity) || "FALLING".equals(activity)) return activity;
+        if (signalCount != null && signalCount > 1) return "ACTIVE";
+        return recurrenceCount > 0 ? "RECURRENT" : "DISCOVERED";
+    }
+
+    public String getActivity() { return activity; }
+    public void setActivity(String activity) { this.activity = activity; }
+    public Integer getSpikeCount() { return spikeCount; }
+    public void setSpikeCount(Integer spikeCount) { this.spikeCount = spikeCount; }
+    public LocalDateTime getSpikedAt() { return spikedAt; }
+    public void setSpikedAt(LocalDateTime spikedAt) { this.spikedAt = spikedAt; }
+    public LocalDateTime getBelowSince() { return belowSince; }
+    public void setBelowSince(LocalDateTime belowSince) { this.belowSince = belowSince; }
+    public LocalDateTime getFellAt() { return fellAt; }
+    public void setFellAt(LocalDateTime fellAt) { this.fellAt = fellAt; }
+    public Integer getRecurrenceCount() { return recurrenceCount; }
+    public void setRecurrenceCount(Integer recurrenceCount) { this.recurrenceCount = recurrenceCount; }
+    public LocalDateTime getStoppedAt() { return stoppedAt; }
+    public void setStoppedAt(LocalDateTime stoppedAt) { this.stoppedAt = stoppedAt; }
+    public String getDisposition() { return disposition; }
+    public void setDisposition(String disposition) { this.disposition = disposition; }
+    public String getStopReason() { return stopReason; }
+    public void setStopReason(String stopReason) { this.stopReason = stopReason; }
+    public String getStoppedBy() { return stoppedBy; }
+    public void setStoppedBy(String stoppedBy) { this.stoppedBy = stoppedBy; }
+    public LocalDateTime getLastObservedAt() { return lastObservedAt; }
+    public void setLastObservedAt(LocalDateTime lastObservedAt) { this.lastObservedAt = lastObservedAt; }
+    public LocalDateTime getRecoveredThrough() { return recoveredThrough; }
+    public void setRecoveredThrough(LocalDateTime recoveredThrough) { this.recoveredThrough = recoveredThrough; }
+    public Integer getNormalCount() { return normalCount; }
+    public void setNormalCount(Integer normalCount) { this.normalCount = normalCount; }
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
     public String getSignalType() { return signalType; }

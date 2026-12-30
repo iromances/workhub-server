@@ -5,6 +5,7 @@ import cn.aslight.workhub.dao.agent.AgentMonitorRunMapper;
 import cn.aslight.workhub.dao.agent.AgentReportMapper;
 import cn.aslight.workhub.dao.im.AgentImBindingMapper;
 import cn.aslight.workhub.dao.im.AgentImTaskMapper;
+import cn.aslight.workhub.dao.im.ImAgentIntegrationSchema;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.agent.AgentConfiguration;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
@@ -58,7 +59,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
-import static cn.aslight.workhub.model.agent.AgentConversationEntity.IM_TASK;
+import static cn.aslight.workhub.model.agent.AgentConversationEntity.AGENT_TASK;
 import static cn.aslight.workhub.model.im.AgentImBindingEntity.RUN_MODE_SERVER;
 import static cn.aslight.workhub.model.im.AgentImBindingEntity.STATUS_ACTIVE;
 import static cn.aslight.workhub.model.im.AgentImTaskEntity.STATUS_ACCEPTED;
@@ -81,12 +82,13 @@ import static org.mockito.Mockito.when;
 
 /**
  * REQ-f28567e3 T-09：任务处理与真实的数字员工运行时接在一起。数字员工的表用真实迁移建在 H2（MODE=MySQL）上，
- * {@code startImTurn}、入队、事务都是生产代码；IM 这一侧（平台、绑定服务、模型取值、附件）用替身。
+ * {@code startImTurn}、入队、事务都是生产代码；接入平台这一侧（平台、绑定服务、模型取值、附件）用替身。
  * 核对三件事：发起后轮次快照里的模型就是群设置解析出来的模型；「改成已发起」和「建会话入队」在同一个事务里，
  * 改不到就会话、消息、轮次一起回滚；入队被拒时任务按失败收口并把原因交回。
  */
 class AgentImTaskTurnLaunchTest {
-    private static final String IM_MIGRATION =
+    /** 一期迁移（已执行过，文件不改）：这里的平台任务表从它建出来，再走改名迁移。 */
+    private static final String PHASE_ONE_MIGRATION =
             "../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261224_093500__im_agent_integration.sql";
     private static final String GATEWAY = "http://127.0.0.1:9/agent/v1";
     private static final String TOKEN = "unit-token";
@@ -122,9 +124,11 @@ class AgentImTaskTurnLaunchTest {
         ScriptUtils.executeSqlScript(keepAlive, new FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/V20261104_014200__add_agent_workbench.sql"));
         AgentConversationSchema.apply(keepAlive);
         AgentChatOnlySchema.upgradeToChatOnly(keepAlive, jdbc);
-        PermissionTestSchema.statements(IM_MIGRATION).stream()
+        // 平台任务表：一期迁移里那一条建表语句（旧名字），再执行改名迁移里与它有关的语句，表名列名和真实库一致
+        PermissionTestSchema.statements(PHASE_ONE_MIGRATION).stream()
                 .filter(statement -> statement.startsWith("CREATE TABLE IF NOT EXISTS pm_agent_im_task"))
                 .forEach(jdbc::execute);
+        ImAgentIntegrationSchema.applyNamingMigrationFor(jdbc, "pm_agent_im_task");
 
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
@@ -138,7 +142,7 @@ class AgentImTaskTurnLaunchTest {
         mapper = sessions.getMapper(AgentMapper.class);
         imTasks = sessions.getMapper(AgentImTaskMapper.class);
 
-        // owner 是归属人；member 是 IM 里 @ 的普通同事；disabled 是已停用的账号
+        // owner 是归属人；member 是接入平台里 @ 的普通同事；disabled 是已停用的账号
         var permissions = mock(PermissionContextService.class);
         Map<String, Long> accounts = Map.of("owner", 1L, "member", 2L, "disabled", 3L);
         when(permissions.requireActiveUser(anyString())).thenAnswer(invocation -> {
@@ -182,7 +186,7 @@ class AgentImTaskTurnLaunchTest {
         ReflectionTestUtils.setField(conversations, "imTasks", imTasks);
         service = proxy(conversations, interceptor);
 
-        // IM 这一侧的替身
+        // 接入平台这一侧的替身
         bindings = mock(AgentImBindingMapper.class);
         when(bindings.findById(1L)).thenAnswer(invocation -> binding());
         bindingService = mock(ImBindingService.class);
@@ -217,7 +221,7 @@ class AgentImTaskTurnLaunchTest {
         assertEquals("new-provider/glm-5.4", task.getModelUsed());
         assertEquals("member", run.requestedBy(), "发起人是 @ 的人");
         var conversation = mapper.findConversation(task.getConversationId());
-        assertEquals(IM_TASK, conversation.source());
+        assertEquals(AGENT_TASK, conversation.source());
         assertEquals("im_t001", conversation.sourceRef());
         assertEquals("new-provider/glm-5.4", conversation.model());
         verify(client).context(GATEWAY, TOKEN, "im_t001");
@@ -249,7 +253,7 @@ class AgentImTaskTurnLaunchTest {
         verify(client, never()).complete(any(), any(), any(), any());
     }
 
-    /** 入队被拒（发起人的账号停用了）：任务按失败收口，原因交回 IM，不留会话和轮次。 */
+    /** 入队被拒（发起人的账号停用了）：任务按失败收口，原因交回接入平台，不留会话和轮次。 */
     @Test
     void aRefusedTurnClosesTheTaskAsFailedAndReportsTheReason() {
         var agent = enabledAgent("owner");

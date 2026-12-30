@@ -14,8 +14,8 @@ IDEA 的工作目录设为后端仓库根，Active profiles 选择 `dev`。开�
 | --- | --- |
 | 数据库 | 填写 `spring.datasource.druid` 下的 `url`、`username` 和 `password`。首次迁移使用数据库副本核对 Flyway。 |
 | 生产密钥 | 填写 `workhub.jwt.secret`、`workhub.payment.master-key` 和 `workhub.mcp.master-key`。已有密文使用原主密钥，使用 AI 加密配置时也填写原 `workhub.ai.master-key`。 |
-| 公司仓库 | `WORKHUB_REPOSITORIES_ROOT` 可填绝对路径；默认使用实际 JAR 或 IDEA 工程根下的 `workhub-cache/repos/`。按 GitLab 的组、子组、项目检出。 |
-| 需求归档 | 自身需求文档保存在数据库，缓存由 `workhub.paths.documents` 指定，默认 `workhub-cache/docs/`。协作业务线默认使用 `engineering/agents-playbook`，可通过 `WORKHUB_PLAYBOOK_PATH` 或既有系统配置指定检出位置。 |
+| 公司仓库 | `WORKHUB_REPOSITORIES_ROOT` 可填绝对路径。开发环境（`application-dev.yml`）默认在工程平级目录下的 `../workhub-cache/repos/`，与 `workhub-server`、`workhub-web` 并列；以 JAR 运行时默认在 JAR 所在目录下的 `workhub-cache/repos/`。按 GitLab 的组、子组、项目检出。 |
+| 需求归档 | 自身需求文档保存在数据库，缓存由 `workhub.paths.documents` 指定，开发环境默认 `../workhub-cache/docs/`，以 JAR 运行时默认 `workhub-cache/docs/`。协作业务线默认使用 `engineering/agents-playbook`，可通过 `WORKHUB_PLAYBOOK_PATH` 或既有系统配置指定检出位置。 |
 | 规范 | JAR 内置仓库指引及 `docs/研发规范/`。外部规范为可选覆盖，可通过 `WORKHUB_STANDARDS_ROOT` 单独覆盖。将自定义的 `流程.md`、`proposal.md`、`design.md`、`tasks.md`、`adr.md` 放在其 `研发规范/SDD/` 子目录。 |
 | GitLab 规范来源 | 可选 `WORKHUB_STANDARDS_PROJECT`。分支 `WORKHUB_STANDARDS_REF` 默认 `HEAD`，仓库内目录 `WORKHUB_STANDARDS_PATH` 默认 `docs/研发规范/SDD`。按提交号缓存至规范根下的 `.gitlab/`。同名文件优先使用手工维护版。配置的远端读取失败时本次评估报告错误。 |
 | Git、AI 与 SSH | Git 从运行账号的 PATH 查找。Codex、ZCode 在 AI 接入配置中填写可执行程序，ZCode 的 CJS 入口同时填写 Node 运行时。Windows 堡垒机使用 JSch，主机公钥校验与 OpenSSH `accept-new` 一致：未登记的公钥在首次连接时追加到运行账号的 `.ssh/known_hosts` 并记入应用日志（WARNING，含 SHA-256 指纹），公钥变化拒绝连接，追加失败时连接失败并明确报错；非默认端口使用 `[host]:port`。 |
@@ -23,7 +23,7 @@ IDEA 的工作目录设为后端仓库根，Active profiles 选择 `dev`。开�
 
 研发评估与澄清会在仓库根的 `.workhub-analysis/<快照编号>/` 下读取固定版本。目录中的 `revisions.json` 记录各项目及提交号。指定开发分支时，有对应远端分支的仓库取分支最新提交，没有的仓库取最新 `master`（没有 `master` 时取远端默认分支），不在 GitLab 上创建分支。新任务可以读取更新后的代码和规范，在途任务继续使用原有快照。归档仓库可能持有未提交的需求材料，备份或清理时按项目处理。
 
-本机已从与 JAR 不同的目录启动 dev 和 prod，并用独立 JAR 内的归档服务验证了两类需求。2026-11-28 的四项遗留失败已修复，完整测试范围与回归结果见[本次验证记录](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-03bc3394-b120-4e0c-9124-acf929d7ad90-Windows原生运行与跨平台JAR部署/tasks.md>)。下文保留迁移前的问题定位及目标机验收表。
+本机已从与 JAR 不同的目录启动 dev 和 prod，并用独立 JAR 内的归档服务验证了两类需求。2026-11-28 的四项遗留失败已修复，完整测试范围与回归结果见[本次验证记录](<../../../../workhub-cache/docs/BL000000-工作台/需求/REQ-03bc3394-b120-4e0c-9124-acf929d7ad90-Windows原生运行与跨平台JAR部署/tasks.md>)。下文保留迁移前的问题定位及目标机验收表。
 
 ## 1. 三种运行方式
 
@@ -51,14 +51,16 @@ java -jar workhub-bootstrap-0.1.0-SNAPSHOT.jar
 
 ### 代码缓存与规范目录
 
-代码与文档分别使用 `workhub-cache/repos/` 和 `workhub-cache/docs/`。IDEA 运行时放在 `workhub-server/` 根目录下；以 JAR 运行时放在实际 JAR 所在目录下，即使从其他工作目录启动也能定位到相同位置。每个目录都允许用户单独指定绝对路径。显式指定的路径优先，仅在未指定时使用默认值。若选定位置无法创建或访问，错误信息应显示解析后的路径。
+代码与文档分别使用 `workhub-cache/repos/` 和 `workhub-cache/docs/`。开发环境（dev，由 `application-dev.yml` 指定）放在工程的平级目录下，即 `workhub-server/` 的上级目录，Mac 与 Windows 的 IDEA 启动都是 `IDEAWorkspace/workhub-cache/`；以 JAR 运行时放在实际 JAR 所在目录下，即使从其他工作目录启动也能定位到相同位置。每个目录都允许用户单独指定绝对路径。显式指定的路径优先，仅在未指定时使用默认值。若选定位置无法创建或访问，错误信息应显示解析后的路径。
+
+已有的开发环境升级到这个布局时，先停后端，再把 `workhub-server/workhub-cache/` 整个移到平级目录；缓存里如果有 git worktree（`worktrees/`），移完后在对应主仓库执行 `git worktree repair <新路径>` 重新关联。
 
 | 目录 | 默认位置 | 使用方式 |
 | --- | --- | --- |
 | 公司仓库根目录 | `workhub-cache/repos/` | 所有仓库按 GitLab 返回的完整项目路径（`path_with_namespace`）检出到 `<仓库根>/<组>/<可选的多级子组>/<项目>/`。同步、AI 分析、MCP 和归档均使用同一路径，保留各组下的同名项目。AI 分析前按任务选择项目和分支，首次克隆，后续增量获取更新并记录本次读取的提交号。需要改代码时，从该提交创建独立任务工作区 |
 | 可选规范覆盖 | `config/standards/` | 可以放用户维护的规范文件，也可以从指定的 GitLab 项目、分支和路径同步规范。用户直接维护的文件由用户更新，从 GitLab 同步的文件由远端版本更新，避免同步覆盖本地定制。每次任务开始时读取当时的规范内容，修改保存或同步成功后，下一个任务即可使用，无需重启 WorkHub；进行中的任务沿用开始时的版本 |
 
-例如，JAR 位于 `D:/apps/workhub/workhub.jar` 时，默认代码缓存是 `D:/apps/workhub/workhub-cache/repos/`，无需另行复制研发规范。用户只指定规范目录为 `D:/team/standards/` 时，代码缓存仍使用默认位置。正式研发评估、审批材料和在途任务修改各自持久保存，清理代码缓存仅影响可从 GitLab 重建的副本。
+例如，JAR 位于 `D:/apps/workhub/workhub.jar` 时，默认代码缓存是 `D:/apps/workhub/workhub-cache/repos/`，无需另行复制研发规范；开发环境的工程位于 `D:/IDEAWorkspace/workhub-server/` 时，默认代码缓存是 `D:/IDEAWorkspace/workhub-cache/repos/`。用户只指定规范目录为 `D:/team/standards/` 时，代码缓存仍使用默认位置。正式研发评估、审批材料和在途任务修改各自持久保存，清理代码缓存仅影响可从 GitLab 重建的副本。
 
 ### 独立 JAR 的需求归档
 

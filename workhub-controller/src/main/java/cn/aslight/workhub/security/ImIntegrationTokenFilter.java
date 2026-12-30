@@ -28,15 +28,15 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * IM 平台调 WorkHub 的系统间入口（/api/im/integration/**）的密钥过滤器（REQ-f28567e3 T-03，Design 3.1）。
+ * 接入平台调 WorkHub 的系统间入口（/api/agent/integration/**）的密钥过滤器（REQ-f28567e3 T-03，Design 3.1）。
  *
- * <p>密钥是约定的服务密钥，存在系统配置的 im.integration.inboundToken（加密类型），由管理员在系统配置页录入；
+ * <p>密钥是约定的服务密钥，存在系统配置的 agent.integration.serviceToken（加密类型），由管理员在系统配置页录入；
  * 每次请求都现取，改了密钥立即生效。请求头 {@code Authorization: Bearer <密钥>}，常量时间比较。
  * 系统里没有配置密钥（不存在、未启用、不是加密类型、解不开）时一律 401，是默认拒绝，不是默认放行。
  *
- * <p>校验通过后给请求一个固定的系统主体：不代表任何员工，也不带员工的权限，只带 ROLE_IM_INTEGRATION 一个身份。
+ * <p>校验通过后给请求一个固定的系统主体：不代表任何员工，也不带员工的权限，只带 ROLE_AGENT_INTEGRATION 一个身份。
  * 校验不过时请求到不了控制器，异常处理也接不上，所以 401 响应由本过滤器自己写出，
- * 结构与 {@link ImIntegrationException} 的一致：{@code {"code":1,"message":"...","data":{"errorCode":"IM_UNAUTHORIZED"}}}。
+ * 结构与 {@link ImIntegrationException} 的一致：{@code {"code":1,"message":"...","data":{"errorCode":"AGENT_UNAUTHORIZED"}}}。
  * 三种失败（没带密钥、密钥不对、没有配置密钥）返回完全一样，不透露系统里有没有配密钥。
  *
  * <p>本过滤器只在 SecurityConfig 的过滤链里生效，不要再注册成 Servlet 容器的过滤器。
@@ -44,17 +44,17 @@ import java.util.Map;
 @Component
 public class ImIntegrationTokenFilter extends OncePerRequestFilter {
 
-    /** IM 平台调 WorkHub 的接口前缀（Design 3.2）。 */
-    public static final String INTEGRATION_PATH = "/api/im/integration";
-    /** 约定密钥在系统配置里的位置：组 im.integration、键 inboundToken。 */
-    public static final String CONFIG_GROUP = "im.integration";
-    public static final String CONFIG_KEY = "inboundToken";
+    /** 接入平台调 WorkHub 的接口前缀（Design 3.2）。 */
+    public static final String INTEGRATION_PATH = "/api/agent/integration";
+    /** 约定密钥在系统配置里的位置：组 agent.integration、键 serviceToken。 */
+    public static final String CONFIG_GROUP = "agent.integration";
+    public static final String CONFIG_KEY = "serviceToken";
     /** 校验通过后挂在请求上的固定系统主体。 */
-    public static final String SYSTEM_PRINCIPAL = "workhub-im-integration";
-    /** 系统主体唯一的身份；面向 IM 的控制器要求请求带着它。 */
-    public static final String SYSTEM_AUTHORITY = "ROLE_IM_INTEGRATION";
+    public static final String SYSTEM_PRINCIPAL = "workhub-agent-integration";
+    /** 系统主体唯一的身份；面向接入平台的控制器要求请求带着它。 */
+    public static final String SYSTEM_AUTHORITY = "ROLE_AGENT_INTEGRATION";
 
-    static final String UNAUTHORIZED_MESSAGE = "IM 服务密钥缺失或不正确";
+    static final String UNAUTHORIZED_MESSAGE = "接入服务密钥缺失或不正确";
 
     private static final Logger log = LoggerFactory.getLogger(ImIntegrationTokenFilter.class);
     private static final UrlPathHelper PATH_HELPER = UrlPathHelper.defaultInstance;
@@ -92,13 +92,13 @@ public class ImIntegrationTokenFilter extends OncePerRequestFilter {
         }
         // 到这里一律拒绝，并且不留下此前（例如 JWT 过滤器）给这个请求设上的认证
         SecurityContextHolder.clearContext();
-        log.warn("IM 系统间入口拒绝请求: method={}, uri={}, 原因={}", request.getMethod(), request.getRequestURI(),
+        log.warn("Agent 接入系统间入口拒绝请求: method={}, uri={}, 原因={}", request.getMethod(), request.getRequestURI(),
                 presented == null ? "未带密钥" : configured == null ? "系统没有配置可用的密钥" : "密钥不符");
         writeUnauthorized(response);
     }
 
     /**
-     * 是不是 /api/im/integration 这个前缀下的请求。判断必须比 SecurityConfig 里的放行规则只宽不窄：凡是被放行的请求都要经过本过滤器。
+     * 是不是 /api/agent/integration 这个前缀下的请求。判断必须比 SecurityConfig 里的放行规则只宽不窄：凡是被放行的请求都要经过本过滤器。
      * 放行规则按解码、去掉分号后的路径参数后的路径匹配，所以这里也先解码、去掉路径参数，并合并连续的斜杠；
      * 另外再看一次容器规范化后的路径（getServletPath），原样路径里带 .. 时两边看到的不一样。
      */
@@ -144,7 +144,7 @@ public class ImIntegrationTokenFilter extends OncePerRequestFilter {
         try {
             return sysConfigService.requireSecretValue(CONFIG_GROUP, CONFIG_KEY);
         } catch (RuntimeException notConfigured) {
-            log.warn("IM 系统间入口没有可用的密钥配置 {}.{}: {}", CONFIG_GROUP, CONFIG_KEY, notConfigured.getMessage());
+            log.warn("Agent 接入系统间入口没有可用的密钥配置 {}.{}: {}", CONFIG_GROUP, CONFIG_KEY, notConfigured.getMessage());
             return null;
         }
     }
@@ -162,6 +162,6 @@ public class ImIntegrationTokenFilter extends OncePerRequestFilter {
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         response.getWriter().write(objectMapper.writeValueAsString(
-                new ApiResponse<Map<String, String>>(1, UNAUTHORIZED_MESSAGE, ImIntegrationException.errorData(Code.IM_UNAUTHORIZED))));
+                new ApiResponse<Map<String, String>>(1, UNAUTHORIZED_MESSAGE, ImIntegrationException.errorData(Code.AGENT_UNAUTHORIZED))));
     }
 }

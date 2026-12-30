@@ -1,6 +1,9 @@
 package cn.aslight.workhub.service.ops;
 
 import cn.aslight.workhub.dao.ops.*;
+import cn.aslight.workhub.dao.ops.SystemAlertReceiptPartitions.Partition;
+import cn.aslight.workhub.dao.ops.SystemAlertReceiptPartitions.Session;
+import cn.aslight.workhub.dao.ops.signal.SignalRowMapper;
 import cn.aslight.workhub.dao.notification.NotificationMapper;
 import cn.aslight.workhub.model.ops.*;
 import cn.aslight.workhub.model.agent.*;
@@ -29,6 +32,7 @@ import static org.mockito.Mockito.*;
 /** 实际采集事务/Mapper/看板查询/脱敏/复查解释器贯通；外部来源仅为本地夹具。 */
 class SystemAlertVerificationQueryServiceTest {
     private final ObjectMapper json=new ObjectMapper(); private final MutableClock clock=new MutableClock();
+    private SqlSessionTemplate sql;
     private Connection connection; private JdbcTemplate jdbc; private SystemAlertCollectionMapper collections;
     private SystemAlertScopeIngestionMapper ingestion; private SystemAlertScopeMapper scopes;
     private SystemAlertCollectionStore store; private SystemAlertVerificationQueryService query;
@@ -53,8 +57,8 @@ class SystemAlertVerificationQueryServiceTest {
         jdbc.update("INSERT INTO ops_system_alert_scope(id,business_line_code,environment_code,watch_mode,enabled) VALUES(1,'BL000012','TEST','ALL',1)");
         jdbc.update("INSERT INTO ops_system_alert_scope_index(scope_id,index_pattern) VALUES(1,'workhub-*')");
         var cfg=new Configuration();cfg.setMapUnderscoreToCamelCase(true);
-        for(var type:List.of(SystemAlertCollectionMapper.class,SystemAlertScopeIngestionMapper.class,SystemAlertScopeMapper.class,SystemAlertMapper.class,NotificationMapper.class))cfg.addMapper(type);
-        var factory=new SqlSessionFactoryBean();factory.setDataSource(db);factory.setConfiguration(cfg);var sql=new SqlSessionTemplate(factory.getObject());
+        for(var type:List.of(SystemAlertReceiptCleanupMapper.class,SignalRowMapper.class,SystemAlertCollectionMapper.class,SystemAlertScopeIngestionMapper.class,SystemAlertScopeMapper.class,SystemAlertMapper.class,NotificationMapper.class))cfg.addMapper(type);
+        var factory=new SqlSessionFactoryBean();factory.setDataSource(db);factory.setConfiguration(cfg);sql=new SqlSessionTemplate(factory.getObject());
         collections=sql.getMapper(SystemAlertCollectionMapper.class);ingestion=sql.getMapper(SystemAlertScopeIngestionMapper.class);scopes=sql.getMapper(SystemAlertScopeMapper.class);
         var tx=new TransactionInterceptor();tx.setTransactionManager(new DataSourceTransactionManager(db));tx.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
         store=proxy(new SystemAlertCollectionStore(collections,ingestion,json,clock,ZoneOffset.UTC),tx);
@@ -206,6 +210,266 @@ class SystemAlertVerificationQueryServiceTest {
         assertTrue(SystemAlertEventProof.matches(stored,scope,fraction,"SYSTEM_ERROR",ZoneOffset.UTC));
         var shifted=new ElkSystemAlertLog("one","a","ERROR","title","fixture",null,null,null,null,log.occurredAt().plusSeconds(2));
         assertFalse(SystemAlertEventProof.matches(stored,scope,shifted,"SYSTEM_ERROR",ZoneOffset.UTC));
+    }
+
+    @Nested
+    class ReceiptCleanup {
+        private SystemAlertReceiptCleanupService cleanup;
+        private SystemAlertReceiptCleanupMapper receipts;
+
+        private final Session session = mock(Session.class);
+        private final LocalDate first = LocalDate.of(2026, 11, 4);
+        private final List<Partition> layout = new ArrayList<>();
+
+        @BeforeEach
+        void prepare() {
+            // H2 模拟分区位置及 DDL。实际 MySQL 的默认日期、整月 ADD 和 DROP 在独立测试库验证。
+            jdbc.execute("ALTER TABLE ops_system_alert_collection_page ADD partition_date DATE DEFAULT DATE '2026-11-04'");
+            var partitions = mock(SystemAlertReceiptPartitions.class);
+            when(partitions.exclusive(any())).thenAnswer(a -> a.<java.util.function.Function<Session, Object>>getArgument(0).apply(session));
+            receipts = sql.getMapper(SystemAlertReceiptCleanupMapper.class);
+            cleanup = new SystemAlertReceiptCleanupService(receipts, query, partitions,
+                    new DataSourceTransactionManager(jdbc.getDataSource()), clock);
+            layout.add(new Partition(first, first.plusDays(1)));
+            layout.add(new Partition(first.plusDays(1), LocalDate.of(2027, 1, 1)));
+            when(session.layout()).thenAnswer(a -> List.copyOf(layout));
+            doAnswer(a -> {
+                Partition p = a.getArgument(0);
+                jdbc.update("DELETE FROM ops_system_alert_collection_page WHERE partition_date>=? AND partition_date<?",
+                        p.lower(), p.upper());
+                layout.remove(p);
+                return null;
+            }).when(session).drop(any());
+        }
+
+        private void newDay() {
+            jdbc.execute("ALTER TABLE ops_system_alert_collection_page ALTER COLUMN partition_date SET DEFAULT DATE '"
+                    + now().toLocalDate() + "'");
+        }
+
+        @Test
+        void onlyExpiredReceiptsDisappearWhilePatrolStillSeesTheSameSignal() {
+            jdbc.execute("ALTER TABLE ops_system_alert_event ADD COLUMN fingerprint VARCHAR(64)");
+            jdbc.execute("ALTER TABLE ops_system_alert_event ADD COLUMN incident_id BIGINT");
+            var patrol = sql.getMapper(SignalRowMapper.class);
+            commit(List.of(event("patrol", "a")), true, activities("a"));
+            String expired = collections.find(1L).windowId();
+            var signal = patrol.findAfter(0, patrol.findMaxId(), 10).getFirst();
+            assertEquals("patrol", signal.getSourceEventId());
+            clock.advance(600);
+            commit(List.of(), true, activities("a"));
+            var state = collections.find(1L);
+            var proof = read("a").executionEvidence();
+            assertTrue(proof.complete());
+            clock.advance(7 * 86400 - 600);
+            assertEquals(0, cleanup.cleanup(false).dropped(), "恰好七天不能删");
+            clock.advance(86400);
+            assertEquals(new SystemAlertReceiptCleanupService.Result(0, 1, 0, 0, 1), cleanup.cleanup(true));
+            assertEquals(1, collections.pages(expired).size());
+            assertEquals(1, cleanup.cleanup(false).dropped());
+            assertEquals(0, cleanup.cleanup(false).dropped());
+            assertTrue(collections.pages(expired).isEmpty());
+            assertEquals(state, collections.find(1L));
+            var signals = patrol.findAfter(0, patrol.findMaxId(), 10);
+            assertEquals(1, signals.size());
+            assertEquals(signal.getId(), signals.getFirst().getId());
+            assertEquals(signal.getSourceEventId(), signals.getFirst().getSourceEventId());
+            var verified = query.query("BL000012", "TEST", "a", state.toTime().minusMinutes(5), state.toTime(), 1, 30);
+            assertTrue(verified.executionEvidence().complete());
+            assertEquals(proof.receiptChainHash(), verified.executionEvidence().receiptChainHash());
+            // 新窗口会回看上一个窗口末尾五分钟。即使它覆盖了旧时间段，也不能凭空证明旧事件已恢复。
+            var historical = query.query("BL000012","TEST","a",state.toTime().minusMinutes(15),
+                    state.toTime().minusMinutes(10),1,30);
+            assertEquals(1, historical.totalCount());
+            assertProblem(historical, "QUERY_CONTENT_DIFFERS_FROM_COLLECTION");
+        }
+
+        @Test
+        void ordinaryRetryContinuesTheSamePageChainWhileExpiredHistoryIsDeleted() {
+            commit(List.of(), true, activities("a"));
+            clock.advance(60);
+            commit(List.of(), true, activities("a"));
+            clock.advance(86400);
+            newDay();
+            commit(List.of(), false, List.of());
+            var claim = store.claim(scope(), rules(), 5, 30);
+            store.fail(claim, "temporary failure", false);
+            var pending = collections.find(1L);
+            clock.advance(8 * 86400);
+            assertEquals(1, cleanup.cleanup(false).dropped());
+            assertEquals(pending, collections.find(1L));
+            var retry = store.claim(scope(), rules(), 5, 30);
+            assertEquals(pending.windowId(), retry.state().windowId());
+            assertNotNull(store.position(retry.state()));
+            assertEquals(store.position(pending), store.position(retry.state()));
+            store.commit(retry, new SystemAlertLogSource.ErrorPage(List.of(), null, true, false, execution(activities("a"))));
+            assertTrue(query.hasIntactChain(1L, pending.windowId(), 2));
+            assertEquals(pending.toTime(), collections.find(1L).coveredUntil());
+        }
+
+        @Test
+        void activeAndRestartedWindowKeepTheirPagesAndResumePosition() {
+            commit(List.of(event("partial","a")), false, List.of());
+            var partial = collections.find(1L);
+            clock.advance(8 * 86400);
+            assertEquals(0, cleanup.cleanup(false).dropped());
+            var claim = store.claim(scope(), rules(), 5, 30);
+            assertNotNull(store.position(claim.state()));
+            store.fail(claim, "PIT expired", true);
+            var restarted = collections.find(1L);
+            assertNotEquals(partial.windowId(), restarted.windowId());
+            assertEquals("ERROR", restarted.status());
+            assertEquals(0, cleanup.cleanup(false).dropped());
+            assertEquals(restarted, collections.find(1L));
+            assertEquals(1, collections.pages(partial.windowId()).size());
+            var next = store.claim(scope(), rules(), 5, 30);
+            assertEquals(partial.readDownTo(), SystemAlertCollectionStore.readTo(next.state()));
+            assertEquals(0, cleanup.cleanup(false).dropped());
+            store.commit(next, new SystemAlertLogSource.ErrorPage(List.of(), null, true, false, execution(activities("a"))));
+            assertEquals("COMPLETE", collections.find(1L).status());
+            assertEquals(partial.toTime(), collections.find(1L).coveredUntil());
+        }
+
+        @Test
+        void newerBrokenChainDoesNotEvictLastIntactChainOrSplitCrossDayWindow() {
+            commit(List.of(), false, List.of());
+            commit(List.of(), true, activities("a"));
+            String good = collections.find(1L).windowId();
+            clock.advance(60);
+            commit(List.of(), true, activities("a"));
+            String broken = collections.find(1L).windowId();
+            jdbc.update("UPDATE ops_system_alert_collection_page SET receipt_hash='invalid' WHERE window_id=?", broken);
+            clock.advance(86400);
+            newDay();
+            commit(List.of(), false, List.of());
+            String active = collections.find(1L).windowId();
+            clock.advance(8 * 86400);
+            assertTrue(query.hasIntactChain(1L, good, 2));
+            assertFalse(query.hasIntactChain(1L, broken, 1));
+            assertEquals(3, cleanup.cleanup(false).protectedPages());
+            assertEquals(2, collections.pages(good).size());
+            assertEquals(1, collections.pages(broken).size());
+            commit(List.of(), true, activities("a"));
+            clock.advance(60);
+            commit(List.of(), true, activities("a"));
+            assertEquals(0, cleanup.cleanup(false).dropped());
+            assertEquals(2, collections.pages(active).size(), "末页还在七天内，不能只删首页");
+        }
+
+        @Test
+        void moveWholeWindowWhenLastPageWasWrittenLate() {
+            commit(List.of(), false, List.of());
+            var pending = collections.find(1L);
+            clock.advance(8 * 86400);
+            commit(List.of(), true, activities("a"));
+            clock.advance(60);
+            newDay();
+            commit(List.of(), true, activities("a"));
+            assertEquals(2, cleanup.cleanup(false).protectedPages());
+            assertEquals(2, collections.pages(pending.windowId()).size());
+            assertTrue(query.hasIntactChain(1L, pending.windowId(), 2));
+            assertEquals(2, receipts.windows(now().toLocalDate(), now().toLocalDate().plusDays(1)).size());
+        }
+
+        @Test
+        void eachScopeKeepsOwnEvidenceAndDdlFailureCanRetryAfterMoves() {
+            commit(List.of(), true, activities("a"));
+            var old = collections.latestComplete(1L);
+            clock.advance(60);
+            commit(List.of(), true, activities("a"));
+            var second = scope();
+            second.setId(2L);
+            var claim = store.claim(second, rules(), 5, 30);
+            store.commit(claim, new SystemAlertLogSource.ErrorPage(List.of(), null, true, false, execution(activities("a"))));
+            var other = collections.latestComplete(2L);
+            clock.advance(8 * 86400);
+            assertEquals(2, cleanup.cleanup(true).protectedPages());
+            var part = layout.getFirst();
+            doThrow(new IllegalStateException("metadata lock timeout")).doAnswer(a -> {
+                jdbc.update("DELETE FROM ops_system_alert_collection_page WHERE partition_date=?", first);
+                return null;
+            }).when(session).drop(part);
+            assertThrows(IllegalStateException.class, () -> cleanup.cleanup(false));
+            assertEquals(1, collections.pages(old.windowId()).size());
+            assertEquals(1, cleanup.cleanup(false).dropped());
+            assertTrue(collections.pages(old.windowId()).isEmpty());
+            assertEquals(List.of(other), collections.pages(other.windowId()));
+            assertTrue(query.hasIntactChain(1L, collections.latestComplete(1L).windowId(), 1));
+        }
+
+        @Test
+        void mismatchedMovedProofRollsBackWithoutDroppingPartition() {
+            commit(List.of(), true, activities("a"));
+            var end = collections.latestComplete(1L);
+            clock.advance(8 * 86400);
+            var changed = spy(receipts);
+            doReturn(List.of(new SystemAlertReceiptCleanupMapper.PageProof(end.id(), 1, "changed")))
+                    .when(changed).proofs(any(), eq(now().toLocalDate()), any());
+            var partitions = mock(SystemAlertReceiptPartitions.class);
+            when(partitions.exclusive(any())).thenAnswer(a -> a.<java.util.function.Function<Session, Object>>getArgument(0).apply(session));
+            var guarded = new SystemAlertReceiptCleanupService(changed, query, partitions,
+                    new DataSourceTransactionManager(jdbc.getDataSource()), clock);
+            assertThrows(IllegalStateException.class, () -> guarded.cleanup(false));
+            verify(session, never()).drop(any());
+            assertEquals(1, receipts.windows(first, first.plusDays(1)).size());
+            assertEquals(List.of(end), collections.pages(end.windowId()));
+        }
+
+        @Test
+        void insertionAfterInventoryCannotBeSilentlyDropped() {
+            commit(List.of(), true, activities("a"));
+            clock.advance(8 * 86400);
+            var changed = spy(receipts);
+            doAnswer(a -> {
+                var proofs = receipts.proofs(a.getArgument(0), a.getArgument(1), a.getArgument(2));
+                jdbc.update("""
+                        INSERT INTO ops_system_alert_collection_page
+                        SELECT RANDOM_UUID(),scope_id,'unexpected',1,definition_hash,from_time,to_time,
+                               0,receipt_json,receipt_hash,created_at,?
+                        FROM ops_system_alert_collection_page LIMIT 1
+                        """, first);
+                return proofs;
+            }).when(changed).proofs(any(), eq(now().toLocalDate()), any());
+            var partitions = mock(SystemAlertReceiptPartitions.class);
+            when(partitions.exclusive(any())).thenAnswer(a -> a.<java.util.function.Function<Session, Object>>getArgument(0).apply(session));
+            var guarded = new SystemAlertReceiptCleanupService(changed, query, partitions,
+                    new DataSourceTransactionManager(jdbc.getDataSource()), clock);
+            assertThrows(IllegalStateException.class, () -> guarded.cleanup(false));
+            verify(session, never()).drop(any());
+            assertEquals(1, collections.pages("unexpected").size());
+        }
+
+        @Test
+        void changedStateAtFinalGuardPreventsDrop() {
+            commit(List.of(), true, activities("a"));
+            var latest = collections.latestComplete(1L);
+            clock.advance(8 * 86400);
+            var changed = spy(receipts);
+            doReturn(new SystemAlertReceiptCleanupMapper.Scope(1L, latest.windowId(), latest.toTime(), "ERROR"))
+                    .when(changed).guard(1L);
+            var partitions = mock(SystemAlertReceiptPartitions.class);
+            when(partitions.exclusive(any())).thenAnswer(a -> a.<java.util.function.Function<Session, Object>>getArgument(0).apply(session));
+            var guarded = new SystemAlertReceiptCleanupService(changed, query, partitions,
+                    new DataSourceTransactionManager(jdbc.getDataSource()), clock);
+            assertThrows(IllegalStateException.class, () -> guarded.cleanup(false));
+            verify(session, never()).drop(any());
+            assertEquals(List.of(latest), collections.pages(latest.windowId()));
+        }
+
+        @Test
+        void extensionPrecedesRecoveryAndPreviewDoesNotWrite() {
+            var gap = LocalDate.of(2026, 12, 1);
+            layout.clear();
+            layout.add(new Partition(first, gap));
+            assertEquals(1, cleanup.cleanup(true).months());
+            verify(session, never()).appendMonth(any());
+            doAnswer(a -> { layout.add(new Partition(gap, gap.plusMonths(1))); return null; })
+                    .when(session).appendMonth(gap);
+            cleanup.extend();
+            assertEquals(0, cleanup.cleanup(false).months());
+            verify(session, times(1)).appendMonth(gap);
+            verify(session, never()).drop(any());
+        }
     }
 
     private void assertProblem(SystemAlertDashboardResponse response,String problem) { assertFalse(response.executionEvidence().complete());assertTrue(response.executionEvidence().problems().contains(problem),response.executionEvidence().problems().toString()); }

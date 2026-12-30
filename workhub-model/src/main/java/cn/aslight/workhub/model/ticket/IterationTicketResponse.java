@@ -23,6 +23,8 @@ public record IterationTicketResponse(
         String sourceReportId,
         String signature,
         String problemSummary,
+        /** 仅巡检详情提供。来自本单当前关联报告的已核实发现，缺失时不推断为无影响。 */
+        String impactSummary,
         String evidenceSummary,
         String rootCause,
         String fixSuggestion,

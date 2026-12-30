@@ -11,6 +11,9 @@ import cn.aslight.workhub.mcp.audit.McpAuditLogger;
 import cn.aslight.workhub.mcp.config.McpResourceCatalog;
 import cn.aslight.workhub.mcp.db.AgentQueryException;
 import cn.aslight.workhub.mcp.db.DatabaseDiagnosticService;
+import cn.aslight.workhub.mcp.kubernetes.KubernetesConnection;
+import cn.aslight.workhub.mcp.kubernetes.KubernetesDiagnosticService;
+import cn.aslight.workhub.mcp.runtime.WorkhubGuides;
 import cn.aslight.workhub.mcp.tool.McpInputSchema;
 import cn.aslight.workhub.mcp.tool.McpToolRegistry;
 import cn.aslight.workhub.mcp.tool.ToolAnnotations;
@@ -30,12 +33,14 @@ import cn.aslight.workhub.model.project.BusinessLineAccessConfigEntity;
 import cn.aslight.workhub.model.ops.BusinessLogSearchRequest;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
+import cn.aslight.workhub.service.collaboration.A2aTools;
 import cn.aslight.workhub.service.collaboration.CollaborationTools;
 import cn.aslight.workhub.service.im.ImOwnerNotifier;
 import cn.aslight.workhub.service.im.ImTurnToolPolicy;
 import cn.aslight.workhub.service.intake.GitlabRepositoryService;
 import cn.aslight.workhub.service.intake.IntakeService;
 import cn.aslight.workhub.service.ops.BusinessLogSearchService;
+import cn.aslight.workhub.service.ops.PatrolSeverityStandardService;
 import cn.aslight.workhub.model.project.BusinessLineLabels;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -103,12 +108,14 @@ public class McpRuntimeService {
             "get_business_line_context", "get_business_line_test_context", "get_requirement_test_context");
     /** REQ-2f35ccc2 沿组织关系的写工具：汇报会话里不列出，调用也拒绝。 */
     private static final Set<String> ORG_WRITE_TOOLS = Set.of("assign_subordinate_task", "report_to_superior");
+    /** REQ-79894896：发起 A2A 委派的工具，A2A 回报会话里不列出也调不到。 */
+    private static final String A2A_DELEGATE_TOOL = "delegate_a2a_task";
     /** 新版 server/discover 的缓存提示（毫秒）。 */
     static final long DISCOVER_TTL_MS = 3_600_000;
     /** 新版 tools/list 的缓存提示（毫秒）。 */
     static final long TOOLS_LIST_TTL_MS = 300_000;
     private static final String SERVER_INSTRUCTIONS = """
-            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支：开始排查先调 get_troubleshooting_context，一次取得业务线、各仓库的读取分支与提交、库和服务器目标、日志范围；生产日志排查首选 search_business_logs 实时查询受控日志范围（来源为 ELK 或华为云 LTS，由该业务线环境的预警范围决定），要看有哪几类错误、各发生多少次时加 view=clustered，并核对响应里的 view 字段是 clustered、countKind 是 EXACT 还是 SAMPLE；服务器日志作为补充，尤其在生产服务器需要堡垒机时；查库前先调 describe_business_schema 取表清单、列和注释，不要用 SHOW、DESC 或查 information_schema 试探；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
+            WorkHub 提供受控的需求、业务线、本地代码工作区、数据库和服务器只读诊断工具。业务代码统一位于 the configured repository root/{gitlabGroupName}。员工读取业务代码需提供 businessLineCode、environmentCode、projectPath 和相对 path，指定需求时同时传 intakeId。每次核对远端 SHA，连续读取同仓库时回传 expectedSha，若版本改变需重读相关证据。涉及业务线排查或测试时，必须先确认业务线、环境和分支：开始排查先调 get_troubleshooting_context，一次取得业务线、各仓库的读取分支与提交、库和服务器目标、日志范围；生产日志排查首选 search_business_logs 实时查询受控日志范围（来源为 ELK 或华为云 LTS，由该业务线环境的预警范围决定），要看有哪几类错误、各发生多少次时加 view=clustered，并核对响应里的 view 字段是 clustered、countKind 是 EXACT 还是 SAMPLE；服务器日志作为补充，尤其在生产服务器需要 SSH 隧道时；部署在 K8s 上的应用见 kubernetesTargets，用 get_k8s_workload_status 取状态与 podRef，再用 list_k8s_events、read_k8s_pod_logs 只读查看，只能读目标里登记过的工作负载；查库前先调 describe_business_schema 取表清单、列和注释，不要用 SHOW、DESC 或查 information_schema 试探；数据库只允许只读 SQL，查询结果和日志结果会在服务端脱敏；目录和文本文件仅通过 list_server_directory/read_server_file 在统一 allowedLogPaths 范围内只读访问，默认 /mnt，空白名单关闭，其他目录必须先经用户明确授权后配置，AI 不得自行扩展；不得执行所读取脚本；不得尝试绕过资源白名单、时间、行数与字节限制、路径限制或安全策略。
             """.strip();
 
     private final McpResourceService mcpResourceService;
@@ -138,15 +145,26 @@ public class McpRuntimeService {
     private ImOwnerNotifier imOwnerNotifier;
 
     /**
-     * REQ-f28567e3：IM 轮次的有效工具集合（只读白名单 ∩ @ 的人与归属人的角色获授，外加转达归属人）由它判定，
-     * 工具清单与调用校验共用；未装配时不按 IM 轮次限制。
+     * REQ-f28567e3：平台任务轮次的有效工具集合（只读白名单 ∩ @ 的人与归属人的角色获授，外加转达归属人）由它判定，
+     * 工具清单与调用校验共用；未装配时不按平台任务轮次限制。
      */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setImTurnToolPolicy(ImTurnToolPolicy imTurnToolPolicy) {
         this.imTurnToolPolicy = imTurnToolPolicy;
     }
 
-    /** REQ-f28567e3：notify_agent_owner 由 IM 接入的通知服务装配；未装配时 tools/list 不出现该工具。 */
+    private cn.aslight.workhub.service.agent.PlatformAgentToolPolicy platformAgentToolPolicy;
+
+    /**
+     * REQ-d3447596：平台数字员工上非归属人发起的轮次只开放只读与查询类工具，有效集合由它判定，
+     * 工具清单与调用校验共用；未装配时不按这条规则限制。
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setPlatformAgentToolPolicy(cn.aslight.workhub.service.agent.PlatformAgentToolPolicy policy) {
+        this.platformAgentToolPolicy = policy;
+    }
+
+    /** REQ-f28567e3：notify_agent_owner 由 Agent 接入的通知服务装配；未装配时 tools/list 不出现该工具。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setImOwnerNotifier(ImOwnerNotifier imOwnerNotifier) {
         this.imOwnerNotifier = imOwnerNotifier;
@@ -217,6 +235,14 @@ public class McpRuntimeService {
         this.repositoryFileService = repositoryFileService;
     }
 
+    private McpK8sService kubernetesService;
+
+    /** REQ-78c9b901：K8s 只读诊断工具由 K8s 目标服务装配；未装配时 tools/list 不出现相关工具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setKubernetesService(McpK8sService kubernetesService) {
+        this.kubernetesService = kubernetesService;
+    }
+
     private cn.aslight.workhub.service.system.IntegrationQueryService integrationQueryService;
 
     /** 系统集成只读查询工具由查询服务装配；未装配时 tools/list 不出现相关工具。 */
@@ -265,12 +291,49 @@ public class McpRuntimeService {
         this.agentOrgTasks = agentOrgTasks;
     }
 
+    /** REQ-79894896：A2A 任务会话的工具限于服务放行清单，回报会话不能发起委派；延迟注入，未装配时不受约束。 */
+    private cn.aslight.workhub.service.agent.A2aTasks a2aTasks;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    public void setA2aTasks(cn.aslight.workhub.service.agent.A2aTasks a2aTasks) {
+        this.a2aTasks = a2aTasks;
+    }
+
+    /** REQ-79894896：五个 A2A 委派工具由委派服务装配；延迟注入，未装配或委派开关关闭时 tools/list 不出现。 */
+    private cn.aslight.workhub.service.collaboration.A2aDelegations a2aDelegations;
+    private cn.aslight.workhub.service.collaboration.A2aProperties a2aProperties;
+    private cn.aslight.workhub.service.collaboration.CollaborationSwitches collaborationSwitches;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    public void setA2aDelegations(cn.aslight.workhub.service.collaboration.A2aDelegations a2aDelegations) {
+        this.a2aDelegations = a2aDelegations;
+    }
+
+    /** REQ-79894896：委派开关（a2aDelegation 与三个协作开关）决定是否登记 A2A 委派工具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setA2aSwitches(cn.aslight.workhub.service.collaboration.A2aProperties a2aProperties,
+                               cn.aslight.workhub.service.collaboration.CollaborationSwitches collaborationSwitches) {
+        this.a2aProperties = a2aProperties;
+        this.collaborationSwitches = collaborationSwitches;
+    }
+
     private cn.aslight.workhub.service.agent.AgentReportToolService agentReportToolService;
 
     /** REQ-c051a911：正式报告工具 submit_report 由报告工具服务装配；未装配时 tools/list 不出现。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setAgentReportToolService(cn.aslight.workhub.service.agent.AgentReportToolService agentReportToolService) {
         this.agentReportToolService = agentReportToolService;
+    }
+
+    private cn.aslight.workhub.service.agent.AgentTestCaseResultToolService agentTestCaseResultToolService;
+
+    /** REQ-e28a2785：测试结果回写工具 report_test_case_results；未装配时 tools/list 不出现。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAgentTestCaseResultToolService(
+            cn.aslight.workhub.service.agent.AgentTestCaseResultToolService agentTestCaseResultToolService) {
+        this.agentTestCaseResultToolService = agentTestCaseResultToolService;
     }
 
     private cn.aslight.workhub.service.agent.AgentMonitorToolService agentMonitorToolService;
@@ -303,6 +366,13 @@ public class McpRuntimeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setRepositoryBlameService(cn.aslight.workhub.service.intake.RepositoryBlameService repositoryBlameService) {
         this.repositoryBlameService = repositoryBlameService;
+    }
+
+    private PatrolSeverityStandardService severityStandards;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setSeverityStandards(PatrolSeverityStandardService severityStandards) {
+        this.severityStandards = severityStandards;
     }
 
     private TroubleshootingContextService troubleshootingContextService;
@@ -616,10 +686,12 @@ public class McpRuntimeService {
 
     /**
      * 按轮次令牌限定的工具范围，工具清单与调用校验共用这一个结果；空表示不按轮次限制。
-     * 受控协作轮次只许用协作白名单；REQ-f28567e3：IM 轮次只许用有效集合里的工具（白名单 ∩ @ 的人与归属人的角色获授，外加转达归属人）。
-     * 协作的判断在前，IM 轮次不关联协作执行，两者互不影响。IM 轮次另外带着两个角色的获授，调用时按 @ 的人的 grant 授权。
+     * 受控协作轮次只许用协作白名单；REQ-f28567e3：平台任务轮次只许用有效集合里的工具（白名单 ∩ @ 的人与归属人的角色获授，外加转达归属人）。
+     * 协作的判断在前，平台任务轮次不关联协作执行，两者互不影响。平台任务轮次另外带着两个角色的获授，调用时按 @ 的人的 grant 授权。
+     * REQ-d3447596：平台数字员工上非归属人发起的普通轮次只许用只读与查询类工具（{@code readOnlyUse} 为真），排在上面两种之后。
      */
-    private record TurnRestriction(boolean collaboration, Set<String> tools, ImTurnToolPolicy.ImTurnTools imTurn) {
+    private record TurnRestriction(boolean collaboration, Set<String> tools, ImTurnToolPolicy.ImTurnTools imTurn,
+                                   boolean readOnlyUse) {
         boolean contains(String tool) { return tools.contains(tool); }
     }
 
@@ -631,31 +703,66 @@ public class McpRuntimeService {
             var tools = collaboration.getIfAvailable();
             if (tools != null) {
                 var controlled = tools.restrictedTools(token);
-                if (controlled.isPresent()) return controlled.map(allowed -> new TurnRestriction(true, allowed, null));
+                if (controlled.isPresent()) return controlled.map(allowed -> new TurnRestriction(true, allowed, null, false));
             }
         }
-        var im = imTurnToolPolicy == null ? null : imTurnToolPolicy.restrictedTools(token);
-        return im == null ? Optional.empty()
-                : im.map(scope -> new TurnRestriction(false, scope.tools(), scope));
+        var im = imTurnToolPolicy == null ? Optional.<ImTurnToolPolicy.ImTurnTools>empty() : imTurnToolPolicy.restrictedTools(token);
+        if (im.isPresent()) return im.map(scope -> new TurnRestriction(false, scope.tools(), scope, false));
+        var readOnlyUse = platformAgentToolPolicy == null ? Optional.<Set<String>>empty() : platformAgentToolPolicy.restrictedTools(token);
+        return readOnlyUse.map(tools -> new TurnRestriction(false, tools, null, true));
+    }
+
+    /** REQ-79894896：A2A 任务会话只能用服务放行的平台工具。返回空表示当前请求不在 A2A 任务会话里。 */
+    private Optional<Set<String>> a2aToolAllowance() {
+        if (a2aTasks == null) return Optional.empty();
+        String token = turnToken();
+        return token == null ? Optional.empty() : a2aTasks.toolAllowance(token);
+    }
+
+    /** REQ-79894896：A2A 回报会话只读，不能发起委派。 */
+    private boolean a2aReportConversation() {
+        if (a2aTasks == null) return false;
+        String token = turnToken();
+        return token != null && a2aTasks.reportConversation(token);
+    }
+
+    /** REQ-79894896：当前轮次能否发起委派（普通对话，或未纳管的定时轮次）。回报会话另由 a2aReportConversation 排除。 */
+    private boolean a2aDelegatable() {
+        return a2aDelegations == null || a2aDelegations.delegatable(turnToken());
+    }
+
+    private static final String CHAT_PROGRESS = "report_chat_progress";
+
+    private boolean canReportProgress(McpCallerContext caller) {
+        return caller.isEmployee() && chatProgress != null && chatProgress.canReport(turnToken(),caller.clientId());
     }
 
     private ArrayNode visibleToolsForCurrentCaller() {
         ArrayNode all = registry().listTools();
         McpCallerContext caller = currentCaller();
         var restricted = restrictedTools(caller);
+        var a2a = a2aToolAllowance();
         ArrayNode filtered = objectMapper.createArrayNode();
         for (JsonNode tool : all) {
             String toolName = tool.path("name").asText();
+            if (CHAT_PROGRESS.equals(toolName) && !canReportProgress(caller)) continue;
+            // 同一轮既受平台员工权限限制又属于 A2A 时，工具只取两份清单的交集。
+            if (a2a.isPresent() && !a2a.get().contains(toolName)) continue;
             if (restricted.isPresent()) {
                 var limit = restricted.get();
-                // 受控协作轮次只列协作白名单里的协作工具；IM 轮次（REQ-f28567e3）只列有效集合里的工具，与调用校验是同一个集合。
+                // 受控协作轮次只列协作白名单里的协作工具；平台任务轮次（REQ-f28567e3）与平台数字员工的其他使用者（REQ-d3447596）
+                // 只列有效集合里的工具，与调用校验是同一个集合。
                 if (limit.contains(toolName) && (!limit.collaboration() || CollaborationTools.PERMISSION.containsKey(toolName))) {
                     filtered.add(tool);
                 }
                 continue;
             }
+            if (A2A_DELEGATE_TOOL.equals(toolName) && a2aReportConversation()) continue;
+            // REQ-79894896：五个 A2A 委派工具只属于数字员工的对话轮次：外部调用者看不到；delegate_a2a_task 只在能发起委派的轮次里列出。
+            if (A2aTools.ALL.contains(toolName) && (caller.isExternal()
+                    || A2A_DELEGATE_TOOL.equals(toolName) && !a2aDelegatable())) continue;
             if (CollaborationTools.PERMISSION.containsKey(toolName)) continue;
-            // REQ-f28567e3：notify_agent_owner 只在 IM 轮次里列出（走上面的白名单），其余轮次不出现，调用侧同样拒绝。
+            // REQ-f28567e3：notify_agent_owner 只在平台任务轮次里列出（走上面的白名单），其余轮次不出现，调用侧同样拒绝。
             if (ImTurnToolPolicy.NOTIFY_OWNER_TOOL.equals(toolName)) continue;
             // REQ-2f35ccc2：汇报会话只读，派发与汇报两个工具不列出（调用侧同样拒绝）。
             if (ORG_WRITE_TOOLS.contains(toolName) && agentOrgTasks != null && agentOrgTasks.reportConversation()) continue;
@@ -676,6 +783,29 @@ public class McpRuntimeService {
         return List.copyOf(names);
     }
 
+    /**
+     * REQ-79894896：A2A 服务可放行的只读工具。能力目录登记为非写操作，且当前已登记可用；
+     * 页面的候选清单与服务端保存时的校验都以它为准。
+     */
+    public List<Map<String, String>> a2aReadOnlyTools() {
+        if (a2aCatalog == null) return List.of();
+        List<Map<String, String>> tools = new ArrayList<>();
+        var registry = registry();
+        for (var meta : a2aCatalog.allTools()) {
+            // 写操作与数字员工内部专用工具（组织关系、定时、报告等）都不向外部任务放行。
+            if (meta.writeOperation() || meta.internalAgentOnly() || !registry.contains(meta.toolName())) continue;
+            tools.add(Map.of("name", meta.toolName(), "description", meta.displayName()));
+        }
+        return List.copyOf(tools);
+    }
+
+    private cn.aslight.workhub.service.mcp.McpCapabilityCatalog a2aCatalog;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setA2aCapabilityCatalog(cn.aslight.workhub.service.mcp.McpCapabilityCatalog a2aCatalog) {
+        this.a2aCatalog = a2aCatalog;
+    }
+
     private AgentChatProgress chatProgress;
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -693,6 +823,10 @@ public class McpRuntimeService {
             return null;
         }
     }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private cn.aslight.workhub.service.agent.AgentChatControl chatControl;
 
     private ObjectNode toolsCallResult(JsonNode params, boolean modern) {
         ObjectNode result = modern ? modernResult() : objectMapper.createObjectNode();
@@ -714,8 +848,23 @@ public class McpRuntimeService {
         try {
             name = requireText(params, "name");
             arguments = params.path("arguments");
+            if (CHAT_PROGRESS.equals(name) && !canReportProgress(caller))
+                throw new AccessDeniedException("仅限当前普通会话报告进展");
             // 列表裁剪不能代替调用校验。外部身份不得凭 turn 取得协作授权。
             var restricted = restrictedTools(caller);
+            // REQ-79894896：A2A 任务会话只放行清单内的工具；A2A 回报会话不能发起委派。列表裁剪不能代替调用校验。
+            var a2a = a2aToolAllowance();
+            if (A2aTools.ALL.contains(name) && caller.isExternal()) {
+                auditRiskLevel = "HIGH";
+                auditFailureDecision = "DENIED";
+                throw new AccessDeniedException("A2A 委派工具仅限数字员工在对话轮次内调用");
+            }
+            if (a2a.isPresent() && !a2a.get().contains(name)) {
+                throw new AccessDeniedException("A2A 任务轮次未放行此工具");
+            }
+            if (A2A_DELEGATE_TOOL.equals(name) && a2aReportConversation()) {
+                throw new AccessDeniedException("A2A 回报会话内不能再发起委派");
+            }
             if (CollaborationTools.PERMISSION.containsKey(name)) {
                 if (restricted.isEmpty() || !restricted.get().contains(name)) {
                     // 在通用授权和风控之前拒绝，外部审计仍按内部协作工具的风险等级记录。
@@ -723,13 +872,19 @@ public class McpRuntimeService {
                     auditFailureDecision = "DENIED";
                     throw new AccessDeniedException("仅限已授权的内部协作轮次");
                 }
+            } else if (restricted.isPresent() && restricted.get().readOnlyUse() && !restricted.get().contains(name)) {
+                // REQ-d3447596：平台数字员工的其他使用者只能用只读与查询类工具；固定文案，数字员工照常回复，不中断轮次。
+                auditRiskLevel = "HIGH";
+                auditFailureDecision = "DENIED";
+                throw new AccessDeniedException(platformAgentToolPolicy.denialText(name));
             } else if (restricted.isPresent() && (restricted.get().collaboration() || !restricted.get().contains(name))) {
-                // 受控协作轮次只许用协作工具；IM 轮次（REQ-f28567e3）只许用有效集合里的工具，与 tools/list 共用 restrictedTools 的同一个判断。
+                // 受控协作轮次只许用协作工具；平台任务轮次（REQ-f28567e3）只许用有效集合里的工具，与 tools/list 共用 restrictedTools 的同一个判断。
                 if (restricted.get().collaboration()) throw new AccessDeniedException("受控轮次禁止调用此工具");
                 throw new ImTurnDeniedException(imTurnToolPolicy.denialText(restricted.get().imTurn(), name));
             }
-            // REQ-f28567e3：IM 轮次每次调用都按 @ 的人的角色过授权与风控，不通过的在执行之前拒绝。
-            if (restricted.isPresent() && !restricted.get().collaboration()) {
+            // REQ-f28567e3：平台任务轮次每次调用都按 @ 的人的角色过授权与风控，不通过的在执行之前拒绝。
+            // REQ-d3447596：平台数字员工的其他使用者只按上面的集合裁剪，不走平台任务的授权与风控。
+            if (restricted.isPresent() && restricted.get().imTurn() != null) {
                 authorizeImTurnCall(caller, restricted.get().imTurn(), name, arguments);
             }
             if (caller.isExternal()) {
@@ -811,7 +966,17 @@ public class McpRuntimeService {
             if (employeeDatabase && (!caller.isEmployee() || agentDatabases == null || turnToken() == null)) {
                 throw new AgentQueryException(AgentQueryException.Reason.AGENT_ACCESS_DENIED);
             }
-            if (!caller.isExternal()) observed = observeStart(name);
+            if (chatControl != null && caller.isEmployee() && turnToken() != null) {
+                String correction = chatControl.beforeTool(turnToken(), caller.clientId(), name);
+                if (correction != null) {
+                    text.put("text", correction);
+                    content.add(text);
+                    result.set("content", content);
+                    result.put("isError", true);
+                    return result;
+                }
+            }
+            if (!caller.isExternal() && !CHAT_PROGRESS.equals(name)) observed = observeStart(name);
             executing = true;
             Object outcome = employeeDatabase && "run_readonly_query".equals(name)
                     ? agentDatabases.execute(caller, turnToken(), this::currentCatalog,
@@ -819,6 +984,10 @@ public class McpRuntimeService {
                     : registry().call(name, arguments);
             returned = true;
             long executedAt = System.currentTimeMillis();
+            if (chatControl != null && caller.isEmployee() && turnToken() != null
+                    && outcome instanceof Map<?,?> map && "DENIED".equals(map.get("status"))) {
+                chatControl.denyTool(turnToken(), caller.clientId(), name, "ACCESS_DENIED", "操作未通过权限检查，已停止后续操作。请核对授权。");
+            }
             String rendered = renderToolResult(caller, name, outcome);
             long finishedAt = System.currentTimeMillis();
             long duration = finishedAt - startedAt;
@@ -842,8 +1011,22 @@ public class McpRuntimeService {
             } catch (RuntimeException unavailable) { log.warn("MCP 会话过程错误未记录"); }
             long finishedAt = System.currentTimeMillis();
             long duration = finishedAt - startedAt;
+            if (!CHAT_PROGRESS.equals(name) && chatControl != null && caller.isEmployee() && turnToken() != null) {
+                String reason = ex instanceof AccessDeniedException ? "操作未通过权限检查，已停止后续操作。请核对授权。"
+                        : ex instanceof AgentQueryException query ? switch (query.reason()) {
+                            case AGENT_ACCESS_DENIED -> "业务数据查询未通过访问校验，已停止后续操作。请核对授权与数据源配置。";
+                            case MASKED_SOURCE_REQUIRED -> "受限数据源不可用，已停止后续操作。请管理员检查数据源配置。";
+                            case QUERY_NOT_ALLOWED -> "查询不符合只读规则，已停止后续操作。请核对允许查询的字段和范围。";
+                            case MASKING_FAILED -> "无法安全返回数据，已停止后续操作。请管理员检查脱敏配置。";
+                            default -> null;
+                        } : null;
+                if (reason != null) {
+                    String code = ex instanceof AgentQueryException query ? query.reason().name() : "ACCESS_DENIED";
+                    chatControl.denyTool(turnToken(), caller.clientId(), name, code, reason);
+                }
+            }
             String msg = ex.getMessage() == null ? "MCP 工具执行失败" : ex.getMessage();
-            // IM 轮次的授权拒绝发生在执行之前，文案里没有 SQL、连接或单元格内容，数据库工具的调用也原样返回，数字员工好转述。
+            // 平台任务轮次的授权拒绝发生在执行之前，文案里没有 SQL、连接或单元格内容，数据库工具的调用也原样返回，数字员工好转述。
             if (employeeDatabaseCall(caller, name) && !(ex instanceof AgentQueryException)
                     && !(ex instanceof ImTurnDeniedException)) {
                 msg = new AgentQueryException(ex instanceof AccessDeniedException
@@ -864,8 +1047,8 @@ public class McpRuntimeService {
     }
 
     /**
-     * REQ-f28567e3：IM 轮次每次调用工具都按 @ 的人（发起人）的角色授权，再看风控规则；不看「外部 MCP 开放」总开关。
-     * 数据范围只按发起人的 grant 判定。需要人工二次授权的调用在 IM 群聊里没法审批，按拒绝处理，不生成审批单。
+     * REQ-f28567e3：平台任务轮次每次调用工具都按 @ 的人（发起人）的角色授权，再看风控规则；不看「外部 MCP 开放」总开关。
+     * 数据范围只按发起人的 grant 判定。需要人工二次授权的调用在会话里没法审批，按拒绝处理，不生成审批单。
      * 通过时返回本次调用的授权范围；不通过抛 {@link ImTurnDeniedException}，调用不会执行到工具。
      */
     private McpAuthorizationService.AuthorizedScope authorizeImTurnCall(McpCallerContext caller,
@@ -876,19 +1059,19 @@ public class McpRuntimeService {
         // 转达归属人不读任何数据，登记为内部专用的写工具，不走开放能力的授权；风控规则照看。
         if (!ImTurnToolPolicy.NOTIFY_OWNER_TOOL.equals(name)) {
             if (mcpAuthorizationService == null) {
-                throw new ImTurnDeniedException("IM 群聊里暂时不能通过数字分身使用工具：授权服务尚未就绪，没有执行「" + name
+                throw new ImTurnDeniedException("会话里暂时不能通过数字分身使用工具：授权服务尚未就绪，没有执行「" + name
                         + "」。请到 WorkHub 里操作。");
             }
             try {
                 scope = mcpAuthorizationService.authorizeImTurnToolCall(im.requesterGrant(), im.ownerGrant(), name,
                         arguments, currentCatalog());
             } catch (AccessDeniedException denied) {
-                throw new ImTurnDeniedException("IM 群聊里没有执行「" + name + "」：" + denied.getMessage()
-                        + "。IM 群聊里的查询按 @ 的人所属角色的授权范围判定，需要更大的范围请联系管理员授权，或到 WorkHub 里操作。", denied);
+                throw new ImTurnDeniedException("会话里没有执行「" + name + "」：" + denied.getMessage()
+                        + "。会话里的查询按 @ 的人所属角色的授权范围判定，需要更大的范围请联系管理员授权，或到 WorkHub 里操作。", denied);
             }
         }
         if (mcpRiskGovernanceService == null) {
-            throw new ImTurnDeniedException("IM 群聊里暂时不能通过数字分身使用工具：风控服务尚未就绪，没有执行「" + name
+            throw new ImTurnDeniedException("会话里暂时不能通过数字分身使用工具：风控服务尚未就绪，没有执行「" + name
                     + "」。请到 WorkHub 里操作。");
         }
         McpRiskGovernanceService.RiskEvaluation risk = mcpRiskGovernanceService.evaluateForImTurn(caller, name,
@@ -902,13 +1085,13 @@ public class McpRuntimeService {
         return scope;
     }
 
-    /** IM 轮次被风控挡住时的文案：说明被哪条规则挡住、这类操作要在 WorkHub 里做。原因过长时截断，不回显参数。 */
+    /** 平台任务轮次被风控挡住时的文案：说明被哪条规则挡住、这类操作要在 WorkHub 里做。原因过长时截断，不回显参数。 */
     private static String imRiskDenial(McpRiskGovernanceService.RiskEvaluation risk) {
         String reason = risk.reason() == null || risk.reason().isBlank()
                 ? "" : "原因：" + clipForIm(risk.reason().trim()) + "。";
         String rule = risk.matchedCode() == null || risk.matchedCode().isBlank() ? "" : "（规则 " + risk.matchedCode() + "）";
         if ("REQUIRE_APPROVAL".equals(risk.action())) {
-            return "这次操作需要人工二次授权，IM 群聊里不做审批，所以没有执行。" + reason + rule + "请到 WorkHub 里发起并完成授权后再操作。";
+            return "这次操作需要人工二次授权，会话里不做审批，所以没有执行。" + reason + rule + "请到 WorkHub 里发起并完成授权后再操作。";
         }
         return "这次操作被 WorkHub 的风控规则拦下，没有执行。" + reason + rule + "请在 WorkHub 里按规范操作，或联系管理员确认这条规则。";
     }
@@ -917,7 +1100,7 @@ public class McpRuntimeService {
         return text.length() <= 200 ? text : text.substring(0, 200) + "…";
     }
 
-    /** IM 轮次授权阶段的拒绝：文案是给数字员工转述给群里的人的，不含 SQL、连接或单元格内容，所以数据库工具的调用也原样返回。 */
+    /** 平台任务轮次授权阶段的拒绝：文案是给数字员工转述给群里的人的，不含 SQL、连接或单元格内容，所以数据库工具的调用也原样返回。 */
     private static final class ImTurnDeniedException extends AccessDeniedException {
         ImTurnDeniedException(String message) {
             super(message);
@@ -1230,7 +1413,16 @@ public class McpRuntimeService {
 
     private McpToolRegistry buildRegistry(McpResourceCatalog catalog) {
         McpToolRegistry registry = McpToolRegistry.firstVersion(catalog, objectMapper);
-        registry.register("list_mcp_targets", "List business lines, environments, database targets and server targets.",
+        // 缓存工具注册表，不缓存可在线更新的生产分级标准。其他路径仍走原只读白名单。
+        if (severityStandards != null) {
+            registry.register("read_workhub_guide", "读取 AGENTS.md、研发规范，或传 patrol/severity-standard 读取通报策略中当前启用的生产复核标准。",
+                    objectSchema(List.of("path")), ToolAnnotations.readOnly(false), args -> {
+                        String path = requireText(args, "path");
+                        return PatrolSeverityStandardService.GUIDE_PATH.equals(path)
+                                ? severityStandards.guide() : WorkhubGuides.read(path);
+                    });
+        }
+        registry.register("list_mcp_targets", "List business lines, environments, database targets, server targets and, when registered, Kubernetes targets.",
                 objectSchema(List.of()), ToolAnnotations.readOnly(false),
                 args -> listTargetsForCurrentCaller(catalog));
         registry.register("get_business_line_context", "Get business line context. Set includeRepositories=true to discover authorized GitLab projectPaths for repository reads.",
@@ -1265,6 +1457,7 @@ public class McpRuntimeService {
         registerIntakeTools(registry, catalog);
         registerGitlabTools(registry);
         registerBusinessLogTools(registry, catalog);
+        registerKubernetesTools(registry, catalog);
         registerRepositoryFileTools(registry);
         if (platformDocuments != null) {
             registry.register("list_workhub_documents", "列出已入库的工作台文档。prefix 相对于工作台目录，分页返回文档路径。",
@@ -1285,6 +1478,7 @@ public class McpRuntimeService {
         registerCollaborationTools(registry);
         registerImTurnTools(registry);
         registerAgentOrganizationTools(registry);
+        registerA2aDelegationTools(registry);
         registerDeliverableTools(registry);
         registerRepositoryBlameTools(registry);
         return registry;
@@ -1304,8 +1498,8 @@ public class McpRuntimeService {
     }
 
     /**
-     * REQ-f28567e3：notify_agent_owner——IM 群里 @ 数字分身的人问到要归属人本人拿主意的事，把问题转达给归属人（站内信）。
-     * 只认本轮令牌，由通知服务核对是 IM 任务的轮次；未装配时 tools/list 不出现。
+     * REQ-f28567e3：notify_agent_owner——会话里 @ 数字分身的人问到要归属人本人拿主意的事，把问题转达给归属人（站内信）。
+     * 只认本轮令牌，由通知服务核对是平台任务的轮次；未装配时 tools/list 不出现。
      */
     private void registerImTurnTools(McpToolRegistry registry) {
         if (imOwnerNotifier == null) return;
@@ -1313,13 +1507,13 @@ public class McpRuntimeService {
                 "Forward ONE question to the owner of this digital employee, ONLY when the question needs the owner's own decision "
                         + "(a commitment, a schedule, a ruling or an approval) and you must not answer on the owner's behalf. "
                         + "question is what was asked, in one or two sentences; reason is why it needs the owner personally; "
-                        + "groupName is optional. The owner gets one WorkHub notification per IM task: later calls in the same task "
+                        + "groupName is optional. The owner gets one WorkHub notification per platform task: later calls in the same task "
                         + "do not send another. After calling it, tell the asker the matter needs the owner's confirmation.",
                 typedSchema().requiredText("question").requiredText("reason").optionalText("groupName").build(),
                 ToolAnnotations.additive(true, false),
                 args -> {
-                    // 与协作工具同例：外部身份不得凭 turn 调用；是否是 IM 轮次由通知服务按令牌核对。
-                    if (currentCaller().isExternal()) throw new AccessDeniedException("notify_agent_owner 仅限数字员工的 IM 轮次");
+                    // 与协作工具同例：外部身份不得凭 turn 调用；是否是平台任务轮次由通知服务按令牌核对。
+                    if (currentCaller().isExternal()) throw new AccessDeniedException("notify_agent_owner 仅限数字员工的平台任务轮次");
                     return imOwnerNotifier.notifyForChatTurn(turnToken(), requireText(args, "question"),
                             optionalText(args, "groupName"), requireText(args, "reason"));
                 });
@@ -1373,6 +1567,50 @@ public class McpRuntimeService {
         }
     }
 
+    /**
+     * REQ-79894896：数字员工发起 A2A 委派的五个工具。都只认本轮令牌，不接受指定员工或操作者的参数；登记为内部专用，
+     * 外部调用者与受控协作轮次都到不了这里。委派开关关闭时不登记。内容会离开 WorkHub，文本在服务端脱敏后才发送。
+     */
+    private void registerA2aDelegationTools(McpToolRegistry registry) {
+        if (a2aDelegations == null || a2aProperties == null || collaborationSwitches == null
+                || !a2aProperties.a2aDelegationOpen(collaborationSwitches)) return;
+        registry.register(A2aTools.DELEGATE,
+                "把一项任务交给管理员已授权的外部对端（A2A）：peer 是对端别名；text 是自然语言任务，或用 skill 加 input 发结构化任务，二者选一。"
+                        + "文本发送前会脱敏；只能发往授权给当前员工的对端、模式与技能，本轮最多 5 个、同时未结束 3 个。"
+                        + "只能在普通对话轮次或未纳管的定时轮次里调用；A2A 回报会话和其他系统来源的会话里不能调用。员工与操作者由当前轮次确定。"
+                        + "结果会作为回报回到你的会话。",
+                objectArgument("input", typedSchema().requiredText("peer").optionalText("text").optionalText("skill")),
+                ToolAnnotations.additive(false, false), args -> a2aDelegations.delegate(a2aArguments(args)));
+        registry.register(A2aTools.LIST,
+                "列出当前数字员工发起的 A2A 委派（状态、对端、结果摘要），最近创建的在前。status 可选：SENDING、SENT、INPUT_REQUIRED、COMPLETED、"
+                        + "FAILED、REJECTED、CANCELED、UNKNOWN、MANUAL；limit 缺省 10，最大 50。只能看本员工发起的。",
+                typedSchema().optionalText("status").optionalInteger("limit", 1, 50).build(),
+                ToolAnnotations.readOnly(true), args -> a2aDelegations.list(a2aArguments(args)));
+        registry.register(A2aTools.GET,
+                "读取当前数字员工发起的一条 A2A 委派：状态与脱敏后的结果或原因。taskId 是委派任务号。只能看本员工发起的。",
+                typedSchema().requiredText("taskId").build(), ToolAnnotations.readOnly(true),
+                args -> a2aDelegations.get(a2aArguments(args)));
+        registry.register(A2aTools.SUPPLY,
+                "对端要求补充输入（委派状态为 INPUT_REQUIRED）时，向该 A2A 委派补交输入：taskId 加 text，或 taskId 加 input，二者选一。"
+                        + "补交的文本同样脱敏。补交后继续跟踪，结束时结果会作为回报回到你的会话。",
+                objectArgument("input", typedSchema().requiredText("taskId").optionalText("text")),
+                ToolAnnotations.additive(false, false), args -> a2aDelegations.supply(a2aArguments(args)));
+        registry.register(A2aTools.CANCEL,
+                "取消当前数字员工发起、尚未结束的 A2A 委派：向对端发出取消请求。taskId 是委派任务号。",
+                typedSchema().requiredText("taskId").build(), ToolAnnotations.destructive(false, false),
+                args -> a2aDelegations.cancel(a2aArguments(args)));
+    }
+
+    /** input 是任意 JSON 对象：在入参约定里按真实类型声明为 object，其余参数沿用 typedSchema。 */
+    private ObjectNode objectArgument(String name, McpInputSchema schema) {
+        ObjectNode node = schema.build();
+        ((ObjectNode) node.get("properties")).set(name, objectMapper.createObjectNode().put("type", "object"));
+        return node;
+    }
+
+    /** A2A 委派服务自己解析并校验参数（含拒绝清单外的参数），这里原样转交。 */
+    private static String a2aArguments(JsonNode args) { return args == null ? "{}" : args.toString(); }
+
     /** 含数值、布尔或枚举参数的工具用它按真实类型声明入参；其余工具仍用 objectSchema。 */
     private McpInputSchema typedSchema() {
         return McpInputSchema.of(objectMapper);
@@ -1401,6 +1639,10 @@ public class McpRuntimeService {
             registry.register("create_issue",
                     "Create one ticket under Demands -> Ticket Center (需求管理 -> 工单中心) ONLY when the user explicitly asks to create a ticket for a finding or problem. "
                             + "Pass title, severity (P0/P1/P2/P3), and structured context (problemSummary or description, evidenceSummary, rootCause, fixSuggestion, optional businessLineCode/environmentCode/systemName/repoName/branchName/signature). "
+                            + "工单用简明中文。现象用一两句话说明时间、影响和关键数字，根因区分已证实原因与待核实推测。"
+                            + "建议按处理顺序、关键证据按支持结论的事实，各列 1 至 3 条，分条换行，不重复或编造。"
+                            + "标题和正文不写工具名、环境代号、数据库或库表字段名、查询语句、地址及原始日志。"
+                            + "业务线和环境仍按授权范围填入专用字段。 "
                             + "The platform automatically attaches the current employee, conversation, turn and report, deduplicates active tickets by (businessLineCode, signature), and returns ticketNo plus pagePath.",
                     typedSchema().requiredText("title").requiredEnum("severity", "P0", "P1", "P2", "P3")
                             .optionalText("problemSummary").optionalText("description")
@@ -1433,6 +1675,13 @@ public class McpRuntimeService {
                             optionalText(args, "scope"),
                             optionalText(args, "status")));
         }
+        if (chatProgress != null) {
+            registry.register(CHAT_PROGRESS,
+                    "普通会话使用其他工具前先单独报告下一步，用户追加要求时简述调整。updateId 为本轮唯一编号，text 不超过 300 字，禁止内部推理和敏感信息。被过滤时无需重试。",
+                    objectSchema(List.of("updateId","text")), ToolAnnotations.additive(true,false),
+                    args -> Map.of("accepted",chatProgress.report(turnToken(), currentCaller().clientId(),
+                            requireText(args,"updateId"), requireText(args,"text"))));
+        }
         if (agentReportToolService != null) {
             registry.register("submit_report",
                     "Submit the formal report of this conversation turn. Write the report JSON first (structure and field writing guidelines: "
@@ -1445,6 +1694,36 @@ public class McpRuntimeService {
                             + "P3 improvements are scheduled separately. Supply introducer only when known.",
                     objectSchema(List.of("path")), ToolAnnotations.additive(true, false),
                     args -> agentReportToolService.submitForChatTurn(requireText(args, "path")));
+        }
+        if (agentTestCaseResultToolService != null) {
+            // REQ-e28a2785：入参是一组结果，每个元素是用例编号、结果、理由和可选的截图路径
+            ObjectNode schema = typedSchema().build();
+            ObjectNode list = schema.putObject("properties").putObject("results");
+            list.put("type", "array");
+            list.put("minItems", 1);
+            ObjectNode entry = list.putObject("items");
+            entry.put("type", "object");
+            ObjectNode fields = entry.putObject("properties");
+            fields.putObject("caseId").put("type", "integer");
+            ObjectNode result = fields.putObject("result");
+            result.put("type", "string");
+            ArrayNode outcomes = result.putArray("enum");
+            for (String value : List.of("PASS", "FAIL", "SKIPPED", "ERROR")) outcomes.add(value);
+            fields.putObject("reason").put("type", "string");
+            fields.putObject("evidencePath").put("type", "string");
+            entry.putArray("required").add("caseId").add("result");
+            schema.putArray("required").add("results");
+            registry.register("report_test_case_results",
+                    "Report the execution results of the test cases given to you in this automated test round. "
+                            + "Call it once with every case: results is an array of {caseId (the integer id listed in the task), "
+                            + "result (PASS | FAIL | SKIPPED | ERROR), reason, evidencePath}. "
+                            + "reason is required for FAIL, SKIPPED and ERROR and must say what actually happened. "
+                            + "Use ERROR when you could not execute the case (no suitable tool, missing test data, environment unreachable, "
+                            + "needs a human decision); it is not counted as a failure. Never report a result you did not actually verify. "
+                            + "evidencePath is an optional screenshot path inside the employee workspace. "
+                            + "Each case can be reported only once in this round.",
+                    schema, ToolAnnotations.additive(true, false),
+                    args -> agentTestCaseResultToolService.reportForChatTurn(args.path("results").toString()));
         }
         if (agentMonitorToolService != null) {
             registry.register("run_business_monitor",
@@ -1695,7 +1974,9 @@ public class McpRuntimeService {
                     ToolAnnotations.readOnly(false), args -> readIntakeAttachment(args, true));
         }
         registry.register("search_intakes",
-                "Search requirement-management intakes by approvalCode, requirementName and/or keyword in requirement digest/summary. "
+                "Search requirement-management intakes by approvalCode, requirementName and/or keyword. keyword is a case-insensitive "
+                        + "substring match across approval code, requirement name/digest/summary, remark, proposer and development owner "
+                        + "(account or display name). "
                         + "When nothing matches and approvalCode is a WeCom approval number, returns that approval from "
                         + "the synced WeCom approval records instead (summary, plus form content and attachments when synced), "
                         + "marked source=WECOM_APPROVAL.",
@@ -1704,7 +1985,8 @@ public class McpRuntimeService {
                 ToolAnnotations.readOnly(false),
                 this::searchIntakes);
         registry.register("get_requirement_test_context",
-                "Resolve a requirement by intakeId, approvalCode, requirementName or summary keyword, then return business-line, branch, "
+                "Resolve a requirement by intakeId, approvalCode, requirementName or keyword (name/digest/summary/remark/proposer/development owner), "
+                        + "then return business-line, branch, "
                         + "access endpoints, SERVER/DB and GitLab/knowledge context for testing. "
                         + "When no intake matches an approvalCode that is a WeCom approval number, returns that approval from "
                         + "the synced WeCom approval records with resolutionStatus=RESOLVED_WECOM_APPROVAL and no testContext "
@@ -1968,8 +2250,8 @@ public class McpRuntimeService {
         } else if (caller.isExternal() && mcpAuthorizationService != null) {
             visible = mcpAuthorizationService.filterCatalogForCaller(caller, catalog);
         }
-        // REQ-f28567e3：IM 轮次再按 @ 的人的角色收窄一次，与外部调用方同一口径——角色看不到的业务线、环境和目标不出现。
-        // 只问 IM 轮次的策略：受控协作轮次用不到目录类工具，不必多查一次协作执行。
+        // REQ-f28567e3：平台任务轮次再按 @ 的人的角色收窄一次，与外部调用方同一口径——角色看不到的业务线、环境和目标不出现。
+        // 只问平台任务轮次的策略：受控协作轮次用不到目录类工具，不必多查一次协作执行。
         var im = caller.isExternal() || imTurnToolPolicy == null ? null : imTurnToolPolicy.restrictedTools(turnToken());
         if (im != null && im.isPresent() && mcpAuthorizationService != null) {
             visible = mcpAuthorizationService.filterCatalogForGrant(im.get().requesterGrant(), visible);
@@ -1987,7 +2269,7 @@ public class McpRuntimeService {
         result.put("serverTargets", effective.serverTargets().stream().map(target -> serverTargetSummary(effective, target)).toList());
         result.put("knowledge", effective.knowledge());
         result.put("gitlab", effective.gitlab());
-        return result;
+        return McpToolRegistry.kubernetesSection(result, effective.kubernetesTargets());
     }
 
     private Map<String, Object> businessLineContext(JsonNode args, McpResourceCatalog catalog) {
@@ -2108,6 +2390,16 @@ public class McpRuntimeService {
                 .filter(target -> target.publicResource() || matchesBusinessLine(target.businessLineCodes(), matched))
                 .map(target -> serverTargetSummary(effective, target))
                 .toList());
+        putKubernetesTargets(context, effective, matched, null);
+    }
+
+    /** REQ-78c9b901：K8s 目标段，有登记才带。targetEnvironmentCode 为空时按业务线，否则再按环境收窄。 */
+    private void putKubernetesTargets(Map<String, Object> context, McpResourceCatalog effective,
+                                      McpResourceCatalog.BusinessLine matched, String targetEnvironmentCode) {
+        McpToolRegistry.kubernetesSection(context, effective.kubernetesTargets().stream()
+                .filter(target -> matchesBusinessLine(target.businessLineCodes(), matched))
+                .filter(target -> matchesEnvironment(target.environmentCode(), targetEnvironmentCode))
+                .toList());
     }
 
     /** REQ-a365eca5：排查上下文。目录过滤、业务线匹配和共用信息与 get_business_line_context 走同一段代码。 */
@@ -2167,16 +2459,38 @@ public class McpRuntimeService {
             section.put("items", List.of());
             context.put("repositories", section);
         }
+        // 只留这个环境里的 K8s 目标
+        context.remove("kubernetesTargets");
+        putKubernetesTargets(context, effective, matched, environmentCode);
         TroubleshootingContextService.LogScopes logScopes = troubleshootingContextService.logScopes(matched.code(), environmentCode);
         context.put("logScopes", logScopes.items());
-        if (logScopes.note() != null) {
-            context.put("logScopeNote", logScopes.note());
+        String note = logScopeNote(logScopes, context.containsKey("kubernetesTargets"));
+        if (note != null) {
+            context.put("logScopeNote", note);
         }
         if (requirement != null) {
             context.put("requirement", requirement);
         }
         context.put("generatedAt", Instant.now().toString());
         return context;
+    }
+
+    /**
+     * REQ-78c9b901：排查上下文里的日志提示。测试环境的 K8s 应用日志不进 ELK，这是设计如此而不是缺配置：有 K8s 目标时把数据库和 Pod 日志
+     * 两条读取路径直接写出来，免得调用方反复试探 search_business_logs，或把“没有 ELK”当缺陷报给用户。没有 K8s 目标时说明照旧。
+     */
+    private String logScopeNote(TroubleshootingContextService.LogScopes logScopes, boolean kubernetes) {
+        String kubernetesLogs = "K8s 上的应用用 read_k8s_pod_logs 读 Pod 日志、list_k8s_events 看事件，目标见 kubernetesTargets；"
+                + "只能读 Pod 里还留着的日志，没有历史日志检索。";
+        if (logScopes.note() == null) {
+            return kubernetes ? kubernetesLogs : null;
+        }
+        if (!kubernetes || !logScopes.items().isEmpty()) {
+            // 没有 K8s 目标，或启用了多个 ELK 范围：沿用原说明，有 K8s 目标时补一句去向
+            return logScopes.note() + (kubernetes ? kubernetesLogs : "");
+        }
+        return "该环境有 K8s 目标、没有登记 ELK 日志范围，排查不依赖 ELK：数据库用 run_readonly_query，目标见 databaseTargets；"
+                + kubernetesLogs + "search_business_logs 会拒绝查询，不必尝试，也不用补登记 ELK 范围。";
     }
 
     /** 与调用 get_requirement_test_context（只传 intakeId 和 environmentCode）的结果相同。 */
@@ -2263,7 +2577,82 @@ public class McpRuntimeService {
                 .filter(target -> matchesSystems(target.systemNames(), requestedSystems))
                 .map(target -> serverTargetSummary(effectiveCatalog, target))
                 .toList());
+        putKubernetesTargets(context, effectiveCatalog, matched, environmentCode);
         return context;
+    }
+
+    /** REQ-78c9b901：K8s 只读工具。只访问目标登记过的工作负载；令牌按 clusterId 在调用时解密，不进目录也不进结果。 */
+    private void registerKubernetesTools(McpToolRegistry registry, McpResourceCatalog catalog) {
+        if (kubernetesService == null) {
+            return;
+        }
+        KubernetesDiagnosticService diagnostics = kubernetesService.diagnostics();
+        String scope = "targetKey comes from kubernetesTargets (list_mcp_targets, get_business_line_context or "
+                + "get_troubleshooting_context) and workload must be one of its workloads. Read-only: GET requests only, "
+                + "never exec, port-forward or scale. ";
+        registry.register(McpCapabilityCatalog.K8S_WORKLOAD_STATUS_TOOL,
+                "Read the Deployment status and pod summary of one registered workload on a Kubernetes target. " + scope
+                        + "Pods are verified through the ReplicaSet chain of the Deployment; pods that cannot be verified are not returned. "
+                        + "Start here to get podRef and container names before list_k8s_events or read_k8s_pod_logs.",
+                typedSchema().requiredText("targetKey").requiredText("workload").optionalText("profileKey").build(),
+                ToolAnnotations.readOnly(true),
+                args -> {
+                    K8sCall call = k8sCall(args, catalog, null);
+                    return diagnostics.workloadStatus(call.connection(), call.target().namespace(), call.workload(), call.limits());
+                });
+        registry.register(McpCapabilityCatalog.K8S_EVENTS_TOOL,
+                "Read events of one registered workload on a Kubernetes target, newest first: the Deployment itself and its "
+                        + "pods, or only podRef when given. " + scope + "maxEvents only lowers the target profile's limit; "
+                        + "truncated true means the list is incomplete, narrow with podRef.",
+                typedSchema().requiredText("targetKey").requiredText("workload").optionalText("podRef")
+                        .optionalInteger("maxEvents", 1, KubernetesDiagnosticService.MAX_EVENTS).optionalText("profileKey").build(),
+                ToolAnnotations.readOnly(true),
+                args -> {
+                    K8sCall call = k8sCall(args, catalog,
+                            optionalInt(args, "maxEvents", KubernetesDiagnosticService.MAX_EVENTS, 1, KubernetesDiagnosticService.MAX_EVENTS));
+                    return diagnostics.events(call.connection(), call.target().namespace(), call.workload(),
+                            optionalText(args, "podRef"), call.limits());
+                });
+        registry.register(McpCapabilityCatalog.K8S_POD_LOGS_TOOL,
+                "Tail the log of one container of a pod that belongs to a registered workload on a Kubernetes target. " + scope
+                        + "podRef comes from get_k8s_workload_status; container may be omitted for single-container pods. "
+                        + "previous=true reads the last terminated instance. lines and sinceSeconds are capped by the target profile "
+                        + "(maxLines, 30 minutes). Content is masked on the server. available false with reason means the container is "
+                        + "not started yet; previousAvailable false means there is no previous instance.",
+                typedSchema().requiredText("targetKey").requiredText("workload").requiredText("podRef").optionalText("container")
+                        .optionalBoolean("previous").optionalInteger("lines", 1, KubernetesDiagnosticService.MAX_LINES)
+                        .optionalInteger("sinceSeconds", 1, KubernetesDiagnosticService.MAX_SINCE_SECONDS).optionalText("profileKey").build(),
+                ToolAnnotations.readOnly(true),
+                args -> {
+                    K8sCall call = k8sCall(args, catalog, null);
+                    return diagnostics.podLogs(call.connection(), call.target().namespace(), call.workload(),
+                            requireText(args, "podRef"), optionalText(args, "container"),
+                            Boolean.TRUE.equals(optionalBooleanValue(args, "previous")),
+                            optionalInt(args, "lines", KubernetesDiagnosticService.DEFAULT_MAX_LINES, 1, KubernetesDiagnosticService.MAX_LINES),
+                            optionalInt(args, "sinceSeconds", KubernetesDiagnosticService.DEFAULT_SINCE_SECONDS, 1,
+                                    KubernetesDiagnosticService.MAX_SINCE_SECONDS),
+                            call.limits());
+                });
+    }
+
+    private record K8sCall(McpResourceCatalog.KubernetesTarget target,
+                           KubernetesConnection connection,
+                           String workload,
+                           KubernetesDiagnosticService.Limits limits) {
+    }
+
+    /** 解析目标与工作负载，按 profile 收敛限额；maxEvents 只能在 profile 之内再调小。 */
+    private K8sCall k8sCall(JsonNode args, McpResourceCatalog catalog, Integer maxEvents) {
+        McpResourceCatalog.KubernetesTarget target = catalog.requireKubernetesTarget(requireText(args, "targetKey"));
+        String workload = requireText(args, "workload");
+        if (!target.workloads().contains(workload)) {
+            throw new IllegalArgumentException("工作负载未登记在该 K8s 目标里：" + workload
+                    + "，可读取：" + String.join("、", target.workloads()));
+        }
+        McpResourceCatalog.KubernetesProfile profile = target.requireProfile(optionalText(args, "profileKey"));
+        KubernetesDiagnosticService.Limits limits = new KubernetesDiagnosticService.Limits(profile.maxLines(),
+                profile.timeoutSeconds(), profile.maxBytes(), maxEvents == null ? profile.maxEvents() : Math.min(maxEvents, profile.maxEvents()));
+        return new K8sCall(target, kubernetesService.connection(target.clusterId()), workload, limits);
     }
 
     private List<Map<String, Object>> accessEndpointSummaries(String businessLineCode, String environmentCode) {

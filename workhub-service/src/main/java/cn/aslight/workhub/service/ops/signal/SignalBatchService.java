@@ -250,11 +250,15 @@ public class SignalBatchService {
                         && Objects.equals(accepted.state().ticketId, ticket.getId()))) {
                     incidents.updateTicket(incident.getId(), ticket.getId(), now);
                 }
-                if (SignalSupport.RESULT_RESOLVED.equals(result)) {
-                    incidents.stop(incident.getId(), now);
-                    resolved++;
-                } else {
-                    incidents.stopIfQuiet(incident.getId(), now.minusMinutes(quietMinutes(incident, params)), now);
+                // 核实结论仅处理派发。ELK、任务与状态类事件需要各自的停止证据。
+                if (SignalSupport.RESULT_RESOLVED.equals(result)) resolved++;
+                if (SignalSupport.LOG.equals(incident.getSignalType()) && !SignalLifecycleService.elk(incident)
+                        && !SignalSupport.XXL_JOB_TASK.equals(incident.getSourceCode())) {
+                    if (SignalSupport.RESULT_RESOLVED.equals(result)) {
+                        incidents.stop(incident.getId(), now, "system", "第三方日志核实通过", now, "VERIFIED");
+                    } else {
+                        incidents.stopIfQuiet(incident.getId(), now.minusMinutes(quietMinutes(incident, params)), now);
+                    }
                 }
                 if (finding != null && target.key().equals(text(finding, "key"))) batches.updateItemFinding(item.getId(), text(finding, "key"));
                 SignalFingerprintEntity dict = dictionary.find(incident.getBusinessLineCode(), incident.getEnvironmentCode(),
@@ -294,8 +298,10 @@ public class SignalBatchService {
     /** 兜底通报：把这批事件的要点通报值班人。一个批次只兜底一次，直通开关关闭时不发。 */
     private void fallback(SignalBatchEntity batch, LocalDateTime now, String reason) {
         if (!directNotifyEnabled(batch)) return;
-        if (batches.markFallback(batch.getId(), now, SignalSupport.abbreviate(reason, 255)) != 1) return;
-        List<SignalIncidentEntity> members = incidents.listByBatch(batch.getId());
+        var members = incidents.listByBatch(batch.getId()).stream()
+                .filter(event -> SignalSupport.ACTIVE.equals(event.getStatus()) && Objects.equals(event.getLastBatchId(), batch.getId()))
+                .toList();
+        if (members.isEmpty() || batches.markFallback(batch.getId(), now, SignalSupport.abbreviate(reason, 255)) != 1) return;
         if (managed(batch)) {
             for (var member : members) decisions.requestVerification(member, batch.getId(), now.toInstant(ZoneOffset.UTC));
             return;

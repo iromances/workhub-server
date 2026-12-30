@@ -62,6 +62,7 @@ logging:
 
 workhub:
   # 相对路径以 IDEA 后端工程根或独立 JAR 所在目录为起点，支持绝对路径。
+  # 开发环境（application-dev.yml）把 repositories、documents 改到工程的平级目录 ../workhub-cache/。
   paths:
     # GitLab 代码检出总目录，保留组、子组和项目层级。
     repositories: "${WORKHUB_REPOSITORIES_ROOT:workhub-cache/repos}"
@@ -160,8 +161,25 @@ workhub:
     # AI 客户端接入页显示的对外基地址；留空时用页面访问地址。
     public-base-url: "${WORKHUB_MCP_PUBLIC_BASE_URL:}"
     repository-read-roots: "@repositories"
+  # REQ-79894896：数字员工 A2A 对外入口。开关 workhub.collaboration.a2aPublic / a2aDelegation 默认关闭，不在这个文件里打开。
+  a2a:
+    # 服务地址的前缀；留空时按请求的协议、主机和端口拼接。内网可直接用 http://主机:端口；部署了 TLS 或网关时在这里配置对外地址。
+    public-base-url: "${WORKHUB_A2A_PUBLIC_BASE_URL:}"
+    # 来源地址白名单（CIDR，逗号分隔）。留空不限制。
+    allowed-networks: "${WORKHUB_A2A_ALLOWED_NETWORKS:}"
+    entry-concurrency: 20
+    max-blocking-waits: 20
+    task-timeout-seconds: 1800
+  collaboration:
+    a2a:
+      # 出站对端地址的主机或网段白名单（逗号分隔）。留空时只允许回环地址。
+      allowed-hosts: "${WORKHUB_A2A_ALLOWED_HOSTS:}"
+      # 访问出站对端用的 Bearer 令牌，按连接登记的引用名逐个配置；连接表只保存引用名。
+      credentials: {}
   # REQ-5e0a9e11：数字员工工位目录根路径（每员工一个子目录，含 work/、storage/、logs/ 与 AGENTS.md）；~ 展开为运行用户主目录。
   agent:
     workspace-root: "~/.workhub/agent-workspaces"
+    # 同一数字员工最多同时执行的对话轮次，超出的排队（REQ-d3447596）。同一会话、带记忆的轮次与定时任务各自仍然串行。
+    concurrent-runs-per-employee: ${WORKHUB_AGENT_CONCURRENT_RUNS_PER_EMPLOYEE:5}
     # @workhub-docs 仅授权查询数据库登记的工作台文档；代码仓库的文件读取范围由 @repositories 控制。
     repository-read-roots: "${WORKHUB_MCP_REPOSITORY_READ_ROOTS:@repositories,@workhub-docs}"

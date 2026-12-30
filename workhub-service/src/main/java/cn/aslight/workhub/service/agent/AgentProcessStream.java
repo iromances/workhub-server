@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicReference;
 public class AgentProcessStream {
     private static final Logger log = LoggerFactory.getLogger(AgentProcessStream.class);
     private static final Set<String> ACTIVE = Set.of("QUEUED", "RUNNING", "CANCELLING");
+    @org.springframework.beans.factory.annotation.Autowired
+    private AgentChatControl control;
     private final AgentMapper mapper;
     private final AgentChatStreamService streams;
     private final AgentRunEventBroadcaster broadcaster;
@@ -109,12 +111,13 @@ public class AgentProcessStream {
                 try {
                     var run = mapper.findRun(id);
                     long latest = mapper.processThrough(id);
+                    long revision = control == null ? 0 : mapper.feedbackRevision(id);
                     for (var connection : listeners) {
                         if (!connection.lastStatus.isEmpty() && latest > connection.after && !connection.sending.get()) {
                             AgentProcessMetric.POLL_RECOVERY.increment();
                         }
                         if (run == null || latest > connection.after || !ACTIVE.contains(run.status())
-                                || !run.status().equals(connection.lastStatus) || connection.needsHeartbeat()) {
+                                || !run.status().equals(connection.lastStatus) || revision != connection.feedbackRevision || connection.needsHeartbeat()) {
                             connection.signal();
                         }
                     }
@@ -142,7 +145,9 @@ public class AgentProcessStream {
         private final AtomicReference<String> delta = new AtomicReference<>();
         private final AtomicReference<String> phase = new AtomicReference<>();
         private volatile long after;
+        private volatile long feedbackRevision;
         private boolean incomplete;
+        private volatile cn.aslight.workhub.model.agent.AgentChatFeedback lastFeedback;
         private volatile String lastStatus = "";
         private volatile long heartbeat = System.nanoTime();
         private volatile boolean closed;
@@ -173,7 +178,7 @@ public class AgentProcessStream {
                         phase.set((String) event.payload().get("label"));
                         wake(false);
                     }
-                    case "stepReady", "done" -> {
+                    case "feedback", "stepReady", "done" -> {
                         phase.set(null);
                         signal();
                     }
@@ -243,6 +248,16 @@ public class AgentProcessStream {
                         "incomplete", incomplete, "elapsedMillis", run.elapsedMillis()))) return;
                 lastStatus = run.status();
                 text = null;
+            }
+            if (control != null && (refresh || terminal)) {
+                // 先读版本再读正文，期间提交的变化由下一次轮询兜底。
+                long revision = mapper.feedbackRevision(id);
+                var feedback = terminal || revision != feedbackRevision ? control.feedback(id, run.status()) : null;
+                feedbackRevision = revision;
+                if (feedback != null && !feedback.equals(lastFeedback)) {
+                    if (!send("feedback", Map.of("messageId", message,"runId",id,"feedback",feedback))) return;
+                    lastFeedback = feedback;
+                }
             }
             for (;;) {
                 for (var step : page.steps()) if (!send("step", step)) return;

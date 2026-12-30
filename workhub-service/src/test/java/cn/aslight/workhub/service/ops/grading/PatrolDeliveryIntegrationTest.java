@@ -176,6 +176,7 @@ class PatrolDeliveryIntegrationTest extends PatrolWorkflowFixture {
         incident.setBusinessLineCode(LINE);
         incident.setEnvironmentCode("PROD");
         incident.setActiveKey(0L);
+        incident.setStatus("ACTIVE");
         incident.setFirstSeenAt(java.time.LocalDateTime.now(clock));
         incident.setFingerprint("disk");
         when(incidents.lockById(18L)).thenReturn(incident);

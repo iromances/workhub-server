@@ -54,7 +54,7 @@ class McpDatabaseConnectionTestServiceTest {
         when(mapper.findById(7L)).thenReturn(existing);
         McpBastionEntity bastion = new McpBastionEntity();
         bastion.setId(1L);
-        bastion.setName("生产堡垒机");
+        bastion.setName("生产 SSH 隧道");
         bastion.setHost("jump.internal");
         bastion.setPort(22);
         bastion.setUsername("ops");
@@ -62,7 +62,7 @@ class McpDatabaseConnectionTestServiceTest {
         when(bastionService.requireEnabled(1L)).thenReturn(bastion);
         when(bastionService.decryptPassword(bastion)).thenReturn("ssh-password");
         when(tester.test(any())).thenReturn(new McpDatabaseConnectionTester.Result(
-                true, "BASTION", null, 88L, "经堡垒机连接数据库成功"
+                true, "BASTION", null, 88L, "经 SSH 隧道连接数据库成功"
         ));
         McpDatabaseConnectionTestService service = new McpDatabaseConnectionTestService(
                 mapper, cryptoService, bastionService, tester, null
@@ -76,8 +76,8 @@ class McpDatabaseConnectionTestServiceTest {
 
         assertTrue(response.success());
         assertEquals("BASTION", response.connectionMode());
-        assertEquals("生产堡垒机", response.bastionName());
-        assertEquals("经“生产堡垒机”连接数据库成功", response.message());
+        assertEquals("生产 SSH 隧道", response.bastionName());
+        assertEquals("经“生产 SSH 隧道”连接数据库成功", response.message());
         verify(tester).test(new McpDatabaseConnectionTester.Input(
                 "db.internal", 3306, "asset", "readonly", "saved-db-password",
                 new McpDatabaseConnectionTester.Bastion(

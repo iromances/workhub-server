@@ -56,6 +56,13 @@ public interface AgentReportMapper {
     @Select("SELECT `id` AS `id`,`report_id` AS `reportId`,`item_key` AS `key`,`ordinal` AS `ordinal`,`title` AS `title`,`severity` AS `severity`,`verification_status` AS `verificationStatus`,`disposition` AS `disposition`,`category` AS `category`,`trigger_text` AS `trigger`,`analysis_text` AS `analysis`,`impact_text` AS `impact`,`recommendation_text` AS `recommendation`,`signature` AS `signature`,`domain` AS `domain`,`issue_id` AS `issueId`,`introducer_json` AS `introducerJson`,`risk_json` AS `riskJson` FROM pm_agent_report_finding WHERE report_id=#{reportId} ORDER BY ordinal")
     List<Finding> listFinding(String reportId);
 
+    @Select("""
+            SELECT f.introducer_json FROM pm_agent_report_finding f JOIN pm_agent_report r ON r.id = f.report_id
+             WHERE r.run_id = #{run} AND f.report_id = #{report} AND f.item_key = #{key} AND f.signature = #{signature}
+            """)
+    String findIntroducer(@Param("run") String run, @Param("report") String report, @Param("key") String key,
+                          @Param("signature") String signature);
+
     @Delete("DELETE FROM pm_agent_report_finding WHERE report_id IN (SELECT id FROM pm_agent_report WHERE run_id IN (SELECT id FROM pm_agent_run WHERE conversation_id=#{conversationId}))")
     int deleteFindingByConversation(@Param("conversationId") String conversationId);
 

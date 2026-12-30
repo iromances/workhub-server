@@ -20,7 +20,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3：IM 轮次每次调用工具都走 {@link McpRiskGovernanceService#evaluateForImTurn}，
+ * REQ-f28567e3：平台任务轮次每次调用工具都走 {@link McpRiskGovernanceService#evaluateForImTurn}，
  * 与外部调用方同一套硬性规则和 AI 风险审查，只是不看调用方是不是外部身份。
  */
 class McpRiskGovernanceServiceImTurnTest {
@@ -51,7 +51,7 @@ class McpRiskGovernanceServiceImTurnTest {
         verifyNoInteractions(riskRules, aiReviewer);
     }
 
-    /** IM 入口：硬性规则命中 DENY 就拒绝，结论里带着命中的规则和原因。 */
+    /** Agent 接入入口：硬性规则命中 DENY 就拒绝，结论里带着命中的规则和原因。 */
     @Test
     void hardRuleDenyIsReportedWithItsRule() {
         stubRules();
@@ -67,11 +67,11 @@ class McpRiskGovernanceServiceImTurnTest {
         verifyNoInteractions(aiReviewer);
     }
 
-    /** 没写原因模板时用规则名；IM 入口按数字员工的内部客户端等级匹配规则。 */
+    /** 没写原因模板时用规则名；Agent 接入入口按数字员工的内部客户端等级匹配规则。 */
     @Test
     void rulesMatchTheEmployeeTierAndArguments() {
         stubRules();
-        // 只对外部云 AI 生效的规则，不拦 IM 轮次
+        // 只对外部云 AI 生效的规则，不拦平台任务轮次
         rules.add(rule("R-CLOUD", "*", "DENY", "EXTERNAL_CLOUD_AI", null));
         assertEquals("ALLOW", service.evaluateForImTurn(EMPLOYEE, SEARCH, GROUP, null, null, "{}").action());
 
@@ -87,7 +87,7 @@ class McpRiskGovernanceServiceImTurnTest {
         assertEquals("R-002", service.evaluateForImTurn(EMPLOYEE, SEARCH, GROUP, null, null, "{\"keyword\":\"password\"}").matchedCode());
     }
 
-    /** 需要审批的规则在 IM 入口照常给出 REQUIRE_APPROVAL，由调用方按拒绝处理；这里不生成任何审批单。 */
+    /** 需要审批的规则在 Agent 接入入口照常给出 REQUIRE_APPROVAL，由调用方按拒绝处理；这里不生成任何审批单。 */
     @Test
     void approvalRuleIsReportedForTheCallerToDeny() {
         stubRules();
@@ -106,7 +106,7 @@ class McpRiskGovernanceServiceImTurnTest {
         assertEquals("ALLOW", service.evaluateForImTurn(EMPLOYEE, SEARCH, GROUP, null, null, "{}").action());
     }
 
-    /** 全局启用了 AI 风险审查时，IM 入口同样审查；审查的人看到的是数字员工自己的调用方身份。 */
+    /** 全局启用了 AI 风险审查时，Agent 接入入口同样审查；审查的人看到的是数字员工自己的调用方身份。 */
     @Test
     void aiReviewRunsOnlyWhenEnabledGlobally() {
         stubRules();
@@ -137,7 +137,7 @@ class McpRiskGovernanceServiceImTurnTest {
                 "硬性规则命中时直接决断，不再交给 AI 审查");
     }
 
-    /** 审批回查在 IM 轮次不可用，不评估。 */
+    /** 审批回查在平台任务轮次不可用，不评估。 */
     @Test
     void approvalResultToolIsNotAssessed() {
         stubRules();

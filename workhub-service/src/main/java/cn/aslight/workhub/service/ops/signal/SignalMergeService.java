@@ -58,7 +58,7 @@ import java.util.stream.Collectors;
  * 没启用的业务线照常计算指纹、累积字典与事件，只是不标记待派。
  *
  * <p>分流情形固定、参数可配（不做规则引擎）。多个情形同时命中时的优先级：
- * 硬信号 &gt; 量激增 &gt; 新指纹 &gt; 复发 &gt; 慢性错误 &gt; 已有未关闭工单 &gt; 其他已知。噪声在字典里就被丢弃。
+ * 硬信号 &gt; 量激增 &gt; 复现 &gt; 已有未关闭工单 &gt; 新指纹 &gt; 慢性错误 &gt; 其他已知。噪声在字典里就被丢弃。
  */
 @Service
 public class SignalMergeService {
@@ -88,6 +88,7 @@ public class SignalMergeService {
     private final SignalNotifier notifier;
     private final AgentOrgRelationMapper relations;
     private final ObjectMapper json;
+    private final SignalLifecycleService lifecycle;
     private final Clock clock;
     private final TransactionTemplate tx;
 
@@ -104,16 +105,17 @@ public class SignalMergeService {
                               SignalMergeRuleMapper rules, SignalIncidentMapper incidents, SignalCursorMapper cursors,
                               IterationTicketMapper tickets, SignalSourceService sources, SignalConfigService configs,
                               SignalDefaults defaults, SignalNotifier notifier, AgentOrgRelationMapper relations,
-                              PlatformTransactionManager transactionManager, ObjectMapper json) {
+                              PlatformTransactionManager transactionManager, ObjectMapper json, SignalLifecycleService lifecycle) {
         this(rows, transitions, dictionary, rules, incidents, cursors, tickets, sources, configs, defaults, notifier, relations,
-                transactionManager, json, Clock.systemUTC());
+                transactionManager, json, lifecycle, Clock.systemUTC());
     }
 
     SignalMergeService(SignalRowMapper rows, MonitorStatusTransitionMapper transitions, SignalFingerprintMapper dictionary,
                        SignalMergeRuleMapper rules, SignalIncidentMapper incidents, SignalCursorMapper cursors,
                        IterationTicketMapper tickets, SignalSourceService sources, SignalConfigService configs,
                        SignalDefaults defaults, SignalNotifier notifier, AgentOrgRelationMapper relations,
-                       PlatformTransactionManager transactionManager, ObjectMapper json, Clock clock) {
+                       PlatformTransactionManager transactionManager, ObjectMapper json, SignalLifecycleService lifecycle, Clock clock) {
+        this.lifecycle = lifecycle;
         this.rows = rows;
         this.transitions = transitions;
         this.dictionary = dictionary;
@@ -141,6 +143,7 @@ public class SignalMergeService {
         return tx.execute(status -> {
             int rowCount = ingestRows(context);
             int transitionCount = ingestTransitions(context);
+            refreshSpikes(context);
             stopStale(context.now);
             return new Scan(rowCount, transitionCount, context.created);
         });
@@ -156,6 +159,8 @@ public class SignalMergeService {
         final Set<String> unknownFingerprints = new HashSet<>();
         List<MergeRule> mergeRules;
         Set<String> explodingServices;
+        final Map<String, String> taskFingerprints = new HashMap<>();
+        final Set<Long> activityChecked = new HashSet<>();
         int created;
 
         Context(Map<String, SignalConfigService.Resolved> enabled, LocalDateTime now) {
@@ -221,13 +226,27 @@ public class SignalMergeService {
         Map<String, List<SignalRowEntity>> groups = new LinkedHashMap<>();
         Map<String, SignalFingerprintEntity> templates = new HashMap<>();
         for (SignalRowEntity row : batch) {
-            if (!logSources.contains(sourceOf(row))) continue; // 来源已停用：不算指纹，只让水位越过它
+            String source = sourceOf(row);
+            if (!logSources.contains(source)) continue; // 来源已停用：不算指纹，只让水位越过它
             String line = row.getBusinessLineCode();
             String environment = row.getEnvironmentCode() == null ? "" : row.getEnvironmentCode();
             String service = row.getServiceName() == null ? "" : row.getServiceName();
-            Input input = new Input(service, environment, row.getErrorType(), row.getStackTrace(), row.getMessage(), row.getTitle());
+            Input input = new Input(service, environment, row.getErrorType(), row.getStackTrace(),
+                    SignalSupport.fingerprintMessage(source, row.getTitle(), row.getMessage()), row.getTitle(),
+                    SignalSupport.subjectOf(source, row.getTitle()));
             Parts parts = fingerprint.parts(input, context.mergeRules());
             String hash = fingerprint.of(parts);
+            String subject = SignalSupport.taskSubject(row);
+            if (subject != null) {
+                // 调度失败、卡死和静默各只有一种恢复依据，详情文案变化不应把同一任务拆成多个事件。
+                String template = subject.endsWith(":EXECUTION") ? parts.messageTemplate() : null;
+                String stable = fingerprint.of(new Parts(service, environment, parts.topException(), parts.rootCause(), parts.appFrame(),
+                        null, template, parts.fromStack(), subject));
+                String legacy = hash;
+                hash = context.taskFingerprints.computeIfAbsent(dictionaryKey(line, environment, service, stable),
+                        ignored -> taskFingerprint(context, line, environment, service, subject, stable, legacy));
+                input = new Input(service, environment, input.errorType(), input.stackTrace(), input.message(), input.logger(), subject);
+            }
             boolean degraded = false;
             if (exploding.contains(service) && !known(context, line, environment, service, hash)) {
                 // 基数超限：这个服务的新指纹降级为只按异常与应用帧归并，并提示需要调规则
@@ -243,12 +262,27 @@ public class SignalMergeService {
 
         for (Map.Entry<String, List<SignalRowEntity>> entry : groups.entrySet()) {
             List<SignalRowEntity> group = entry.getValue();
+            var template = templates.get(entry.getKey());
+            var open = incidents.lockOpen(template.getBusinessLineCode(), template.getEnvironmentCode(), template.getFingerprint());
+            // 分开处理一页内的旧补采与新异常。新一轮也继承上一次的恢复边界。
+            if (open != null && open.getRecoveredThrough() != null) {
+                var late = group.stream().filter(row -> !observedAt(row, context.now).isAfter(open.getRecoveredThrough()))
+                        .map(SignalRowEntity::getId).toList();
+                if (!late.isEmpty()) {
+                    Long prior = SignalSupport.STOPPED.equals(open.getStatus()) ? open.getId() : open.getPreviousIncidentId();
+                    rows.updateMergeResult(late, template.getFingerprint(), prior);
+                    group.removeIf(row -> !observedAt(row, context.now).isAfter(open.getRecoveredThrough()));
+                    if (group.isEmpty()) continue;
+                }
+            }
             // 日志表的 created_at 是平台收到信号的本地时间。按这次事件取值，不能沿用历史指纹的首见时间。
             LocalDateTime firstSeen = group.stream().map(SignalRowEntity::getCreatedAt).filter(Objects::nonNull)
                     .map(time -> time.atZone(ZoneId.systemDefault()).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime())
                     .filter(time -> !time.isAfter(context.now)).min(LocalDateTime::compareTo).orElse(context.now);
-            SignalIncidentEntity incident = absorb(context, templates.get(entry.getKey()), group.size(), minuteCounts(group),
-                    group.getFirst(), firstSeen);
+            var representative = group.stream().max(java.util.Comparator
+                    .comparing((SignalRowEntity row) -> observedAt(row, context.now)).thenComparing(SignalRowEntity::getId)).orElseThrow();
+            SignalIncidentEntity incident = absorb(context, template, open, group.size(), minuteCounts(group),
+                    representative, firstSeen);
             List<Long> ids = group.stream().map(SignalRowEntity::getId).toList();
             rows.updateMergeResult(ids, templates.get(entry.getKey()).getFingerprint(), incident == null ? null : incident.getId());
         }
@@ -256,6 +290,23 @@ public class SignalMergeService {
             throw new IllegalStateException("信号水位已被别的执行器推进，本轮放弃");
         }
         return batch.size();
+    }
+
+    /** 升级时沿用已登记的旧指纹和工单，代表行必须证明它属于同一调度库、任务与故障类型。 */
+    private String taskFingerprint(Context context, String line, String environment, String service,
+                                   String subject, String stable, String legacy) {
+        if (findDictionary(context, line, environment, service, stable) != null) return stable;
+        var old = findDictionary(context, line, environment, service, legacy);
+        if (old == null || old.getLastIncidentId() == null) return stable;
+        var event = incidents.findById(old.getLastIncidentId());
+        if (event == null || event.getRepresentativeSignalId() == null) return stable;
+        return subject.equals(SignalSupport.taskSubject(rows.findById(event.getRepresentativeSignalId()))) ? legacy : stable;
+    }
+
+    /** 原始日志和调度库使用库端本地时间，事件时间使用 UTC。 */
+    static LocalDateTime observedAt(SignalRowEntity row, LocalDateTime fallback) {
+        var time = row.getOccurredAt() == null ? row.getCreatedAt() : row.getOccurredAt();
+        return time == null ? fallback : time.atZone(ZoneId.systemDefault()).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
     }
 
     /** 第一次运行：以当前最大 ID 为基线，历史行不回填（Design §3）。 */
@@ -275,7 +326,8 @@ public class SignalMergeService {
      *
      * @return 事件；指纹被标为噪声时返回 null（丢弃，不建事件）
      */
-    private SignalIncidentEntity absorb(Context context, SignalFingerprintEntity template, long count, Map<String, Long> minutes,
+    private SignalIncidentEntity absorb(Context context, SignalFingerprintEntity template, SignalIncidentEntity open,
+                                        long count, Map<String, Long> minutes,
                                         SignalRowEntity representative, LocalDateTime firstSeen) {
         String line = template.getBusinessLineCode();
         String environment = template.getEnvironmentCode();
@@ -288,16 +340,19 @@ public class SignalMergeService {
             }
             return null;
         }
-        // 字典里的最近出现时间在本轮累加之前，就是上一次出现的时间：复发判定用它
-        LocalDateTime lastSeenBefore = dict == null ? null : dict.getLastSeenAt();
-
-        SignalIncidentEntity open = incidents.findOpen(line, environment, fingerprint);
+        LocalDateTime observed = observedAt(representative, context.now);
         SignalIncidentEntity incident;
         if (open != null && SignalSupport.ACTIVE.equals(open.getStatus())) {
-            int peak = peak(open, minutes);
             String window = SignalSupport.mergeCounts(open.getWindowCounts(), minutes, SignalSupport::minuteOf, SignalSupport.MINUTE_COUNT_RETENTION);
-            incidents.accumulate(open.getId(), count, context.now, peak, window, representative.getId(),
-                    SignalSupport.abbreviate(representative.getMessage(), 2000), context.now);
+            int peak = peak(open, SignalSupport.parseCounts(window));
+            boolean latest = open.getLastObservedAt() == null || !observed.isBefore(open.getLastObservedAt());
+            incidents.accumulate(open.getId(), count, context.now, observed, peak, window, latest ? representative.getId() : null,
+                    latest ? SignalSupport.abbreviate(representative.getMessage(), 2000) : null, context.now);
+            if (latest) {
+                open.setLastObservedAt(observed);
+                open.setRepresentativeSignalId(representative.getId());
+                open.setRepresentativeMessage(SignalSupport.abbreviate(representative.getMessage(), 2000));
+            }
             open.setSignalCount(open.getSignalCount() + count);
             open.setPeakPerMinute(peak);
             open.setWindowCounts(window);
@@ -316,7 +371,8 @@ public class SignalMergeService {
             dictionary.accumulate(dict.getId(), count, context.now, seenDays, toJson(days), incident.getId(), context.now);
             dict.setLastIncidentId(incident.getId());
         }
-        decide(context, incident, dict, lastSeenBefore, windowTotal(incident, context.params(line, environment)), false);
+        boolean spike = evaluateActivity(context, incident);
+        decide(context, incident, dict, spike, false);
         if (managed(incident) && !SignalSupport.REASON_NONE.equals(incident.getReason())
                 && !SignalSupport.REASON_STEADY.equals(incident.getReason())) {
             decisions.signal(incident, "signal:" + incident.getId() + ":" + representative.getId(), false,
@@ -338,6 +394,7 @@ public class SignalMergeService {
         incident.setReason(SignalSupport.REASON_NONE);
         incident.setActiveKey(0L);
         incident.setFirstSeenAt(firstSeen);
+        incident.setLastObservedAt(observedAt(representative, context.now));
         incident.setLastSeenAt(context.now);
         incident.setSignalCount(count);
         int peak = 1;
@@ -356,7 +413,7 @@ public class SignalMergeService {
                     template.getFingerprint(), Long.MAX_VALUE, 1);
             previous = related.isEmpty() ? null : related.getFirst();
         }
-        incident.setPreviousIncidentId(previous == null ? null : previous.getId());
+        linkPrevious(incident, previous);
         incident.setPendingDispatch(false);
         incident.setDispatchCount(0);
         incident.setCreatedAt(context.now);
@@ -369,31 +426,87 @@ public class SignalMergeService {
         return incident;
     }
 
-    /** 分流判定：决定原因与是否派人；只有启用的业务线才把事件标为待派。 */
-    private void decide(Context context, SignalIncidentEntity incident, SignalFingerprintEntity dict, LocalDateTime lastSeenBefore,
-                        long windowTotal, boolean hardSignal) {
+    private static void linkPrevious(SignalIncidentEntity incident, SignalIncidentEntity previous) {
+        if (previous == null) return;
+        incident.setPreviousIncidentId(previous.getId());
+        if (SignalSupport.CATEGORY_NOISE.equals(previous.getDisposition()) || !SignalSupport.STOPPED.equals(previous.getStatus())) return;
+        incident.setRecurrenceCount(previous.getRecurrenceCount() + 1);
+        incident.setRecoveredThrough(previous.getRecoveredThrough());
+    }
+
+    /** 每轮即使没有新信号也检查激增回落，避免停留在已经过期的峰值。 */
+    private void refreshSpikes(Context context) {
+        for (Long id : incidents.spiking()) {
+            if (context.activityChecked.contains(id)) continue;
+            var event = incidents.lockById(id);
+            if (event != null && SignalSupport.ACTIVE.equals(event.getStatus())) evaluateActivity(context, event);
+        }
+    }
+
+    /** 只在跨过阈值时产生一次激增。低位计时被反弹打断，回落一直保持到下一次激增或停止。 */
+    private boolean evaluateActivity(Context context, SignalIncidentEntity event) {
+        context.activityChecked.add(event.getId());
+        var params = context.params(event.getBusinessLineCode(), event.getEnvironmentCode());
+        var counts = SignalSupport.parseCounts(event.getWindowCounts());
+        var end = localNow().withSecond(0).withNano(0);
+        long total = windowTotal(counts, end, params.spikeWindowMinutes());
+        boolean spiking = SignalSupport.REASON_SPIKE.equals(event.getActivity());
+        boolean entered = !spiking && total > params.spikeThreshold() && event.getSignalCount() > 1;
+        if (entered) {
+            event.setActivity(SignalSupport.REASON_SPIKE);
+            event.setSpikeCount(event.getSpikeCount() + 1);
+            event.setSpikedAt(context.now);
+            event.setBelowSince(null);
+        } else if (!spiking) {
+            return false;
+        } else if (total > params.spikeThreshold() / 2) {
+            if (event.getBelowSince() == null) return false;
+            event.setBelowSince(null);
+        } else {
+            // 即使跨过多次调度，也能用最近的分钟桶核验低位是否连续。中途超过半阈值就重新计时。
+            var low = lowSince(counts, end, total, params, context.now, event);
+            if (!context.now.isBefore(low.plusMinutes(5))) {
+                event.setActivity("FALLING");
+                event.setFellAt(context.now);
+                event.setBelowSince(null);
+            } else if (!low.equals(event.getBelowSince())) {
+                event.setBelowSince(low);
+            } else {
+                return false;
+            }
+        }
+        event.setUpdatedAt(context.now);
+        incidents.updateActivity(event);
+        if (entered || "FALLING".equals(event.getActivity())) {
+            notifier.audit("SIGNAL_" + event.getActivity(), "SIGNAL_INCIDENT", event.getId().toString(),
+                    Map.of("total", total, "threshold", params.spikeThreshold(), "windowMinutes", params.spikeWindowMinutes()));
+        }
+        return entered;
+    }
+
+    /** 分流判定：事件阶段与派发原因独立。复现不再等待安静期。 */
+    private void decide(Context context, SignalIncidentEntity incident, SignalFingerprintEntity dict, boolean spike, boolean hardSignal) {
         String line = incident.getBusinessLineCode();
         String environment = incident.getEnvironmentCode();
         SignalModels.SignalParams params = context.params(line, environment);
         IterationTicketEntity ticket = tickets.findActivePatrol(line, environment, incident.getFingerprint());
-        boolean recurrent = lastSeenBefore != null && lastSeenBefore.plusDays(params.recurrentQuietDays()).isBefore(context.now);
+        boolean recurrent = incident.getRecurrenceCount() > 0 && incident.getDispatchCount() == 0;
+        boolean awaitingSpike = Boolean.TRUE.equals(incident.getPendingDispatch()) && SignalSupport.REASON_SPIKE.equals(incident.getReason());
         String reason;
         boolean dispatch = false;
         if (hardSignal) {
             reason = SignalSupport.REASON_HARD_SIGNAL;
             dispatch = true;
-        } else if (windowTotal > params.spikeThreshold()) {
+        } else if (spike || awaitingSpike) {
             reason = SignalSupport.REASON_SPIKE;
             dispatch = true;
+        } else if (recurrent) {
+            reason = SignalSupport.REASON_RECURRENT;
+            dispatch = true;
         } else if (ticket != null) {
-            // 已有未关闭工单：只累加工单的发生次数，不派人；复发时再派人
-            reason = recurrent ? SignalSupport.REASON_RECURRENT : SignalSupport.REASON_KNOWN;
-            dispatch = recurrent;
+            reason = SignalSupport.REASON_KNOWN;
         } else if (isNew(dict, params, context.now)) {
             reason = SignalSupport.REASON_NEW;
-            dispatch = true;
-        } else if (recurrent && !SignalSupport.CATEGORY_KNOWN_ISSUE.equals(dict.getCategory())) {
-            reason = SignalSupport.REASON_RECURRENT;
             dispatch = true;
         } else if (isChronic(dict, params, context.now)) {
             reason = SignalSupport.REASON_STEADY;
@@ -481,15 +594,24 @@ public class SignalMergeService {
             return 0;
         }
         Set<String> stateSources = sources.enabledStateCodes();
+        // 已处理的翻转可能在下一次采集才得到确认。先消费它，再处理后续翻转，保留恢复后立即复现的顺序。
+        for (var sample : transitions.awaitingConfirmation()) {
+            if (transitions.markConfirmed(sample.getId(), context.now) != 1 || !stateSources.contains(sample.getMonitorType())) continue;
+            var event = incidents.lockById(sample.getIncidentId());
+            if (event != null && SignalSupport.ACTIVE.equals(event.getStatus())) confirmState(context, event, sample);
+        }
         List<MonitorStatusTransitionEntity> batch = transitions.findUnprocessedAfter(cursor, 500);
         if (batch.isEmpty()) return 0;
         long lastId = cursor;
         for (MonitorStatusTransitionEntity transition : batch) {
             lastId = transition.getId();
-            boolean processable = transition.getMonitorType() != null && stateSources.contains(transition.getMonitorType())
-                    && !MonitorStatusService.CHECK_FAILED.equals(transition.getToStatus());
+            boolean processable = transition.getMonitorType() != null && stateSources.contains(transition.getMonitorType());
             SignalIncidentEntity incident = processable ? applyTransition(context, transition) : null;
             transitions.markProcessed(transition.getId(), context.now, incident == null ? null : incident.getId());
+            if (transition.getConfirmedAt() != null && transitions.markConfirmed(transition.getId(), context.now) == 1
+                    && incident != null && SignalSupport.ACTIVE.equals(incident.getStatus())) {
+                confirmState(context, incident, transition);
+            }
         }
         if (cursors.advance(SignalSupport.CURSOR_TRANSITIONS, cursor, lastId, context.now) != 1) {
             throw new IllegalStateException("翻转流水水位已被别的执行器推进，本轮放弃");
@@ -497,24 +619,52 @@ public class SignalMergeService {
         return batch.size();
     }
 
-    /** 翻转为 ERROR：事件转活跃，白名单类型是硬信号并立即通报；明确正常时标记物理信号停止，保留核实结果。 */
+    private static final Set<String> NORMAL_STATES = Set.of("OK", "UP", "NORMAL", "HEALTHY", "SUCCESS");
+
+    private void confirmState(Context context, SignalIncidentEntity event, MonitorStatusTransitionEntity sample) {
+        if (STATE_ERROR.equals(sample.getToStatus())) {
+            // 第二次仍异常，进入活跃，无须重复发送首次通报。
+            incidents.accumulate(event.getId(), 1, context.now, sample.getConfirmedAt(), event.getPeakPerMinute(),
+                    event.getWindowCounts(), null, null, context.now);
+        } else if (NORMAL_STATES.contains(sample.getToStatus())) {
+            normalSample(context, event, sample, sample.getConfirmedAt());
+        }
+    }
+
+    private void normalSample(Context context, SignalIncidentEntity event, MonitorStatusTransitionEntity sample, LocalDateTime at) {
+        if (event.getLastObservedAt() != null && !at.isAfter(event.getLastObservedAt())) return;
+        if (incidents.recordNormal(event.getId(), at) != 1) return;
+        if (event.getNormalCount() == 0) {
+            event.setNormalCount(1);
+        } else if (lifecycle.recovered(event, "同一监测对象连续两次检查正常", context.now, at)) {
+            event.setStatus(SignalSupport.STOPPED);
+            if (!managed(event) && event.getDirectNotifiedAt() != null) recover(context, event, sample);
+        }
+    }
+
+    /** 翻转为 ERROR 时建事件，明确正常连续两次才能停止。缺测或检查失败打断计数。 */
     private SignalIncidentEntity applyTransition(Context context, MonitorStatusTransitionEntity transition) {
         String line = transition.getBusinessLineCode();
         String environment = transition.getEnvironmentCode() == null ? "" : transition.getEnvironmentCode();
         String fingerprint = SignalSupport.stateFingerprint(transition.getMonitorType(), transition.getObjectKey());
-        SignalIncidentEntity open = incidents.findOpen(line, environment, fingerprint);
+        SignalIncidentEntity open = incidents.lockOpen(line, environment, fingerprint);
+        if (open != null && open.getRecoveredThrough() != null
+                && !transition.getOccurredAt().isAfter(open.getRecoveredThrough())) return null;
         if (!STATE_ERROR.equals(transition.getToStatus())) {
-            if (!Set.of("OK", "UP", "NORMAL", "HEALTHY", "SUCCESS").contains(transition.getToStatus())) return open;
-            if (open == null || !SignalSupport.ACTIVE.equals(open.getStatus())) return open;
-            incidents.stop(open.getId(), context.now);
-            if (!managed(open) && open.getDirectNotifiedAt() != null) recover(context, open, transition);
+            if (open == null || !SignalSupport.ACTIVE.equals(open.getStatus())) return null;
+            if (NORMAL_STATES.contains(transition.getToStatus())) {
+                normalSample(context, open, transition, transition.getOccurredAt());
+            } else {
+                incidents.normalCount(open.getId(), 0);
+                return null;
+            }
             return open;
         }
         SignalFingerprintEntity dict = dictionary.find(line, environment, transition.getObjectKey(), fingerprint);
         if (dict != null && SignalSupport.CATEGORY_NOISE.equals(dict.getCategory())) return null;
         SignalIncidentEntity incident;
         if (open != null && SignalSupport.ACTIVE.equals(open.getStatus())) {
-            incidents.accumulate(open.getId(), 1, context.now, open.getPeakPerMinute(), open.getWindowCounts(), null,
+            incidents.accumulate(open.getId(), 1, context.now, transition.getOccurredAt(), open.getPeakPerMinute(), open.getWindowCounts(), null,
                     SignalSupport.abbreviate(transition.getMessage(), 2000), context.now);
             incident = open;
             incident.setLastSeenAt(context.now);
@@ -523,7 +673,6 @@ public class SignalMergeService {
             if (open != null) incidents.release(open.getId());
             incident = newStateIncident(context, transition, fingerprint, open);
         }
-        LocalDateTime lastSeenBefore = dict == null ? null : dict.getLastSeenAt();
         if (dict == null) {
             dict = newFingerprint(line, environment, transition.getObjectKey(), fingerprint, SignalSupport.STATE, null, false, null, context.now);
             dict = insertDictionary(context, dict, 1, incident);
@@ -532,7 +681,7 @@ public class SignalMergeService {
             dictionary.accumulate(dict.getId(), 1, context.now, dict.getSeenDays(), toJson(days), incident.getId(), context.now);
         }
         boolean hard = context.params(line, environment).hardSignalTypes().contains(transition.getMonitorType());
-        decide(context, incident, dict, lastSeenBefore, 0, hard);
+        decide(context, incident, dict, false, hard);
         if (managed(incident)) {
             var policy = context.resolved(line, environment);
             decisions.signal(incident, "transition:" + transition.getId(), hard && policy != null && policy.directNotifyEnabled(),
@@ -557,6 +706,7 @@ public class SignalMergeService {
         incident.setStatus(SignalSupport.ACTIVE);
         incident.setReason(SignalSupport.REASON_NONE);
         incident.setActiveKey(0L);
+        incident.setLastObservedAt(transition.getOccurredAt());
         LocalDateTime received = transition.getCreatedAt();
         incident.setFirstSeenAt(received == null || received.isAfter(context.now) ? context.now : received);
         incident.setLastSeenAt(context.now);
@@ -569,7 +719,7 @@ public class SignalMergeService {
                     fingerprint, Long.MAX_VALUE, 1);
             previous = related.isEmpty() ? null : related.getFirst();
         }
-        incident.setPreviousIncidentId(previous == null ? null : previous.getId());
+        linkPrevious(incident, previous);
         incident.setPendingDispatch(false);
         incident.setDispatchCount(0);
         incident.setCreatedAt(context.now);
@@ -605,7 +755,7 @@ public class SignalMergeService {
         String title = "[监测状态]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态恢复正常";
         String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + businessLineNames.label(incident.getBusinessLineCode())
                 + "  环境：" + incident.getEnvironmentCode() + "\n当前状态：" + transition.getToStatus()
-                + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）\n监测信号已恢复，问题是否解决以核实结论为准。";
+                + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）\n连续两次检查正常，事件已停止。";
         PatrolAlertRouting.Result result = notifier.notice(title, content, incident.getBusinessLineCode(), incident.getEnvironmentCode(),
                 NOTICE_SEVERITY, "INCIDENT:" + incident.getId() + ":RECOVERED");
         notifier.audit("SIGNAL_RECOVER_NOTIFY", "SIGNAL_INCIDENT", String.valueOf(incident.getId()), Map.of("monitorType", incident.getMonitorType(),
@@ -626,7 +776,7 @@ public class SignalMergeService {
             SignalConfigService.Resolved resolved = configured.get(SignalConfigService.keyOf(incident.getBusinessLineCode(),
                     incident.getEnvironmentCode()));
             int minutes = quietMinutes(incident, resolved == null ? defaults.stopMinutes() : resolved.params().stopMinutes());
-            if (incident.getLastSeenAt().isBefore(now.minusMinutes(minutes))) incidents.stop(incident.getId(), now);
+            incidents.stopIfQuiet(incident.getId(), now.minusMinutes(minutes), now);
         }
     }
 
@@ -703,7 +853,8 @@ public class SignalMergeService {
             // 三个字段按列宽截断：一个超长的值写不进列就会让整轮归并回滚，所有业务线的信号一起停住
             entity.setExceptionClass(SignalSupport.abbreviate(parts.fromStack() ? parts.rootCause() : null, 255));
             entity.setAppFrame(SignalSupport.abbreviate(parts.appFrame(), 500));
-            entity.setLoggerName(SignalSupport.abbreviate(parts.logger(), 255));
+            // 按任务归并的来源把任务写在 logger 位，字典与事件都带着它，页面与核实任务上看得出是哪个任务（REQ-c7c6b289）
+            entity.setLoggerName(SignalSupport.abbreviate(parts.subject() != null ? parts.subject() : parts.logger(), 255));
             entity.setMessageTemplate(degraded ? null : parts.messageTemplate());
         }
         entity.setRepresentativeMessage(row == null || row.getMessage() == null ? null : SignalSupport.abbreviate(row.getMessage(), 2000));
@@ -738,14 +889,30 @@ public class SignalMergeService {
     }
 
     /** 激增窗口内的次数：事件的每分钟计数表已经并入本轮新增，这里只统计窗口之内。 */
-    private long windowTotal(SignalIncidentEntity incident, SignalModels.SignalParams params) {
-        LocalDateTime cutoff = localNow().minusMinutes(params.spikeWindowMinutes());
+    private static long windowTotal(Map<String, Long> counts, LocalDateTime end, int window) {
+        LocalDateTime cutoff = end.minusMinutes(window);
         long total = 0;
-        for (Map.Entry<String, Long> entry : SignalSupport.parseCounts(incident.getWindowCounts()).entrySet()) {
+        for (Map.Entry<String, Long> entry : counts.entrySet()) {
             LocalDateTime minute = SignalSupport.minuteOf(entry.getKey());
-            if (minute != null && !minute.isBefore(cutoff)) total += entry.getValue();
+            if (minute != null && minute.isAfter(cutoff) && !minute.isAfter(end)) total += entry.getValue();
         }
         return total;
+    }
+
+    private static LocalDateTime lowSince(Map<String, Long> counts, LocalDateTime end, long total,
+                                          SignalModels.SignalParams params, LocalDateTime now, SignalIncidentEntity event) {
+        if (params.spikeWindowMinutes() > SignalSupport.MINUTE_COUNT_RETENTION - 5) {
+            return event.getBelowSince() == null ? now : event.getBelowSince();
+        }
+        LocalDateTime start = now.withSecond(0).withNano(0);
+        for (int i = 0; i < 5; i++) {
+            var boundary = end.minusMinutes(i);
+            total -= counts.getOrDefault(SignalSupport.minuteKey(boundary), 0L);
+            total += counts.getOrDefault(SignalSupport.minuteKey(boundary.minusMinutes(params.spikeWindowMinutes())), 0L);
+            if (total > params.spikeThreshold() / 2) break;
+            start = start.minusMinutes(1);
+        }
+        return event.getSpikedAt() != null && start.isBefore(event.getSpikedAt()) ? event.getSpikedAt() : start;
     }
 
     /** 每日次数：并入本轮的计数，保留最近几天。 */

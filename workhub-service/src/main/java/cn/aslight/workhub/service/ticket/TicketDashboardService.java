@@ -54,7 +54,7 @@ public class TicketDashboardService {
         var filter = request.at(LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC));
         LocalDateTime now = filter.asOf();
         Map<String, IterationTicketMapper.SeveritySlaCount> counts = new HashMap<>();
-        for (var count : tickets.countOpenBySeverity(now, filter)) {
+        for (var count : tickets.countOpenBySeverity(now, filter, null)) {
             if (count.severity() != null) counts.put(count.severity(), count);
         }
         long openTotal = 0;
@@ -86,7 +86,7 @@ public class TicketDashboardService {
         LocalDate today = localDate(filter.asOf());
         LocalDate from = today.minusDays(window - 1L);
         var series = new History(from, filter.includeReleased());
-        var rows = tickets.listForTrend(startOfDay(from), filter.asOf(), filter);
+        var rows = tickets.listForTrend(startOfDay(from), filter.asOf(), filter, null);
         for (var row : rows) series.apply(row);
         var cutover = series.legacy ? tickets.historyCutover() : null;
         return new TicketDashboardTrend(window, from.toString(), today.toString(), series.points(today),

@@ -60,7 +60,7 @@ class ImConnectorMappersTest {
         keepAlive = source.getConnection();
         jdbc = new JdbcTemplate(source);
         ImAgentIntegrationSchema.create(jdbc);
-        ImAgentIntegrationSchema.statements().forEach(jdbc::execute);
+        ImAgentIntegrationSchema.migrate(jdbc);
 
         var config = new Configuration(new Environment("test", new JdbcTransactionFactory(), source));
         config.setMapUnderscoreToCamelCase(true);
@@ -87,14 +87,14 @@ class ImConnectorMappersTest {
         bindings.scheduleNextPoll(broken.getId(), T3);
         bindings.markTokenInvalid(broken.getId(), T2);
 
-        assertEquals(1, bindings.reactivate(broken.getId(), "agt-9", "九号分身", "http://im.test/agent/v1", "mcp:v1:new",
+        assertEquals(1, bindings.reactivate(broken.getId(), "agt-9", "九号分身", "http://platform.test/agent/v1", "mcp:v1:new",
                 RUN_MODE_SERVER, 1L, T3));
 
         AgentImBindingEntity revived = bindings.findById(broken.getId());
         assertEquals(STATUS_ACTIVE, revived.getStatus());
         assertEquals("agt-9", revived.getImAgentId(), "换成了新的分身编号");
         assertEquals("九号分身", revived.getImAgentName());
-        assertEquals("http://im.test/agent/v1", revived.getImGateway());
+        assertEquals("http://platform.test/agent/v1", revived.getImGateway());
         assertEquals("mcp:v1:new", revived.getImTokenEncrypted(), "密钥换成了新的密文");
         assertEquals(Boolean.FALSE, revived.getImOnline(), "心跳状态清零");
         assertNull(revived.getLastHeartbeatAt());
@@ -103,9 +103,9 @@ class ImConnectorMappersTest {
         assertTrue(bindings.listConnectorBindings().stream().anyMatch(row -> row.getId().equals(broken.getId())), "连接器重新接手");
 
         // 版本不对改不到；新编号被别的绑定行占着时由唯一索引挡住
-        assertEquals(0, bindings.reactivate(broken.getId(), "agt-9", "x", "http://im.test", "mcp:v1:new", RUN_MODE_SERVER, 1L, T3));
+        assertEquals(0, bindings.reactivate(broken.getId(), "agt-9", "x", "http://platform.test", "mcp:v1:new", RUN_MODE_SERVER, 1L, T3));
         bindings.insert(binding("agent-2", "agt-2", T1));
-        Exception taken = assertThrows(Exception.class, () -> bindings.reactivate(broken.getId(), "agt-2", "x", "http://im.test",
+        Exception taken = assertThrows(Exception.class, () -> bindings.reactivate(broken.getId(), "agt-2", "x", "http://platform.test",
                 "mcp:v1:new", RUN_MODE_SERVER, 2L, T3));
         assertTrue(hasDuplicateKey(taken), "分身编号仍受唯一索引约束：" + taken);
     }
@@ -121,7 +121,7 @@ class ImConnectorMappersTest {
         bindings.markOnline(fresh.getId(), T3);
         bindings.markOnline(removed.getId(), T3);
         bindings.markRemoved(removed.getId(), T3);
-        jdbc.update("UPDATE pm_agent_im_binding SET im_online=1 WHERE id=?", neverBeat.getId());
+        jdbc.update("UPDATE pm_agent_integration_binding SET platform_online=1 WHERE id=?", neverBeat.getId());
 
         bindings.markOfflineBefore(T2);
 
@@ -138,9 +138,9 @@ class ImConnectorMappersTest {
         Long received = insertTask(binding.getId(), "tsk-received", STATUS_RECEIVED, T1);
         Long accepted = insertTask(binding.getId(), "tsk-accepted", STATUS_ACCEPTED, T1);
         Long queued = insertTask(binding.getId(), "tsk-queued", STATUS_QUEUED, T1);
-        jdbc.update("UPDATE pm_agent_im_task SET im_accept_before=? WHERE id=?", T1.plusSeconds(30), received);
-        jdbc.update("UPDATE pm_agent_im_task SET im_accept_before=? WHERE id=?", T1.plusSeconds(30), accepted);
-        jdbc.update("UPDATE pm_agent_im_task SET im_accept_before=? WHERE id=?", T3.plusMinutes(4), queued);
+        jdbc.update("UPDATE pm_agent_integration_task SET platform_accept_before=? WHERE id=?", T1.plusSeconds(30), received);
+        jdbc.update("UPDATE pm_agent_integration_task SET platform_accept_before=? WHERE id=?", T1.plusSeconds(30), accepted);
+        jdbc.update("UPDATE pm_agent_integration_task SET platform_accept_before=? WHERE id=?", T3.plusMinutes(4), queued);
         session.clearCache();
 
         // 平台的接单窗口已过、还没接单的
@@ -169,7 +169,7 @@ class ImConnectorMappersTest {
         // 放弃：所有还没交回的收口为失败，原本失败的保留原因
         insertTask(binding.getId(), "tsk-completed", STATUS_COMPLETED, T1);
         Long failed = insertTask(binding.getId(), "tsk-failed", STATUS_FAILED, T1);
-        jdbc.update("UPDATE pm_agent_im_task SET failure_code='AGENT_FAILED' WHERE id=?", failed);
+        jdbc.update("UPDATE pm_agent_integration_task SET failure_code='AGENT_FAILED' WHERE id=?", failed);
         session.clearCache();
         insertTask(binding.getId(), "tsk-expired", STATUS_EXPIRED, T1);
         insertTask(binding.getId(), "tsk-report-failed", STATUS_REPORT_FAILED, T1);
@@ -196,7 +196,7 @@ class ImConnectorMappersTest {
         for (String imTaskId : List.of("tsk-completed", "tsk-expired", "tsk-report-failed")) {
             assertEquals(STATUS_FAILED, tasks.findByImTaskId(imTaskId).getStatus(), imTaskId + "：已结束却没交回的收口为失败");
         }
-        assertEquals(STATUS_REJECTED, tasks.findByImTaskId("tsk-rejected").getStatus(), "已向 IM 报过失败的不动");
+        assertEquals(STATUS_REJECTED, tasks.findByImTaskId("tsk-rejected").getStatus(), "已向接入平台报过失败的不动");
         assertEquals(STATUS_REPORTED, tasks.findByImTaskId("tsk-reported").getStatus(), "已交回的不动");
         assertEquals(STATUS_RECEIVED, tasks.findById(untouched).getStatus(), "还没接单的不动");
         assertEquals(STATUS_ACCEPTED, tasks.findById(foreign).getStatus(), "别的绑定的任务不动");
@@ -210,7 +210,7 @@ class ImConnectorMappersTest {
                 + "('other', '别人', 'ACTIVE', 0), ('off', '停用角色', 'ACTIVE', 0)");
         jdbc.update("INSERT INTO sys_role (id, role_code, role_name, role_type, enabled, built_in) VALUES "
                 + "(90, 'IM_OPS', 'IM 运维', 'CUSTOM', 1, 0), (91, 'IM_OFF', '停用的角色', 'CUSTOM', 0, 0), (92, 'PLAIN', '普通', 'CUSTOM', 1, 0)");
-        jdbc.update("INSERT INTO sys_role_permission (role_id, permission_code) VALUES (90, 'agent:im:manage'), (91, 'agent:im:manage')");
+        jdbc.update("INSERT INTO sys_role_permission (role_id, permission_code) VALUES (90, 'agent:integration:manage'), (91, 'agent:integration:manage')");
         jdbc.update("INSERT INTO sys_user_role (user_id, role_id) "
                 + "SELECT u.id, r.id FROM sys_user u JOIN sys_role r ON r.role_code IN ('SUPER_ADMIN') WHERE u.user_name = 'admin'");
         for (String pair : List.of("ops:90", "ex:90", "other:92", "off:91")) {
@@ -219,14 +219,14 @@ class ImConnectorMappersTest {
                     userAndRole[0]);
         }
 
-        assertEquals(List.of("admin", "ops"), permissionUsers.listActiveUserNamesWithPermission("agent:im:manage"),
+        assertEquals(List.of("admin", "ops"), permissionUsers.listActiveUserNamesWithPermission("agent:integration:manage"),
                 "账号要启用、角色要启用、确实授了这个权限");
         assertEquals(List.of(), permissionUsers.listActiveUserNamesWithPermission("no-such:permission"));
 
         // 上级目录「Agent团队」停用等于下级全部停用（直接改库后要清掉 MyBatis 的一级缓存）
         jdbc.update("UPDATE sys_permission SET enabled = 0 WHERE permission_code = 'agent-team:view'");
         session.clearCache();
-        assertEquals(List.of(), permissionUsers.listActiveUserNamesWithPermission("agent:im:manage"));
+        assertEquals(List.of(), permissionUsers.listActiveUserNamesWithPermission("agent:integration:manage"));
     }
 
     private static AgentImBindingEntity binding(String agentId, String imAgentId, LocalDateTime at) {
@@ -234,7 +234,7 @@ class ImConnectorMappersTest {
         entity.setAgentId(agentId);
         entity.setImAgentId(imAgentId);
         entity.setImAgentName(imAgentId + "名");
-        entity.setImGateway("http://im.test/agent/v1");
+        entity.setImGateway("http://platform.test/agent/v1");
         entity.setImTokenEncrypted("mcp:v1:cipher");
         entity.setRunMode(RUN_MODE_SERVER);
         entity.setStatus(STATUS_ACTIVE);

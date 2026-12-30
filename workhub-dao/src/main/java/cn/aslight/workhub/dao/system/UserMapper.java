@@ -81,7 +81,7 @@ public interface UserMapper {
     List<UserIdentity> findActiveUserIdentities();
 
     /**
-     * 按邮箱找启用的账号（REQ-f28567e3，IM 发起人解析的第二条规则）。邮箱忽略大小写。
+     * 按邮箱找启用的账号（REQ-f28567e3，接入平台发起人解析的第二条规则）。邮箱忽略大小写。
      * 邮箱列没有唯一约束，可能查出多个，调用方要求数量恰好是一个才算对应上。
      */
     @Select("""
@@ -97,7 +97,7 @@ public interface UserMapper {
     List<UserIdentity> findActiveByEmail(@Param("email") String email);
 
     /**
-     * 按用户名找启用的账号（REQ-f28567e3，IM 发起人解析的第三条规则）。用户名在库里唯一，最多一条。
+     * 按用户名找启用的账号（REQ-f28567e3，接入平台发起人解析的第三条规则）。用户名在库里唯一，最多一条。
      */
     @Select("""
             SELECT user_name AS userName,

@@ -43,13 +43,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * REQ-f28567e3 T-08：连接器的接收与对账。装配见 {@link ImServiceFixture}（真实迁移建在 H2 上的表、本地假 IM 平台、可拨动的时钟）。
+ * REQ-f28567e3 T-08：连接器的接收与对账。装配见 {@link ImServiceFixture}（真实迁移建在 H2 上的表、本地假接入平台、可拨动的时钟）。
  * 每一轮按 1 秒拨一次时钟；拉任务间隔用配置的 2 秒。任务处理（T-09）用一个记录调用的替身。
  */
 class ImTaskServiceTest {
     private static final LocalDateTime NOW = ImServiceFixture.NOW;
     private static final Duration STEP = Duration.ofSeconds(1);
-    private static final String IM_AGENT = "agt_shihao_001";
+    private static final String PLATFORM_AGENT = "agt_shihao_001";
     private static final String HEARTBEAT = "POST /agent/v1/heartbeat";
     private static final String TASKS = "GET /agent/v1/tasks";
     private static final String ONLINE = "{\"status\":\"online\",\"serverTime\":\"2026-12-24T10:00:00Z\",\"nextHeartbeatBefore\":\"2026-12-24T10:00:12Z\"}";
@@ -80,15 +80,15 @@ class ImTaskServiceTest {
     void withTheSwitchOffTheConnectorMakesNoOutboundRequestAtAll() {
         f.configValues.put("enabled", "false");
         withProcessor();
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         platform.tasks(ImFakePlatform.task("tsk_1", "shihao", "石浩", "在吗"));
 
         tick();
         tick();
 
         assertTrue(platform.requests.isEmpty(), "开关关着：不发心跳、不拉任务、不接单");
-        assertEquals(0, f.db.count("pm_agent_im_task"));
-        assertNull(f.bindings.findByImAgentId(IM_AGENT).getNextPollAt(), "连下一次轮询时间都不记");
+        assertEquals(0, f.db.count("pm_agent_integration_task"));
+        assertNull(f.bindings.findByImAgentId(PLATFORM_AGENT).getNextPollAt(), "连下一次轮询时间都不记");
         assertTrue(processor.started.isEmpty());
 
         // 管理员打开开关：下一轮就开始
@@ -100,7 +100,7 @@ class ImTaskServiceTest {
 
     @Test
     void heartbeatIsSentEveryPlatformIntervalTimesZeroPointEightAndMarksTheBindingOnline() {
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
 
         tick();
         List<ImFakePlatform.Recorded> beats = platform.requests("POST", "/agent/v1/heartbeat");
@@ -108,7 +108,7 @@ class ImTaskServiceTest {
         JsonNode sent = ImServiceFixture.JSON.readTree(beats.getFirst().body());
         assertEquals("workhub-test-host", sent.path("instanceId").asText(), "instanceId 是 workhub-主机名");
         assertEquals("Bearer " + ImServiceFixture.TOKEN, beats.getFirst().header("Authorization"));
-        AgentImBindingEntity binding = f.bindings.findByImAgentId(IM_AGENT);
+        AgentImBindingEntity binding = f.bindings.findByImAgentId(PLATFORM_AGENT);
         assertEquals(Boolean.TRUE, binding.getImOnline(), "平台回复在线后记为在线");
         assertEquals(NOW, binding.getLastHeartbeatAt());
 
@@ -119,7 +119,7 @@ class ImTaskServiceTest {
         clock.set(NOW.toInstant(java.time.ZoneOffset.UTC).plus(Duration.ofSeconds(12)));
         service.tick();                                                          // 12 秒
         assertEquals(2, count(HEARTBEAT));
-        assertEquals(NOW.plusSeconds(12), f.bindings.findByImAgentId(IM_AGENT).getLastHeartbeatAt());
+        assertEquals(NOW.plusSeconds(12), f.bindings.findByImAgentId(PLATFORM_AGENT).getLastHeartbeatAt());
 
         // 平台又给了更短的间隔：10 秒按 8 秒发
         f.bindingService.noteHeartbeatInterval(binding.getId(), 10);
@@ -133,13 +133,13 @@ class ImTaskServiceTest {
 
     @Test
     void aHeartbeatThePlatformDoesNotConfirmLeavesTheBindingOffline() {
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
-        f.bindings.markOnline(f.bindings.findByImAgentId(IM_AGENT).getId(), NOW.minusMinutes(2));
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
+        f.bindings.markOnline(f.bindings.findByImAgentId(PLATFORM_AGENT).getId(), NOW.minusMinutes(2));
         platform.json("POST", "/agent/v1/heartbeat", "{\"status\":\"offline\"}");
 
         tick();
 
-        AgentImBindingEntity binding = f.bindings.findByImAgentId(IM_AGENT);
+        AgentImBindingEntity binding = f.bindings.findByImAgentId(PLATFORM_AGENT);
         assertEquals(Boolean.FALSE, binding.getImOnline(), "库里的在线标记按 45 秒窗口收口，平台没确认也不记在线");
         assertEquals(NOW.minusMinutes(2), binding.getLastHeartbeatAt(), "没有新的心跳成功，时间停在上次");
         assertEquals(STATUS_ACTIVE, binding.getStatus());
@@ -148,12 +148,12 @@ class ImTaskServiceTest {
     @Test
     void pollingFollowsTheConfiguredIntervalAndLocalOrRemovedBindingsAreLeftAlone() {
         String agent = f.agent("周报助手", "shihao", true, "说明");
-        f.bound(agent, IM_AGENT, null);
+        f.bound(agent, PLATFORM_AGENT, null);
         f.bound(f.agent("本地分身", "shihao", true, "说明"), "agt_local", null);
         f.bound(f.agent("已删除", "shihao", true, "说明"), "agt_removed", null);
-        f.db.jdbc.update("UPDATE pm_agent_im_binding SET run_mode='LOCAL', im_token_encrypted=? WHERE im_agent_id='agt_local'",
+        f.db.jdbc.update("UPDATE pm_agent_integration_binding SET run_mode='LOCAL', platform_token_encrypted=? WHERE platform_agent_id='agt_local'",
                 f.crypto.encrypt("agt-local-secret"));
-        f.db.jdbc.update("UPDATE pm_agent_im_binding SET status='REMOVED', im_token_encrypted=? WHERE im_agent_id='agt_removed'",
+        f.db.jdbc.update("UPDATE pm_agent_integration_binding SET status='REMOVED', platform_token_encrypted=? WHERE platform_agent_id='agt_removed'",
                 f.crypto.encrypt("agt-local-secret"));
 
         tick();                                           // 0 秒：第一次拉
@@ -177,7 +177,7 @@ class ImTaskServiceTest {
     @Test
     void aTaskIsAcceptedWithinFiveSecondsAndHandedToTheProcessor() {
         withProcessor();
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         tick();                                                                  // 0 秒：平台上还没有任务
 
         platform.tasks(ImFakePlatform.task("tsk_1", "shihao", "石浩", "@石浩分身 帮我查一下青松 12 月 30 日的排期"))
@@ -210,14 +210,14 @@ class ImTaskServiceTest {
     @Test
     void theSameTaskPulledAgainIsRecordedAndAcceptedOnlyOnce() {
         withProcessor();
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         // 平台把同一条任务连续列在待接里好几轮
         platform.tasks(ImFakePlatform.task("tsk_1", "shihao", "石浩", "在吗")).accept("tsk_1");
 
         for (int round = 0; round < 8; round++) tick();
 
         assertTrue(count(TASKS) >= 3, "至少拉到了三次");
-        assertEquals(1, f.db.count("pm_agent_im_task"), "只产生一条任务记录");
+        assertEquals(1, f.db.count("pm_agent_integration_task"), "只产生一条任务记录");
         assertEquals(1, platform.count("POST", "/agent/v1/tasks/tsk_1/accept"), "只接单一次");
         assertEquals(List.of("tsk_1"), processor.started, "只交给任务处理一次");
     }
@@ -225,7 +225,7 @@ class ImTaskServiceTest {
     @Test
     void aTaskLeftReceivedByAnInterruptedRunIsResumedOnTheNextPoll() {
         withProcessor();
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         // 上一轮落了库还没来得及接单就中断了（例如重启）
         f.task(binding.getId(), "tsk_leftover", STATUS_RECEIVED, null, NOW.minusSeconds(3));
         platform.tasks(ImFakePlatform.task("tsk_leftover", "shihao", "石浩", "在吗")).accept("tsk_leftover");
@@ -233,14 +233,14 @@ class ImTaskServiceTest {
         tick();
 
         assertEquals(STATUS_ACCEPTED, f.tasks.findByImTaskId("tsk_leftover").getStatus(), "平台还列着它，接着接单");
-        assertEquals(1, f.db.count("pm_agent_im_task"), "不会再插一条");
+        assertEquals(1, f.db.count("pm_agent_integration_task"), "不会再插一条");
         assertEquals(List.of("tsk_leftover"), processor.started);
     }
 
     @Test
     void anUnmappedRequesterIsRejectedReportedToImAndNeverStarted() {
         withProcessor();
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         platform.tasks(ImFakePlatform.task("tsk_1", "zhangsan", "张三", "@石浩分身 在吗"))
                 .accept("tsk_1")
                 .json("POST", "/agent/v1/tasks/tsk_1/fail", "{\"status\":\"failed\"}");
@@ -254,17 +254,17 @@ class ImTaskServiceTest {
         assertEquals(ImTaskService.unmappedMessage("zhangsan"), task.getFailureMessage());
 
         var fail = platform.last("POST", "/agent/v1/tasks/tsk_1/fail");
-        assertNotNull(fail, "向 IM 报了失败");
+        assertNotNull(fail, "向接入平台报了失败");
         JsonNode body = ImServiceFixture.JSON.readTree(fail.body());
         assertEquals("unsupported", body.path("reason").asText());
         assertEquals(ImTaskService.unmappedMessage("zhangsan"), body.path("message").asText());
         String message = body.path("message").asText();
-        assertTrue(message.contains("zhangsan"), "提示里有他的 IM 标识");
-        assertTrue(message.contains("先开通") && message.contains("IM 接入管理"), "提示里写了该怎么办");
+        assertTrue(message.contains("zhangsan"), "提示里有他的平台标识");
+        assertTrue(message.contains("先开通") && message.contains("Agent 接入管理"), "提示里写了该怎么办");
         assertEquals("wh-fail-tsk_1", fail.header("Idempotency-key"));
 
         assertTrue(processor.started.isEmpty(), "数字员工没有运行");
-        assertTrue(f.identities.listUnmapped().stream().anyMatch(view -> view.imUserId().equals("zhangsan")), "进了待对应列表");
+        assertTrue(f.identities.listUnmapped().stream().anyMatch(view -> view.platformUserId().equals("zhangsan")), "进了待对应列表");
         assertTrue(f.audits.stream().anyMatch(audit -> audit.startsWith("REJECT")));
         assertFalse(String.join("\n", f.audits).contains("在吗"), "审计里不记群消息原文");
     }
@@ -272,7 +272,7 @@ class ImTaskServiceTest {
     @Test
     void anAcceptConflictIsResolvedByRecheckingTheTask() {
         withProcessor();
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         platform.tasks(ImFakePlatform.task("tsk_1", "shihao", "石浩", "在吗"));
         // 平台说已被接单，本方记录还停在「已收到」：是别的程序接走了这个任务
         platform.route("POST", "/agent/v1/tasks/tsk_1/accept",
@@ -293,7 +293,7 @@ class ImTaskServiceTest {
     @Test
     void anAcceptThatTimesOutIsConfirmedByRecheckingTheTask() throws Exception {
         withProcessor();
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         service = f.taskService(ImServiceFixture.clientWithTimeout(Duration.ofMillis(300)));
         service.setProcessor(processor);
         platform.tasks(ImFakePlatform.task("tsk_slow", "shihao", "石浩", "在吗"));
@@ -314,7 +314,7 @@ class ImTaskServiceTest {
 
     @Test
     void anAcceptThatTimesOutWhileTheTaskIsStillPendingIsRetriedOnTheNextPoll() {
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         service = f.taskService(ImServiceFixture.clientWithTimeout(Duration.ofMillis(300)));
         platform.tasks(ImFakePlatform.task("tsk_pending", "shihao", "石浩", "在吗"));
         platform.route("POST", "/agent/v1/tasks/tsk_pending/accept", recorded -> {
@@ -334,7 +334,7 @@ class ImTaskServiceTest {
     @Test
     void reconcileStartsTasksThatWereAcceptedButNeverStarted() {
         withProcessor();
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         // 把一条任务手工改成「已接单、未发起」
         f.task(binding.getId(), "tsk_stuck", STATUS_ACCEPTED, NOW.minusMinutes(2), NOW.minusMinutes(2));
         f.task(binding.getId(), "tsk_fresh", STATUS_ACCEPTED, NOW.minusSeconds(10), NOW.minusSeconds(10));
@@ -350,14 +350,14 @@ class ImTaskServiceTest {
     void reconcileStopsHandingOverWhenTheConcurrentLimitIsReached() {
         withProcessor();
         f.configValues.put("maxConcurrentTasks", "1");
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         f.task(binding.getId(), "tsk_running", STATUS_QUEUED, NOW.minusMinutes(5), NOW.minusMinutes(5));
         f.task(binding.getId(), "tsk_waiting", STATUS_ACCEPTED, NOW.minusMinutes(2), NOW.minusMinutes(2));
 
         tick();
 
         assertTrue(processor.started.isEmpty(), "全局已有 1 个在跑，超出的停在已接单等有空位");
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET status='REPORTED' WHERE im_task_id='tsk_running'");
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET status='REPORTED' WHERE platform_task_id='tsk_running'");
         tick();
         tick();
         assertEquals(List.of("tsk_waiting"), processor.started, "有空位后由对账发起，没有丢失");
@@ -366,15 +366,15 @@ class ImTaskServiceTest {
     @Test
     void reconcileSettlesFinishedRunsAndRetriesFailedReportsWithBackoff() {
         withProcessor();
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         // 手工改成「已结束、未交回」
         queued(binding, "tsk_done", "COMPLETED");
         queued(binding, "tsk_crashed", "FAILED");
         queued(binding, "tsk_still_running", "RUNNING");
         f.task(binding.getId(), "tsk_report_due", STATUS_REPORT_FAILED, NOW.minusMinutes(20), NOW.minusMinutes(10));
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET report_attempts=3 WHERE im_task_id='tsk_report_due'");
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET report_attempts=3 WHERE platform_task_id='tsk_report_due'");
         f.task(binding.getId(), "tsk_report_waiting", STATUS_REPORT_FAILED, NOW.minusMinutes(5), NOW.minusSeconds(30));
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET report_attempts=1 WHERE im_task_id='tsk_report_waiting'");
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET report_attempts=1 WHERE platform_task_id='tsk_report_waiting'");
 
         tick();
 
@@ -384,9 +384,9 @@ class ImTaskServiceTest {
 
     @Test
     void tasksThePlatformStoppedWaitingForAreExpiredAndAudited() {
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         AgentImTaskEntity stale = f.task(binding.getId(), "tsk_stale", STATUS_RECEIVED, null, NOW.minusMinutes(6));
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET im_accept_before=? WHERE id=?", NOW.minusSeconds(30), stale.getId());
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET platform_accept_before=? WHERE id=?", NOW.minusSeconds(30), stale.getId());
         f.task(binding.getId(), "tsk_waiting", STATUS_RECEIVED, null, NOW);
 
         tick();
@@ -401,7 +401,7 @@ class ImTaskServiceTest {
 
     @Test
     void withoutAProcessorEverythingUpToAcceptingStillWorksAndReconcileSkipsSafely() {
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         platform.tasks(ImFakePlatform.task("tsk_1", "shihao", "石浩", "在吗")).accept("tsk_1");
         f.task(binding.getId(), "tsk_stuck", STATUS_ACCEPTED, NOW.minusMinutes(2), NOW.minusMinutes(2));
         queued(binding, "tsk_done", "COMPLETED");
@@ -419,7 +419,7 @@ class ImTaskServiceTest {
     @Test
     void settlingARunHandsItsTaskToTheProcessor() {
         withProcessor();
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         queued(binding, "tsk_done", "COMPLETED");
 
         service.settle("run-tsk_done");
@@ -433,7 +433,7 @@ class ImTaskServiceTest {
     @Test
     @SuppressWarnings("unchecked")
     void theProcessorIsTakenFromTheContainerOnlyWhenAnImplementationIsRegistered() {
-        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         queued(binding, "tsk_done", "COMPLETED");
         queued(binding, "tsk_crashed", "FAILED");
         ObjectProvider<ImTaskProcessor> container = mock(ObjectProvider.class);
@@ -457,21 +457,21 @@ class ImTaskServiceTest {
     @Test
     void aRejectedTokenStopsHeartbeatAndPollingAndNotifiesManagersOnce() {
         withProcessor();
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         // 上一次心跳在 13 秒前：超过 15 × 0.8 = 12 秒，这一轮该发心跳了
-        f.bindings.markOnline(f.bindings.findByImAgentId(IM_AGENT).getId(), NOW.minusSeconds(13));
+        f.bindings.markOnline(f.bindings.findByImAgentId(PLATFORM_AGENT).getId(), NOW.minusSeconds(13));
         platform.route("POST", "/agent/v1/heartbeat",
                 recorded -> Reply.json(401, "{\"error\":{\"code\":\"UNAUTHORIZED\",\"message\":\"revoked\"}}"));
 
         tick();
 
-        AgentImBindingEntity binding = f.bindings.findByImAgentId(IM_AGENT);
+        AgentImBindingEntity binding = f.bindings.findByImAgentId(PLATFORM_AGENT);
         assertEquals(STATUS_TOKEN_INVALID, binding.getStatus(), "平台返回 401 后绑定变为 TOKEN_INVALID");
         assertEquals(Boolean.FALSE, binding.getImOnline());
         assertEquals(List.of(HEARTBEAT), platform.requests.stream().map(r -> r.method() + " " + r.path()).toList(),
                 "心跳被拒后这一轮不再拉任务");
-        verify(f.notifications, times(1)).createSystemNotification(eq("admin"), eq("IM_AGENT"), any(), any(), isNull(),
-                isNull(), startsWith("im-token-invalid-"));
+        verify(f.notifications, times(1)).createSystemNotification(eq("admin"), eq("AGENT_INTEGRATION_AGENT"), any(), any(), isNull(),
+                isNull(), startsWith("agent-integration-token-invalid-"));
 
         platform.forgetRequests();
         tick();
@@ -482,18 +482,18 @@ class ImTaskServiceTest {
 
     @Test
     void aRejectedTokenWhilePollingStopsTheBindingToo() {
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         platform.route("GET", "/agent/v1/tasks", recorded -> Reply.json(403, "{\"error\":{\"code\":\"FORBIDDEN\",\"message\":\"revoked\"}}"));
 
         tick();
 
-        assertEquals(STATUS_TOKEN_INVALID, f.bindings.findByImAgentId(IM_AGENT).getStatus(), "403 同样算密钥失效");
+        assertEquals(STATUS_TOKEN_INVALID, f.bindings.findByImAgentId(PLATFORM_AGENT).getStatus(), "403 同样算密钥失效");
         verify(f.notifications, times(1)).createSystemNotification(eq("admin"), any(), any(), any(), any(), any(), any());
     }
 
     @Test
     void platformOutagesBackOffExponentiallyAndRecover() {
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
         AtomicBoolean down = new AtomicBoolean(true);
         platform.route("POST", "/agent/v1/heartbeat", recorded -> down.get()
                 ? Reply.json(500, "{\"error\":{\"code\":\"INTERNAL\",\"message\":\"boom\"}}")
@@ -501,7 +501,7 @@ class ImTaskServiceTest {
 
         tick();                                                   // 0 秒：第 1 次失败，退避 2 秒
         assertEquals(1, count(HEARTBEAT));
-        assertEquals(Boolean.FALSE, f.bindings.findByImAgentId(IM_AGENT).getImOnline());
+        assertEquals(Boolean.FALSE, f.bindings.findByImAgentId(PLATFORM_AGENT).getImOnline());
         tick();                                                   // 1 秒：退避中
         assertEquals(1, count(HEARTBEAT));
         tick();                                                   // 2 秒：第 2 次失败，退避 4 秒
@@ -518,18 +518,18 @@ class ImTaskServiceTest {
         down.set(false);
         tick();                                                   // 14 秒：恢复
         assertEquals(4, count(HEARTBEAT));
-        assertEquals(Boolean.TRUE, f.bindings.findByImAgentId(IM_AGENT).getImOnline());
-        assertEquals(NOW.plusSeconds(14), f.bindings.findByImAgentId(IM_AGENT).getLastHeartbeatAt());
+        assertEquals(Boolean.TRUE, f.bindings.findByImAgentId(PLATFORM_AGENT).getImOnline());
+        assertEquals(NOW.plusSeconds(14), f.bindings.findByImAgentId(PLATFORM_AGENT).getLastHeartbeatAt());
     }
 
     @Test
     void aBindingWhoseTokenCannotBeDecryptedIsTreatedAsTokenInvalid() {
-        f.bound(f.agent("周报助手", "shihao", true, "说明"), IM_AGENT, null);
-        f.db.jdbc.update("UPDATE pm_agent_im_binding SET im_token_encrypted=? WHERE im_agent_id=?", "mcp:v1:not-a-real-cipher", IM_AGENT);
+        f.bound(f.agent("周报助手", "shihao", true, "说明"), PLATFORM_AGENT, null);
+        f.db.jdbc.update("UPDATE pm_agent_integration_binding SET platform_token_encrypted=? WHERE platform_agent_id=?", "mcp:v1:not-a-real-cipher", PLATFORM_AGENT);
 
         tick();
 
-        assertEquals(STATUS_TOKEN_INVALID, f.bindings.findByImAgentId(IM_AGENT).getStatus());
+        assertEquals(STATUS_TOKEN_INVALID, f.bindings.findByImAgentId(PLATFORM_AGENT).getStatus());
         assertTrue(platform.requests.isEmpty(), "解不开密钥就不发请求");
     }
 
@@ -538,27 +538,27 @@ class ImTaskServiceTest {
     @Test
     void taskPageIsNewestFirstWithClippedTextAndResolvedNames() {
         String agentId = f.agent("周报助手", "shihao", true, "说明");
-        AgentImBindingEntity binding = f.bound(agentId, IM_AGENT, null);
+        AgentImBindingEntity binding = f.bound(agentId, PLATFORM_AGENT, null);
         f.task(binding.getId(), "tsk_old", STATUS_REPORTED, NOW.minusMinutes(30), NOW.minusMinutes(29));
         AgentImTaskEntity longText = f.task(binding.getId(), "tsk_new", STATUS_ACCEPTED, NOW.minusMinutes(1), NOW);
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET trigger_text=? WHERE id=?", "长".repeat(500), longText.getId());
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET trigger_text=? WHERE id=?", "长".repeat(500), longText.getId());
         AgentImTaskEntity stranger = f.task(binding.getId(), "tsk_middle", STATUS_REJECTED, NOW.minusMinutes(10), NOW.minusMinutes(10));
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET requester_username=NULL, sender_display_name='张三', "
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET requester_username=NULL, sender_display_name='张三', "
                 + "failure_code='UNMAPPED_REQUESTER' WHERE id=?", stranger.getId());
 
         var page = service.listTasks(agentId, "shihao", 1, 2);
 
         assertEquals(3, page.total());
-        assertEquals(List.of("tsk_new", "tsk_middle"), page.items().stream().map(item -> item.imTaskId()).toList(), "新的在前");
+        assertEquals(List.of("tsk_new", "tsk_middle"), page.items().stream().map(item -> item.platformTaskId()).toList(), "新的在前");
         var newest = page.items().getFirst();
         assertEquals(200, newest.triggerText().length(), "triggerText 截到 200 字");
         assertEquals("shihao", newest.requesterUserName());
         assertEquals("石浩", newest.requesterDisplayName(), "WorkHub 账号的显示名");
-        assertEquals("grp_workhub", newest.imGroupId());
-        assertEquals("WorkHub分身联调测试", newest.imGroupName(), "群名取自平台此刻的 /me");
+        assertEquals("grp_workhub", newest.platformGroupId());
+        assertEquals("WorkHub分身联调测试", newest.platformGroupName(), "群名取自平台此刻的 /me");
         assertEquals(STATUS_ACCEPTED, newest.status());
         assertEquals(NOW.minusMinutes(1), newest.acceptedAt());
-        assertEquals("张三", page.items().get(1).requesterDisplayName(), "没对应上时是 IM 里的显示名");
+        assertEquals("张三", page.items().get(1).requesterDisplayName(), "没对应上时是接入平台里的显示名");
         assertEquals("UNMAPPED_REQUESTER", page.items().get(1).failureCode());
 
         assertEquals(1, service.listTasks(agentId, "shihao", 2, 2).items().size());
@@ -624,6 +624,6 @@ class ImTaskServiceTest {
         AgentImTaskEntity task = f.task(binding.getId(), imTaskId, STATUS_QUEUED, NOW.minusMinutes(30), NOW.minusMinutes(30));
         f.db.jdbc.update("INSERT INTO pm_agent_run (id, agent_id, status) VALUES (?, ?, ?)", "run-" + imTaskId,
                 binding.getAgentId(), runStatus);
-        f.db.jdbc.update("UPDATE pm_agent_im_task SET run_id=? WHERE id=?", "run-" + imTaskId, task.getId());
+        f.db.jdbc.update("UPDATE pm_agent_integration_task SET run_id=? WHERE id=?", "run-" + imTaskId, task.getId());
     }
 }

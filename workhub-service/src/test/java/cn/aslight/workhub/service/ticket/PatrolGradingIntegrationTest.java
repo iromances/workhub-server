@@ -55,7 +55,8 @@ class PatrolGradingIntegrationTest extends PatrolClosedLoopTestBase {
                     requested_by VARCHAR(100), configuration_json TEXT, specification_json TEXT, provider_binding_json TEXT,
                     status VARCHAR(32), step_count INT, elapsed_millis BIGINT, cancel_requested BIT, owner_token VARCHAR(64),
                     lease_until DATETIME(6), external_handle TEXT, result_text TEXT, error_message TEXT, version BIGINT,
-                    created_at DATETIME(6), updated_at DATETIME(6), conversation_id VARCHAR(36), message_id VARCHAR(36), tool_token VARCHAR(64))
+                    created_at DATETIME(6), updated_at DATETIME(6), conversation_id VARCHAR(36), message_id VARCHAR(36), tool_token VARCHAR(64),
+                    ai_credential_json TEXT)
                 """);
         jdbc.execute("""
                 CREATE TABLE pm_agent_event(id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36), event_key VARCHAR(128),
@@ -154,7 +155,7 @@ class PatrolGradingIntegrationTest extends PatrolClosedLoopTestBase {
         assertEquals(first.plusMinutes(10), current.getRespondDueAt());
         verify(sender, times(2)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
         var scope = new IterationTicketFilter("BL000012", "PROD", null, "P0", "AGENT_PATROL", null, null, null, false, true, false);
-        assertEquals(ticket.getId(), tickets.list(null, scope, 1, 10).items().getFirst().id());
+        assertEquals(ticket.getId(), tickets.list(null, scope, null, 1, 10).items().getFirst().id());
         assertEquals(1, new TicketDashboardService(ticketMapper, clock, ZoneOffset.UTC)
                 .overview("BL000012", "PROD", "AGENT_PATROL", false).respondOverdueTotal());
     }

@@ -47,7 +47,10 @@ public interface SignalRowMapper {
             """)
     int updateMergeResult(@Param("ids") List<Long> ids, @Param("fingerprint") String fingerprint, @Param("incidentId") Long incidentId);
 
-    /** 同范围同指纹的原始信号行（事件详情用），按时间倒序。 */
+    @Select("SELECT " + COLUMNS + " FROM ops_system_alert_event WHERE incident_id = #{id} ORDER BY id DESC LIMIT #{limit}")
+    List<SignalRowEntity> findByIncident(@Param("id") long id, @Param("limit") int limit);
+
+    /** 同范围同指纹的原始信号行，按时间倒序。 */
     @Select("SELECT " + COLUMNS + """
               FROM ops_system_alert_event
              WHERE business_line_code = #{line} AND environment_code = #{environment} AND fingerprint = #{fingerprint}

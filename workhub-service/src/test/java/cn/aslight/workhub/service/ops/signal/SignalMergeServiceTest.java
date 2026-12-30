@@ -56,7 +56,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         var fp = fingerprint("log", "同一错误", STACK);
         var first = incidentMapper.findOpen(LINE, ENV, fp);
         assertEquals(nowUtc().minusMinutes(18), first.getFirstSeenAt());
-        incidentMapper.stop(first.getId(), nowUtc());
+        incidentMapper.stop(first.getId(), nowUtc(), "tester", "已解决", nowUtc(), "MANUAL");
         clock.advance(120);
         signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
@@ -157,7 +157,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         SignalIncidentEntity first = incidentMapper.list(LINE, ENV, null, null, null, null, 10, 0).getFirst();
         queries.dismiss(first.getId(), "业务校验报错，不是故障", "ops");
         assertEquals(SignalSupport.CATEGORY_NOISE, dictionaryMapper.find(LINE, ENV, SERVICE, first.getFingerprint()).getCategory());
-        assertEquals(SignalSupport.DISMISSED, incidentMapper.findById(first.getId()).getStatus());
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(first.getId()).getStatus());
 
         signal(LINE, SERVICE, "cn.demo.PayService", "订单 999 扣款失败", STACK, null);
         signal(LINE, SERVICE, "cn.demo.PayService", "订单 777 扣款失败", STACK, null);
@@ -222,8 +222,8 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         merge.ingest();
 
         SignalIncidentEntity incident = incidentMapper.findOpen(LINE, ENV, fp);
-        assertEquals(SignalSupport.REASON_NONE, incident.getReason(), "核实过的指纹在 24 小时内再出现不算新问题");
-        assertFalse(incident.getPendingDispatch());
+        assertEquals(SignalSupport.REASON_RECURRENT, incident.getReason(), "停止之后再次出现应派人核实复现");
+        assertTrue(incident.getPendingDispatch());
         assertNotNull(incident.getPreviousIncidentId(), "新事件关联前序事件");
     }
 
@@ -267,7 +267,8 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
 
     @Test
     void stopMinutesOfAConfigForAllLinesApplyToEveryLineItCovers() {
-        // 两行都停用：这些范围不参与分发，事件保持活跃；停止时间照配置算
+        // 没有专属恢复依据的第三方日志仍遵守静默配置。
+        jdbc.update("UPDATE ops_signal_source SET enabled = 1 WHERE source_code = 'SENTRY'");
         SignalConfigEntity own = configRow(LINE, ENV);
         own.setEnabled(false);
         configMapper.insert(own);
@@ -275,8 +276,8 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         shared.setEnabled(false);
         shared.setStopMinutes(10);
         configMapper.insert(shared);
-        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
-        long other = signal(OTHER_LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        long id = signal(LINE, ENV, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null, "SENTRY", LocalDateTime.ofInstant(clock.instant(), java.time.ZoneId.systemDefault()));
+        long other = signal(OTHER_LINE, ENV, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null, "SENTRY", LocalDateTime.ofInstant(clock.instant(), java.time.ZoneId.systemDefault()));
         merge.ingest();
         long firstId = rowMapper.findById(id).getIncidentId();
         long otherId = rowMapper.findById(other).getIncidentId();
@@ -329,72 +330,112 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void incidentStopsAfterThirtyQuietMinutesAndANewOneLinksToIt() {
-        String fp = fingerprint("cn.demo.PayService", "订单 123 扣款失败", STACK);
-        long id = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+    void elkRequiresExplicitResolutionAndImmediateRecurrenceLinksThePreviousRound() {
+        long row = signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
-        long firstId = rowMapper.findById(id).getIncidentId();
-
-        clock.advance(29 * 60);
+        long firstId = rowMapper.findById(row).getIncidentId();
+        assertEquals("DISCOVERED", queries.incident(firstId).incident().phase());
+        clock.advance(8 * 24 * 3600);
         merge.ingest();
         assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(firstId).getStatus());
-        clock.advance(2 * 60);
+        var stopped = queries.resolve(firstId, "修复上线并验证", "dev");
+        assertEquals("STOPPED", stopped.phase());
+        assertEquals("dev", stopped.stoppedBy());
+        assertEquals("MANUAL", stopped.disposition());
+        assertEquals(nowUtc(), stopped.stoppedAt());
+        assertEquals("修复上线并验证", queries.resolve(firstId, "重试", "other").stopReason());
+        clock.advance(1);
+        long second = signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
-        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(firstId).getStatus(), "连续 30 分钟没有新信号即已停止");
-
-        long second = signal(LINE, SERVICE, "cn.demo.PayService", "订单 123 扣款失败", STACK, null);
+        var next = incidentMapper.findById(rowMapper.findById(second).getIncidentId());
+        assertEquals("RECURRENT", next.getPhase());
+        assertEquals(1, queries.incidents(LINE, ENV, "RECURRENT", null, null, null, 1, 20).total());
+        assertEquals(firstId, next.getPreviousIncidentId());
+        assertEquals(firstId, incidentMapper.findById(firstId).getActiveKey());
+        assertEquals(1, next.getRecurrenceCount());
+        clock.advance(25 * 3600);
+        signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
-        SignalIncidentEntity next = incidentMapper.findById(rowMapper.findById(second).getIncidentId());
-        assertEquals(firstId, next.getPreviousIncidentId(), "再次出现新建事件并关联前序事件");
-        assertEquals(firstId, incidentMapper.findById(firstId).getActiveKey(), "前序事件让出同范围同指纹的位置");
+        assertEquals("ACTIVE", queries.incident(next.getId()).incident().phase());
+        assertEquals(0, queries.incidents(LINE, ENV, "RECURRENT", null, null, null, 1, 20).total());
+        assertEquals(1, queries.incidents(LINE, ENV, "LIVE", null, null, null, 1, 20).total());
+        queries.resolve(next.getId(), "已修复", "dev");
+        clock.advance(3);
+        long third = signal(LINE, SERVICE, "log", "同一错误", STACK, null);
+        merge.ingest();
+        assertEquals(2, incidentMapper.findById(rowMapper.findById(third).getIncidentId()).getRecurrenceCount());
     }
 
     @Test
-    void aFingerprintThatCameBackWithinADayIsNoLongerCutAtTheStopTime() {
-        // v1.14：开发库里「您的银行卡已签约」一天被切成 13 段。24 小时内回来过的，后面不再切
-        String message = "订单 123 扣款失败";
-        long first = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+    void backfilledObservationsDoNotReopenOrPolluteTheNextRound() {
+        var local = LocalDateTime.ofInstant(clock.instant(), java.time.ZoneId.systemDefault());
+        long first = signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
-        long firstId = rowMapper.findById(first).getIncidentId();
-        clock.advance(45 * 60);
+        long id = rowMapper.findById(first).getIncidentId();
+        queries.resolve(id, "确认已解决", "ops");
+        clock.advance(60);
+        long late = signal(LINE, ENV, SERVICE, "log", "同一错误", STACK, null, "ELK", local.minusMinutes(1));
+        long second = signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
-        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(firstId).getStatus(), "第一段照旧：30 分钟没有新信号就停止");
-
-        long second = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+        assertEquals(id, rowMapper.findById(late).getIncidentId());
+        long next = rowMapper.findById(second).getIncidentId();
+        assertTrue(next != id);
+        signal(LINE, ENV, SERVICE, "log", "同一错误", STACK, null, "ELK", local);
         merge.ingest();
-        long secondId = rowMapper.findById(second).getIncidentId();
-        assertTrue(secondId != firstId);
-        assertEquals(firstId, incidentMapper.findById(secondId).getPreviousIncidentId());
-
-        clock.advance(3 * 60 * 60);
-        merge.ingest();
-        assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(secondId).getStatus(), "24 小时内回来过：安静 3 小时仍是同一段");
-        long third = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
-        merge.ingest();
-        assertEquals(secondId, rowMapper.findById(third).getIncidentId(), "后来的信号累加进这一段，不再新建事件");
-        assertEquals(2, count("ops_signal_incident"));
-
-        clock.advance(24 * 60 * 60 + 60);
-        merge.ingest();
-        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(secondId).getStatus(), "最后一次出现后 24 小时没有新信号才停止");
+        assertEquals(1, incidentMapper.findById(next).getSignalCount());
+        assertEquals(1, queries.incident(next).signals().size());
+        assertEquals(0, queries.incident(id).history().size());
     }
 
     @Test
-    void aFingerprintThatWasAwayForMoreThanADayIsCutAtTheStopTimeAgain() {
-        String message = "订单 123 扣款失败";
-        signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+    void aSkippedMergeRoundStillRecognizesFiveLowMinutesAfterAnIdleSpike() {
+        for (int i = 0; i < 51; i++) signal(LINE, SERVICE, "log", "连续五分钟未再新增", STACK, null);
         merge.ingest();
-        clock.advance(31 * 60);
+        var event = incidentMapper.list(LINE, ENV, "SPIKE", null, null, null, 1, 0).getFirst();
+        clock.advance(15 * 60);
         merge.ingest();
-        clock.advance(24 * 60 * 60); // 安静了一整天再回来
+        assertEquals("FALLING", incidentMapper.findById(event.getId()).getPhase());
+        assertEquals("ACTIVE", incidentMapper.findById(event.getId()).getStatus());
+    }
 
-        long second = signal(LINE, SERVICE, "cn.demo.PayService", message, STACK, null);
+    @Test
+    void spikeCountsMergedMinuteBucketsAndFallsOnlyAfterFiveContinuousLowMinutes() {
+        for (int i = 0; i < 50; i++) signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
-        SignalIncidentEntity next = incidentMapper.findById(rowMapper.findById(second).getIncidentId());
-        assertNotNull(next.getPreviousIncidentId(), "仍关联上一个事件");
-        clock.advance(31 * 60);
+        var id = incidentMapper.list(LINE, ENV, "LIVE", null, null, null, 1, 0).getFirst().getId();
+        assertEquals("ACTIVE", queries.incident(id).incident().phase());
+        signal(LINE, SERVICE, "log", "同一错误", STACK, null);
         merge.ingest();
-        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(next.getId()).getStatus(), "离开超过 24 小时才回来的，按停止时间切");
+        assertEquals(51, incidentMapper.findById(id).getPeakPerMinute());
+        assertEquals(0, queries.incidents(LINE, ENV, "LIVE", null, null, null, 1, 20).total());
+        assertEquals(1, queries.incidents(LINE, ENV, "ACTIVE", null, null, null, 1, 20).total());
+        assertEquals("SPIKE", queries.incident(id).incident().phase());
+        clock.advance(10 * 60);
+        merge.ingest();
+        clock.advance(299);
+        merge.ingest();
+        assertEquals("SPIKE", queries.incident(id).incident().phase());
+        for (int i = 0; i < 26; i++) signal(LINE, SERVICE, "log", "同一错误", STACK, null);
+        merge.ingest();
+        assertNull(incidentMapper.findById(id).getBelowSince());
+        clock.advance(10 * 60);
+        merge.ingest();
+        clock.advance(300);
+        merge.ingest();
+        var falling = queries.incident(id).incident();
+        assertEquals("FALLING", falling.phase());
+        assertEquals(0, queries.incidents(LINE, ENV, "LIVE", null, null, null, 1, 20).total());
+        assertEquals("ACTIVE", falling.status());
+        assertEquals(nowUtc(), falling.fellAt());
+        assertEquals(1, queries.incidents(LINE, ENV, "FALLING", null, null, null, 1, 20).total());
+        clock.advance(3600);
+        signal(LINE, SERVICE, "log", "同一错误", STACK, null);
+        merge.ingest();
+        assertEquals("FALLING", queries.incident(id).incident().phase());
+        for (int i = 0; i < 50; i++) signal(LINE, SERVICE, "log", "同一错误", STACK, null);
+        merge.ingest();
+        assertEquals(2, queries.incident(id).incident().spikeCount());
+        assertEquals("SPIKE", queries.incident(id).incident().phase());
     }
 
     @Test

@@ -3,10 +3,18 @@ package cn.aslight.workhub.service.system;
 import cn.aslight.workhub.dao.system.SysUserMapper;
 import cn.aslight.workhub.integration.wecom.WecomContactClient;
 import cn.aslight.workhub.model.system.SysUserEntity;
+import cn.aslight.workhub.model.system.WecomCandidateResponse;
 import cn.aslight.workhub.model.system.WecomLinkResponse;
 import org.springframework.stereotype.Service;
 
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -28,6 +36,7 @@ public class WecomUserLinkService {
     private final SysConfigService settings;
     private final WecomContactClient client;
     private final SysUserMapper userMapper;
+    private ProfileCache profileCache;
 
     public WecomUserLinkService(SysConfigService settings, WecomContactClient client, SysUserMapper userMapper) {
         this.settings = settings;
@@ -48,6 +57,59 @@ public class WecomUserLinkService {
         }
         requireAvailable(userid, userId);
         return WecomLinkResponse.linked(userid);
+    }
+
+    /**
+     * 账号列表的只读补充。每次先按本地账号主键核对绑定与镜像状态。只承认明确返回的在职成员，
+     * 不把无权查看、缺失或接口失败当成离职，也不向成员镜像写入数据触发首次全公司同步。
+     */
+    public List<WecomCandidateResponse> linkedProfiles(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        if (ids.size() > 100 || ids.stream().anyMatch(id -> id == null || id <= 0)) {
+            throw new IllegalArgumentException("每次只能查询一页账号的企微资料");
+        }
+        List<String> links = userMapper.findLinkedUseridsWithoutMirror(ids);
+        if (links.isEmpty()) {
+            return List.of();
+        }
+        Credential credential = findCredential();
+        if (credential == null) {
+            return List.of();
+        }
+        Map<String, WecomCandidateResponse> profiles = profilesForPage(credential, Set.copyOf(links));
+        return links.stream().map(profiles::get).filter(Objects::nonNull).toList();
+    }
+
+    /** 至多保留一页已绑定的在职资料。并发请求相同页面时只读一次企微，凭据变化时不复用。 */
+    private synchronized Map<String, WecomCandidateResponse> profilesForPage(Credential credential, Set<String> links) {
+        byte[] key = WecomContactClient.credentialFingerprint(credential.corpId(), credential.secret());
+        if (profileCache != null && Instant.now().isBefore(profileCache.until())
+                && MessageDigest.isEqual(key, profileCache.fingerprint()) && profileCache.links().containsAll(links)) {
+            return profileCache.profiles();
+        }
+        var departments = client.departments(credential.corpId(), credential.secret()).stream()
+                .sorted(Comparator.comparingInt(WecomContactClient.Department::sortOrder)
+                        .thenComparing(WecomContactClient.Department::id))
+                .toList();
+        Map<String, WecomCandidateResponse> profiles = new HashMap<>();
+        for (var member : client.members(credential.corpId(), credential.secret())) {
+            if (!member.employed() || !links.contains(member.userid())) {
+                continue;
+            }
+            List<String> names = departments.stream()
+                    .filter(d -> member.departmentIds().contains(d.id()) || d.id().equals(member.mainDepartmentId()))
+                    .map(WecomContactClient.Department::name)
+                    .distinct().toList();
+            profiles.put(member.userid(), new WecomCandidateResponse(member.userid(), member.name(), member.position(), names));
+        }
+        profileCache = new ProfileCache(key, Instant.now().plusSeconds(120), links, Map.copyOf(profiles));
+        return profileCache.profiles();
+    }
+
+    private record ProfileCache(byte[] fingerprint, Instant until, Set<String> links,
+                                Map<String, WecomCandidateResponse> profiles) {
     }
 
     /** 与唯一键 uk_sys_user_wecom_userid 一致，占用检查不排除已删除账号；userId 为正在保存的账号，用于排除自身。 */

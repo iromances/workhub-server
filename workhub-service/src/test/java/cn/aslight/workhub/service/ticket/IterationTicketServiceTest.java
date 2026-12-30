@@ -9,6 +9,7 @@ import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
+import cn.aslight.workhub.model.agent.AgentReportRows;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentRunSpec;
 import cn.aslight.workhub.model.agent.AgentScope;
@@ -44,6 +45,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.mockito.ArgumentCaptor;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.sql.Connection;
 import java.time.Clock;
@@ -76,6 +78,7 @@ class IterationTicketServiceTest {
     private IterationTicketAutomationService automationMock;
     private NotificationService notifications;
     private AgentMapper agentMapper;
+    private AgentReportMapper reports;
     private AgentReportService reportService;
     private RepositoryBlameService blame;
     private DeveloperAccountMatcher accountMatcher;
@@ -169,6 +172,11 @@ class IterationTicketServiceTest {
                   updated_at TIMESTAMP NOT NULL
                 )
                 """);
+        // REQ-e28a2785：迁移 V20261225_010300 给工单表加的四个可空列（需求、轮次、用例、禅道缺陷号）
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN intake_id BIGINT");
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN test_round_id BIGINT");
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN test_case_id BIGINT");
+        jdbc.execute("ALTER TABLE pm_iteration_ticket ADD COLUMN zentao_bug_id VARCHAR(64)");
         jdbc.execute("""
                 CREATE TABLE pm_iteration_ticket_log (
                   id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -221,6 +229,7 @@ class IterationTicketServiceTest {
         automationMock = mock(IterationTicketAutomationService.class);
         notifications = mock(NotificationService.class);
         agentMapper = mock(AgentMapper.class);
+        reports = mock(AgentReportMapper.class);
         reportService = mock(AgentReportService.class);
         blame = mock(RepositoryBlameService.class);
         accountMatcher = mock(DeveloperAccountMatcher.class);
@@ -230,7 +239,7 @@ class IterationTicketServiceTest {
     private IterationTicketService newService(Clock withClock) {
         return new IterationTicketService(
                 ticketMapper, logMapper, lines, involvedSystemMapper, mock(UserMapper.class), agentMapper,
-                mock(AgentReportMapper.class), reportService, blame, accountMatcher, mock(AgentJenkinsPolicy.class),
+                reports, reportService, blame, accountMatcher, mock(AgentJenkinsPolicy.class),
                 automationMock, notifications, json, withClock);
     }
 
@@ -259,6 +268,22 @@ class IterationTicketServiceTest {
     }
 
     @Test
+    void testDefectsCarryTheTestSourceAndLinkBackToTheRoundCase() {
+        // REQ-e28a2785：测试轮次一键提的缺陷来源是 TEST_BUG，并记下是哪个需求、哪一轮、哪条用例提的
+        var created = service.createTestDefect(new IterationTicketCreateRequest("[测试缺陷] 登录失败", "P0", "BL000000", "TEST",
+                "冒烟测试失败", null, null, null, "dev1", "qa1", null, null, null, null, "workhub-server"),
+                303L, 5L, 77L, "qa1");
+
+        assertEquals("TEST_BUG", created.sourceType());
+        var row = jdbc.queryForMap("SELECT intake_id, test_round_id, test_case_id, test_owner, zentao_bug_id FROM pm_iteration_ticket WHERE id = ?", created.id());
+        assertEquals(303L, ((Number) row.get("INTAKE_ID")).longValue());
+        assertEquals(5L, ((Number) row.get("TEST_ROUND_ID")).longValue());
+        assertEquals(77L, ((Number) row.get("TEST_CASE_ID")).longValue());
+        assertEquals("qa1", row.get("TEST_OWNER"));
+        assertNull(row.get("ZENTAO_BUG_ID"), "还没推禅道时缺陷号为空");
+    }
+
+    @Test
     void manualLifecycleRunsPurelyManuallyWithoutExternalAutomation() {
         var created = service.createManual(new IterationTicketCreateRequest(
                 "ELK 采集任务滞留 RUNNING", "P1", "BL000000", "PROD",
@@ -280,7 +305,7 @@ class IterationTicketServiceTest {
                 null, "qa1", null, null,
                 false, null, "workhub-server", "fix/elk-running", null, "http://mr/1", "补充 finally 兜底",
                 "TEST", false, false, false, null, false, null, null,
-                false, null, null, false, null, null, null), "dev1");
+                false, null, null, false, null, null, null, null), "dev1");
         assertEquals("TESTING", testing.status());
         assertEquals("TEST", testing.testEnvCode());
         verifyNoInteractions(automationMock);
@@ -291,7 +316,7 @@ class IterationTicketServiceTest {
                 null, null, "pm1", null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, "回归 3 轮无滞留",
-                false, null, null, null, null, null, null), "qa1");
+                false, null, null, null, null, null, null, null), "qa1");
         assertEquals("PENDING_ACCEPTANCE", accept.status());
         assertEquals("PASS", accept.testResult());
 
@@ -301,7 +326,7 @@ class IterationTicketServiceTest {
                 null, null, null, "ops1",
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, "验收通过", null, null, null, null), "pm1");
+                null, null, "验收通过", null, null, null, null, null), "pm1");
         assertEquals("PENDING_RELEASE", release.status());
 
         // 5. 确认上线 → 已上线（默认手工）
@@ -310,7 +335,7 @@ class IterationTicketServiceTest {
                 null, null, null, null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, false, null, "v2026.12.14", "生产发布平稳"), "ops1");
+                null, null, null, false, null, "v2026.12.14", "生产发布平稳", null), "ops1");
         assertEquals("RELEASED", done.status());
         assertEquals("v2026.12.14", done.releaseVersion());
         assertNotNull(done.releasedAt());
@@ -398,7 +423,7 @@ class IterationTicketServiceTest {
                 "dev1", null, null, null,
                 true, "agent-dev", null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null), "admin");
+                null, null, null, null, null, null, null, null), "admin");
         assertTrue(developing.autoDevEnabled());
         assertEquals("conv-dev-1", developing.devConversationId());
         assertEquals("RUNNING", developing.devAiStatus());
@@ -416,7 +441,7 @@ class IterationTicketServiceTest {
                 null, "qa1", null, null,
                 null, null, null, "fix/mcp-param", "0123456789abcdef0123456789abcdef01234567", null, "已修",
                 "TEST", true, false, true, null, true, "jk-1", null,
-                null, null, null, null, null, null, null), "dev1");
+                null, null, null, null, null, null, null, null), "dev1");
         assertEquals("TESTING", testing.status());
         assertEquals("PASSED", testing.aiReviewStatus());
         assertEquals("ZT-999", testing.zentaoTestTaskNo());
@@ -430,7 +455,7 @@ class IterationTicketServiceTest {
                 null, null, "pm1", null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, "通过",
-                true, "agent-qa", null, null, null, null, null), "qa1");
+                true, "agent-qa", null, null, null, null, null, null), "qa1");
         assertTrue(accept.autoAcceptanceEnabled());
         assertEquals("conv-acc-1", accept.acceptanceConversationId());
 
@@ -444,7 +469,7 @@ class IterationTicketServiceTest {
                 null, null, null, null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, true, "agent-ops", "v1.2.3", "上线完成"), "ops1");
+                null, null, null, true, "agent-ops", "v1.2.3", "上线完成", null), "ops1");
         assertTrue(done.autoReleaseCheckEnabled());
         assertEquals("conv-ver-1", done.releaseCheckConversationId());
     }
@@ -623,7 +648,7 @@ class IterationTicketServiceTest {
         assertEquals("scf-order", t1.systemName());
         assertEquals("scf-order", t1.repoName());
         assertEquals("触发 F1", t1.problemSummary());
-        assertEquals("ELK：3 条 ERROR：F1", t1.evidenceSummary());
+        assertEquals("3 条 ERROR：F1", t1.evidenceSummary());
         assertEquals("原因 F1", t1.rootCause());
         assertEquals("建议 F1", t1.fixSuggestion());
         assertEquals("agent-patrol", t1.sourceAgentId());
@@ -664,6 +689,123 @@ class IterationTicketServiceTest {
         verify(agentMapper).insertEvent(event.capture());
         assertEquals(IterationTicketService.INGEST_EVENT_KEY, event.getValue().eventKey());
         assertEquals("REPORT_TICKETS_INGESTED", event.getValue().kind());
+    }
+
+    @Test
+    void onlyPatrolDetailsReadTheMatchingImpactAndMergeFollowsTheLatestReport() {
+        var first = finding("first", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-impact", null);
+        var report = report(finding("other", "P1", "VERIFIED", "RESOLVED", "SYSTEM_ALERT", "unrelated", null), first);
+        stubPatrolReport("before", "sig-impact", report);
+        assertEquals(1, service.ingestReport("before").created());
+        var id = ticketBySignature("sig-impact").getId();
+        clearInvocations(reportService);
+        var page = service.list(null, "BL000001", null, null, null, "AGENT_PATROL", null, null, null, false, 1, 20);
+        assertEquals(1, page.items().size());
+        assertNull(page.items().getFirst().impactSummary());
+        verifyNoInteractions(reportService);
+        assertEquals("影响 first", service.detail(id).impactSummary());
+
+        var latest = finding("last", "P1", "VERIFIED", "PARTIAL", "SYSTEM_ALERT", "sig-impact", null);
+        ((ObjectNode) latest).put("impact", "  经核实，未影响客户结算。 ");
+        stubPatrolReport("after", "sig-impact", report(latest));
+        assertEquals(1, service.ingestReport("after").merged());
+        assertEquals("经核实，未影响客户结算。", service.detail(id).impactSummary());
+        assertEquals("触发 first", ticketMapper.findById(id).getProblemSummary());
+        assertEquals("  经核实，未影响客户结算。 ", latest.path("impact").asText());
+    }
+
+    @Test
+    void missingMismatchedAmbiguousOrUnverifiedReportsCannotSupplyAnImpact() {
+        var target = finding("target", "P2", "VERIFIED", "OPEN", "ACCOUNTING", "impact", null);
+        var original = report(target);
+        stubPatrolReport("origin", "impact", original);
+        assertEquals(1, service.ingestReport("origin").created());
+        var id = ticketBySignature("impact").getId();
+        for (String failure : List.of("type", "scope", "signature", "unverified", "evidence", "duplicate", "empty", "missing")) {
+            var value = (ObjectNode) original.deepCopy();
+            var finding = (ObjectNode) value.at("/findings/0");
+            switch (failure) {
+                case "type" -> value.put("reportType", "CODE_REVIEW");
+                case "scope" -> value.putObject("scope").putArray("businessLines").add("BL000002");
+                case "signature" -> finding.put("signature", "other");
+                case "unverified" -> finding.put("verificationStatus", "INFERRED");
+                case "evidence" -> value.putArray("evidence");
+                case "duplicate" -> value.withArray("findings").add(finding.deepCopy().put("key", "another"));
+                case "empty" -> finding.put("impact", " ");
+                case "missing" -> value = null;
+            }
+            when(reportService.findingsForImpact("origin", "report-origin", "impact")).thenReturn(value);
+            assertNull(service.detail(id).impactSummary(), failure);
+        }
+    }
+
+    @Test
+    void gradedReportWithTheSameSignatureInTwoScopesUsesOnlyTheTicketsEvidence() {
+        var target = finding("this", "P2", "VERIFIED", "OPEN", "ACCOUNTING", "same", null);
+        stubPatrolReport("scoped", "same", report(target));
+        service.ingestReport("scoped");
+        var id = ticketBySignature("same").getId();
+        var other = (ObjectNode) finding("other", "P1", "VERIFIED", "OPEN", "ACCOUNTING", "same", null);
+        other.putObject("risk").put("businessLineCode", "BL000000").put("environmentCode", "TEST");
+        ((ObjectNode) target).putObject("risk").put("businessLineCode", "BL000001").put("environmentCode", "PROD");
+        var scoped = (ObjectNode) report(other, target);
+        scoped.put("schemaVersion", 3).put("reportId", "report-scoped");
+        var scope = scoped.putObject("scope");
+        scope.putArray("businessLines").add("BL000000").add("BL000001");
+        scope.putArray("environments").add("TEST").add("PROD");
+        when(reportService.findingsForImpact("scoped", "report-scoped", "same")).thenReturn(scoped);
+        assertEquals("影响 this", service.detail(id).impactSummary());
+        ((ObjectNode) scoped.at("/evidence/1")).put("environment", "TEST");
+        assertNull(service.detail(id).impactSummary());
+
+        clearInvocations(reportService);
+        jdbc.update("UPDATE pm_iteration_ticket SET source_type='AGENT_CHAT' WHERE id=?", id);
+        assertNull(service.detail(id).impactSummary());
+        jdbc.update("UPDATE pm_iteration_ticket SET source_type='AGENT_PATROL', source_report_id=NULL WHERE id=?", id);
+        assertNull(service.detail(id).impactSummary());
+        verifyNoInteractions(reportService);
+    }
+
+    private void stubPatrolReport(String runId, String signature, JsonNode value) {
+        patrolRun(runId, "COMPLETED", "BL000001", "conversation-" + runId);
+        String reportId = "report-" + runId;
+        ((ObjectNode) value).put("reportId", reportId);
+        when(reports.find(runId)).thenReturn(new AgentReportRows.Report(reportId, runId, "agent-patrol", 2, "INSPECTION",
+                "巡检", "结论", "ISSUES_FOUND", "{}", "[]", "event", "hash", LocalDateTime.now(clock)));
+        when(reportService.findings(runId)).thenReturn(value);
+        when(reportService.findingsForImpact(runId, reportId, signature)).thenReturn(value);
+    }
+
+    @Test
+    void ticketKeepsOnlyDistinctFactsOfItsFindingOnCreationAndMerge() {
+        var report = report(finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-facts", null),
+                finding("F2", "P1", "VERIFIED", "RESOLVED", "SYSTEM_ALERT", "other", null));
+        var evidence = (tools.jackson.databind.node.ArrayNode) report.path("evidence");
+        var first = (tools.jackson.databind.node.ObjectNode) evidence.get(0);
+        first.put("source", "run_readonly_query / db-prod.example.task_log")
+                .put("result", " 14 次调度失败。 ");
+        evidence.addObject().put("targetType", "CHECK").put("targetKey", "F1")
+                .put("source", "检查项").put("result", "不属于该问题");
+        evidence.addObject().put("targetType", "REPORT").put("source", "报告").put("result", "整份报告的结论");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", " ").put("result", "缺少来源的结果");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "空结果").put("result", " ");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "监测记录").put("result", "14 次调度失败。");
+        evidence.addObject().put("targetType", "FINDING").put("targetKey", "F1")
+                .put("source", "任务历史").put("result", "任务 94 未执行。");
+        when(reportService.findings(anyString())).thenReturn(report);
+        patrolRun("run-new", "COMPLETED", "BL000001", "conv-new");
+        assertEquals(1, service.ingestReport("run-new").created());
+        assertEquals("14 次调度失败。\n任务 94 未执行。", ticketBySignature("sig-facts").getEvidenceSummary());
+        assertEquals("run_readonly_query / db-prod.example.task_log", first.path("source").asText());
+        assertEquals(" 14 次调度失败。 ", first.path("result").asText());
+
+        first.put("result", "最近一次调度成功。");
+        patrolRun("run-merge", "COMPLETED", "BL000001", "conv-merge");
+        assertEquals(1, service.ingestReport("run-merge").merged());
+        assertEquals("最近一次调度成功。\n14 次调度失败。\n任务 94 未执行。", ticketBySignature("sig-facts").getEvidenceSummary());
     }
 
     @Test
@@ -796,18 +938,75 @@ class IterationTicketServiceTest {
         assertEquals("202610190007 订单限额", t3.introducer().relatedRequirement());
         assertEquals("数字员工「agent-patrol」巡检报告自动建单", t3.logs().getFirst().note());
 
-        verify(accountMatcher, times(2)).match(any(), any(), any());
+        verify(accountMatcher, never()).match(any(), any(), any());
         verify(notifications, never()).createSystemNotification(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void unassignedTicketUsesTheVerifiedCommitForItsExactLineAndKeepsAManualOwner() {
+        String hint = """
+                {"repository":"scf-order","file":"src/Order.java","line":88,"authorName":"report-user"}
+                """;
+        var withHint = report(finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-line", hint));
+        when(reportService.findings("initial")).thenReturn(report(
+                finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-line", null)));
+        when(reportService.findings("follow")).thenReturn(withHint);
+        when(reportService.findings("manual")).thenReturn(withHint);
+        for (var run : List.of("initial", "follow", "manual")) patrolRun(run, "COMPLETED", "BL000001", "conv-" + run);
+        var ranges = json.createObjectNode();
+        ranges.putArray("ranges").addObject().put("startLine", 88).put("endLine", 88).put("commit", SHA);
+        when(blame.blame("BL000001", "scf-order", "src/Order.java", 88, 88, null)).thenReturn(ranges);
+        when(blame.commitAuthor("BL000001", "scf-order", SHA)).thenReturn(Optional.of(
+                new RepositoryBlameService.CommitAuthor(SHA, "real-author", "dev@workhub.example", null, null)));
+        when(accountMatcher.match("real-author", "dev@workhub.example", "BL000001"))
+                .thenReturn(Optional.of(new UserIdentity("dev1", "研发", "dev@workhub.example")));
+        assertEquals(1, service.ingestReport("initial").created());
+        assertNull(ticketBySignature("sig-line").getDevOwner());
+        assertEquals(1, service.ingestReport("follow").merged());
+        var assigned = ticketBySignature("sig-line");
+        assertEquals("dev1", assigned.getDevOwner());
+        assertEquals(SHA, service.detail(assigned.getId()).introducer().commit());
+        assigned.setDevOwner("manual-owner");
+        ticketMapper.updateWithVersion(assigned);
+        assertEquals(1, service.ingestReport("manual").merged());
+        assertEquals("manual-owner", ticketBySignature("sig-line").getDevOwner());
+        verify(blame, times(1)).commitAuthor(any(), any(), any());
+    }
+
+    @Test
+    void confirmedClosureStopsTheSignalAndNewerEvidenceStartsASuccessor() {
+        var hook = mock(cn.aslight.workhub.service.ops.signal.SignalLifecycleService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "signalLifecycle", hook);
+        var issue = finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-recur", null);
+        when(reportService.findings("first")).thenReturn(report(issue));
+        patrolRun("first", "COMPLETED", "BL000001", "conv-first");
+        service.ingestReport("first");
+        var first = ticketBySignature("sig-recur");
+        var request = json.createObjectNode().put("expectedVersion", first.getVersion()).put("action", "CLOSE")
+                .put("note", "线上已验证").put("resolveSignal", true);
+        service.transition(first.getId(), json.treeToValue(request, IterationTicketTransitionRequest.class), "ops");
+        verify(hook).ticketResolved(any(), eq("ops"), contains("线上已验证"), any(), any());
+        var later = Clock.offset(clock, Duration.ofMinutes(1));
+        var fresh = report(issue);
+        ((tools.jackson.databind.node.ObjectNode) fresh.at("/evidence/0")).put("observedAt", later.instant().toString())
+                .put("environment", "PROD");
+        when(reportService.findings("next")).thenReturn(fresh);
+        patrolRun("next", "COMPLETED", "BL000001", "conv-next");
+        assertEquals(1, newService(later).ingestReport("next").created());
+        assertNotEquals(first.getId(), ticketBySignature("sig-recur").getId());
+        assertEquals("CLOSED", ticketMapper.findById(first.getId()).getStatus());
     }
 
     @Test
     void listFiltersByDeveloperAndUnassigned() {
         when(reportService.findings(anyString())).thenReturn(report(
                 finding("F1", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-assigned", """
-                        {"repository": "scf-order", "authorName": "cairui", "basis": "blame 结果"}
-                        """),
+                        {"repository": "scf-order", "commit": "%s", "authorName": "不可信姓名", "basis": "blame 结果"}
+                        """.formatted(SHA)),
                 finding("F2", "P1", "VERIFIED", "OPEN", "SYSTEM_ALERT", "sig-unassigned", null)));
         patrolRun("run-1", "COMPLETED", "BL000001", "conv-1");
+        when(blame.commitAuthor("BL000001", "scf-order", SHA)).thenReturn(Optional.of(
+                new RepositoryBlameService.CommitAuthor(SHA, "cairui", null, null, null)));
         when(accountMatcher.match("cairui", null, "BL000001")).thenReturn(Optional.of(new UserIdentity("cairui", "蔡锐", null)));
         service.ingestReport("run-1");
         service.createManual(new IterationTicketCreateRequest(
@@ -1101,7 +1300,7 @@ class IterationTicketServiceTest {
                 devOwner, testOwner, acceptanceOwner, releaseOwner,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null);
     }
 
     private static IterationTicketTransitionRequest txWithNote(long version, String action, String note) {
@@ -1110,6 +1309,6 @@ class IterationTicketServiceTest {
                 null, null, null, null,
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null);
     }
 }

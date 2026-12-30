@@ -1,0 +1,1 @@
+CREATE INDEX idx_transition_incident_time ON ops_monitor_status_transition(incident_id, created_at);

@@ -1,7 +1,7 @@
 package cn.aslight.workhub.service.im;
 
 /**
- * 调用 IM 平台失败（REQ-f28567e3）。category 说明是哪一类失败，调用方据此决定停用绑定、重查任务、稍后重试还是放弃。
+ * 调用接入平台失败（REQ-f28567e3）。category 说明是哪一类失败，调用方据此决定停用绑定、重查任务、稍后重试还是放弃。
  * 消息里不会出现分身密钥，也不带平台返回的原文，可以进日志；需要细节时读 status、remoteCode、remoteMessage。
  */
 public class ImAgentClientException extends RuntimeException {

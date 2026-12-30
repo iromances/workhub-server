@@ -3,8 +3,8 @@ package cn.aslight.workhub.model.im;
 import java.time.LocalDateTime;
 
 /**
- * 每一笔 IM 任务（REQ-f28567e3）。imTaskId 唯一，一个任务只处理一次。
- * 状态流转：RECEIVED 收到；REJECTED 发起人没对应上或没权限（已向 IM 报失败）；ACCEPTED 已接单；QUEUED 已发起轮次；
+ * 每一笔平台任务（REQ-f28567e3）。imTaskId 唯一，一个任务只处理一次。
+ * 状态流转：RECEIVED 收到；REJECTED 发起人没对应上或没权限（已向接入平台报失败）；ACCEPTED 已接单；QUEUED 已发起轮次；
  * COMPLETED、FAILED、EXPIRED 轮次已结束（EXPIRED 是过了平台给的时限）；REPORTED 已交回；REPORT_FAILED 交回失败待重试；
  * REPORT_ABANDONED 交回失败超过 24 小时、已放弃；DUPLICATE 别的实例已处理。
  * imAcceptBefore、imDeadlineAt 是平台给的截止时间；triggerText 是群消息原文，不要写日志。
@@ -26,9 +26,9 @@ public class AgentImTaskEntity {
 
     private Long id;
     private Long bindingId;
-    private String imTaskId;
-    private String imGroupId;
-    private String imGroupName;
+    private String platformTaskId;
+    private String platformGroupId;
+    private String platformGroupName;
     private String triggerMessageId;
     private Long triggerSeq;
     private String triggerText;
@@ -41,8 +41,8 @@ public class AgentImTaskEntity {
     private String runId;
     private String modelUsed;
     private String status;
-    private LocalDateTime imAcceptBefore;
-    private LocalDateTime imDeadlineAt;
+    private LocalDateTime platformAcceptBefore;
+    private LocalDateTime platformDeadlineAt;
     private LocalDateTime acceptedAt;
     private LocalDateTime completedAt;
     private String failureCode;
@@ -68,27 +68,27 @@ public class AgentImTaskEntity {
     }
 
     public String getImTaskId() {
-        return imTaskId;
+        return platformTaskId;
     }
 
     public void setImTaskId(String imTaskId) {
-        this.imTaskId = imTaskId;
+        this.platformTaskId = imTaskId;
     }
 
     public String getImGroupId() {
-        return imGroupId;
+        return platformGroupId;
     }
 
     public void setImGroupId(String imGroupId) {
-        this.imGroupId = imGroupId;
+        this.platformGroupId = imGroupId;
     }
 
     public String getImGroupName() {
-        return imGroupName;
+        return platformGroupName;
     }
 
     public void setImGroupName(String imGroupName) {
-        this.imGroupName = imGroupName;
+        this.platformGroupName = imGroupName;
     }
 
     public String getTriggerMessageId() {
@@ -188,19 +188,19 @@ public class AgentImTaskEntity {
     }
 
     public LocalDateTime getImAcceptBefore() {
-        return imAcceptBefore;
+        return platformAcceptBefore;
     }
 
     public void setImAcceptBefore(LocalDateTime imAcceptBefore) {
-        this.imAcceptBefore = imAcceptBefore;
+        this.platformAcceptBefore = imAcceptBefore;
     }
 
     public LocalDateTime getImDeadlineAt() {
-        return imDeadlineAt;
+        return platformDeadlineAt;
     }
 
     public void setImDeadlineAt(LocalDateTime imDeadlineAt) {
-        this.imDeadlineAt = imDeadlineAt;
+        this.platformDeadlineAt = imDeadlineAt;
     }
 
     public LocalDateTime getAcceptedAt() {

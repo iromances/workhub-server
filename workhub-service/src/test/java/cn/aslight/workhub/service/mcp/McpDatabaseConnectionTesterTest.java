@@ -42,7 +42,7 @@ class McpDatabaseConnectionTesterTest {
 
         assertTrue(result.success());
         assertEquals("BASTION", result.connectionMode());
-        assertEquals("经堡垒机连接数据库成功", result.message());
+        assertEquals("经 SSH 隧道连接数据库成功", result.message());
     }
 
     @Test
@@ -64,9 +64,24 @@ class McpDatabaseConnectionTesterTest {
     }
 
     @Test
+    void actualProbeKeepsAdminWordingWhenTunnelReportsAuthenticationFailure() {
+        try (var tunnels = mockStatic(SshTunnel.class)) {
+            tunnels.when(() -> SshTunnel.open(any(DatabaseTarget.class)))
+                    .thenThrow(new IOException("SSH 隧道认证失败"));
+
+            var result = new McpDatabaseConnectionTester().test(input(
+                    new McpDatabaseConnectionTester.Bastion("bastion", 22, "ops", "ssh-password", null)));
+
+            assertFalse(result.success());
+            assertEquals("BASTION", result.failureStage());
+            assertEquals("SSH 隧道认证失败", result.message(), "隧道层报认证失败时保留具体原因，不退成笼统的“SSH 隧道建立失败”");
+        }
+    }
+
+    @Test
     void test_shouldDistinguishBastionAndDatabaseFailures() {
         McpDatabaseConnectionTester bastionTester = new McpDatabaseConnectionTester(input -> {
-            throw new McpDatabaseConnectionTester.ProbeException("BASTION", "堡垒机认证失败", null);
+            throw new McpDatabaseConnectionTester.ProbeException("BASTION", "SSH 隧道认证失败", null);
         });
         McpDatabaseConnectionTester databaseTester = new McpDatabaseConnectionTester(input -> {
             throw new SQLException("Access denied for user");
@@ -79,7 +94,7 @@ class McpDatabaseConnectionTesterTest {
 
         assertFalse(bastionResult.success());
         assertEquals("BASTION", bastionResult.failureStage());
-        assertEquals("堡垒机认证失败", bastionResult.message());
+        assertEquals("SSH 隧道认证失败", bastionResult.message());
         assertFalse(databaseResult.success());
         assertEquals("DATABASE", databaseResult.failureStage());
         assertEquals("数据库认证失败", databaseResult.message());

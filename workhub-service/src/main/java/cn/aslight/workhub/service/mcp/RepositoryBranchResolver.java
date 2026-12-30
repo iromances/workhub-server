@@ -29,6 +29,8 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static cn.aslight.workhub.model.intake.IntakeTestDeployment.environmentParameter;
+
 /** 员工 MCP 排查的分支选择。只使用已授权的项目身份和服务端记录，不触发提测或构建。 */
 @Service
 public class RepositoryBranchResolver {
@@ -67,7 +69,7 @@ public class RepositoryBranchResolver {
         }
         Binding target = binding(businessLineCode, environmentCode, projectPath, bindingId);
         if (target == null && (intakeId == null || bindingId != null)) {
-            throw new IllegalArgumentException("无法唯一定位测试发布目标，请核对业务线、环境、仓库和绑定编号，或指定需求。");
+            throw unresolved(businessLineCode, environmentCode, projectPath);
         }
         if (intakeId != null) {
             String branch = developmentBranch(businessLineCode, projectPath, intakeId, target);
@@ -143,26 +145,43 @@ public class RepositoryBranchResolver {
                 && (name.equals(s.systemName()) || (group + "/" + name).equals(s.pathWithNamespace())));
     }
 
-    private Binding binding(String lineCode, String environment, String project, String bindingId) {
+    /** 同一业务线、环境、仓库下已启用的绑定；不区分绑定编号时可能有多个。 */
+    private List<Binding> candidates(String lineCode, String environment, String project) {
         String raw = configs.findPlainValue("intake.testDeploy", "bindings");
-        if (raw == null || raw.isBlank()) return null;
+        if (raw == null || raw.isBlank()) return List.of();
         try {
             Binding[] bindings = json.readValue(raw, Binding[].class);
-            if (bindings == null) return null;
-            var matches = Arrays.stream(bindings)
+            if (bindings == null) return List.of();
+            return Arrays.stream(bindings)
                     .filter(b -> b != null && b.enabled() && lineCode.equals(b.businessLineCode())
                             && environment.equalsIgnoreCase(b.environmentCode()) && project.equals(b.projectPath()))
-                    .filter(b -> bindingId == null || bindingId.equals(b.id()))
                     .toList();
-            if (matches.size() != 1) return null;
-            Binding target = matches.getFirst();
-            if (target.id() == null || target.id().isBlank() || target.deployTarget() == null || target.deployTarget().isBlank()
-                    || target.systemName() == null || target.systemName().isBlank()) return null;
-            return target;
         } catch (JacksonException ex) {
             log.warn("无法解析测试发布绑定，未采用发布分支");
-            return null;
+            return List.of();
         }
+    }
+
+    private Binding binding(String lineCode, String environment, String project, String bindingId) {
+        var matches = candidates(lineCode, environment, project).stream()
+                .filter(b -> bindingId == null || bindingId.equals(b.id()))
+                .toList();
+        if (matches.size() != 1) return null;
+        Binding target = matches.getFirst();
+        if (target.id() == null || target.id().isBlank() || target.deployTarget() == null || target.deployTarget().isBlank()
+                || target.systemName() == null || target.systemName().isBlank()) return null;
+        return target;
+    }
+
+    /** 旧环境与 K8s 目标并存时同一仓库会有多个绑定，把候选编号告诉调用方，便于补传 bindingId。 */
+    private IllegalArgumentException unresolved(String lineCode, String environment, String project) {
+        var ids = candidates(lineCode, environment, project).stream().map(Binding::id)
+                .filter(id -> id != null && !id.isBlank()).toList();
+        if (ids.size() <= 1) {
+            return new IllegalArgumentException("无法唯一定位测试发布目标，请核对业务线、环境、仓库和绑定编号，或指定需求。");
+        }
+        return new IllegalArgumentException("该仓库在此环境登记了多个测试发布目标（" + String.join("、", ids)
+                + "），请传 bindingId 指定其中一个，或指定需求。");
     }
 
     /** 只看当前目标的最新证据。分支取合测后的业务代码分支，公共依赖 publicBranch 不参与选择。 */
@@ -206,6 +225,8 @@ public class RepositoryBranchResolver {
         if (!base.equals(URI.create(target.baseUrl().replaceAll("/+$", "") + "/"))) return false;
         var endpoint = new AgentJenkinsClient.Target(base, List.of(target.jobName()), instance.userName(),
                 configs.requireSecretValue(instance.credentialGroup(), instance.tokenKey()));
+        // 容器任务一个 Job 管多个命名空间，别的命名空间的构建不改变本目标的结论
+        if (target.kubernetes()) return latestNamespacedBuildMatches(target, number, optional, endpoint);
         var check = new FutureTask<>(() -> jenkins.jobDetail(endpoint));
         Thread.ofVirtual().start(check);
         try {
@@ -214,6 +235,25 @@ public class RepositoryBranchResolver {
             return target.jobName().equals(job.path("fullName").asText()) && build.path("number").asLong(-1) == number
                     && build.path("building").isBoolean() && !build.path("building").asBoolean()
                     && "SUCCESS".equals(build.path("result").asText());
+        } finally {
+            check.cancel(true);
+        }
+    }
+
+    /** 只看环境参数等于本目标的最新一次构建；最近 100 次里找不到本目标的构建时不认定。 */
+    private boolean latestNamespacedBuildMatches(Binding target, long number, boolean optional, AgentJenkinsClient.Target endpoint)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        String environment = environmentParameter(target);
+        var check = new FutureTask<>(() -> jenkins.recentBuilds(endpoint));
+        Thread.ofVirtual().start(check);
+        try {
+            for (JsonNode build : check.get(optional ? 1 : 5, TimeUnit.SECONDS).path("builds")) {
+                if (!target.deployTarget().equals(AgentJenkinsClient.parameterValue(build, environment))) continue;
+                return build.path("number").asLong(-1) == number
+                        && build.path("building").isBoolean() && !build.path("building").asBoolean()
+                        && "SUCCESS".equals(build.path("result").asText());
+            }
+            return false;
         } finally {
             check.cancel(true);
         }

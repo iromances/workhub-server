@@ -20,6 +20,8 @@ public final class SignalModels {
     }
 
     /** 标噪声的可选原因。 */
+    public record SignalResolveRequest(String reason) { }
+
     public record SignalDismissRequest(String reason) {
     }
 
@@ -64,7 +66,16 @@ public final class SignalModels {
         }
     }
 
-    public record SignalIncidentResponse(Long id, String signalType, String sourceCode, String monitorType, String objectKey,
+    /** eventId 固定，latestIncidentId 指向可操作的最新轮次。历史并入的副本保留证据，不增加发生轮数。 */
+    public record SignalEventSummary(Long eventId, Long latestIncidentId, Long roundCount, Long mergedCount,
+                                     Long totalSignalCount, Long ticketCount, LocalDateTime firstSeenAt) {
+    }
+
+    public record IncidentTrend(LocalDateTime start, LocalDateTime end, long intervalSeconds,
+                                List<Long> counts, long expectedCount) {}
+
+    public record SignalIncidentResponse(Long id, SignalEventSummary summary, String signalType, String sourceCode,
+                                         String monitorType, String objectKey,
                                          String fingerprint, String businessLineCode, String environmentCode, String serviceName,
                                          String status, String reason, LocalDateTime firstSeenAt, LocalDateTime lastSeenAt,
                                          Long signalCount, Integer peakPerMinute, Long representativeSignalId, String representativeMessage,
@@ -73,13 +84,15 @@ public final class SignalModels {
                                          LocalDateTime lastDispatchedAt, LocalDateTime nextDispatchAt, Boolean pendingDispatch,
                                          Integer dispatchCount, LocalDateTime directNotifiedAt, String verificationResult,
                                          String verificationSummary, LocalDateTime verifiedAt, String dismissedBy,
-                                         LocalDateTime dismissedAt, String dismissReason, LocalDateTime createdAt) {
+                                         LocalDateTime dismissedAt, String dismissReason, LocalDateTime createdAt,
+                                         String phase, Integer recurrenceCount, Integer spikeCount, LocalDateTime spikedAt,
+                                         LocalDateTime fellAt, LocalDateTime stoppedAt, String stoppedBy, String stopReason, String disposition) {
     }
 
-    /** 事件详情：原始信号行、同指纹的前序事件、同指纹在其他业务线的出现、当前批次。 */
+    /** 事件详情：原始信号行、同指纹的前序轮次与并入记录、同指纹在其他业务线的出现、当前批次。 */
     public record SignalIncidentDetail(SignalIncidentResponse incident, List<SignalRow> signals,
                                        List<SignalIncidentResponse> history, List<SignalIncidentResponse> otherLines,
-                                       SignalBatchResponse currentBatch) {
+                                       SignalBatchResponse currentBatch, Long historyTotal) {
     }
 
     public record SignalRow(Long id, String sourceType, String serviceName, String title, String message, String errorType,
@@ -92,7 +105,7 @@ public final class SignalModels {
                                       String runId, String reportId, LocalDateTime fallbackNotifiedAt, String fallbackReason,
                                       String resultSummary, String failureReason, List<SignalBatchItem> items) {
         public record SignalBatchItem(Long id, Long incidentId, Integer position, String findingKey, String fingerprint,
-                                      String serviceName, String status, String verificationResult, String summary) {
+                                      String serviceName, String status, String verificationResult, String summary, String phase) {
         }
     }
 

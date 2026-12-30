@@ -93,10 +93,32 @@ class AgentChatExecutionServiceTest extends AgentChatExecutionFixture {
         var after = store.get(run.id());
         assertEquals("FAILED", after.status());
         assertTrue(after.errorMessage().contains("预检失败"));
+        assertTrue(after.errorMessage().contains(reason), "预检异常里的真实原因要带进失败原因，不能只剩一句“预检失败”：" + after.errorMessage());
 
         var retried = conversations.retry(agent.id(), run.conversationId(), run.messageId(), new AgentMessageRetryRequest("r1"), "owner");
         assertEquals("QUEUED", retried.run().status(), "失败的消息可以重发：换一个新轮次");
         assertNotEquals(run.id(), retried.run().id());
+    }
+
+    /**
+     * CLI 报 turn.failed（例如上游限流）：抛出的异常要把读协议线程的异常挂在 cause 上，最外层才写得出真实原因
+     * （2026-12-27 批次里一整排“CLI 协议执行失败”，真实原因只在服务端日志里）。
+     */
+    @Test
+    void protocolFailureCarriesTheUnderlyingErrorOnItsCause() throws Exception {
+        useCliChannel();
+        var agent = enabledAgent("owner", "CLI");
+        chatService = chatService(() -> "turn-failed", phase -> workspaceRoot.resolve(agent.id()).resolve("transcript-" + phase + ".txt"));
+        var run = chatRun(agent, "看下今早的账务差异", "k1", "owner");
+        var claim = store.claim();
+
+        var failure = assertThrows(IllegalStateException.class, () -> chatService.execute(claim.id(), claim.ownerToken()));
+
+        assertEquals("CLI 协议执行失败", failure.getMessage());
+        assertEquals("ZCode 对话执行失败；错误类型 rate_limit_error：Upstream rate limit exceeded, please retry later",
+                failure.getCause().getMessage());
+        assertEquals("CLI 协议执行失败；原因：ZCode 对话执行失败；错误类型 rate_limit_error：Upstream rate limit exceeded, please retry later",
+                AgentFailureReason.describe(failure), "最外层写进轮次失败原因的就是这一句");
     }
 
     /** 选了 CLI 通道却没有唯一匹配的协议适配器：同样在 CLI 启动之前，按失败收尾。 */
@@ -518,7 +540,9 @@ class AgentChatExecutionServiceTest extends AgentChatExecutionFixture {
         }
         assertTrue(grants.get(1L).isEmpty());
         assertTrue(events.stream().noneMatch(e -> "delta".equals(e.name()) || "activity".equals(e.name())));
-        assertEquals(2, mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50).size());
+        var recorded = mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50);
+        assertEquals(3, recorded.size());
+        assertTrue(recorded.getLast().payloadJson().contains("已核对规则范围"));
         assertEquals("DISCARDED", mapper.memoryContext(run.id()).status());
         assertNotEquals("COMPLETED", store.get(run.id()).status());
     }
@@ -544,7 +568,9 @@ class AgentChatExecutionServiceTest extends AgentChatExecutionFixture {
         assertNull(assistant.thinking());
         assertTrue(events.stream().anyMatch(e -> "已核对规则范围".equals(e.payload().get("text"))));
         var steps = mapper.listProcessSteps(run.id(), 0, mapper.processThrough(run.id()), 50);
-        assertEquals(4, steps.size());
+        assertEquals(5, steps.size());
+        assertTrue(steps.getFirst().payloadJson().contains("正在启动执行器"));
+        assertTrue(steps.get(1).payloadJson().contains("已启动，等待模型回复"));
         assertFalse((steps.toString() + events).contains("再汇总差异结论"));
         assertTrue(store.events(run.id()).stream().noneMatch(e -> e.kind().startsWith("CHAT_THINK")));
     }

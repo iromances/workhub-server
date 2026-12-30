@@ -100,6 +100,7 @@ public class CodexAgentCliProtocol implements AgentCliProtocol {
 
         @Override public String accept(tools.jackson.databind.JsonNode event) {
             String type = event.path("type").asText();
+            if ("turn.started".equals(type) && listener != null) listener.started();
             // 兼容 thread_id / threadId 两种字段形态。
             String thread = event.path("thread_id").asText(event.path("threadId").asText(""));
             if (!thread.isBlank() && sessionId == null) sessionId = thread;

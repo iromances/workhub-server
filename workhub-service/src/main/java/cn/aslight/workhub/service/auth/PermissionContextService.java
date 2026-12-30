@@ -10,6 +10,7 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -17,6 +18,9 @@ import java.util.List;
  */
 @Service
 public class PermissionContextService {
+
+    /** 所有人默认可进工作台：这个编码不经角色授权，登录即可，接口鉴权、侧边栏与前端守卫共用这一份结果。 */
+    static final String DASHBOARD_VIEW = "dashboard:view";
 
     private final SysUserMapper userMapper;
     private final SysRoleMapper roleMapper;
@@ -45,7 +49,11 @@ public class PermissionContextService {
     }
 
     public List<String> permissionCodes(Long userId) {
-        return permissionMapper.findPermissionCodesByUserId(userId).stream().distinct().toList();
+        List<String> granted = permissionMapper.findPermissionCodesByUserId(userId).stream().distinct().toList();
+        if (granted.contains(DASHBOARD_VIEW)) return granted;
+        List<String> codes = new ArrayList<>(granted);
+        codes.add(DASHBOARD_VIEW);
+        return List.copyOf(codes);
     }
 
     public List<String> roleCodes(Long userId) {

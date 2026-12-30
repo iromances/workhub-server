@@ -96,11 +96,11 @@ public interface AgentMemoryMapper {
             + "#{safeFromOrdinal},#{generation},#{status},#{executionId},#{leaseHash})")
     void insertMemoryContext(Context context);
 
-    record Replay(String question, String answer) {}
+    record Replay(String question, String answer, String runId) {}
 
     /** 只回放同一授权边界中正式完成的问答，排除本轮、后续排队项及失败或被撤销的消息。 */
     @Select("""
-            SELECT q.content AS question, a.content AS answer
+            SELECT q.content AS question, a.content AS answer, a.run_id AS run_id
             FROM pm_agent_message a
             JOIN pm_agent_message q ON q.conversation_id=a.conversation_id AND q.agent_id=a.agent_id
                 AND q.ordinal=a.ordinal-1 AND q.role='USER'
@@ -119,9 +119,10 @@ public interface AgentMemoryMapper {
     @Select("SELECT " + CONTEXT + " FROM pm_agent_memory_context WHERE run_id=#{id}")
     Context memoryContext(String id);
 
+    /** 认领时写入本轮实际生效的模式：与入队时相同，或存储核验不过而降级为 NONE。 */
     @Update("""
-            UPDATE pm_agent_memory_context SET boundary_hash=#{boundaryHash}, consumed_refs=#{consumedRefs},
-            safe_from_ordinal=#{safeFromOrdinal}, generation=#{generation}, status='ACTIVE',
+            UPDATE pm_agent_memory_context SET memory_mode=#{memoryMode}, boundary_hash=#{boundaryHash},
+            consumed_refs=#{consumedRefs}, safe_from_ordinal=#{safeFromOrdinal}, generation=#{generation}, status='ACTIVE',
             execution_id=#{executionId}, lease_hash=#{leaseHash}
             WHERE run_id=#{runId} AND agent_id=#{agentId} AND status IN ('QUEUED','ACTIVE')
             """)

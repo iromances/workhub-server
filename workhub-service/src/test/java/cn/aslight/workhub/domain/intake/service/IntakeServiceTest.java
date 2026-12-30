@@ -322,7 +322,7 @@ class IntakeServiceTest {
         when(intakeMapper.count(any())).thenReturn(2L);
         when(intakeMapper.findPage(any())).thenReturn(List.of(populated, blank));
 
-        List<IntakeSummaryResponse> result = service.page(null, null, null, null, null, null, null, null, null, 1, 10).items();
+        List<IntakeSummaryResponse> result = service.page(null, null, null, null, null, null, null, null, null, null, 1, 10).items();
 
         assertEquals(2, result.size());
         assertEquals("202603250009", result.get(0).approvalCode());
@@ -383,7 +383,7 @@ class IntakeServiceTest {
         when(intakeMapper.count(any())).thenReturn(1L);
         when(intakeMapper.findPage(any())).thenReturn(List.of(operations));
 
-        List<IntakeSummaryResponse> result = service.page(null, null, null, null, null, null, null, null, null, 1, 10).items();
+        List<IntakeSummaryResponse> result = service.page(null, null, null, null, null, null, null, null, null, null, 1, 10).items();
 
         assertEquals(1, result.size());
         IntakeSummaryResponse item = result.getFirst();
@@ -427,7 +427,7 @@ class IntakeServiceTest {
         when(intakeMapper.count(any())).thenReturn(1L);
         when(intakeMapper.findPage(any())).thenReturn(List.of(entity));
 
-        List<IntakeSummaryResponse> result = service.page(null, null, null, null, null, null, null, null, null, 1, 10).items();
+        List<IntakeSummaryResponse> result = service.page(null, null, null, null, null, null, null, null, null, null, 1, 10).items();
 
         assertEquals(1, result.size());
         assertEquals("已收录", result.get(0).demandStatus());
