@@ -164,7 +164,9 @@ class DevelopmentAnalysisServiceTest {
 
         service.executeAnalysis(1L, 39L, "admin");
 
-        verify(intakeMapper).updateManagementFields(eq(39L), any(), any(), eq("待评估"));
+        verify(intakeMapper, org.mockito.Mockito.never()).updateManagementFields(any(), any(), any(), any());
+        verify(developmentAnalysisMapper).update(entity);
+        assertEquals("DRAFT", entity.getAnalysisStatus());
     }
 
     @Test
@@ -211,7 +213,8 @@ class DevelopmentAnalysisServiceTest {
         entity.setIntakeId(40L);
         entity.setAnalysisStatus("PENDING");
         entity.setDraftJson(null);
-        when(developmentAnalysisMapper.findById(2L)).thenReturn(entity);
+        entity.setUpdatedAt(LocalDateTime.now());
+        when(developmentAnalysisMapper.findLatestByIntakeId(40L)).thenReturn(entity);
         when(gitlabRepositoryService.analysisSnapshot(any(ProjectDetailResponse.class), org.mockito.ArgumentMatchers.nullable(String.class))).thenThrow(new IllegalArgumentException("GitLab 业务线未配置"));
 
         service.executeAnalysis(2L, 40L, "admin");

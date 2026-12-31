@@ -172,7 +172,6 @@ public class CodexCliSqlDraftGenerator {
             appendLine(structuredDataText, "提交时间", structuredData.submittedTime());
             appendLine(structuredDataText, "需求类型", structuredData.requirementType());
             appendLine(structuredDataText, "需求名称", structuredData.requirementName());
-            appendLine(structuredDataText, "需求摘要", structuredData.requirementDigest());
             appendLine(structuredDataText, "需求描述", structuredData.requirementSummary());
             appendLine(structuredDataText, "业务线", BusinessLineLabels.of(structuredData.businessLineCode(), structuredData.businessLine()));
             appendLine(structuredDataText, "备注", structuredData.remark());

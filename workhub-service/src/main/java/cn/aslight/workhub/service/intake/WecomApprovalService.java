@@ -52,16 +52,19 @@ public class WecomApprovalService {
     private final WecomApprovalSyncMapper syncMapper;
     private final IntakeService intake;
     private final UserMapper userMapper;
+    private final WecomApprovalAttachments attachments;
     private final Map<String, Cursor> pages = new LinkedHashMap<>();
 
     public WecomApprovalService(WecomApprovalClient client, WecomApprovalAccess access, IntakeMapper mapper,
-                                WecomApprovalSyncMapper syncMapper, IntakeService intake, UserMapper userMapper) {
+                                WecomApprovalSyncMapper syncMapper, IntakeService intake, UserMapper userMapper,
+                                WecomApprovalAttachments attachments) {
         this.client = client;
         this.access = access;
         this.mapper = mapper;
         this.syncMapper = syncMapper;
         this.intake = intake;
         this.userMapper = userMapper;
+        this.attachments = attachments;
     }
 
     /** 有需求录入权限的人调用：行为与放开前一致。 */
@@ -220,7 +223,10 @@ public class WecomApprovalService {
      * （REQ-d4ba7da5），否则报「只能查看自己是审批人的审批单」。先按同步表里的审批人校验，再调企微。
      */
     public WecomApproval.Preview preview(String code, String operator, boolean canCreate) {
-        Scope scope = access.require();
+        return authorizedSource(access.require(), code, operator, canCreate).preview();
+    }
+
+    private Source authorizedSource(Scope scope, String code, String operator, boolean canCreate) {
         if (!validCode(code)) {
             throw new IllegalArgumentException("请输入有效的审批编号");
         }
@@ -230,7 +236,54 @@ public class WecomApprovalService {
                 throw new AccessDeniedException("只能查看自己是审批人的审批单");
             }
         }
-        return load(scope, code).preview();
+        return load(scope, code);
+    }
+
+    /** 点击时重新校验权限与整单指纹，使用实时原单的顺序，只取用户选中的一件。 */
+    public Download attachment(WecomApproval.AttachmentLookup request, String operator, boolean canCreate) {
+        Scope scope = access.require();
+        Source source = authorizedSource(scope, request.approvalCode(), operator, canCreate);
+        var preview = source.preview();
+        if (!preview.fingerprint().equals(request.fingerprint())) {
+            throw new IllegalArgumentException("审批单已变更，请重新预览");
+        }
+        int position = request.position();
+        if (position < 1 || position > source.media().size()) {
+            throw new IllegalArgumentException("附件序号无效，请重新预览");
+        }
+        if (preview.attachmentNotices().stream().anyMatch(notice -> notice.position() == position)) {
+            throw new IllegalArgumentException(WecomApprovalContent.OVERSIZED_NOTE);
+        }
+        Media medium = source.media().get(position - 1);
+        var item = source.cache().byMedia().get(medium.id());
+        String name;
+        byte[] bytes;
+        int limit = 20 * MB;
+        if (item != null && WecomApprovalContent.SYNCED.equals(item.status())) {
+            bytes = attachments.read(source.cache().approvalId(), item, limit);
+            name = item.fileName();
+        } else {
+            try {
+                var file = client.download(scope.corpId(), scope.secret(), medium.id(), limit);
+                bytes = file.bytes();
+                name = file.filename();
+            } catch (WecomApprovalClient.MediaTooLarge ex) {
+                throw new IllegalArgumentException(WecomApprovalContent.OVERSIZED_NOTE);
+            } catch (WecomApprovalClient.TooLarge ex) {
+                throw new IllegalArgumentException("附件为空或超过单个 20 MB 限制");
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalArgumentException("附件读取失败，请重新预览或到企微原单查看");
+            }
+        }
+        if (bytes == null || bytes.length == 0 || bytes.length > limit) {
+            throw new IllegalArgumentException("附件为空或超过单个 20 MB 限制");
+        }
+        if (Boolean.TRUE.equals(request.pdfFirstPage())) {
+            return WecomApprovalPdfPreview.firstPage(bytes);
+        }
+        String fallback = WecomApprovalContent.safeMediaName(preview.attachments().get(position - 1), medium.id(), "附件" + position);
+        return new Download(WecomApprovalContent.safeMediaName(name, medium.id(), fallback),
+                WecomApprovalAttachments.previewType(bytes), bytes);
     }
 
     /** 企微审批编号：纯数字。MCP 用它判断需求清单未命中的编号是否去同步表查一次。 */
@@ -302,19 +355,22 @@ public class WecomApprovalService {
         String externalId = externalId(scope, code);
         String fingerprint = fingerprint(externalId + "\n" + type + "\n" + summary.applicant()
                 + "\n" + content.department() + "\n" + info);
-        var known = oversizedNames(scope, summary, parsed.media());
+        var cache = attachmentCache(scope, summary, parsed.media());
         var names = new ArrayList<String>();
         var notices = new ArrayList<WecomApproval.AttachmentNotice>();
         for (var item : parsed.media()) {
             String fallback = content.attachments().get(names.size()).fileName();
-            if (known.containsKey(item.id())) {
-                String name = WecomApprovalContent.safeMediaName(known.get(item.id()), item.id(), null);
+            var stored = cache.byMedia().get(item.id());
+            if (stored != null && WecomApprovalContent.OVERSIZED.equals(stored.status())) {
+                String name = WecomApprovalContent.safeMediaName(stored.fileName(), item.id(), null);
                 // 同步轮次可能刚好在查文件名前结束。只补读响应头，不再尝试获取已确认过大的原件。
                 if (name == null || name.matches("附件[0-9]+")) {
                     name = oversizedName(scope, item, fallback);
                 }
                 notices.add(notice(names.size() + 1, name));
                 names.add(name);
+            } else if (stored != null && WecomApprovalContent.SYNCED.equals(stored.status()) && fallback.matches("附件[0-9]+")) {
+                names.add(WecomApprovalContent.safeMediaName(stored.fileName(), item.id(), fallback));
             } else {
                 names.add(fallback);
             }
@@ -324,7 +380,7 @@ public class WecomApprovalService {
         String suggestedTester = FormNameAccounts.resolve(userMapper, fieldValue(content.fields(), "质量负责人"));
         return new Source(externalId, new WecomApproval.Preview(summary, content.department(), content.fields(),
                 content.opinions(), content.comments(), List.copyOf(names), fingerprint, List.copyOf(notices),
-                suggestedOwner, suggestedTester), parsed.media());
+                suggestedOwner, suggestedTester), parsed.media(), cache);
     }
 
     /** 表单里某个栏目的值，取第一个有内容的。 */
@@ -338,28 +394,28 @@ public class WecomApprovalService {
     }
 
     /** 旧的“无权访问”、本地大小限制和其他失败都不能代替企微 830002。预览不请求原件。 */
-    private Map<String, String> oversizedNames(Scope scope, WecomApproval.Summary summary, List<Media> media) {
+    private AttachmentCache attachmentCache(Scope scope, WecomApproval.Summary summary, List<Media> media) {
         if (media.isEmpty()) {
-            return Map.of();
+            return AttachmentCache.EMPTY;
         }
         var row = syncMapper.findApproval(scope.corpId(), summary.approvalCode());
         if (row == null || row.getContentJson() == null || !scope.corpId().equals(row.getCorpId())
                 || !summary.approvalCode().equals(row.getApprovalCode())
                 || !scope.templates().get(summary.templateType()).equals(row.getTemplateId())) {
-            return Map.of();
+            return AttachmentCache.EMPTY;
         }
-        var names = new HashMap<String, String>();
+        var items = new HashMap<String, WecomApprovalContent.StoredAttachment>();
         try {
             for (var item : WecomApprovalContent.fromJson(row.getContentJson()).attachments()) {
-                if (WecomApprovalContent.OVERSIZED.equals(item.status()) && item.mediaId() != null) {
-                    names.put(item.mediaId(), item.fileName());
+                if (item.mediaId() != null) {
+                    items.put(item.mediaId(), item);
                 }
             }
         } catch (IllegalStateException invalid) {
             // 缓存不可读时重新走正常下载校验，不能仅凭历史错误跳过。
-            return Map.of();
+            return AttachmentCache.EMPTY;
         }
-        return names;
+        return new AttachmentCache(row.getId(), items);
     }
 
     private boolean validCode(String code) {
@@ -461,7 +517,14 @@ public class WecomApprovalService {
         }
     }
 
-    record Source(String externalId, WecomApproval.Preview preview, List<Media> media) {
+    private record AttachmentCache(Long approvalId, Map<String, WecomApprovalContent.StoredAttachment> byMedia) {
+        private static final AttachmentCache EMPTY = new AttachmentCache(null, Map.of());
+    }
+
+    record Source(String externalId, WecomApproval.Preview preview, List<Media> media, AttachmentCache cache) {
+        Source(String externalId, WecomApproval.Preview preview, List<Media> media) {
+            this(externalId, preview, media, AttachmentCache.EMPTY);
+        }
     }
 
     private record Cursor(String operator, String corpId, Map<String, String> templates, String type, String approver,

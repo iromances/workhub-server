@@ -73,6 +73,7 @@ public class IntakeTestDeploymentService {
         var ids = sourceIds(intakeId, request);
         for (Long id : ids) {
             var source = requireIntake(id);
+            IntakeAnalysisGuard.requireIdle(source.getAnalysisPhase());
             if (!Objects.equals(primary.getBusinessLineCode(), source.getBusinessLineCode()) || !systems(id).contains(binding.systemName()))
                 throw new IllegalArgumentException("合测需求必须属于同一业务线且涉及所选系统");
             if (!Set.of("开发完成", "测试中", "开发中").contains(source.getDemandStatus()))

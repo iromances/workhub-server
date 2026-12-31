@@ -158,7 +158,7 @@ class IntakeClarificationAnalysisServiceTest {
 
         when(intakes.findById(92L)).thenReturn(clarifyingDevelopmentIntake());
         var entity = pendingAnalysis(LocalDateTime.now());
-        when(analyses.findById(2L)).thenReturn(entity);
+        when(analyses.findLatestByIntakeId(92L)).thenReturn(entity);
         when(archive.buildContext(any(), any())).thenThrow(new AssertionError("jvm broken"));
 
         service.executeAnalysis(2L, 92L, "reviewer");
@@ -221,7 +221,7 @@ class IntakeClarificationAnalysisServiceTest {
         CodexCliClarificationAnalysisGenerator generator = mock(CodexCliClarificationAnalysisGenerator.class);
         when(intakes.findById(92L)).thenReturn(clarifyingDevelopmentIntake());
         var entity = pendingAnalysis(LocalDateTime.now());
-        when(analyses.findById(2L)).thenReturn(entity);
+        when(analyses.findLatestByIntakeId(92L)).thenReturn(entity);
         var items = java.util.List.of(new cn.aslight.workhub.model.intake.IntakeClarificationItem(
                 1, "QUESTION", "待确认", "规则未明确", "需求资料", "OPEN", null, null, null));
         when(archive.upsertRequirementIterationNote(any(), any(), any())).thenReturn(
@@ -250,7 +250,7 @@ class IntakeClarificationAnalysisServiceTest {
         CodexCliClarificationAnalysisGenerator generator = mock(CodexCliClarificationAnalysisGenerator.class);
         when(intakes.findById(92L)).thenReturn(clarifyingDevelopmentIntake());
         var entity = pendingAnalysis(LocalDateTime.now());
-        when(analyses.findById(2L)).thenReturn(entity);
+        when(analyses.findLatestByIntakeId(92L)).thenReturn(entity);
         when(archive.upsertRequirementIterationNote(any(), any(), any())).thenReturn(
                 new ProjectKnowledgeBaseService.RequirementKnowledgeNote(null, null, null, "原始需求", false, "目录不可写"));
         var items = java.util.List.of(new cn.aslight.workhub.model.intake.IntakeClarificationItem(

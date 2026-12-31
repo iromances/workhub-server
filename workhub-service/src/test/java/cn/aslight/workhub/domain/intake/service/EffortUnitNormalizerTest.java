@@ -44,7 +44,6 @@ class EffortUnitNormalizerTest {
                 null,
                 null,
                 null,
-                null,
                 "1.5d",
                 null,
                 null,

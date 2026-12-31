@@ -6,6 +6,11 @@ import cn.aslight.workhub.model.intake.WecomApproval;
 import cn.aslight.workhub.service.intake.WecomApprovalService;
 import cn.aslight.workhub.service.intake.WecomApprovalSyncService;
 import jakarta.validation.Valid;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -13,6 +18,8 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.nio.charset.StandardCharsets;
 
 /**
  * 从授权的企业微信原生审批单录入待整理需求。
@@ -51,6 +58,20 @@ public class WecomApprovalController {
                                                      Authentication authentication) {
         return ApiResponse.success(service.preview(request.approvalCode(), authentication.getName(),
                 canCreate(authentication)));
+    }
+
+    @PostMapping("/attachment")
+    public ResponseEntity<byte[]> attachment(@Valid @RequestBody WecomApproval.AttachmentLookup request,
+                                             Authentication authentication) {
+        var file = service.attachment(request, authentication.getName(), canCreate(authentication));
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header("X-Content-Type-Options", "nosniff")
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename(file.filename(), StandardCharsets.UTF_8).build().toString())
+                .contentType(MediaType.parseMediaType(file.contentType()))
+                .contentLength(file.bytes().length)
+                .body(file.bytes());
     }
 
     @PostMapping("/import")

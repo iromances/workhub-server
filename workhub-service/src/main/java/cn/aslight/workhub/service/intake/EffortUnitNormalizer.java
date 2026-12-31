@@ -26,7 +26,16 @@ public final class EffortUnitNormalizer {
     private EffortUnitNormalizer() {
     }
 
+    /** 预估工时只接受可换算的数值，原始字段中的占位说明仍按原文保留。 */
+    static String estimatedHours(String value) {
+        return normalizeEffort(value, false);
+    }
+
     public static String normalizeEffort(String value) {
+        return normalizeEffort(value, true);
+    }
+
+    private static String normalizeEffort(String value, boolean retainInvalid) {
         if (value == null) {
             return null;
         }
@@ -36,7 +45,7 @@ public final class EffortUnitNormalizer {
         }
         Matcher matcher = EFFORT_PATTERN.matcher(normalized);
         if (!matcher.matches()) {
-            return normalized;
+            return retainInvalid ? normalized : null;
         }
         BigDecimal amount = new BigDecimal(matcher.group(1));
         String unit = matcher.group(2) == null ? "h" : matcher.group(2).toLowerCase(Locale.ROOT);
@@ -64,7 +73,6 @@ public final class EffortUnitNormalizer {
                 structuredData.requirementType(),
                 structuredData.developmentBranchName(),
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),

@@ -20,6 +20,10 @@ import cn.aslight.workhub.model.system.UserOptionResponse;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.attachment.AttachmentTextExtractionService;
 import cn.aslight.workhub.service.system.SysConfigService;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -28,6 +32,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import javax.imageio.ImageIO;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -59,7 +66,8 @@ class WecomApprovalServiceTest {
             new IntakeStructuredDataExtractor(), new IntakeStructuredFieldNormalizer(), enrichment,
             null, null, json, null, users, null);
     private final WecomApprovalService service = new WecomApprovalService(client,
-            new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)), records, syncMapper, intake, users);
+            new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)), records, syncMapper, intake, users,
+            new WecomApprovalAttachments(attachments, syncMapper, null));
     private final ObjectNode info = (ObjectNode) json.readTree("""
             {"sp_no":"0001234567890123","sp_status":2,"sp_name":"示例审批","template_id":"dev",
              "apply_time":1710000023,"applyer":{"userid":"u1","partyid":8},
@@ -446,34 +454,206 @@ class WecomApprovalServiceTest {
     }
 
     @Test
-    void aiRetryPreservesOriginalFieldsAndManualSelections() {
+    void opensOneAttachmentOnlyAfterRecheckingIdentityStatusAndFingerprint() {
+        var preview = service.preview(CODE);
+        var request = new WecomApproval.AttachmentLookup(CODE, preview.fingerprint(), 2);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.attachment(request, OPERATOR, false));
+        when(syncMapper.findWecomUserid(OPERATOR)).thenReturn("me");
+        when(syncMapper.existsApprover("demo", CODE, "me")).thenReturn(true);
+        var result = service.attachment(request, OPERATOR, false);
+        assertEquals("附件2", result.filename());
+        assertEquals("application/octet-stream", result.contentType());
+        assertArrayEquals(new byte[]{3}, result.bytes());
+        verify(client, never()).download(any(), any(), eq("a"), anyInt());
+        verify(client).download("demo", "mock-only", "b", LIMIT);
+        verify(records, never()).insert(any());
+        verifyNoInteractions(enrichment);
+        for (int invalid : List.of(-1, 0, 3)) {
+            assertThrows(IllegalArgumentException.class, () -> service.attachment(
+                    new WecomApproval.AttachmentLookup(CODE, preview.fingerprint(), invalid), OPERATOR, true));
+        }
+        info.put("sp_status", 1);
+        assertThrows(IllegalArgumentException.class, () -> service.attachment(request, OPERATOR, true));
+        info.put("sp_status", 3);
+        assertThrows(IllegalArgumentException.class, () -> service.attachment(request, OPERATOR, true));
+        info.put("sp_status", 2);
+        when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("new-template");
+        assertThrows(IllegalArgumentException.class, () -> service.attachment(request, OPERATOR, true));
+        verify(client, times(1)).download(any(), any(), any(), anyInt());
+    }
+
+    @Test
+    void pdfFirstPageRendersOnlyTheAuthorizedFirstPageWithinBoundsAndLeavesDownloadIntact() throws Exception {
+        var buffer = new ByteArrayOutputStream();
+        try (var document = new PDDocument()) {
+            var page = new PDPage(new PDRectangle(2000, 1500));
+            document.addPage(page);
+            document.addPage(new PDPage());
+            try (var canvas = new PDPageContentStream(document, page)) {
+                canvas.addRect(400, 300, 1200, 900);
+                canvas.fill();
+            }
+            document.save(buffer);
+        }
+        var pdf = buffer.toByteArray();
+        when(client.download("demo", "mock-only", "a", LIMIT))
+                .thenReturn(new WecomApprovalClient.Download("文档.pdf", "application/octet-stream", pdf));
+        var fingerprint = service.preview(CODE).fingerprint();
+        var cover = new WecomApproval.AttachmentLookup(CODE, fingerprint, 1, true);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.attachment(cover, OPERATOR, false));
+        assertThrows(IllegalArgumentException.class, () -> service.attachment(
+                new WecomApproval.AttachmentLookup(CODE, "0".repeat(64), 1, true), OPERATOR, true));
+        verify(client, never()).download(any(), any(), any(), anyInt());
+
+        when(syncMapper.findWecomUserid(OPERATOR)).thenReturn("me");
+        when(syncMapper.existsApprover("demo", CODE, "me")).thenReturn(true);
+        var thumbnail = service.attachment(cover, OPERATOR, false);
+        assertEquals("image/png", thumbnail.contentType());
+        var image = ImageIO.read(new ByteArrayInputStream(thumbnail.bytes()));
+        assertEquals(1440, image.getWidth());
+        assertEquals(1080, image.getHeight());
+        assertEquals(0xff000000, image.getRGB(720, 540));
+        assertEquals(0xffffffff, image.getRGB(30, 30));
+
+        var original = service.attachment(new WecomApproval.AttachmentLookup(CODE, fingerprint, 1), OPERATOR, false);
+        assertArrayEquals(pdf, original.bytes());
+        assertEquals("文档.pdf", original.filename());
+        assertEquals("application/pdf", original.contentType());
+        verifyNoInteractions(enrichment);
+    }
+
+    @Test
+    void pdfFirstPageRejectsSpoofedAndMalformedFilesWithoutBlockingOriginalDownload() {
+        var fingerprint = service.preview(CODE).fingerprint();
+        var request = new WecomApproval.AttachmentLookup(CODE, fingerprint, 1, true);
+        var broken = "%PDF-1.7\ninvalid".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        when(client.download("demo", "mock-only", "a", LIMIT))
+                .thenReturn(new WecomApprovalClient.Download("伪装.pdf", "application/pdf", new byte[]{1, 2}))
+                .thenReturn(new WecomApprovalClient.Download("损坏.pdf", "application/pdf", broken));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> service.attachment(request, OPERATOR, true)).getMessage().contains("不是 PDF"));
+        for (int i = 0; i < 3; i++) {
+            assertTrue(assertThrows(IllegalArgumentException.class,
+                    () -> service.attachment(request, OPERATOR, true)).getMessage().contains("无法预览 PDF 首页"));
+        }
+        var original = new WecomApproval.AttachmentLookup(CODE, fingerprint, 1, false);
+        assertArrayEquals(broken, service.attachment(original, OPERATOR, true).bytes());
+    }
+
+    @Test
+    void syncedAttachmentMatchesCurrentMediaAndOwnershipNotListOrder() {
+        var row = new WecomApprovalRecordEntity();
+        row.setId(777L);
+        row.setCorpId("demo");
+        row.setApprovalCode(CODE);
+        row.setTemplateId("dev");
+        byte[] pdf = "%PDF-1.7".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        var stored = WecomApprovalContent.StoredAttachment.toDownload("b", "附件2")
+                .downloaded(15L, "../示例\r\n.pdf", (long) pdf.length, "sha");
+        var tooLarge = WecomApprovalContent.StoredAttachment.toDownload("a", "附件1").oversized("大文件.zip");
+        row.setContentJson(WecomApprovalContent.toJson(new WecomApprovalContent.Stored(
+                "部门", List.of(), List.of(), List.of(), List.of(stored, tooLarge))));
+        when(syncMapper.findApproval("demo", CODE)).thenReturn(row);
+        var entity = new cn.aslight.workhub.model.attachment.AttachmentEntity();
+        entity.setId(15L);
+        entity.setBizType(AttachmentService.WECOM_APPROVAL_ATTACHMENT);
+        entity.setBizId(777L);
+        entity.setFileSha256("sha");
+        entity.setFileSize((long) pdf.length);
+        when(attachments.loadAsResource(15L)).thenReturn(new AttachmentService.AttachmentResource(
+                entity, new org.springframework.core.io.ByteArrayResource(pdf)));
+        var preview = service.preview(CODE);
+        assertEquals(List.of("大文件.zip", "示例.pdf"), preview.attachments());
+        var request = new WecomApproval.AttachmentLookup(CODE, preview.fingerprint(), 2);
+        var file = service.attachment(request, OPERATOR, true);
+        assertEquals("示例.pdf", file.filename());
+        assertEquals("application/pdf", file.contentType());
+        assertArrayEquals(pdf, file.bytes());
+        entity.setBizId(888L);
+        assertThrows(IllegalArgumentException.class, () -> service.attachment(request, OPERATOR, true));
+        assertThrows(IllegalArgumentException.class, () -> service.attachment(
+                new WecomApproval.AttachmentLookup(CODE, preview.fingerprint(), 1), OPERATOR, true));
+        verify(client, never()).download(any(), any(), any(), anyInt());
+        row.setCorpId("another");
+        assertArrayEquals(new byte[]{3}, service.attachment(request, OPERATOR, true).bytes());
+    }
+
+    @Test
+    void fileNameAndMimeFromUpstreamAreUntrusted() {
+        var request = new WecomApproval.AttachmentLookup(CODE, service.preview(CODE).fingerprint(), 1);
+        when(client.download("demo", "mock-only", "a", LIMIT))
+                .thenReturn(new WecomApprovalClient.Download("a", "image/png", "<svg onload='alert(1)'/>".getBytes()))
+                .thenThrow(new WecomApprovalClient.TooLarge())
+                .thenThrow(new WecomApprovalClient.MediaTooLarge())
+                .thenThrow(new IllegalArgumentException("upstream-secret"));
+        var result = service.attachment(request, OPERATOR, true);
+        assertEquals("附件1", result.filename());
+        assertEquals("application/octet-stream", result.contentType());
+        for (int i = 0; i < 3; i++) {
+            var error = assertThrows(IllegalArgumentException.class, () -> service.attachment(request, OPERATOR, true));
+            assertFalse(error.getMessage().contains("upstream-secret"));
+        }
+    }
+
+    @Test
+    void verifiedDevelopmentSkipsAiEvenWithoutNameAndPreservesManualSelections() {
         service.importApproval(selection(), OPERATOR);
         var row = saved.get();
         row.setBusinessLineCode("CHANGED");
         row.setDevelopmentOwnerUserName("another");
         var ai = mock(CodexCliStructuredExtractor.class);
         var extractor = new IntakeStructuredDataExtractor();
-        var result = extractor.extract("审批编号：9999\n业务线：冲突\n需求名称：派生名称\n需求描述：冲突描述\n提出人：冲突");
-        when(ai.extract(any(), any(), any(), any(), eq(true)))
-                .thenReturn(new CodexCliStructuredExtractor.CodexCliExtractionResult(true, result, null));
         var files = mock(AttachmentTextExtractionService.class);
         when(files.extractSummaries(any())).thenReturn(
                 new AttachmentTextExtractionService.AttachmentExtractionBatch(List.of(), List.of()));
         var worker = new IntakeEnrichmentService(records, fields, attachments, files, extractor,
                 new IntakeStructuredFieldNormalizer(), ai, Runnable::run, json, null,
                 mock(PlatformTransactionManager.class));
-        worker.enrichUploadedIntake(42L, row.getSourceChannel(), row.getRawContent());
+        worker.scheduleUploadedEnrichment(42L, row.getSourceChannel(), row.getRawContent());
         var written = ArgumentCaptor.forClass(String.class);
-        verify(records).updateStructuredDataAndEnrichment(eq(42L), written.capture(), any(),
+        verify(records).updateStructuredDataAndEnrichment(eq(42L), written.capture(), eq("已收录"),
                 eq(IntakeEnrichmentStatus.SUCCEEDED), any(), any());
         var payload = json.readValue(written.getValue(), IntakeStructuredData.class);
         assertEquals(CODE, payload.approvalCode());
         assertEquals("示例提出人", payload.proposerName());
         assertEquals("CHANGED", payload.businessLineCode());
         assertEquals("another", payload.developmentOwnerUserName());
-        assertEquals("派生名称", payload.requirementName());
+        assertNull(payload.requirementName());
+        assertNotNull(payload.developmentBranchName());
+        verifyNoInteractions(ai);
+        verify(files).extractSummaries(any());
+        assertFalse(written.getValue().contains("requirementDigest"));
         assertEquals("原始需求", payload.requirementSummary());
         verify(records, never()).updateFormalFields(any());
         verify(fields, never()).deleteByIntakeId(any());
+    }
+
+    @Test
+    void operationsOnlyFillsMissingNameAndNeverUsesAiDescription() {
+        service.importApproval(selection(), OPERATOR);
+        var row = saved.get();
+        row.setRequirementType("数据提取/运维");
+        var ai = mock(CodexCliStructuredExtractor.class);
+        var extractor = new IntakeStructuredDataExtractor();
+        var result = extractor.extract("审批编号：9999\n业务线：冲突\n需求名称：派生名称\n需求描述：冲突描述");
+        when(ai.extract(any(), any(), any(), any(), eq(true)))
+                .thenReturn(CodexCliStructuredExtractor.CodexCliExtractionResult.succeeded(result));
+        var files = mock(AttachmentTextExtractionService.class);
+        when(files.extractSummaries(any())).thenReturn(
+                new AttachmentTextExtractionService.AttachmentExtractionBatch(List.of(), List.of()));
+        var worker = new IntakeEnrichmentService(records, fields, attachments, files, extractor,
+                new IntakeStructuredFieldNormalizer(), ai, Runnable::run, json, null, mock(PlatformTransactionManager.class));
+        worker.scheduleUploadedEnrichment(42L, row.getSourceChannel(), row.getRawContent());
+        var written = ArgumentCaptor.forClass(String.class);
+        verify(records).updateStructuredData(eq(42L), written.capture());
+        var payload = json.readValue(written.getValue(), IntakeStructuredData.class);
+        assertEquals("派生名称", payload.requirementName());
+        assertEquals("原始需求", payload.requirementSummary());
+        assertEquals(CODE, payload.approvalCode());
+        worker.scheduleUploadedEnrichment(42L, row.getSourceChannel(), row.getRawContent());
+        verify(ai, times(1)).extract(any(), any(), any(), any(), eq(true));
+        verify(records, never()).updateEnrichmentState(any(), any(), any(), any(), any());
     }
 }

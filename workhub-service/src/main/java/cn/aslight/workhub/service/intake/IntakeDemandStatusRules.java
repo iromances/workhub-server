@@ -3,6 +3,7 @@ package cn.aslight.workhub.service.intake;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import cn.aslight.workhub.model.intake.IntakeStructuredData;
 import java.util.List;
+import java.util.stream.Stream;
 
 /**
  * 需求管理阶段的生命周期状态规则。
@@ -274,37 +275,11 @@ final class IntakeDemandStatusRules {
         if (structuredData == null) {
             return false;
         }
-        return firstNonBlank(
-                structuredData.approvalTitle(),
-                firstNonBlank(
-                        structuredData.proposerName(),
-                        firstNonBlank(
-                                structuredData.approvalCode(),
-                                firstNonBlank(
-                                        structuredData.submittedTime(),
-                                        firstNonBlank(
-                                                structuredData.requirementType(),
-                                                firstNonBlank(
-                                                        structuredData.requirementDigest(),
-                                                        firstNonBlank(
-                                                                structuredData.requirementName(),
-                                                                firstNonBlank(
-                                                                        structuredData.requirementSummary(),
-                                                                        firstNonBlank(
-                                                                                        structuredData.department(),
-                                                                                        firstNonBlank(
-                                                                                                structuredData.businessLine(),
-                                                                                                structuredData.remark()
-                                                                                )
-                                                                        )
-                                                                )
-                                                        )
-                                                )
-                                        )
-                                )
-                        )
-                )
-        ) != null;
+        return Stream.of(structuredData.approvalTitle(), structuredData.proposerName(),
+                        structuredData.approvalCode(), structuredData.submittedTime(), structuredData.requirementType(),
+                        structuredData.requirementName(), structuredData.requirementSummary(), structuredData.department(),
+                        structuredData.businessLine(), structuredData.remark())
+                .anyMatch(value -> trimToNull(value) != null);
     }
 
     private static String firstNonBlank(String preferred, String fallback) {

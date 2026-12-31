@@ -298,7 +298,6 @@ class IntakeServiceTest {
         populated.setProposerName("周拓");
         populated.setRequirementType("研发需求");
         populated.setRequirementName("沃橙项目增加客户绑卡至嘉泰保理的需求0325");
-        populated.setRequirementDigest("沃橙绑卡至嘉泰保理");
 
         IntakeRecordEntity blank = new IntakeRecordEntity();
         blank.setId(102L);
@@ -331,7 +330,6 @@ class IntakeServiceTest {
         assertEquals("周拓", result.get(0).proposerName());
         assertEquals("2026/3/25 16:17", result.get(0).submittedTime());
         assertEquals("研发需求", result.get(0).requirementType());
-        assertEquals("沃橙绑卡至嘉泰保理", result.get(0).requirementDigest());
         assertEquals("2026/04/01", result.get(0).plannedDevelopmentStartDate());
         assertEquals("已收录", result.get(0).demandStatus());
         assertEquals(2L, result.get(0).activeTodoCount());
@@ -1650,7 +1648,6 @@ class IntakeServiceTest {
         IntakeRecordEntity entity = new IntakeRecordEntity();
         entity.setId(302L);
         entity.setBusinessLine("账单管理");
-        entity.setRequirementDigest("需求描述：趣学呗平台因为账户已经被封控");
         entity.setStructuredDataJson("""
                 {"category":"需求审批","requirementName":"易单通、趣学呗业财凭证修改","requirementDigest":"线上还款凭证推送调整","businessLine":"数智金融","fields":[{"label":"需求名称","value":"易单通、趣学呗业财凭证修改"}],"attachmentSummaries":[]}
                 """);
@@ -1664,7 +1661,6 @@ class IntakeServiceTest {
 
         assertEquals("账单管理", detail.structuredData().businessLine());
         assertEquals("易单通、趣学呗业财凭证修改", detail.structuredData().requirementName());
-        assertEquals("线上还款凭证推送调整", detail.structuredData().requirementDigest());
         assertEquals(1, detail.structuredData().fields().size());
     }
 

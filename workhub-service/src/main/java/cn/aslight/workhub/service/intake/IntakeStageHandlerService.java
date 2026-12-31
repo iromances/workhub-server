@@ -306,7 +306,7 @@ public class IntakeStageHandlerService {
         for (String action : candidates) {
             Handlers handlers = resolveHandlers(record, action, roles, names);
             actionHandlers.put(action, toActionHandler(handlers));
-            if (canOperate && mayDo(handlers, operator, enforced)) {
+            if (record.getAnalysisPhase() == null && canOperate && mayDo(handlers, operator, enforced)) {
                 allowed.add(action);
             }
         }

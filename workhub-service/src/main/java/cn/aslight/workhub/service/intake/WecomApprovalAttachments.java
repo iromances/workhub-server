@@ -6,6 +6,10 @@ import cn.aslight.workhub.model.intake.WecomApprovalRecordEntity;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+
 /**
  * 未收录企微审批的附件（REQ-47e72fa4 v1.3）。文件由同步任务从企微下载后存进附件表，
  * 业务类型 {@link AttachmentService#WECOM_APPROVAL_ATTACHMENT}，业务 ID 指向企微审批同步表的主键。
@@ -49,6 +53,46 @@ public class WecomApprovalAttachments {
             throw new IllegalArgumentException("该审批单的审批模板未启用");
         }
         return row;
+    }
+
+    /** 只读取当前审批记录中仍被同一素材引用的文件。AttachmentService 会校验实际内容的完整性。 */
+    byte[] read(Long approvalId, WecomApprovalContent.StoredAttachment item, int limit) {
+        if (approvalId == null || item.attachmentId() == null || item.fileSize() == null
+                || item.fileSize() <= 0 || item.fileSize() > limit) {
+            throw new IllegalArgumentException("审批附件不可用或超过 20 MB");
+        }
+        var file = attachments.loadAsResource(item.attachmentId());
+        var entity = file.entity();
+        if (!owns(entity) || !approvalId.equals(entity.getBizId()) || !item.attachmentId().equals(entity.getId())
+                || !item.fileSize().equals(entity.getFileSize()) || !Objects.equals(item.fileSha256(), entity.getFileSha256())) {
+            throw new IllegalArgumentException("审批附件已变更，请重新预览");
+        }
+        try {
+            return file.resource().getContentAsByteArray();
+        } catch (IOException ex) {
+            throw new IllegalArgumentException("审批附件读取失败，请重新预览");
+        }
+    }
+
+    /** 只允许已识别的二进制格式内嵌预览，不采信扩展名或上游 Content-Type。 */
+    static String previewType(byte[] bytes) {
+        String header = new String(bytes, 0, Math.min(12, bytes.length), StandardCharsets.ISO_8859_1);
+        if (header.startsWith("\u0089PNG\r\n\u001a\n")) {
+            return "image/png";
+        }
+        if (header.startsWith("\u00ff\u00d8\u00ff")) {
+            return "image/jpeg";
+        }
+        if (header.startsWith("GIF87a") || header.startsWith("GIF89a")) {
+            return "image/gif";
+        }
+        if (header.startsWith("RIFF") && header.startsWith("WEBP", 8)) {
+            return "image/webp";
+        }
+        if (header.startsWith("%PDF-")) {
+            return "application/pdf";
+        }
+        return "application/octet-stream";
     }
 
     /** 同步任务下载到一个附件后入库，返回附件 ID、大小与摘要。 */

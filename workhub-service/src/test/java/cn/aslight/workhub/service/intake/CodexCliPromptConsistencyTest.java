@@ -35,7 +35,6 @@ class CodexCliPromptConsistencyTest {
             4. 如果图片或附件中能识别到更准确的值，可以覆盖人工说明里的模糊内容。
             5. 非图片附件已经预先提取为纯文本摘要，请优先基于这些摘要判断，不要猜测如何打开二进制文件。
             6. requirementType 只能输出“数据提取/运维”或“研发需求”。
-            7. requirementDigest 输出给列表展示的极短摘要，尽量不超过 24 个字。
             8. 如果 requirementType 为“研发需求”，请在 developmentBranchName 中给出推荐研发分支名，格式优先使用 feature/summary_words_approvalCode；summary_words 使用英文单词或缩写，整体控制在 3 个英文单词以内，超过时使用常见缩写，所有单词和审批编号之间统一用下划线连接。非研发需求不要输出研发分支名。
 
 
@@ -188,7 +187,7 @@ class CodexCliPromptConsistencyTest {
             """;
 
     @Test
-    void structuredExtract_promptStaysByteIdenticalAfterMigration() {
+    void structuredExtract_omitsRetiredRuleAndPreservesOriginalMaterials() {
         CodexCliStructuredExtractor extractor = new CodexCliStructuredExtractor(null, new ObjectMapper());
         List<AttachmentService.AttachmentFileContext> attachments = List.of(
                 new AttachmentService.AttachmentFileContext(1L, "截图", "approval.png", "/tmp/workhub-test/approval.png", "image/png"),
@@ -282,7 +281,6 @@ class CodexCliPromptConsistencyTest {
         appendLine(expected, "提交时间", structuredData.submittedTime());
         appendLine(expected, "需求类型", structuredData.requirementType());
         appendLine(expected, "需求名称", structuredData.requirementName());
-        appendLine(expected, "需求摘要", structuredData.requirementDigest());
         appendLine(expected, "需求描述", structuredData.requirementSummary());
         appendLine(expected, "业务线", structuredData.businessLine());
         appendLine(expected, "备注", structuredData.remark());

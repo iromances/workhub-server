@@ -93,6 +93,14 @@ class IntakeTestDeploymentServiceTest {
         verify(gitlab,never()).createTestBranch(any(),any(),any());
     }
 
+    @Test void activeAnalysisRejectsTestDeploymentBeforeCallingJenkins() {
+        intakes.findById(277L).setAnalysisPhase("DEVELOPMENT");
+        var error = assertThrows(IllegalArgumentException.class, () -> service.submit(277L, single(), "tester"));
+        assertTrue(error.getMessage().contains("任务拆解中"));
+        verify(mapper, never()).insert(any());
+        verify(jenkins, never()).submit(any(), any());
+    }
+
     @Test void rejectsProductionEnvironmentAndJob() {
         for (Binding bad : List.of(
                 new Binding("test","BL000011","scs-saps","scs/scs-saps","jenkins",binding.baseUrl(),"prod-scs-saps","TEST","test-scs-server","host","master",true),

@@ -140,6 +140,7 @@ public class IntakeAiDevelopmentService {
      */
     public IntakeAiDevelopmentResponse retry(Long intakeId, String operatorUserName) {
         boolean firstStart = transaction.execute(status -> {
+            IntakeAnalysisGuard.lockForEdit(intakeMapper, intakeId);
             requireDevelopmentIntake(intakeId);
             IntakeAiDevelopmentEntity entity = aiDevelopmentMapper.lockByIntakeId(intakeId);
             if (entity == null) {

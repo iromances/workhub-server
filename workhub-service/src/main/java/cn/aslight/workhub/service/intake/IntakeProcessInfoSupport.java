@@ -59,7 +59,7 @@ final class IntakeProcessInfoSupport {
         values.put("totalEstimatedEffort", overridden
                 ? text(json, "totalEstimatedEffort")
                 : first(text(json, "totalEstimatedEffort"), first(entity.getTotalEstimatedEffort(), entity.getEstimatedEffort())));
-        values.replaceAll((key, value) -> EffortUnitNormalizer.normalizeEffort(value));
+        values.replaceAll((key, value) -> EffortUnitNormalizer.estimatedHours(value));
         return values;
     }
 

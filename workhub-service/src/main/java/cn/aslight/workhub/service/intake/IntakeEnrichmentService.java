@@ -48,7 +48,7 @@ public class IntakeEnrichmentService {
     private final Executor workhubTaskExecutor;
     private final ObjectMapper objectMapper;
     private final RequirementFolderService requirementFolderService;
-    private final TransactionTemplate failureTransaction;
+    private final TransactionTemplate independentTransaction;
 
     public IntakeEnrichmentService(IntakeMapper intakeMapper,
                                    AttachmentService attachmentService,
@@ -109,8 +109,8 @@ public class IntakeEnrichmentService {
         this.workhubTaskExecutor = workhubTaskExecutor;
         this.objectMapper = objectMapper;
         this.requirementFolderService = requirementFolderService;
-        this.failureTransaction = new TransactionTemplate(transactionManager);
-        this.failureTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.independentTransaction = new TransactionTemplate(transactionManager);
+        this.independentTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     private static class NoopIntakeStructuredFieldMapper implements IntakeStructuredFieldMapper {
@@ -133,6 +133,10 @@ public class IntakeEnrichmentService {
     public void scheduleUploadedEnrichment(Long intakeId, String sourceChannel, String rawContent) {
         log.info("Scheduling intake enrichment. intakeId={}, sourceChannel={}", intakeId, sourceChannel);
         IntakeRecordEntity existing = requireExisting(intakeId);
+        if (WecomApprovalMaterial.imported(existing)) {
+            recordApproval(existing);
+            return;
+        }
         intakeMapper.updateEnrichmentState(
                 intakeId,
                 IntakeEnrichmentStatus.PENDING,
@@ -140,17 +144,77 @@ public class IntakeEnrichmentService {
                 null,
                 LocalDateTime.now()
         );
-        Runnable task = () -> enrichUploadedIntake(intakeId, sourceChannel, rawContent);
+        afterCommit(() -> submitEnrichment(intakeId, () -> enrichUploadedIntake(intakeId, sourceChannel, rawContent)));
+    }
+
+    /** 已核验的审批单在收录事务内就绪，附件文本和缺失的运维名称不影响阶段推进。 */
+    private void recordApproval(IntakeRecordEntity entity) {
+        Long id = entity.getId();
+        var data = normalizeDevelopmentBranchName(toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(id)));
+        entity.setDevelopmentBranchName(data.developmentBranchName());
+        intakeMapper.fillApprovalDerivedFields(entity);
+        intakeMapper.updateStructuredDataAndEnrichment(id, writeStructuredDataJson(data),
+                IntakeDemandStatusRules.resolveAfterEnrichment(entity.getDemandStatus(), IntakeEnrichmentStatus.SUCCEEDED, data),
+                IntakeEnrichmentStatus.SUCCEEDED, null, LocalDateTime.now());
+        afterCommit(() -> {
+            try {
+                workhubTaskExecutor.execute(() -> enrichApproval(id));
+            } catch (RejectedExecutionException ex) {
+                log.warn("企微审批已收录，附件提取与补名任务未提交。intakeId={}", id, ex);
+                scheduleExport(id);
+            }
+        });
+    }
+
+    private void enrichApproval(Long id) {
+        try {
+            var source = requireExisting(id);
+            var attachments = attachmentService.listIntakeFileContexts(id);
+            var batch = attachmentTextExtractionService.extractSummaries(attachments);
+            String name = null;
+            if ("数据提取/运维".equals(source.getRequirementType()) && trimToNull(source.getRequirementName()) == null) {
+                var result = codexCliStructuredExtractor.extract(source.getSourceChannel(), source.getRawContent(),
+                        attachments, batch.summaries(), true);
+                if (result.structuredData() != null) {
+                    name = trimToNull(result.structuredData().requirementName());
+                }
+            }
+            String suggestedName = name != null && name.length() <= 255 ? name : null;
+            if (suggestedName != null || !batch.summaries().isEmpty()) {
+                independentTransaction.executeWithoutResult(status -> {
+                    intakeMapper.lockProcessInfo(id);
+                    var current = requireExisting(id);
+                    if (suggestedName != null && "数据提取/运维".equals(current.getRequirementType())
+                            && trimToNull(current.getRequirementName()) == null) {
+                        current.setRequirementName(suggestedName);
+                        intakeMapper.fillApprovalDerivedFields(current);
+                    }
+                    var latest = toStructuredData(current, intakeStructuredFieldMapper.findByIntakeId(id));
+                    if (!batch.summaries().isEmpty()) {
+                        latest = withAttachmentSummaries(latest, batch.summaries());
+                    }
+                    // 外部处理期间可能已经流转，不能回写阶段、负责人、工时或其他业务状态。
+                    intakeMapper.updateStructuredData(id, writeStructuredDataJson(latest));
+                });
+            }
+        } catch (RuntimeException ex) {
+            log.warn("企微审批已收录，后台附件提取或补名未完成。intakeId={}", id, ex);
+        } finally {
+            scheduleExport(id);
+        }
+    }
+
+    private void afterCommit(Runnable task) {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    submitEnrichment(intakeId, task);
+                    task.run();
                 }
             });
             return;
         }
-        submitEnrichment(intakeId, task);
+        task.run();
     }
 
     private void submitEnrichment(Long intakeId, Runnable task) {
@@ -165,7 +229,7 @@ public class IntakeEnrichmentService {
     private void markFailed(Long intakeId, String failureSummary) {
         try {
             // afterCommit 中原事务尚未清理，失败状态必须由新事务独立提交。
-            failureTransaction.executeWithoutResult(status -> {
+            independentTransaction.executeWithoutResult(status -> {
                 IntakeRecordEntity entity = requireExisting(intakeId);
                 intakeMapper.updateEnrichmentState(
                         intakeId,
@@ -211,10 +275,7 @@ public class IntakeEnrichmentService {
             );
 
             List<String> warnings = new ArrayList<>(extractionBatch.warnings());
-            boolean fromApproval = WecomApprovalMaterial.imported(entity);
-            var codexResult = fromApproval
-                    ? codexCliStructuredExtractor.extract(sourceChannel, rawContent, attachments, extractionBatch.summaries(), true)
-                    : codexCliStructuredExtractor.extract(sourceChannel, rawContent, attachments, extractionBatch.summaries());
+            var codexResult = codexCliStructuredExtractor.extract(sourceChannel, rawContent, attachments, extractionBatch.summaries());
             if (codexResult.structuredData() != null) {
                 merged = mergeStructuredData(merged, codexResult.structuredData());
             }
@@ -247,26 +308,12 @@ public class IntakeEnrichmentService {
                     ? IntakeEnrichmentStatus.FAILED
                     : approvalCodeIssue == null ? IntakeEnrichmentStatus.SUCCEEDED : IntakeEnrichmentStatus.UNVERIFIED;
             String warningSummary = summarizeWarnings(warnings);
-            if (fromApproval) {
-                // AI 耗时期间用户可能已经编辑。重新读取正式字段，只补空缺的派生信息。
-                entity = requireExisting(intakeId);
-                entity.setRequirementName(firstNonBlank(entity.getRequirementName(), merged.requirementName()));
-                entity.setRequirementSummary(firstNonBlank(entity.getRequirementSummary(), merged.requirementSummary()));
-                entity.setRequirementDigest(firstNonBlank(entity.getRequirementDigest(), merged.requirementDigest()));
-                var latest = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(intakeId));
-                merged = withAttachmentSummaries(latest, extractionBatch.summaries());
-            }
             merged = normalizeDevelopmentBranchName(merged);
             String nextDemandStatus = IntakeDemandStatusRules.resolveAfterEnrichment(entity.getDemandStatus(), nextStatus, merged);
 
-            if (fromApproval) {
-                entity.setDevelopmentBranchName(merged.developmentBranchName());
-                intakeMapper.fillApprovalDerivedFields(entity);
-            } else {
-                intakeStructuredFieldNormalizer.applyStructuredData(entity, merged);
-                intakeMapper.updateFormalFields(entity);
-                replaceStructuredFields(intakeId, merged);
-            }
+            intakeStructuredFieldNormalizer.applyStructuredData(entity, merged);
+            intakeMapper.updateFormalFields(entity);
+            replaceStructuredFields(intakeId, merged);
             intakeMapper.updateStructuredDataAndEnrichment(
                     intakeId,
                     writeStructuredDataJson(merged),
@@ -276,17 +323,22 @@ public class IntakeEnrichmentService {
                     LocalDateTime.now()
             );
             log.info("Intake enrichment completed. intakeId={}, nextStatus={}, warnings={}", intakeId, nextStatus, warnings);
-            if (IntakeEnrichmentStatus.SUCCEEDED.equals(nextStatus) && requirementFolderService != null) {
-                try {
-                    requirementFolderService.scheduleMaterialExport(intakeId);
-                } catch (RuntimeException exportFailure) {
-                    // 识别结果已经保存，目录故障不能把识别成功改成失败。
-                    log.warn("识别完成后同步需求目录失败。intakeId={}", intakeId, exportFailure);
-                }
+            if (IntakeEnrichmentStatus.SUCCEEDED.equals(nextStatus)) {
+                scheduleExport(intakeId);
             }
         } catch (Exception ex) {
             log.warn("Intake enrichment failed. intakeId={}", intakeId, ex);
             markFailed(intakeId, summarizeException(ex));
+        }
+    }
+
+    private void scheduleExport(Long intakeId) {
+        if (requirementFolderService != null) {
+            try {
+                requirementFolderService.scheduleMaterialExport(intakeId);
+            } catch (RuntimeException ex) {
+                log.warn("收录后同步需求目录失败。intakeId={}", intakeId, ex);
+            }
         }
     }
 
@@ -296,7 +348,6 @@ public class IntakeEnrichmentService {
         if (structuredData == null) {
             return new IntakeStructuredData(
                     safeSummaries.isEmpty() ? null : "待整理项",
-                    null,
                     null,
                     null,
                     null,
@@ -338,7 +389,6 @@ public class IntakeEnrichmentService {
                 structuredData.requirementType(),
                 structuredData.developmentBranchName(),
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
@@ -384,7 +434,6 @@ public class IntakeEnrichmentService {
                 firstNonBlank(enriched.requirementType(), baseline.requirementType()),
                 firstNonBlank(enriched.developmentBranchName(), baseline.developmentBranchName()),
                 firstNonBlank(enriched.zentaoUrl(), baseline.zentaoUrl()),
-                firstNonBlank(enriched.requirementDigest(), baseline.requirementDigest()),
                 firstNonBlank(enriched.requirementName(), baseline.requirementName()),
                 firstNonBlank(enriched.requirementSummary(), baseline.requirementSummary()),
                 firstNonBlank(enriched.department(), baseline.department()),
@@ -423,7 +472,6 @@ public class IntakeEnrichmentService {
                 structuredData.approvalCode(),
                 structuredData.submittedTime(),
                 structuredData.requirementName(),
-                structuredData.requirementDigest(),
                 structuredData.requirementSummary()
         );
         if (java.util.Objects.equals(developmentBranchName, structuredData.developmentBranchName())) {
@@ -439,7 +487,6 @@ public class IntakeEnrichmentService {
                 structuredData.requirementType(),
                 developmentBranchName,
                 structuredData.zentaoUrl(),
-                structuredData.requirementDigest(),
                 structuredData.requirementName(),
                 structuredData.requirementSummary(),
                 structuredData.department(),
@@ -506,7 +553,6 @@ public class IntakeEnrichmentService {
                 firstNonBlank(entity.getRequirementType(), legacyPayload == null ? null : legacyPayload.requirementType()),
                 firstNonBlank(entity.getDevelopmentBranchName(), legacyPayload == null ? null : legacyPayload.developmentBranchName()),
                 firstNonBlank(entity.getZentaoUrl(), legacyPayload == null ? null : legacyPayload.zentaoUrl()),
-                firstNonBlank(legacyPayload == null ? null : legacyPayload.requirementDigest(), entity.getRequirementDigest()),
                 firstNonBlank(legacyPayload == null ? null : legacyPayload.requirementName(), entity.getRequirementName()),
                 firstNonBlank(legacyPayload == null ? null : legacyPayload.requirementSummary(), entity.getRequirementSummary()),
                 firstNonBlank(entity.getDepartment(), legacyPayload == null ? null : legacyPayload.department()),
@@ -543,7 +589,6 @@ public class IntakeEnrichmentService {
                 || trimToNull(entity.getRequirementType()) != null
                 || trimToNull(entity.getRequirementName()) != null
                 || trimToNull(entity.getRequirementSummary()) != null
-                || trimToNull(entity.getRequirementDigest()) != null
                 || trimToNull(entity.getDepartment()) != null
                 || trimToNull(entity.getBusinessLine()) != null
                 || trimToNull(entity.getBusinessLineCode()) != null

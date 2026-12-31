@@ -13,6 +13,18 @@ public final class H2MySqlJsonSupport {
         return value != null && !value.isBlank() && value.trim().startsWith("{");
     }
 
+    // 分页测试只使用未生成草稿的轮次，此处仅模拟空值的传递。
+    public static String jsonExtract(String value, String path) {
+        if (value != null) {
+            throw new IllegalArgumentException("此测试仅支持空草稿");
+        }
+        return null;
+    }
+
+    public static String jsonUnquote(String value) {
+        return value;
+    }
+
     public static String jsonRemove(String value, String path) {
         return value;
     }
