@@ -132,7 +132,7 @@ class IntakeMapperPaginationTest {
         assertEquals(List.of(3L, 2L), page(query));
         assertEquals(2, count(query));
         var noOwner = new IntakeListQuery(null, null, null, null, "wang", null, null, null, null, null, 0, 20, null);
-        assertEquals(0, count(noOwner), "负责人按主表独立列子串匹配，未命中返回空");
+        assertEquals(0, count(noOwner), "负责人按主表独立列精确匹配，未命中返回空");
         assertEquals(5, count(new IntakeListQuery(null, "绑卡", null, null, "资产业务", null, null, null, null, 0, 20)),
                 "不传负责人时行为不变");
 
@@ -147,6 +147,24 @@ class IntakeMapperPaginationTest {
         assertEquals(0, count(wrongType));
         var wrongStatus = new IntakeListQuery("已转换", null, null, null, null, null, null, null, null, 0, 20);
         assertEquals(0, count(wrongStatus));
+    }
+
+    @Test
+    void shouldMatchDevelopmentOwnerByExactAccountInsteadOfSubstring() throws Exception {
+        // REQ-ce377ad4：负责人筛选是下拉选账号，按精确匹配；子串匹配会把「liwei2」名下的需求算进「liwei」
+        insert(1, "开发中", "中", "2026-09-03 10:00:00");
+        insert(2, "开发中", "中", "2026-09-02 10:00:00");
+        insert(3, "开发中", "中", "2026-09-01 10:00:00");
+        update("UPDATE pm_intake_record SET development_owner_user_name = 'liwei' WHERE id = 1");
+        update("UPDATE pm_intake_record SET development_owner_user_name = 'liwei2' WHERE id = 2");
+        update("UPDATE pm_intake_record SET development_owner_user_name = 'LIWEI' WHERE id = 3");
+
+        assertEquals(List.of(1L), page(owner("liwei")));
+        assertEquals(1, count(owner("liwei")));
+        assertEquals(List.of(2L), page(owner("liwei2")));
+        assertEquals(List.of(3L), page(owner("LIWEI")), "大小写敏感，与状态、类型等单值条件同口径");
+        assertEquals(0, count(owner("liw")), "不再按子串命中");
+        assertEquals(3, count(all(0, 20)), "不传负责人时行为不变");
     }
 
     @Test
@@ -224,6 +242,10 @@ class IntakeMapperPaginationTest {
 
     private IntakeListQuery keyword(String keyword) {
         return new IntakeListQuery(null, null, null, null, null, null, null, null, null, null, 0, 20, keyword);
+    }
+
+    private IntakeListQuery owner(String developmentOwnerUserName) {
+        return new IntakeListQuery(null, null, null, null, developmentOwnerUserName, null, null, null, null, null, 0, 20, null);
     }
 
     private IntakeListQuery all(long offset, int pageSize) {
