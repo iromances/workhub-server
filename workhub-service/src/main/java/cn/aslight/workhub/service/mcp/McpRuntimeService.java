@@ -106,6 +106,8 @@ public class McpRuntimeService {
     /** accessEndpoints 带登录凭据的工具；登录凭据只在这些工具的结果里原样返回外部 AI。 */
     private static final Set<String> LOGIN_CREDENTIAL_TOOLS = Set.of(
             "get_business_line_context", "get_business_line_test_context", "get_requirement_test_context");
+    /** Jenkins 任务与构建的查询结果：fullName 是任务的完整路径（如 folder/job），不是人名，外部脱敏不按人名处理。 */
+    private static final Set<String> JENKINS_JOB_TOOLS = Set.of("list_jenkins_jobs", "get_jenkins_job", "get_jenkins_build");
     /** REQ-2f35ccc2 沿组织关系的写工具：汇报会话里不列出，调用也拒绝。 */
     private static final Set<String> ORG_WRITE_TOOLS = Set.of("assign_subordinate_task", "report_to_superior");
     /** REQ-79894896：发起 A2A 委派的工具，A2A 回报会话里不列出也调不到。 */
@@ -1135,6 +1137,12 @@ public class McpRuntimeService {
      * 排查上下文（REQ-a365eca5）另外放行服务端核验的提交；其中的登录凭据只在调用方同时获授对应工具时放行。
      */
     private Set<String> releasedOutputPaths(String toolName, Object outcome, McpCallerContext caller) {
+        if (JENKINS_JOB_TOOLS.contains(toolName)) {
+            // Jenkins 的 fullName 是任务路径，会被列名规则当成人名掩成 c**，和同一对象里完好的 name 对不上。
+            Set<String> released = new HashSet<>();
+            collectTextFieldPaths(objectMapper.valueToTree(outcome), "fullName", "", released);
+            return released;
+        }
         if (McpCapabilityCatalog.isRepositoryRead(toolName) && revisionOf(outcome) != null) {
             // 只保留服务端核验的 SHA，防止数字片段被当成账号脱敏，文件正文仍按原规则处理。
             return Set.of("/revision/commitSha", "/revision/deploymentSha");
@@ -1182,6 +1190,26 @@ public class McpRuntimeService {
         addReleasedLoginCredentials(root.path("accessEndpoints"), prefix + "/accessEndpoints", released);
         addReleasedLoginCredentials(root.path("testContext").path("accessEndpoints"), prefix + "/testContext/accessEndpoints", released);
         return released;
+    }
+
+    /** 结果里某个文本字段的全部 JSON 指针路径（数组带下标，键名按指针规则转义），供外部脱敏按路径放行。 */
+    private static void collectTextFieldPaths(JsonNode node, String field, String path, Set<String> paths) {
+        if (node == null) {
+            return;
+        }
+        if (node.isObject()) {
+            node.fields().forEachRemaining(entry -> {
+                String child = path + "/" + entry.getKey().replace("~", "~0").replace("/", "~1");
+                if (field.equals(entry.getKey()) && entry.getValue().isTextual()) {
+                    paths.add(child);
+                }
+                collectTextFieldPaths(entry.getValue(), field, child, paths);
+            });
+        } else if (node.isArray()) {
+            for (int index = 0; index < node.size(); index++) {
+                collectTextFieldPaths(node.get(index), field, path + "/" + index, paths);
+            }
+        }
     }
 
     /** 调用方是否获授某工具。内部调用不经过外部脱敏，按获授处理。 */

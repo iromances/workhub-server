@@ -31,6 +31,12 @@ import java.util.regex.Pattern;
 public class McpExternalOutputMasker {
 
     private static final Pattern BANK_CARD_PATTERN = Pattern.compile("(?<!\\d)(62\\d{14,17}|[345]\\d{15})(?!\\d)");
+    /**
+     * 裸 JWT：头、载荷两段 base64url 都以 eyJ 开头，后面是签名段，JWE 还有更多段。登录接口的回显和构建日志里常见，
+     * 前面的凭据规则只认键名或 Bearer 前缀，认不出单独一行的令牌。
+     */
+    private static final Pattern JWT_PATTERN = Pattern.compile(
+            "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]{8,}){1,4}");
     private static final Set<String> SECRET_KEY_KEYWORDS = Set.of(
             "password", "passwd", "pwd", "secret", "apikey", "api_key", "accesskey", "access_key",
             "privatekey", "private_key", "accesstoken", "access_token", "refreshtoken", "refresh_token",
@@ -187,6 +193,8 @@ public class McpExternalOutputMasker {
             return input;
         }
         String result = fileContentMasker.mask(input);
+        // 和凭据一样不看强制脱敏开关：日志里单独一行的 JWT 没有键名，也没有 Bearer 前缀
+        result = JWT_PATTERN.matcher(result).replaceAll("[REDACTED JWT]");
         if (!forceMask) {
             return result;
         }
