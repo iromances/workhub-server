@@ -180,7 +180,6 @@ class DevelopmentPlanFolderServiceTest {
                 "研发需求",
                 null,
                 null,
-                "趣学呗平台账户切换",
                 "趣学呗平台账户展示切换",
                 "账单管理下趣学呗平台账户展示切换为新主体账户。",
                 "账单管理",

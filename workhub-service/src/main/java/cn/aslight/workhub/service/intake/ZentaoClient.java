@@ -101,21 +101,36 @@ public class ZentaoClient {
         payload.put("end", LocalDate.now().plusDays(7).toString());
         String body = writeJson(payload);
 
-        HttpResponse<String> response = postJson(baseUrl + "/api.php/v2/testtasks", token, body);
+        HttpResponse<String> response = postTestTask(baseUrl, token, body);
         if (response.statusCode() == 401) {
             token = exchangeToken(baseUrl, account, password);
-            response = postJson(baseUrl + "/api.php/v2/testtasks", token, body);
+            response = postTestTask(baseUrl, token, body);
         }
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            throw new IllegalStateException("禅道拒绝创建测试单（HTTP " + response.statusCode()
-                    + "）：" + truncate(response.body()));
-        }
+        int status = response.statusCode();
+        if (java.util.Set.of(400, 401, 403, 404, 405, 422).contains(status))
+            throw new IllegalStateException("禅道拒绝创建测试单（HTTP " + status + "）");
+        if (status < 200 || status >= 300) throw new UncertainTestTask();
         long taskId = readJsonLong(response.body(), "id");
-        if (taskId <= 0) {
-            String message = readJsonText(response.body(), "message");
-            throw new IllegalStateException("禅道创建测试单失败：" + firstNonBlank(message, truncate(response.body())));
-        }
+        if (taskId <= 0) throw new UncertainTestTask();
         return new ZentaoTestTask(String.valueOf(taskId), trimSlash(baseUrl) + "/testtask-view-" + taskId + ".html");
+    }
+
+    /** 仅用已配置的禅道站点拼接已核实的编号，不能由表单注入链接。 */
+    public String testTaskUrl(String taskNo) {
+        if (taskNo == null || !taskNo.matches("[1-9][0-9]{0,17}")) throw new IllegalArgumentException("禅道测试单编号无效");
+        return trimSlash(requireConfig(CONFIG_KEY_BASE_URL, "禅道地址未配置")) + "/testtask-view-" + taskNo + ".html";
+    }
+
+    public static final class UncertainTestTask extends IllegalStateException {
+        public UncertainTestTask() { super("禅道建单结果待核实，未重新发送。请查看禅道后登记核对结果"); }
+    }
+
+    private HttpResponse<String> postTestTask(String baseUrl, String token, String body) {
+        try {
+            return postJson(trimSlash(baseUrl) + "/api.php/v2/testtasks", token, body);
+        } catch (RuntimeException ex) {
+            throw new UncertainTestTask();
+        }
     }
 
     /**

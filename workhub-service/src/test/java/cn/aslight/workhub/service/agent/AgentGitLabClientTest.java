@@ -41,6 +41,38 @@ class AgentGitLabClientTest {
     }
     @AfterEach void close() { if (client != null) client.close(); if (server != null) server.stop(0); if (workers != null) workers.shutdownNow(); }
 
+    @Test void explicitTestMergeRejectsBaselinesAndPreservesOriginalSource() {
+        for (String invalid : List.of("main","master","test/workhub-" + "a".repeat(32), "test/../master","prod/foo")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> client.mergeIntoExistingTestBranch(target, "codex/fix", invalid, sha));
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> client.mergeIntoTestBranch(target, "codex/fix", "test/shared", sha));
+        assertEquals(0, calls.get());
+        var writes = new CopyOnWriteArrayList<String>();
+        handler = exchange -> {
+            if (!"GET".equals(method)) writes.add(method + " " + path + " " + body);
+            if (path.contains("/protected_branches")) send(exchange, 200, List.of());
+            else if (path.contains("/repository/branches/")) send(exchange, 200, Map.of(
+                    "name",path.contains("test%2F") ? "test/shared" : "codex/fix",
+                    "protected",false,"default",false,"commit",Map.of("id",sha)));
+            else if (path.contains("/compare?")) send(exchange, 200, Map.of("commits",List.of(sha)));
+            else if (path.contains("/merge_requests?")) send(exchange, 200, List.of());
+            else {
+                var request = mr();
+                request.put("target_branch", "test/shared");
+                request.put("draft", false);
+                if ("PUT".equals(method)) request.put("state", "merged");
+                send(exchange, "PUT".equals(method) ? 200 : 201, request);
+            }
+        };
+        client.mergeIntoExistingTestBranch(target, "codex/fix", "test/shared", sha);
+        assertEquals(2, writes.size());
+        assertTrue(writes.getFirst().contains("\"remove_source_branch\":false"));
+        assertTrue(writes.getLast().contains("\"should_remove_source_branch\":false"));
+        assertTrue(writes.getLast().contains(sha));
+    }
+
     @Test void checksProjectIdentityBeforeUsingRepositoryAddress() {
         handler = exchange -> send(exchange, 200, project());
         assertEquals("development", client.project(target).defaultBranch()); assertEquals("GET", method);

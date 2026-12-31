@@ -44,7 +44,6 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
-import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -58,6 +57,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.function.Consumer;
 
 /**
  * 研发需求代码影响分析与工作项草稿服务。
@@ -74,7 +74,6 @@ public class DevelopmentAnalysisService {
     private static final String STATUS_CONFIRMED = "CONFIRMED";
     private static final String MESSAGE_RUNNING = "任务评估正在执行，请稍后刷新查看结果。";
     private static final String MESSAGE_SUPERSEDED = "超时未完成，已被新一次任务评估取代。";
-    private static final Duration EXECUTION_STALE_TIMEOUT = Duration.ofMinutes(30);
     private static final Pattern NORMALIZED_HOUR_PATTERN = Pattern.compile("^([0-9]+(?:\\.[0-9]+)?)h$");
     private static final List<DateTimeFormatter> DATE_FORMATTERS = List.of(
             DateTimeFormatter.ofPattern("yyyy/MM/dd"),
@@ -262,7 +261,7 @@ public class DevelopmentAnalysisService {
                 null,
                 null,
                 null,
-                firstNonBlank(structuredData.requirementSummary(), structuredData.requirementDigest()),
+                firstNonBlank(structuredData.requirementSummary(), structuredData.requirementName()),
                 List.of(),
                 List.of(),
                 List.of(),
@@ -293,38 +292,50 @@ public class DevelopmentAnalysisService {
 
     public DevelopmentAnalysisResponse analyze(Long intakeId, String businessLineOverride, String operatorUserName) {
         PreparedAnalysis prepared = analysisTransaction.execute(status -> prepareAnalysis(intakeId, businessLineOverride, operatorUserName));
+        dispatch(prepared, intakeId, operatorUserName);
+        return toResponse(prepared.entity());
+    }
+
+    /** 沿用阶段流转事务预留轮次，只把派发操作交给提交后回调。 */
+    Runnable prepareAfterStage(Long intakeId, String operatorUserName) {
+        PreparedAnalysis prepared = prepareAnalysis(intakeId, null, operatorUserName);
+        return () -> dispatch(prepared, intakeId, operatorUserName);
+    }
+
+    private void dispatch(PreparedAnalysis prepared, Long intakeId, String operatorUserName) {
+        if (!prepared.created()) {
+            return;
+        }
         var entity = prepared.entity();
-        if (!prepared.created()) return toResponse(entity);
         try {
             workhubTaskExecutor.execute(() -> executeAnalysis(entity.getId(), intakeId, operatorUserName));
         } catch (RejectedExecutionException ex) {
             String message = "任务评估任务提交失败，系统繁忙，请稍后重试。";
-            analysisTransaction.executeWithoutResult(status -> {
-                markAnalysisFailed(entity.getId(), message, operatorUserName, ex);
-                recordHistory(intakeId, "任务评估失败", message + "原因：" + summarizeException(ex), operatorUserName);
-            });
+            failAnalysis(entity.getId(), intakeId, STATUS_PENDING, message, operatorUserName, ex);
             throw new IllegalStateException(message, ex);
         }
-        return toResponse(entity);
     }
 
     private record PreparedAnalysis(DevelopmentAnalysisEntity entity, boolean created) { }
 
     private PreparedAnalysis prepareAnalysis(Long intakeId, String businessLineOverride, String operatorUserName) {
+        intakeMapper.lockProcessInfo(intakeId);
         IntakeRecordEntity intake = requireIntake(intakeId);
+        if (!IntakeAnalysisGuard.DEVELOPMENT.equals(intake.getAnalysisPhase())) {
+            IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
+        }
         IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
         requireDevelopmentRequirement(structuredData);
         requirePendingEvaluation(intake, structuredData, "仅待评估需求允许生成任务评估");
-        structuredData = withBusinessLineOverride(structuredData, businessLineOverride);
-        IntakeStructuredData nextStructuredData = structuredData;
-        String nextStructuredDataJson = writeStructuredDataJson(nextStructuredData);
-        intakeMapper.updateStructuredData(intakeId, nextStructuredDataJson);
-
         DevelopmentAnalysisEntity existing = developmentAnalysisMapper.findLatestByIntakeId(intakeId);
         if (existing != null && isExecutionInProgress(existing.getAnalysisStatus()) && !isStaleExecution(existing)) {
             return new PreparedAnalysis(existing, false);
         }
 
+        IntakeStructuredData nextStructuredData = withBusinessLineOverride(structuredData, businessLineOverride);
+        if (nextStructuredData != structuredData) {
+            intakeMapper.updateStructuredData(intakeId, writeStructuredDataJson(nextStructuredData));
+        }
         developmentAnalysisMapper.failInFlightByIntakeId(intakeId, MESSAGE_SUPERSEDED, operatorUserName);
         DevelopmentAnalysisEntity entity = insertExecutionState(
                 intakeId,
@@ -334,8 +345,9 @@ public class DevelopmentAnalysisService {
         return new PreparedAnalysis(entity, true);
     }
 
-    @Transactional
     public DevelopmentAnalysisResponse chat(Long intakeId, DevelopmentAnalysisChatRequest request, String operatorUserName) {
+        IntakeRecordEntity intake = requireIntake(intakeId);
+        IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
         DevelopmentAnalysisEntity entity = requireAnalysis(intakeId);
         DevelopmentAnalysisDraft currentDraft = readDraft(entity.getDraftJson());
         if (currentDraft == null) {
@@ -343,22 +355,28 @@ public class DevelopmentAnalysisService {
         }
         ProjectDetailResponse project = resolveProjectForDraft(currentDraft);
         List<UserOptionResponse> developers = resolveDevelopers();
-        GitlabRepositoryService.GitlabRepositoryBundle repositoryBundle = gitlabRepositoryService.analysisSnapshot(project, requireIntake(intakeId).getDevelopmentBranchName());
+        GitlabRepositoryService.GitlabRepositoryBundle repositoryBundle = gitlabRepositoryService.analysisSnapshot(project, intake.getDevelopmentBranchName());
         DevelopmentAnalysisDraft adjusted = attachRequirementKnowledgeNote(
                 analysisGenerator.adjust(currentDraft, request.getMessage().trim(), project, repositoryBundle, developers),
                 new ProjectKnowledgeBaseService.RequirementKnowledgeNote(currentDraft.requirementRawPath(),
                         null, null, "", true));
-        entity.setDraftJson(writeDraftJson(adjusted));
-        entity.setAnalysisStatus(STATUS_DRAFT);
-        entity.setAnalysisMessage(null);
-        entity.setUpdatedBy(operatorUserName);
-        developmentAnalysisMapper.update(entity);
-        recordHistory(intakeId, "AI 调整研发拆解", request.getMessage().trim(), operatorUserName);
+        boolean saved = updateUnchangedDraft(intakeId, entity, current -> {
+            current.setDraftJson(writeDraftJson(adjusted));
+            current.setAnalysisStatus(STATUS_DRAFT);
+            current.setAnalysisMessage(null);
+            current.setUpdatedBy(operatorUserName);
+            developmentAnalysisMapper.update(current);
+            recordHistory(intakeId, "AI 调整研发拆解", request.getMessage().trim(), operatorUserName);
+        });
+        if (!saved) {
+            throw new IllegalArgumentException("分析轮次或任务草稿已变化，请刷新后再调整");
+        }
         return toResponse(developmentAnalysisMapper.findLatestByIntakeId(intakeId));
     }
 
     @Transactional
     public DevelopmentAnalysisConfirmResponse confirm(Long intakeId, String operatorUserName) {
+        IntakeAnalysisGuard.lockForEdit(intakeMapper, intakeId);
         IntakeRecordEntity intake = requireIntake(intakeId);
         IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
         requirePendingEvaluation(intake, structuredData, "仅待评估需求允许确认研发评估");
@@ -439,6 +457,7 @@ public class DevelopmentAnalysisService {
             throw new IllegalArgumentException("禅道客户端不可用，无法同步研发任务");
         }
         IntakeRecordEntity intake = requireIntake(intakeId);
+        IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
         IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
         DevelopmentAnalysisEntity entity = developmentAnalysisMapper.findLatestByIntakeId(intakeId);
         DevelopmentAnalysisDraft draft = entity == null ? null : readDraft(entity.getDraftJson());
@@ -565,13 +584,37 @@ public class DevelopmentAnalysisService {
                 draft.sddDocuments(),
                 syncedTaskIds
         );
-        entity.setDraftJson(writeDraftJson(syncedDraft));
-        entity.setZentaoSyncStatus(syncStatus);
-        entity.setZentaoSyncMessage(persistedSummary);
-        entity.setUpdatedBy(operatorUserName);
-        developmentAnalysisMapper.update(entity);
-        recordHistory(intakeId, "任务同步禅道", persistedSummary, operatorUserName);
+        boolean saved = updateUnchangedDraft(intakeId, entity, current -> {
+            current.setDraftJson(writeDraftJson(syncedDraft));
+            current.setZentaoSyncStatus(syncStatus);
+            current.setZentaoSyncMessage(persistedSummary);
+            current.setUpdatedBy(operatorUserName);
+            developmentAnalysisMapper.update(current);
+            recordHistory(intakeId, "任务同步禅道", persistedSummary, operatorUserName);
+        });
+        if (!saved) {
+            return new DevelopmentZentaoSyncResponse(intakeId, "PARTIAL",
+                    summary + "。分析轮次或任务草稿已变化，未回写映射，请先核对禅道任务。", results);
+        }
         return new DevelopmentZentaoSyncResponse(intakeId, syncStatus, summary, results);
+    }
+
+    /** 外部调用期间不持有需求行锁。回写前要同时防止新一轮分析和同轮人工改稿。 */
+    private boolean updateUnchangedDraft(Long intakeId, DevelopmentAnalysisEntity before,
+                                         Consumer<DevelopmentAnalysisEntity> persist) {
+        return Boolean.TRUE.equals(analysisTransaction.execute(status -> {
+            if (intakeMapper.lockProcessInfo(intakeId) == null || intakeMapper.findAnalysisPhase(intakeId) != null) {
+                return false;
+            }
+            var current = developmentAnalysisMapper.findLatestByIntakeId(intakeId);
+            if (current == null || !Objects.equals(before.getId(), current.getId())
+                    || !Objects.equals(before.getAnalysisStatus(), current.getAnalysisStatus())
+                    || !Objects.equals(before.getDraftJson(), current.getDraftJson())) {
+                return false;
+            }
+            persist.accept(current);
+            return true;
+        }));
     }
 
     /** 按标题在既有草稿中查找工作项（用于手工保存时保留禅道任务映射）。 */
@@ -651,7 +694,7 @@ public class DevelopmentAnalysisService {
     /** 优先级 1-4 转整数，非法或缺省取 3。 */
     private int priorityRank(String priority) {
         String normalized = trimToNull(priority);
-        return List.of("1", "2", "3", "4").contains(normalized) ? Integer.parseInt(normalized) : 3;
+        return normalized != null && List.of("1", "2", "3", "4").contains(normalized) ? Integer.parseInt(normalized) : 3;
     }
 
     /** 草稿日期（yyyy/MM/dd 或 ISO）转禅道 yyyy-MM-dd；无法解析返回 null。 */
@@ -694,6 +737,7 @@ public class DevelopmentAnalysisService {
     public DevelopmentAnalysisResponse updateOwners(Long intakeId,
                                                     DevelopmentAnalysisOwnerUpdateRequest request,
                                                     String operatorUserName) {
+        IntakeAnalysisGuard.lockForEdit(intakeMapper, intakeId);
         DevelopmentAnalysisEntity entity = requireAnalysis(intakeId);
         DevelopmentAnalysisDraft draft = readDraft(entity.getDraftJson());
         if (draft == null) {
@@ -788,6 +832,7 @@ public class DevelopmentAnalysisService {
     public DevelopmentAnalysisResponse updateDraft(Long intakeId,
                                                    DevelopmentAnalysisDraftUpdateRequest request,
                                                    String operatorUserName) {
+        IntakeAnalysisGuard.lockForEdit(intakeMapper, intakeId);
         IntakeRecordEntity intake = requireIntake(intakeId);
         IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
         requireDevelopmentRequirement(structuredData);
@@ -877,7 +922,7 @@ public class DevelopmentAnalysisService {
                 draft == null ? null : draft.requirementRawPath(),
                 draft == null ? null : draft.requirementWikiPath(),
                 draft == null ? null : draft.requirementWikiUrl(),
-                draft == null ? firstNonBlank(structuredData.requirementSummary(), structuredData.requirementDigest()) : draft.summary(),
+                draft == null ? firstNonBlank(structuredData.requirementSummary(), structuredData.requirementName()) : draft.summary(),
                 mergeRequirementChangePoints(draft == null ? List.of() : draft.requirementChangePoints(), workItems),
                 draft == null || draft.impactedModules() == null ? List.of() : draft.impactedModules(),
                 draft == null || draft.risks() == null ? List.of() : draft.risks(),
@@ -931,7 +976,9 @@ public class DevelopmentAnalysisService {
         return toResponse(developmentAnalysisMapper.findLatestByIntakeId(intakeId));
     }
 
+    @Transactional
     public DevelopmentAnalysisConfirmResponse syncZentao(Long intakeId, String operatorUserName) {
+        IntakeAnalysisGuard.lockForEdit(intakeMapper, intakeId);
         DevelopmentAnalysisEntity entity = requireAnalysis(intakeId);
         developmentAnalysisMapper.updateStatus(
                 entity.getId(),
@@ -953,9 +1000,7 @@ public class DevelopmentAnalysisService {
             log.error("任务评估异常终止 analysisId={}, intakeId={}, 耗时={}ms",
                     analysisId, intakeId, System.currentTimeMillis() - startedAt, ex);
             try {
-                markAnalysisFailed(analysisId, "评估异常终止：" + summarizeThrowable(ex), operatorUserName, ex);
-                recordHistory(intakeId, "任务评估失败",
-                        "评估异常终止，已兜底置为失败：" + summarizeThrowable(ex), operatorUserName);
+                failAnalysis(analysisId, intakeId, STATUS_RUNNING, "分析异常终止：" + summarizeThrowable(ex), operatorUserName, ex);
             } catch (Throwable fallbackEx) {
                 log.error("任务评估失败状态写入失败 analysisId={}, intakeId={}", analysisId, intakeId, fallbackEx);
             }
@@ -966,11 +1011,15 @@ public class DevelopmentAnalysisService {
     }
 
     private void runAnalysis(Long analysisId, Long intakeId, String operatorUserName) {
-        DevelopmentAnalysisEntity running = requireAnalysisEntity(analysisId);
-        running.setAnalysisStatus(STATUS_RUNNING);
-        running.setAnalysisMessage(MESSAGE_RUNNING);
-        running.setUpdatedBy(operatorUserName);
-        developmentAnalysisMapper.updateExecutionState(running);
+        boolean started = transition(intakeId, analysisId, STATUS_PENDING, running -> {
+            running.setAnalysisStatus(STATUS_RUNNING);
+            running.setAnalysisMessage(MESSAGE_RUNNING);
+            running.setUpdatedBy(operatorUserName);
+            developmentAnalysisMapper.updateExecutionState(running);
+        });
+        if (!started) {
+            return;
+        }
         try {
             IntakeRecordEntity intake = requireIntake(intakeId);
             IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
@@ -1005,40 +1054,29 @@ public class DevelopmentAnalysisService {
                     generated,
                     requirementNote
             );
-            intakeMapper.updateManagementFields(
-                    intakeId,
-                    writeStructuredDataJson(structuredData),
-                    intake.getDevelopmentOwnerUserName(),
-                    IntakeDemandStatusRules.PENDING_EVALUATION
-            );
-            DevelopmentAnalysisEntity completed = requireAnalysisEntity(analysisId);
-            completed.setProjectId(project.id());
-            completed.setBusinessLineCode(project.businessLineCode());
-            completed.setBusinessLine(null);
-            completed.setRepositoryUrl(repositoryBundle.repositorySummary());
-            completed.setAnalysisStatus(STATUS_DRAFT);
-            completed.setAnalysisMessage(null);
-            completed.setErrorStack(null);
-            completed.setDraftJson(writeDraftJson(draft));
-            completed.setUpdatedBy(operatorUserName);
-            developmentAnalysisMapper.update(completed);
-            String noteSummary = "原始材料版本：" + firstNonBlank(requirementNote.rawRelativePath(), "未归档") + "；";
-            recordHistory(intakeId, "生成研发拆解草稿", noteSummary + "AI 已基于需求 Markdown 和 GitLab 代码生成研发工作项草稿，共 " + draft.workItems().size() + " 项。", operatorUserName);
+            transition(intakeId, analysisId, STATUS_RUNNING, completed -> {
+                completed.setProjectId(project.id());
+                completed.setBusinessLineCode(project.businessLineCode());
+                completed.setBusinessLine(null);
+                completed.setRepositoryUrl(repositoryBundle.repositorySummary());
+                completed.setAnalysisStatus(STATUS_DRAFT);
+                completed.setAnalysisMessage(null);
+                completed.setErrorStack(null);
+                completed.setDraftJson(writeDraftJson(draft));
+                completed.setUpdatedBy(operatorUserName);
+                developmentAnalysisMapper.update(completed);
+                String noteSummary = "原始材料版本：" + firstNonBlank(requirementNote.rawRelativePath(), "未归档") + "；";
+                recordHistory(intakeId, "生成研发拆解草稿", noteSummary + "AI 已基于需求 Markdown 和 GitLab 代码生成研发工作项草稿，共 " + draft.workItems().size() + " 项。", operatorUserName);
+            });
         } catch (Exception ex) {
-            DevelopmentAnalysisEntity failed = requireAnalysisEntity(analysisId);
-            failed.setAnalysisStatus(STATUS_FAILED);
-            failed.setAnalysisMessage(summarizeException(ex));
-            failed.setErrorStack(AiFailureDiagnostics.stackTrace(ex));
-            failed.setDraftJson(null);
-            failed.setUpdatedBy(operatorUserName);
-            developmentAnalysisMapper.updateExecutionState(failed);
-            recordHistory(intakeId, "任务评估失败", failed.getAnalysisMessage(), operatorUserName);
+            failAnalysis(analysisId, intakeId, STATUS_RUNNING, summarizeException(ex), operatorUserName, ex);
         }
     }
 
     /** 只重放已确认评估的归档，不触发 AI 或工作项创建；未确认草稿仅保存在数据库，无需归档。 */
     @Transactional
     public String retryKnowledgeArchive(Long intakeId, String operatorUserName) {
+        IntakeAnalysisGuard.lockForEdit(intakeMapper, intakeId);
         requireIntake(intakeId);
         DevelopmentAnalysisEntity analysis = developmentAnalysisMapper.findLatestByIntakeId(intakeId);
         DevelopmentAnalysisDraft draft = analysis == null ? null : readDraft(analysis.getDraftJson());
@@ -1258,13 +1296,23 @@ public class DevelopmentAnalysisService {
         return developmentAnalysisMapper.findLatestByIntakeId(intakeId);
     }
 
-    private void markAnalysisFailed(Long analysisId, String message, String operatorUserName, Throwable failure) {
-        DevelopmentAnalysisEntity failed = requireAnalysisEntity(analysisId);
-        failed.setAnalysisStatus(STATUS_FAILED);
-        failed.setAnalysisMessage(failureSummary(message));
-        failed.setErrorStack(AiFailureDiagnostics.stackTrace(failure));
-        failed.setUpdatedBy(operatorUserName);
-        developmentAnalysisMapper.updateExecutionState(failed);
+    private boolean transition(Long intakeId, Long analysisId, String expected,
+                               Consumer<DevelopmentAnalysisEntity> write) {
+        return IntakeAnalysisGuard.transition(analysisTransaction, intakeMapper, intakeId, analysisId, expected,
+                () -> developmentAnalysisMapper.findLatestByIntakeId(intakeId), write);
+    }
+
+    private void failAnalysis(Long analysisId, Long intakeId, String expected, String message,
+                              String operatorUserName, Throwable failure) {
+        transition(intakeId, analysisId, expected, failed -> {
+            failed.setAnalysisStatus(STATUS_FAILED);
+            failed.setAnalysisMessage(failureSummary(message));
+            failed.setErrorStack(AiFailureDiagnostics.stackTrace(failure));
+            failed.setDraftJson(null);
+            failed.setUpdatedBy(operatorUserName);
+            developmentAnalysisMapper.updateExecutionState(failed);
+            recordHistory(intakeId, "任务评估失败", failed.getAnalysisMessage(), operatorUserName);
+        });
     }
 
     private IntakeRecordEntity requireIntake(Long intakeId) {
@@ -1279,14 +1327,6 @@ public class DevelopmentAnalysisService {
         DevelopmentAnalysisEntity entity = developmentAnalysisMapper.findLatestByIntakeId(intakeId);
         if (entity == null) {
             throw new IllegalArgumentException("请先生成研发拆解草稿");
-        }
-        return entity;
-    }
-
-    private DevelopmentAnalysisEntity requireAnalysisEntity(Long analysisId) {
-        DevelopmentAnalysisEntity entity = developmentAnalysisMapper.findById(analysisId);
-        if (entity == null) {
-            throw new IllegalArgumentException("研发拆解草稿不存在");
         }
         return entity;
     }
@@ -1316,7 +1356,7 @@ public class DevelopmentAnalysisService {
             return STATUS_DRAFT;
         }
         String analysisStatus = entity.getAnalysisStatus().trim();
-        if (STATUS_RUNNING.equals(analysisStatus)) {
+        if (isExecutionInProgress(analysisStatus) && !isStaleExecution(entity)) {
             throw new IllegalArgumentException("AI 任务评估运行中，不能同时调整研发任务");
         }
         if (STATUS_CONFIRMED.equals(analysisStatus)) {
@@ -1457,7 +1497,6 @@ public class DevelopmentAnalysisService {
                 baseline.requirementType(),
                 baseline.developmentBranchName(),
                 baseline.zentaoUrl(),
-                baseline.requirementDigest(),
                 baseline.requirementName(),
                 baseline.requirementSummary(),
                 baseline.department(),
@@ -1507,12 +1546,13 @@ public class DevelopmentAnalysisService {
 
     private DevelopmentAnalysisResponse toResponse(DevelopmentAnalysisEntity entity) {
         DevelopmentAnalysisDraft draft = enrichDeveloperPool(readDraft(entity.getDraftJson()));
+        boolean expired = isStaleExecution(entity);
         return new DevelopmentAnalysisResponse(
                 entity.getId(),
                 entity.getIntakeId(),
-                entity.getAnalysisStatus(),
-                entity.getAnalysisMessage(),
-                isRetryable(entity),
+                expired ? STATUS_FAILED : entity.getAnalysisStatus(),
+                expired ? "分析已超时，可重试或人工继续" : entity.getAnalysisMessage(),
+                expired || !isExecutionInProgress(entity.getAnalysisStatus()),
                 entity.getStartedAt(),
                 entity.getFinishedAt(),
                 draft,
@@ -2000,18 +2040,7 @@ public class DevelopmentAnalysisService {
         if (entity == null || !isExecutionInProgress(entity.getAnalysisStatus())) {
             return false;
         }
-        LocalDateTime updatedAt = entity.getUpdatedAt();
-        if (updatedAt == null) {
-            return true;
-        }
-        return updatedAt.plus(EXECUTION_STALE_TIMEOUT).isBefore(LocalDateTime.now());
-    }
-
-    private boolean isRetryable(DevelopmentAnalysisEntity entity) {
-        if (entity == null) {
-            return true;
-        }
-        return !isExecutionInProgress(entity.getAnalysisStatus()) || isStaleExecution(entity);
+        return IntakeAnalysisGuard.expired(entity);
     }
 
     private String summarizeThrowable(Throwable ex) {

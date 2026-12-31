@@ -35,6 +35,10 @@ public class AiPromptTemplateRenderer {
         if (template == null || template.isBlank()) {
             throw new IllegalArgumentException("AI 场景提示词模板为空: " + definition.code());
         }
+        // 历史内置模板第 7 条对应已下线的字段。只移除这条原文，不改自定义规则或用户材料。
+        if (AiUseCaseDefinitions.STRUCTURED_EXTRACT.equals(definition.code())) {
+            template = template.replaceAll("(?m)^7\\. requirementDigest 输出给列表展示的极短摘要，尽量不超过 24 个字。(?:\\R|$)", "");
+        }
         Map<String, Object> safeVariables = variables == null ? Map.of() : variables;
         Matcher matcher = TEMPLATE_VARIABLE_PATTERN.matcher(template);
         StringBuffer rendered = new StringBuffer();

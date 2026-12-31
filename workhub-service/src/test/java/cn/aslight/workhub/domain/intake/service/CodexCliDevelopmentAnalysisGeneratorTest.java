@@ -45,7 +45,6 @@ class CodexCliDevelopmentAnalysisGeneratorTest {
                 "研发需求",
                 "feature/bind_card_verify_20260325",
                 null,
-                "绑卡核验",
                 "新增绑卡核验规则",
                 "客户绑卡至嘉泰保理时增加核验规则。",
                 "供应链业务部",
@@ -180,7 +179,7 @@ class CodexCliDevelopmentAnalysisGeneratorTest {
     private IntakeStructuredData minimalStructuredData() {
         return new IntakeStructuredData(
                 "需求审批", "测试需求", "周拓", null, "202611130001", "2026/11/13 10:00", "研发需求",
-                "feature/demo_202611130001", null, "测试", "测试需求", "测试需求描述。", "部门", "业务线", "中", null,
+                "feature/demo_202611130001", null, "测试需求", "测试需求描述。", "部门", "业务线", "中", null,
                 null, null, null, null, null, null, null, null, "业务线", List.of(), List.of(), null);
     }
 

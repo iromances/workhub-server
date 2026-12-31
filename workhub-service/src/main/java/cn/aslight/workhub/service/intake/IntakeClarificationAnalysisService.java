@@ -24,13 +24,13 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 
 /**
  * 研发需求澄清分析与逐项回复服务。
@@ -47,7 +47,6 @@ public class IntakeClarificationAnalysisService {
     private static final String STATUS_CONFIRMED = "CONFIRMED";
     private static final String MESSAGE_RUNNING = "需求澄清分析正在执行，请稍后刷新查看结果。";
     private static final String MESSAGE_SUPERSEDED = "超时未完成，已被新一次澄清分析取代。";
-    private static final Duration EXECUTION_STALE_TIMEOUT = Duration.ofMinutes(30);
 
     private final IntakeMapper intakeMapper;
     private final IntakeHistoryMapper intakeHistoryMapper;
@@ -99,25 +98,38 @@ public class IntakeClarificationAnalysisService {
 
     public IntakeClarificationAnalysisResponse analyze(Long intakeId, String operatorUserName) {
         PreparedAnalysis prepared = analysisTransaction.execute(status -> prepareAnalysis(intakeId, operatorUserName));
+        dispatch(prepared, intakeId, operatorUserName);
+        return toResponse(prepared.entity());
+    }
+
+    /** 沿用阶段流转事务预留轮次，只把派发操作交给提交后回调。 */
+    Runnable prepareAfterStage(Long intakeId, String operatorUserName) {
+        PreparedAnalysis prepared = prepareAnalysis(intakeId, operatorUserName);
+        return () -> dispatch(prepared, intakeId, operatorUserName);
+    }
+
+    private void dispatch(PreparedAnalysis prepared, Long intakeId, String operatorUserName) {
+        if (!prepared.created()) {
+            return;
+        }
         var entity = prepared.entity();
-        if (!prepared.created()) return toResponse(entity);
         try {
             workhubTaskExecutor.execute(() -> executeAnalysis(entity.getId(), intakeId, operatorUserName));
         } catch (RejectedExecutionException ex) {
             String message = "澄清分析任务提交失败，系统繁忙，请稍后重试。";
-            analysisTransaction.executeWithoutResult(status -> {
-                markAnalysisFailed(entity.getId(), message, operatorUserName);
-                recordHistory(intakeId, "需求澄清分析失败", message + "原因：" + summarizeException(ex), operatorUserName);
-            });
+            failAnalysis(entity.getId(), intakeId, STATUS_PENDING, message, operatorUserName);
             throw new IllegalStateException(message, ex);
         }
-        return toResponse(entity);
     }
 
     private record PreparedAnalysis(IntakeClarificationAnalysisEntity entity, boolean created) { }
 
     private PreparedAnalysis prepareAnalysis(Long intakeId, String operatorUserName) {
+        intakeMapper.lockProcessInfo(intakeId);
         IntakeRecordEntity intake = requireIntake(intakeId);
+        if (!IntakeAnalysisGuard.CLARIFICATION.equals(intake.getAnalysisPhase())) {
+            IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
+        }
         IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
         requireDevelopmentRequirement(structuredData);
         String currentStatus = IntakeDemandStatusRules.resolve(intake, structuredData);
@@ -141,6 +153,7 @@ public class IntakeClarificationAnalysisService {
     public IntakeClarificationAnalysisResponse reply(Long intakeId,
                                                      IntakeClarificationReplyRequest request,
                                                      String operatorUserName) {
+        IntakeAnalysisGuard.lockForEdit(intakeMapper, intakeId);
         IntakeClarificationAnalysisEntity entity = requireAnalysis(intakeId);
         if (isExecutionInProgress(entity.getAnalysisStatus())) {
             throw new IllegalArgumentException("需求澄清分析还在执行中，请稍后再回复");
@@ -188,8 +201,8 @@ public class IntakeClarificationAnalysisService {
         return toResponse(clarificationAnalysisMapper.findLatestByIntakeId(intakeId));
     }
 
-    public void triggerDevelopmentAnalysis(Long intakeId, String operatorUserName) {
-        developmentAnalysisService.analyze(intakeId, operatorUserName);
+    Runnable prepareDevelopmentAfterStage(Long intakeId, String operatorUserName) {
+        return developmentAnalysisService.prepareAfterStage(intakeId, operatorUserName);
     }
 
     void executeAnalysis(Long analysisId, Long intakeId, String operatorUserName) {
@@ -201,9 +214,7 @@ public class IntakeClarificationAnalysisService {
             log.error("需求澄清分析异常终止 analysisId={}, intakeId={}, 耗时={}ms",
                     analysisId, intakeId, System.currentTimeMillis() - startedAt, ex);
             try {
-                markAnalysisFailed(analysisId, "分析异常终止：" + summarizeThrowable(ex), operatorUserName);
-                recordHistory(intakeId, "需求澄清分析失败",
-                        "分析异常终止，已兜底置为失败：" + summarizeThrowable(ex), operatorUserName);
+                failAnalysis(analysisId, intakeId, STATUS_RUNNING, "分析异常终止：" + summarizeThrowable(ex), operatorUserName);
             } catch (Throwable fallbackEx) {
                 log.error("需求澄清分析失败状态写入失败 analysisId={}, intakeId={}", analysisId, intakeId, fallbackEx);
             }
@@ -214,11 +225,15 @@ public class IntakeClarificationAnalysisService {
     }
 
     private void runAnalysis(Long analysisId, Long intakeId, String operatorUserName) {
-        IntakeClarificationAnalysisEntity running = requireAnalysisEntity(analysisId);
-        running.setAnalysisStatus(STATUS_RUNNING);
-        running.setAnalysisMessage(MESSAGE_RUNNING);
-        running.setUpdatedBy(operatorUserName);
-        clarificationAnalysisMapper.updateExecutionState(running);
+        boolean started = transition(intakeId, analysisId, STATUS_PENDING, running -> {
+            running.setAnalysisStatus(STATUS_RUNNING);
+            running.setAnalysisMessage(MESSAGE_RUNNING);
+            running.setUpdatedBy(operatorUserName);
+            clarificationAnalysisMapper.updateExecutionState(running);
+        });
+        if (!started) {
+            return;
+        }
         try {
             IntakeRecordEntity intake = requireIntake(intakeId);
             IntakeStructuredData structuredData = readStructuredData(intake.getStructuredDataJson());
@@ -249,25 +264,21 @@ public class IntakeClarificationAnalysisService {
                     requirementNote.asPromptContext(),
                     knowledgeBaseContext, recovery
             );
-            IntakeClarificationAnalysisEntity completed = requireAnalysisEntity(analysisId);
-            completed.setBusinessLineCode(project.businessLineCode());
-            completed.setBusinessLine(null);
-            completed.setAnalysisStatus(resolveDraftStatus(items));
-            completed.setAnalysisMessage(items.isEmpty() ? "AI 未发现需要人工澄清的事项，可直接确认澄清完成。" : null);
-            completed.setItemsJson(writeItemsJson(items));
-            completed.setUpdatedBy(operatorUserName);
-            clarificationAnalysisMapper.update(completed);
-            recordHistory(intakeId,
-                    "生成需求澄清项",
-                    "AI 已基于需求材料和 GitLab 代码生成澄清项，共 " + items.size() + " 项。",
-                    operatorUserName);
+            transition(intakeId, analysisId, STATUS_RUNNING, completed -> {
+                completed.setBusinessLineCode(project.businessLineCode());
+                completed.setBusinessLine(null);
+                completed.setAnalysisStatus(resolveDraftStatus(items));
+                completed.setAnalysisMessage(items.isEmpty() ? "AI 未发现需要人工澄清的事项，可直接确认澄清完成。" : null);
+                completed.setItemsJson(writeItemsJson(items));
+                completed.setUpdatedBy(operatorUserName);
+                clarificationAnalysisMapper.update(completed);
+                recordHistory(intakeId,
+                        "生成需求澄清项",
+                        "AI 已基于需求材料和 GitLab 代码生成澄清项，共 " + items.size() + " 项。",
+                        operatorUserName);
+            });
         } catch (Exception ex) {
-            IntakeClarificationAnalysisEntity failed = requireAnalysisEntity(analysisId);
-            failed.setAnalysisStatus(STATUS_FAILED);
-            failed.setAnalysisMessage(summarizeException(ex));
-            failed.setUpdatedBy(operatorUserName);
-            clarificationAnalysisMapper.updateExecutionState(failed);
-            recordHistory(intakeId, "需求澄清分析失败", failed.getAnalysisMessage(), operatorUserName);
+            failAnalysis(analysisId, intakeId, STATUS_RUNNING, summarizeException(ex), operatorUserName);
         }
     }
 
@@ -287,12 +298,21 @@ public class IntakeClarificationAnalysisService {
         return clarificationAnalysisMapper.findLatestByIntakeId(intakeId);
     }
 
-    private void markAnalysisFailed(Long analysisId, String message, String operatorUserName) {
-        IntakeClarificationAnalysisEntity failed = requireAnalysisEntity(analysisId);
-        failed.setAnalysisStatus(STATUS_FAILED);
-        failed.setAnalysisMessage(message);
-        failed.setUpdatedBy(operatorUserName);
-        clarificationAnalysisMapper.updateExecutionState(failed);
+    private boolean transition(Long intakeId, Long analysisId, String expected,
+                               Consumer<IntakeClarificationAnalysisEntity> write) {
+        return IntakeAnalysisGuard.transition(analysisTransaction, intakeMapper, intakeId, analysisId, expected,
+                () -> clarificationAnalysisMapper.findLatestByIntakeId(intakeId), write);
+    }
+
+    private void failAnalysis(Long analysisId, Long intakeId, String expected, String message,
+                              String operatorUserName) {
+        transition(intakeId, analysisId, expected, failed -> {
+            failed.setAnalysisStatus(STATUS_FAILED);
+            failed.setAnalysisMessage(message);
+            failed.setUpdatedBy(operatorUserName);
+            clarificationAnalysisMapper.updateExecutionState(failed);
+            recordHistory(intakeId, "需求澄清分析失败", failed.getAnalysisMessage(), operatorUserName);
+        });
     }
 
     private ProjectDetailResponse resolveProjectForGroup(IntakeStructuredData structuredData) {
@@ -346,14 +366,6 @@ public class IntakeClarificationAnalysisService {
         return entity;
     }
 
-    private IntakeClarificationAnalysisEntity requireAnalysisEntity(Long analysisId) {
-        IntakeClarificationAnalysisEntity entity = clarificationAnalysisMapper.findById(analysisId);
-        if (entity == null) {
-            throw new IllegalArgumentException("需求澄清分析不存在");
-        }
-        return entity;
-    }
-
     private IntakeRecordEntity requireIntake(Long intakeId) {
         IntakeRecordEntity entity = intakeMapper.findById(intakeId);
         if (entity == null) {
@@ -387,33 +399,23 @@ public class IntakeClarificationAnalysisService {
         if (entity == null || !isExecutionInProgress(entity.getAnalysisStatus())) {
             return false;
         }
-        LocalDateTime updatedAt = entity.getUpdatedAt();
-        if (updatedAt == null) {
-            return true;
-        }
-        return updatedAt.plus(EXECUTION_STALE_TIMEOUT).isBefore(LocalDateTime.now());
+        return IntakeAnalysisGuard.expired(entity);
     }
 
     private IntakeClarificationAnalysisResponse toResponse(IntakeClarificationAnalysisEntity entity) {
+        boolean expired = isStaleExecution(entity);
         return new IntakeClarificationAnalysisResponse(
                 entity.getId(),
                 entity.getIntakeId(),
-                entity.getAnalysisStatus(),
-                entity.getAnalysisMessage(),
-                isRetryable(entity),
+                expired ? STATUS_FAILED : entity.getAnalysisStatus(),
+                expired ? "分析已超时，可重试或人工继续" : entity.getAnalysisMessage(),
+                expired || !isExecutionInProgress(entity.getAnalysisStatus()),
                 entity.getStartedAt(),
                 entity.getFinishedAt(),
                 readItems(entity.getItemsJson()),
                 entity.getCreatedAt(),
                 entity.getUpdatedAt()
         );
-    }
-
-    private boolean isRetryable(IntakeClarificationAnalysisEntity entity) {
-        if (entity == null) {
-            return true;
-        }
-        return !isExecutionInProgress(entity.getAnalysisStatus()) || isStaleExecution(entity);
     }
 
     private IntakeStructuredData readStructuredData(String json) {

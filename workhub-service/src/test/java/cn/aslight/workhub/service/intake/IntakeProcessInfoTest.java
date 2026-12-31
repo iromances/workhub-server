@@ -30,6 +30,24 @@ class IntakeProcessInfoTest {
     private final IntakeRecordEntity row = new IntakeRecordEntity();
     private IntakeService service;
 
+    @Test
+    void estimatesIgnorePlaceholderAndRespectPriorityAndExplicitClearing() {
+        row.setEstimatedEffort("待填写（审批截图中尚未填写）");
+        assertNull(IntakeProcessInfoSupport.estimates(row, json).get("totalEstimatedEffort"));
+        assertEquals("待填写（审批截图中尚未填写）", row.getEstimatedEffort());
+        row.setEstimatedEffort("1.25人天");
+        assertEquals("10h", IntakeProcessInfoSupport.estimates(row, json).get("totalEstimatedEffort"));
+        row.setLatestDevelopmentDraftJson("""
+                {"totalEstimatedEffort":"2.5","developmentEstimatedEffort":"2小时","testingEstimatedEffort":"无"}
+                """);
+        var estimates = IntakeProcessInfoSupport.estimates(row, json);
+        assertEquals("2.5h", estimates.get("totalEstimatedEffort"));
+        assertEquals("2h", estimates.get("developmentEstimatedEffort"));
+        assertNull(estimates.get("testingEstimatedEffort"));
+        row.setProcessEstimatedEffort("{}");
+        assertNull(IntakeProcessInfoSupport.estimates(row, json).get("totalEstimatedEffort"));
+    }
+
     @BeforeEach
     void setUp() {
         row.setId(19L);

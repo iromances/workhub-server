@@ -13,6 +13,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class IntakeStructuredFieldNormalizerTest {
 
     @Test
+    void placeholderStaysInSourceOnly() {
+        var normalizer = new IntakeStructuredFieldNormalizer();
+        var row = new cn.aslight.workhub.model.intake.IntakeRecordEntity();
+        var data = structuredDataWithFields(List.of(new IntakeStructuredField("预估工时", "待填写（审批截图中尚未填写）")));
+        normalizer.applyStructuredData(row, data);
+        org.junit.jupiter.api.Assertions.assertNull(row.getEstimatedEffort());
+        assertEquals("待填写（审批截图中尚未填写）", normalizer.toFieldEntities(1L, data).getFirst().getFieldValue());
+    }
+
+    @Test
     void toFieldEntities_shouldLimitLongLabelAndPreserveOriginalTextInValue() {
         String originalLabel = "字段".repeat(70);
         IntakeStructuredData structuredData = structuredDataWithFields(List.of(
@@ -48,7 +58,6 @@ class IntakeStructuredFieldNormalizerTest {
 
     private IntakeStructuredData structuredDataWithFields(List<IntakeStructuredField> fields) {
         return new IntakeStructuredData(
-                null,
                 null,
                 null,
                 null,

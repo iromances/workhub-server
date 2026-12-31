@@ -12,7 +12,7 @@ import cn.aslight.workhub.model.intake.IntakeSubmitTestConfirmRequest;
 import cn.aslight.workhub.model.intake.IntakeSubmitTestReviewEntity;
 import cn.aslight.workhub.model.intake.IntakeSubmitTestReviewResponse;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
-import cn.aslight.workhub.service.agent.AgentJenkinsClient;
+import cn.aslight.workhub.model.intake.IntakeTestDeployment;
 import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.ai.AiGatewayRequest;
 import cn.aslight.workhub.service.ai.AiGatewayResult;
@@ -33,7 +33,7 @@ import java.util.Objects;
 
 /**
  * 提测 AI 审核与提测执行：审核不通过停留开发中，人工确认可强制提测；
- * 确认提测后按需创建禅道测试单并触发所选测试环境的 Jenkins 构建，全部成功才推进测试中。
+ * 提交时一次登记已校验的测试发布并按需复用禅道单。实际构建和环境就绪由发布调度跟踪。
  */
 @Service
 public class IntakeSubmitTestReviewService {
@@ -83,24 +83,20 @@ public class IntakeSubmitTestReviewService {
     private final BusinessLineMapper businessLineMapper;
     private final DevelopmentAnalysisMapper developmentAnalysisMapper;
     private final AiGatewayClient aiGatewayClient;
-    private final ZentaoClient zentaoClient;
-    private final AgentJenkinsClient jenkinsClient;
+    private final IntakeZentaoReceiptService receipts;
+    private final IntakeTestDeploymentService testDeployments;
     private final SysConfigService sysConfigService;
     private final ObjectMapper objectMapper;
     private final org.springframework.core.task.TaskExecutor taskExecutor;
     private final IntakeService intakeService;
-    private IntakeTestDeploymentService testDeployments;
-
-    @org.springframework.beans.factory.annotation.Autowired
-    public void setTestDeployments(IntakeTestDeploymentService service) { this.testDeployments = service; }
 
     public IntakeSubmitTestReviewService(IntakeMapper intakeMapper,
                                          IntakeSubmitTestReviewMapper reviewMapper,
                                          BusinessLineMapper businessLineMapper,
                                          DevelopmentAnalysisMapper developmentAnalysisMapper,
                                          AiGatewayClient aiGatewayClient,
-                                         ZentaoClient zentaoClient,
-                                         AgentJenkinsClient jenkinsClient,
+                                         IntakeZentaoReceiptService receipts,
+                                         IntakeTestDeploymentService testDeployments,
                                          SysConfigService sysConfigService,
                                          ObjectMapper objectMapper,
                                          @Qualifier("workhubTaskExecutor") org.springframework.core.task.TaskExecutor taskExecutor,
@@ -110,8 +106,8 @@ public class IntakeSubmitTestReviewService {
         this.businessLineMapper = businessLineMapper;
         this.developmentAnalysisMapper = developmentAnalysisMapper;
         this.aiGatewayClient = aiGatewayClient;
-        this.zentaoClient = zentaoClient;
-        this.jenkinsClient = jenkinsClient;
+        this.receipts = receipts;
+        this.testDeployments = testDeployments;
         this.sysConfigService = sysConfigService;
         this.objectMapper = objectMapper;
         this.taskExecutor = taskExecutor;
@@ -128,6 +124,7 @@ public class IntakeSubmitTestReviewService {
      */
     public IntakeSubmitTestReviewResponse startReview(Long intakeId, String operatorUserName) {
         IntakeRecordEntity intake = requireExisting(intakeId);
+        IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
         requireDevelopmentRequirement(intake);
         requireCanSubmitTesting(intake);
         IntakeSubmitTestReviewEntity existing = reviewMapper.findByIntakeId(intakeId);
@@ -158,14 +155,17 @@ public class IntakeSubmitTestReviewService {
      * 确认提测：AI 审核、禅道测试单与 Jenkins 构建均可选（skipAiReview/createZentaoTestTask/triggerJenkins，
      * 缺省为先审后提、创建测试单并触发构建）；
      * 测试环境（environmentCode）与测试负责人（testOwnerUserName）始终必填，
-     * 环境须为业务线支持的非生产环境，触发构建时还须与所选测试发布绑定环境一致；
-     * 所选外部动作全部成功才推进阶段到测试中，任一失败明确报错并保留原开发阶段。
+     * 主环境须由当前业务线支持，批次内各系统按独立的测试目标发布。
+     * 所有意图与阶段动作在同一事务登记，禅道成功回执独立持久化。
      */
     @Transactional
     public IntakeSubmitTestReviewResponse confirmAndSubmit(Long intakeId,
                                                            IntakeSubmitTestConfirmRequest request,
                                                            String operatorUserName) {
+        // 先锁后读，重复点击在前一个事务提交后重新校验所处阶段。
+        intakeMapper.lockProcessInfo(intakeId);
         IntakeRecordEntity intake = requireExisting(intakeId);
+        IntakeAnalysisGuard.requireIdle(intake.getAnalysisPhase());
         requireDevelopmentRequirement(intake);
         requireCanSubmitTesting(intake);
         boolean triggerJenkins = !Boolean.FALSE.equals(request.getTriggerJenkins());
@@ -206,49 +206,57 @@ public class IntakeSubmitTestReviewService {
         if (testOwnerUserName == null) {
             throw new IllegalArgumentException("请选择测试负责人后再确认提测");
         }
-        if (triggerJenkins) {
+        List<IntakeTestDeployment.Request> selected = List.of();
+        if (request.getTestDeployment() != null && request.getTestDeployments() != null)
+            throw new IllegalArgumentException("请使用单目标或多系统清单中的一种提测方式");
+        if (triggerJenkins && request.getTestDeployments() != null) {
+            selected = request.getTestDeployments();
+            if (selected.isEmpty()) throw new IllegalArgumentException("请选择需要构建的测试系统");
+            if (trimToNull(request.getJenkinsJobName()) != null)
+                throw new IllegalArgumentException("多系统发布仅允许使用已登记的测试目标");
+        } else if (triggerJenkins) {
             var binding = testDeployments.validateRequest(intakeId, request.getTestDeployment());
-            String bindingEnvironment = binding.environmentCode() == null ? null : binding.environmentCode().trim().toUpperCase();
-            if (!environment.equals(bindingEnvironment))
+            if (!environment.equalsIgnoreCase(binding.environmentCode().trim()))
                 throw new IllegalArgumentException("测试环境与所选测试发布目标不符");
             if (trimToNull(request.getJenkinsJobName()) != null && !binding.jobName().equals(request.getJenkinsJobName()))
                 throw new IllegalArgumentException("Jenkins Job 与测试绑定不符");
+            selected = List.of(request.getTestDeployment());
         }
-        boolean createZentaoTestTask = !Boolean.FALSE.equals(request.getCreateZentaoTestTask());
-        if (createZentaoTestTask) {
-            ZentaoClient.ZentaoTestTask testTask = zentaoClient.createTestTask(
-                    "测试单：" + firstNonBlank(intake.getRequirementName(), intake.getApprovalTitle(), "需求-" + intakeId),
-                    testOwnerUserName,
-                    intake.getBusinessLineCode(),
-                    intake.getDevelopmentBranchName(),
-                    intake.getZentaoUrl());
-            entity.setZentaoTestTaskNo(testTask.taskNo());
-            entity.setZentaoTestTaskUrl(testTask.url());
-        } else {
-            // 回滚后重提可能残留上次回执，不提单时显式清空
-            entity.setZentaoTestTaskNo(null);
-            entity.setZentaoTestTaskUrl(null);
+        IntakeStageActionRequest stageAction = new IntakeStageActionRequest();
+        stageAction.setAction(IntakeDemandStatusRules.ACTION_SUBMIT_TESTING);
+        stageAction.setActualEffort(trimToNull(request.getActualEffort()));
+        stageAction.setActualCompletedTime(trimToNull(request.getActualCompletedTime()));
+        stageAction.setOccurredAt(trimToNull(request.getOccurredAt()));
+        intakeService.validateTestingAction(intake, stageAction, operatorUserName);
+        // 全部计划通过只读预检后登记。外层未提交前，调度无法读取或执行这些记录。
+        testDeployments.submitForReview(intakeId, selected, operatorUserName);
+        if (trimToNull(entity.getZentaoTestTaskNo()) == null) {
+            if (!Boolean.FALSE.equals(request.getCreateZentaoTestTask())) {
+                var task = receipts.createOrReuse(intake, testOwnerUserName,
+                        "测试单：" + firstNonBlank(intake.getRequirementName(), intake.getApprovalTitle(), "需求-" + intakeId),
+                        operatorUserName);
+                entity.setZentaoTestTaskNo(task.taskNo());
+                entity.setZentaoTestTaskUrl(task.url());
+            } else {
+                // 上次可能已取得回执、但本地提测事务回滚。关闭建单也保留已知单号。
+                var receipt = receipts.detail(intakeId);
+                if (receipt != null && "SUCCESS".equals(receipt.state())) {
+                    entity.setZentaoTestTaskNo(receipt.taskNo());
+                    entity.setZentaoTestTaskUrl(receipt.taskUrl());
+                }
+            }
         }
 
-        // 提测确认环境无论是否触发构建均记录回执；构建号与构建地址仅触发构建时重置
         entity.setJenkinsEnvironmentCode(environment);
-        if (triggerJenkins) {
-            testDeployments.submit(intakeId, request.getTestDeployment(), operatorUserName);
-            entity.setJenkinsBuildNumber(null);
-            entity.setJenkinsBuildUrl(null);
-            entity.setJenkinsBuildStatus("PENDING");
-        }
+        entity.setJenkinsBuildNumber(null);
+        entity.setJenkinsBuildUrl(null);
+        entity.setJenkinsBuildStatus(!triggerJenkins ? null : selected.size() == 1 ? "PENDING" : "MULTI");
         entity.setUpdatedBy(operatorUserName);
         reviewMapper.updateByIntakeId(entity);
 
         // 测试负责人落到需求上（REQ-d4ba7da5）：之后「测试通过」由这个人处理。
         intakeMapper.updateTestOwner(intakeId, testOwnerUserName);
 
-        IntakeStageActionRequest stageAction = new IntakeStageActionRequest();
-        stageAction.setAction("SUBMIT_TESTING");
-        stageAction.setActualEffort(trimToNull(request.getActualEffort()));
-        stageAction.setActualCompletedTime(trimToNull(request.getActualCompletedTime()));
-        stageAction.setOccurredAt(trimToNull(request.getOccurredAt()));
         intakeService.advanceStage(intakeId, stageAction, operatorUserName);
         return detail(intakeId);
     }

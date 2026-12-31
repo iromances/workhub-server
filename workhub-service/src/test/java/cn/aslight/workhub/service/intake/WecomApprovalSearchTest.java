@@ -28,7 +28,7 @@ class WecomApprovalSearchTest extends WecomApprovalSyncTestBase {
     @BeforeEach
     void setUp() {
         service = new WecomApprovalService(client, new WecomApprovalAccess(config, new WecomApprovalDirectory(contactClient)),
-                intakeRecords, mapper, null, mock(UserMapper.class));
+                intakeRecords, mapper, null, mock(UserMapper.class), mock(WecomApprovalAttachments.class));
         when(config.findPlainValue(GROUP, "enabled")).thenReturn("true");
         when(config.findPlainValue(GROUP, "developmentTemplateId")).thenReturn("dev");
         when(config.findPlainValue(GROUP, "operationsTemplateId")).thenReturn("ops");

@@ -12,12 +12,34 @@ public final class IntakeTestDeployment {
     public static final String PLATFORM_VM = "VM";
     /** 容器任务：一个 Job 以环境参数区分命名空间，参数名由绑定声明。 */
     public static final String PLATFORM_K8S = "K8S";
-    public record Request(String bindingId, List<Long> intakeIds, String previousId) { }
+    public record Request(String bindingId, List<Long> intakeIds, String previousId,
+                          String sourceBranch, String mergeBranch, Map<String, String> publicBranches,
+                          Boolean retryOriginal) {
+        public Request { retryOriginal = Boolean.TRUE.equals(retryOriginal); }
+        public Request(String bindingId, List<Long> intakeIds, String previousId) {
+            this(bindingId, intakeIds, previousId, null, null, null, false);
+        }
+    }
+    public record BatchRequest(List<Request> deployments) { }
+    /** 只有绑定管理员可以声明共享系统、资源组、可信 public 仓库和健康核验阶段。 */
+    public record ReleasePolicy(List<String> sharedWith, Boolean allowAdditional, String publicGroup,
+                                Integer cooldownSeconds, Map<String, String> publicRepositories,
+                                String healthStage) {
+        public ReleasePolicy { allowAdditional = Boolean.TRUE.equals(allowAdditional); }
+    }
+    public record Catalog(String businessLineCode, String developmentBranch, List<String> systems, List<Binding> bindings) { }
     /** platform、jobParameters 为空即旧环境任务；历史计划 JSON 没有这两个字段，读出来也是旧环境任务。 */
     public record Binding(String id, String businessLineCode, String systemName, String projectPath,
                           String instanceId, String baseUrl, String jobName, String environmentCode,
                           String deployTarget, String serverAddress, String publicBranch, boolean enabled,
-                          String platform, JobParameters jobParameters) {
+                          String platform, JobParameters jobParameters, ReleasePolicy policy) {
+        public Binding(String id, String businessLineCode, String systemName, String projectPath,
+                       String instanceId, String baseUrl, String jobName, String environmentCode,
+                       String deployTarget, String serverAddress, String publicBranch, boolean enabled,
+                       String platform, JobParameters jobParameters) {
+            this(id, businessLineCode, systemName, projectPath, instanceId, baseUrl, jobName, environmentCode,
+                    deployTarget, serverAddress, publicBranch, enabled, platform, jobParameters, null);
+        }
         public Binding(String id, String businessLineCode, String systemName, String projectPath,
                        String instanceId, String baseUrl, String jobName, String environmentCode,
                        String deployTarget, String serverAddress, String publicBranch, boolean enabled) {
@@ -35,14 +57,36 @@ public final class IntakeTestDeployment {
         }
     }
     public record Source(Long intakeId, String name, String branch, String sha) { }
+    /** 保留原研发分支和所属业务线，避免自选来源或借用中台时放宽后续的归属核验。 */
+    public record Choice(String businessLineCode, String developmentBranch, String sourceBranch,
+                         String mergeBranch, Map<String, String> publicBranches,
+                         Map<String, String> publicShas, boolean retryOriginal) { }
     public record Plan(Binding binding, List<Source> sources, String branch, String baseSha,
-                       String previousId, String expectedSha) { }
+                       String previousId, String expectedSha, Choice choice, Map<String, String> actualPublicShas) {
+        public Plan(Binding binding, List<Source> sources, String branch, String baseSha,
+                    String previousId, String expectedSha, Choice choice) {
+            this(binding, sources, branch, baseSha, previousId, expectedSha, choice, null);
+        }
+        public Plan(Binding binding, List<Source> sources, String branch, String baseSha,
+                    String previousId, String expectedSha) {
+            this(binding, sources, branch, baseSha, previousId, expectedSha, null);
+        }
+    }
     public record Row(String id, Long intakeId, String activeKey, String planJson, String status,
                       Long queueId, Long buildNumber, String buildUrl, String actualSha, String message,
                       String requestedBy, java.time.LocalDateTime createdAt, java.time.LocalDateTime updatedAt) { }
     public record View(String id, Long intakeId, Plan plan, String status, Long buildNumber,
                        String buildUrl, String actualSha, String message, String requestedBy,
-                       java.time.LocalDateTime createdAt) { }
+                       java.time.LocalDateTime createdAt, ReleaseItem item) { }
+    public record ReleaseItem(String deploymentId, Long intakeId, String cycleId, String batchId,
+                              String systemName, String resourceKey, int gapSeconds,
+                              String healthStatus, String healthBy, String healthNote, java.time.LocalDateTime healthAt) { }
+    public record HealthRequest(String note) { }
+    public record ReleaseView(View deployment, ReleaseItem item, String status, String reason, boolean canRetryOriginal) { }
+    public record Board(String cycleId, String status, int readyCount, List<ReleaseView> systems) { }
+    public record Receipt(String attemptId, String state, String taskNo, String taskUrl, String operatorName, String note,
+                          java.time.LocalDateTime updatedAt, boolean canReconcile) { }
+    public record Reconciliation(String attemptId, String taskNo, boolean confirmedAbsent, String note) { }
 
     public static boolean isKubernetes(Binding binding) {
         return PLATFORM_K8S.equalsIgnoreCase(trimmed(binding.platform()));
@@ -72,20 +116,26 @@ public final class IntakeTestDeployment {
     /** 没有声明的参数沿用旧环境任务的写死名字；容器任务不预演、不强制覆盖进行中的发布。 */
     public static Map<String, String> parameters(Plan plan) {
         Binding binding = plan.binding();
-        if (binding.jobParameters() == null && !isKubernetes(binding)) {
-            return Map.of("deploy_test_env", binding.deployTarget(), "project_branch", plan.branch(),
-                    "thctay_public_branch", binding.publicBranch());
-        }
         Map<String, String> result = new LinkedHashMap<>();
         if (isKubernetes(binding)) {
             result.put("CHECK_ONLY", "false");
             result.put("FORCE_DEPLOY", "false");
         }
         result.putAll(fixedParameters(binding));
-        result.putAll(publicBranchParameters(binding));
+        publicBranchParameters(binding).forEach((name, fallback) -> result.put(name, publicBranch(plan, name, fallback)));
         result.put(branchParameter(binding), plan.branch());
         result.put(environmentParameter(binding), binding.deployTarget());
         return Collections.unmodifiableMap(result);
+    }
+
+    public static String publicBranch(Plan plan, String name, String fallback) {
+        if (plan.choice() == null) return fallback;
+        return plan.choice().retryOriginal() ? plan.branch() : plan.choice().publicBranches().getOrDefault(name, fallback);
+    }
+
+    public static Map<String, String> publicRepositories(Binding binding) {
+        return binding.policy() == null || binding.policy().publicRepositories() == null
+                ? Map.of() : binding.policy().publicRepositories();
     }
 
     private static String trimmed(String value, String fallback) {

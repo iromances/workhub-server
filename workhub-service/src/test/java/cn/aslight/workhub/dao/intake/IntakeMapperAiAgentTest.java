@@ -1,5 +1,6 @@
 package cn.aslight.workhub.dao.intake;
 
+import cn.aslight.workhub.model.intake.IntakeListQuery;
 import cn.aslight.workhub.model.intake.IntakeRecordEntity;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.Configuration;
@@ -32,6 +33,9 @@ class IntakeMapperAiAgentTest {
     @BeforeAll
     static void setUp() throws Exception {
         try (Connection connection = DriverManager.getConnection(URL); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE ALIAS IF NOT EXISTS JSON_EXTRACT FOR 'cn.aslight.workhub.dao.intake.H2MySqlJsonSupport.jsonExtract'");
+            statement.execute("CREATE ALIAS IF NOT EXISTS JSON_UNQUOTE FOR 'cn.aslight.workhub.dao.intake.H2MySqlJsonSupport.jsonUnquote'");
+            statement.execute("CREATE TABLE pm_intake_todo (intake_id BIGINT, todo_status VARCHAR(32))");
             statement.execute("CREATE ALIAS IF NOT EXISTS JSON_VALID FOR 'cn.aslight.workhub.dao.intake.H2MySqlJsonSupport.jsonValid'");
             statement.execute("CREATE ALIAS IF NOT EXISTS JSON_REMOVE FOR 'cn.aslight.workhub.dao.intake.H2MySqlJsonSupport.jsonRemove'");
             statement.execute("CREATE ALIAS IF NOT EXISTS JSON_SET FOR 'cn.aslight.workhub.dao.intake.H2MySqlJsonSupport.jsonSet'");
@@ -61,7 +65,11 @@ class IntakeMapperAiAgentTest {
                         deleted_at DATETIME, deleted_by VARCHAR(64), created_at DATETIME, updated_at DATETIME
                     )
                     """);
-            statement.execute("CREATE TABLE pm_intake_development_analysis (id BIGINT PRIMARY KEY, intake_id BIGINT, business_line_code VARCHAR(32), draft_json CLOB)");
+            org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                    new org.springframework.core.io.FileSystemResource("../workhub-bootstrap/src/main/resources/db/schema/mysql/"
+                            + "V20261230_090000__intake_development_analysis_opt_in.sql"));
+            statement.execute("CREATE TABLE pm_intake_development_analysis (id BIGINT PRIMARY KEY, intake_id BIGINT, business_line_code VARCHAR(32), draft_json CLOB, analysis_status VARCHAR(32), updated_at TIMESTAMP)");
+            statement.execute("CREATE TABLE pm_intake_clarification_analysis (id BIGINT PRIMARY KEY, intake_id BIGINT, analysis_status VARCHAR(32), updated_at TIMESTAMP)");
             statement.execute("CREATE TABLE pm_business_line (business_line_code VARCHAR(32), business_line_name VARCHAR(128))");
             statement.execute("""
                     INSERT INTO pm_intake_record (id, source_type, source_channel, sender_name, raw_content,
@@ -83,6 +91,67 @@ class IntakeMapperAiAgentTest {
     static void tearDown() throws Exception {
         try (Connection connection = DriverManager.getConnection(URL); Statement statement = connection.createStatement()) {
             statement.execute("SHUTDOWN");
+        }
+    }
+
+    @Test
+    void optInPersistsAndOnlyTheLatestLiveRunBlocksEdits() throws Exception {
+        try (SqlSession session = sqlSessionFactory.openSession();
+             Statement sql = session.getConnection().createStatement()) {
+            IntakeMapper mapper = session.getMapper(IntakeMapper.class);
+            assertEquals(false, mapper.findById(277L).getAiDevelopmentAnalysisEnabled());
+            assertEquals(1, mapper.updateDevelopmentAnalysisChoice(277L, true));
+            assertEquals(true, mapper.findById(277L).getAiDevelopmentAnalysisEnabled());
+            assertNull(mapper.findAnalysisPhase(277L));
+            sql.execute("INSERT INTO pm_intake_clarification_analysis VALUES (1,277,'PENDING',CURRENT_TIMESTAMP)");
+            session.clearCache();
+            assertEquals("CLARIFICATION", mapper.findById(277L).getAnalysisPhase());
+            assertEquals("CLARIFICATION", mapper.findAnalysisPhase(277L));
+            var query = new IntakeListQuery(null, null, null, null, null, null, null, null, null, 0, 10);
+            var pending = mapper.findPage(query).getFirst();
+            assertEquals("CLARIFICATION", pending.getAnalysisPhase());
+            assertEquals(true, pending.getAiDevelopmentAnalysisEnabled());
+            sql.execute("INSERT INTO pm_intake_clarification_analysis VALUES (2,277,'DRAFT',CURRENT_TIMESTAMP)");
+            sql.execute("INSERT INTO pm_intake_development_analysis (id,intake_id,analysis_status,updated_at) "
+                    + "VALUES (3,277,'RUNNING',CURRENT_TIMESTAMP)");
+            session.clearCache();
+            assertEquals("DEVELOPMENT", mapper.findById(277L).getAnalysisPhase());
+            assertEquals("DEVELOPMENT", mapper.findAnalysisPhase(277L));
+            assertEquals("DEVELOPMENT", mapper.findPage(query).getFirst().getAnalysisPhase());
+            sql.execute("UPDATE pm_intake_development_analysis SET updated_at = TIMESTAMPADD(MINUTE,-31,CURRENT_TIMESTAMP)");
+            session.clearCache();
+            assertNull(mapper.findAnalysisPhase(277L));
+            assertNull(mapper.findById(277L).getAnalysisPhase());
+            assertNull(mapper.findPage(query).getFirst().getAnalysisPhase());
+            sql.execute("UPDATE pm_intake_development_analysis SET analysis_status='FAILED',updated_at=CURRENT_TIMESTAMP");
+            session.clearCache();
+            assertNull(mapper.findAnalysisPhase(277L));
+            session.rollback(true);
+        }
+    }
+
+    @Test
+    void competingWritesObserveTheCommittedReservation() throws Exception {
+        try (SqlSession first = sqlSessionFactory.openSession();
+             Statement sql = first.getConnection().createStatement();
+             var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var mapper = first.getMapper(IntakeMapper.class);
+            assertEquals(277L, mapper.lockProcessInfo(277L));
+            sql.execute("INSERT INTO pm_intake_clarification_analysis VALUES (4,277,'RUNNING',CURRENT_TIMESTAMP)");
+            var waiting = new java.util.concurrent.CountDownLatch(1);
+            var contender = pool.submit(() -> {
+                try (SqlSession next = sqlSessionFactory.openSession()) {
+                    var other = next.getMapper(IntakeMapper.class);
+                    waiting.countDown();
+                    other.lockProcessInfo(277L);
+                    return other.findById(277L).getAnalysisPhase();
+                }
+            });
+            org.junit.jupiter.api.Assertions.assertTrue(waiting.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            first.commit(true);
+            assertEquals("CLARIFICATION", contender.get(3, java.util.concurrent.TimeUnit.SECONDS));
+            sql.execute("DELETE FROM pm_intake_clarification_analysis WHERE id=4");
+            first.commit(true);
         }
     }
 

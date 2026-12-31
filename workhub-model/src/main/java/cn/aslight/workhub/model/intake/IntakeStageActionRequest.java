@@ -54,9 +54,11 @@ public class IntakeStageActionRequest {
      */
     private String occurredAt;
     /**
-     * 是否启用 AI 辅助澄清。仅开始澄清动作使用，未传时默认启用。
+     * 是否启用 AI 辅助澄清。仅开始澄清动作使用，未传时默认关闭。
      */
     private Boolean aiClarificationEnabled;
+    /** 仅在开始澄清时选择，人工确认澄清完成后生效。 */
+    private Boolean aiDevelopmentAnalysisEnabled;
     /**
      * 设计完成后是否自动触发 AI 分支开发。仅设计完成动作且研发需求使用，未传时默认启用。
      */
@@ -172,6 +174,14 @@ public class IntakeStageActionRequest {
 
     public void setAiClarificationEnabled(Boolean aiClarificationEnabled) {
         this.aiClarificationEnabled = aiClarificationEnabled;
+    }
+
+    public Boolean getAiDevelopmentAnalysisEnabled() {
+        return aiDevelopmentAnalysisEnabled;
+    }
+
+    public void setAiDevelopmentAnalysisEnabled(Boolean aiDevelopmentAnalysisEnabled) {
+        this.aiDevelopmentAnalysisEnabled = aiDevelopmentAnalysisEnabled;
     }
 
     public Boolean getAiDevelopmentEnabled() {

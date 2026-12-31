@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.mcp;
 
+import cn.aslight.workhub.model.mcp.McpGovernanceConfigEntity;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -87,5 +88,51 @@ class McpExternalOutputMaskerTest {
         String masked = masker.maskExternalResult("password=Test@123", Set.of("/password"));
 
         assertFalse(masked.contains("Test@123"));
+    }
+
+    /** 构建日志里登录接口的回显：单独一行的 JWT 没有键名也没有 Bearer 前缀，原有凭据规则认不出。 */
+    private static final String NACOS_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJuYWNvcyIsImV4cCI6MTY2MjExOTgxOH0."
+            + "qddnRlToMNyQck9Fxn5lmNtOrBLyOCM_SXPis-vnoAQ";
+
+    @Test
+    void bareJwt_shouldBeMaskedLikeOtherCredentials() {
+        String log = "\"" + NACOS_JWT + "\"\r\n===================获取token完成======================\r\n"
+                + "[INFO] deploy amp-intf-common finish\r\n";
+        assertEquals("\"[REDACTED JWT]\"\r\n===================获取token完成======================\r\n"
+                + "[INFO] deploy amp-intf-common finish\r\n", masker.maskExternalResult(log));
+
+        // JWE 多出来的段一起脱敏，后面的正文保留
+        String jwe = NACOS_JWT + ".AAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB";
+        assertEquals("token done [REDACTED JWT] end", masker.maskExternalResult("token done " + jwe + " end"));
+
+        // 不是 eyJ 开头的 base64url 片段不动：提交号、请求 ID 原样返回
+        assertEquals("sha 8342cfd342cbbe15750d23ec4791e05266c21286", masker.maskExternalResult(
+                "sha 8342cfd342cbbe15750d23ec4791e05266c21286"));
+    }
+
+    @Test
+    void bareJwt_shouldBeMaskedInsideJsonTextFieldsAndReleasedByPath() throws Exception {
+        JsonNode masked = objectMapper.readTree(masker.maskExternalResult(
+                "{\"content\":\"login ok: " + NACOS_JWT + "\\nnext line\",\"count\":3,\"accessToken\":\"" + NACOS_JWT + "\"}"));
+        assertEquals("login ok: [REDACTED JWT]\nnext line", masked.at("/content").asText());
+        assertEquals(3, masked.at("/count").asInt());
+        assertEquals("[REDACTED]", masked.at("/accessToken").asText());
+
+        JsonNode released = objectMapper.readTree(masker.maskExternalResult(
+                "{\"content\":\"" + NACOS_JWT + "\"}", Set.of("/content")));
+        assertEquals(NACOS_JWT, released.at("/content").asText());
+    }
+
+    @Test
+    void bareJwt_shouldBeMaskedEvenWhenForceMaskIsOff() {
+        var governance = org.mockito.Mockito.mock(McpGovernanceConfigService.class);
+        var config = new McpGovernanceConfigEntity();
+        config.setForceMaskExternal(false);
+        org.mockito.Mockito.when(governance.getEntity()).thenReturn(config);
+        var lenient = new McpExternalOutputMasker(governance);
+
+        String masked = lenient.maskExternalResult("\"" + NACOS_JWT + "\"\r\nbuild finished");
+        // 和强制脱敏开关无关：凭据照旧脱敏
+        assertEquals("\"[REDACTED JWT]\"\r\nbuild finished", masked);
     }
 }

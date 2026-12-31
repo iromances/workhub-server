@@ -67,7 +67,8 @@ public class IntakeTodoService {
 
     @Transactional
     public IntakeTodoResponse create(Long intakeId, IntakeTodoCreateRequest request, String operatorUserName) {
-        requireIntake(intakeId);
+        intakeMapper.lockProcessInfo(intakeId);
+        IntakeAnalysisGuard.requireIdle(requireIntake(intakeId).getAnalysisPhase());
         IntakeTodoEntity entity = new IntakeTodoEntity();
         entity.setIntakeId(intakeId);
         entity.setTitle(requireValue(request.getTitle(), "待办标题不能为空"));
@@ -87,7 +88,8 @@ public class IntakeTodoService {
                                      Long todoId,
                                      IntakeTodoUpdateRequest request,
                                      String operatorUserName) {
-        requireIntake(intakeId);
+        intakeMapper.lockProcessInfo(intakeId);
+        IntakeAnalysisGuard.requireIdle(requireIntake(intakeId).getAnalysisPhase());
         IntakeTodoEntity existing = requireTodo(intakeId, todoId);
         IntakeTodoEntity next = new IntakeTodoEntity();
         next.setId(todoId);
@@ -109,7 +111,8 @@ public class IntakeTodoService {
                                            Long todoId,
                                            IntakeTodoStatusRequest request,
                                            String operatorUserName) {
-        requireIntake(intakeId);
+        intakeMapper.lockProcessInfo(intakeId);
+        IntakeAnalysisGuard.requireIdle(requireIntake(intakeId).getAnalysisPhase());
         IntakeTodoEntity existing = requireTodo(intakeId, todoId);
         String nextStatus = requireAllowedStatus(request.getStatus());
         String processResult = trimToNull(request.getProcessResult());
@@ -143,7 +146,8 @@ public class IntakeTodoService {
                                               List<MultipartFile> files,
                                               List<Long> removedIds,
                                               String operatorUserName) {
-        requireIntake(intakeId);
+        intakeMapper.lockProcessInfo(intakeId);
+        IntakeAnalysisGuard.requireIdle(requireIntake(intakeId).getAnalysisPhase());
         IntakeTodoEntity existing = requireTodo(intakeId, todoId);
         List<MultipartFile> newFiles = pickImageFiles(files);
         List<Long> removedScreenshotIds = removedIds == null
@@ -171,7 +175,8 @@ public class IntakeTodoService {
 
     @Transactional
     public void delete(Long intakeId, Long todoId, String operatorUserName) {
-        requireIntake(intakeId);
+        intakeMapper.lockProcessInfo(intakeId);
+        IntakeAnalysisGuard.requireIdle(requireIntake(intakeId).getAnalysisPhase());
         IntakeTodoEntity existing = requireTodo(intakeId, todoId);
         intakeTodoMapper.deleteById(todoId);
         attachmentService.deleteAllTodoScreenshots(todoId);

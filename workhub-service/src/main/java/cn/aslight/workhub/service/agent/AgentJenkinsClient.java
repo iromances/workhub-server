@@ -23,6 +23,8 @@ import java.util.stream.Collectors;
 @Component
 public class AgentJenkinsClient {
     private static final int MAX_RESPONSE = 1024 * 1024;
+    private static final Set<String> RELEASE_BUTTONS = Set.of(
+            "Proceed", "OK", "Yes", "继续", "继续执行", "确认", "确定", "是", "发布", "确认发布", "同意");
     private final ObjectMapper json;
     private final HttpClient http;
     private final Duration timeout;
@@ -114,6 +116,22 @@ public class AgentJenkinsClient {
         return revisions.size() == 1 ? revisions.getFirst() : null;
     }
 
+    /** 只采信所选构建唯一同名阶段的成功回执，跳过、重名和构建号不符都留给人工核验。 */
+    public boolean healthStageSucceeded(Target target, long number, String stageName) {
+        positive(number);
+        if (stageName == null || stageName.isBlank()) return false;
+        var run = get(target, target.jobUri(number + "/wfapi/describe"), true);
+        if (run == null || !Long.toString(number).equals(run.path("id").asText())
+                || !"SUCCESS".equals(run.path("status").asText()) || !run.path("stages").isArray()) return false;
+        boolean found = false;
+        for (var stage : run.path("stages")) {
+            if (!stageName.equals(stage.path("name").asText())) continue;
+            if (found || !"SUCCESS".equals(stage.path("status").asText())) return false;
+            found = true;
+        }
+        return found;
+    }
+
     /** 只读检查实例连通性，返回 Jenkins 版本；不依赖任何具体 Job。 */
     public InstanceProbe probeInstance(Target target) {
         var value = get(target, target.instanceUri("api/json"), false);
@@ -162,13 +180,95 @@ public class AgentJenkinsClient {
     }
 
     public BuildState build(Target target, long number, Map<String, String> expected) {
-        positive(number); validateParameters(expected);
-        var value = get(target, target.jobUri(number + "/api/json?tree=" + encode("number,url,building,result,queueId,timestamp,duration,actions[parameters[name,value]]")), true);
+        validateParameters(expected);
+        var value = buildDetails(target, number);
         if (value == null) return new BuildState("MISSING", number, null, false, null);
-        if (value.path("number").asLong(-1) != number || !target.jobUri(number + "/").toString().equals(value.path("url").asText())) throw new ClientFailure("Jenkins 构建身份与已保存句柄不符");
         String state = value.path("building").asBoolean() ? "RUNNING" : value.path("result").isString() ? "FINISHED" : "UNKNOWN";
         String result = value.path("result").isString() ? value.path("result").asText() : null;
         return new BuildState(state, number, result, matches(value, expected), value.path("queueId").isIntegralNumber() ? value.path("queueId").asLong() : null);
+    }
+
+    private JsonNode buildDetails(Target target, long number) {
+        positive(number);
+        var value = get(target, target.jobUri(number + "/api/json?tree=" + encode(
+                "number,url,building,result,queueId,timestamp,duration,actions[parameters[name,value]]")), true);
+        if (value != null && (value.path("number").asLong(-1) != number
+                || !target.jobUri(number + "/").toString().equals(value.path("url").asText())))
+            throw new ClientFailure("Jenkins 构建身份与已保存句柄不符");
+        return value;
+    }
+
+    /** 确认前比普通进度查询更严格。新增的参数可能改变部署语义，不能忽略。 */
+    public boolean matchesRunningTestBuild(Target target, long number, long queueId, Map<String, String> expected) {
+        positive(queueId);
+        validateParameters(expected);
+        var value = buildDetails(target, number);
+        if (value == null || !value.path("building").isBoolean() || !value.path("building").asBoolean()
+                || value.hasNonNull("result") || !value.path("queueId").isIntegralNumber()
+                || value.path("queueId").asLong() != queueId || !matches(value, expected)) return false;
+        for (var action : value.path("actions")) {
+            for (var parameter : action.path("parameters")) {
+                if (!expected.containsKey(parameter.path("name").asText())) return false;
+            }
+        }
+        return true;
+    }
+
+    public enum InputStatus { NONE, READY, MANUAL, UNAVAILABLE }
+    public record ReleaseInput(InputStatus status, String id) {}
+    public enum InputReceipt { ACCEPTED, CHANGED, REJECTED, UNCERTAIN }
+
+    /** 只识别本次构建唯一的无参数发布确认。日志文本和缺失的参数列表都不能作为依据。 */
+    public ReleaseInput pendingReleaseInput(Target target, long number) {
+        positive(number);
+        var response = send(target, target.jobUri(number + "/wfapi/pendingInputActions"), null);
+        if (response.statusCode() >= 500 || response.statusCode() == 429)
+            throw new ClientFailure("Jenkins 确认节点查询暂不可用");
+        var unavailable = new ReleaseInput(InputStatus.UNAVAILABLE, null);
+        if (response.statusCode() != 200) return unavailable;
+        JsonNode pending;
+        try {
+            pending = json.readTree(response.body());
+        } catch (tools.jackson.core.JacksonException ex) {
+            return unavailable;
+        }
+        if (pending == null || !pending.isArray()) return unavailable;
+        if (pending.isEmpty()) return new ReleaseInput(InputStatus.NONE, null);
+        var manual = new ReleaseInput(InputStatus.MANUAL, null);
+        if (pending.size() != 1) return manual;
+        var input = pending.get(0);
+        if (!isSimpleRelease(input)) return manual;
+        String id = input.path("id").asText();
+        String link = input.path("proceedUrl").asText();
+        // 两代 Pipeline REST API 的返回链接不同。只用于核对归属，绝不直接作为请求地址。
+        if (!sameAction(link, target.jobUri(number + "/input/" + id + "/proceedEmpty"))
+                && !sameAction(link, target.jobUri(number + "/wfapi/inputSubmit?inputId=" + id))) return manual;
+        return new ReleaseInput(InputStatus.READY, id);
+    }
+
+    private static boolean isSimpleRelease(JsonNode input) {
+        if (!input.path("id").isString() || !input.path("id").asText().matches("[A-Za-z0-9_-]{1,128}")) return false;
+        if (!input.path("message").isString() || !"是否发布？".equals(input.path("message").asText().strip())) return false;
+        if (input.has("proceedText") && (!input.path("proceedText").isString()
+                || !RELEASE_BUTTONS.contains(input.path("proceedText").asText().strip()))) return false;
+        if (!input.path("inputs").isArray() || !input.path("inputs").isEmpty()) return false;
+        return !input.has("parameters") || input.path("parameters").isArray() && input.path("parameters").isEmpty();
+    }
+
+    private static boolean sameAction(String link, URI expected) {
+        String path = expected.getRawPath() + (expected.getRawQuery() == null ? "" : "?" + expected.getRawQuery());
+        return path.equals(link) || expected.toASCIIString().equals(link);
+    }
+
+    /** 调用方先持久化单次发送资格。发送前复读节点，绝不改用其他节点或提交带参表单。 */
+    public InputReceipt confirmTestRelease(Target target, long number, String inputId) {
+        ReleaseInput current = pendingReleaseInput(target, number);
+        if (current.status() != InputStatus.READY || !current.id().equals(inputId)) return InputReceipt.CHANGED;
+        var response = send(target, target.jobUri(number + "/input/" + current.id() + "/proceedEmpty"), "");
+        if (Set.of(400, 401, 403, 404, 405, 409).contains(response.statusCode())) return InputReceipt.REJECTED;
+        if ((response.statusCode() == 200 || response.statusCode() == 204) && body(response).isBlank())
+            return InputReceipt.ACCEPTED;
+        return InputReceipt.UNCERTAIN;
     }
 
     /** 只读列出 Job 最近 100 次构建的编号、结果和参数，供按环境参数区分同一 Job 发到了哪里；不触发构建。 */

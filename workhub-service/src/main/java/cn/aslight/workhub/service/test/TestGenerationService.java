@@ -487,7 +487,6 @@ public class TestGenerationService {
     private static String requirementText(IntakeRecordEntity intake) {
         List<String> parts = new ArrayList<>();
         if (intake.getRequirementSummary() != null && !intake.getRequirementSummary().isBlank()) parts.add(intake.getRequirementSummary().strip());
-        if (intake.getRequirementDigest() != null && !intake.getRequirementDigest().isBlank()) parts.add(intake.getRequirementDigest().strip());
         if (intake.getRemark() != null && !intake.getRemark().isBlank()) parts.add("备注：" + intake.getRemark().strip());
         return parts.isEmpty() ? null : String.join("\n\n", parts);
     }

@@ -16,7 +16,6 @@ import cn.aslight.workhub.model.intake.IntakeTestDeployment;
 import cn.aslight.workhub.model.intake.IntakeUploadRequest;
 import cn.aslight.workhub.model.project.BusinessLineEntity;
 import cn.aslight.workhub.model.system.UserOptionResponse;
-import cn.aslight.workhub.service.agent.AgentJenkinsClient;
 import cn.aslight.workhub.service.ai.AiGatewayClient;
 import cn.aslight.workhub.service.attachment.AttachmentService;
 import cn.aslight.workhub.service.system.SysConfigService;
@@ -223,6 +222,29 @@ class IntakeSddFlowTest {
             assertEquals(LocalDate.now().toString(), buildPayload.path("date").asText());
             tools.jackson.databind.JsonNode taskPayload = new ObjectMapper().readTree(requests.get(3).body());
             assertEquals("555", taskPayload.path("build").asText());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {200, 502, 408, 429})
+    void ambiguousTestTaskReceiptNeverRetriesOrExposesResponse(int status) throws Exception {
+        Map<String, StubReply> replies = new HashMap<>();
+        replies.put("POST /zentao/api.php/v1/tokens", new StubReply(200, "{\"token\":\"t1\"}"));
+        replies.put("GET /zentao/api.php/v1/projects/385/builds",
+                new StubReply(200, "{\"total\":1,\"builds\":[{\"id\":\"301\",\"name\":\"feature/x_001\"}]}"));
+        replies.put("POST /zentao/api.php/v2/testtasks", new StubReply(status, "{\"message\":\"private-body\"}"));
+        List<StubRequest> requests = new ArrayList<>();
+        var server = startZentaoStub(replies, requests);
+        try {
+            var client = new ZentaoClient(zentaoStubConfig("http://127.0.0.1:" + server.getAddress().getPort() + "/zentao"));
+            var error = assertThrows(ZentaoClient.UncertainTestTask.class,
+                    () -> client.createTestTask("测试单","tester","BL000001","feature/x_001",null));
+            assertTrue(!error.getMessage().contains("private-body"));
+            assertEquals(1, requests.stream().filter(request -> request.path().endsWith("/testtasks")).count());
+            assertThrows(IllegalArgumentException.class, () -> client.testTaskUrl("https://other.invalid"));
+            assertTrue(client.testTaskUrl("125").endsWith("/zentao/testtask-view-125.html"));
         } finally {
             server.stop(0);
         }
@@ -449,8 +471,8 @@ class IntakeSddFlowTest {
                 mock(BusinessLineMapper.class),
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
-                mock(ZentaoClient.class),
-                mock(AgentJenkinsClient.class),
+                mock(IntakeZentaoReceiptService.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
@@ -485,8 +507,8 @@ class IntakeSddFlowTest {
     void submitTestConfirm_shouldAllowSkippingAiReviewAndJenkins(String status) {
         IntakeMapper intakeMapper = mock(IntakeMapper.class);
         IntakeSubmitTestReviewMapper reviewMapper = mock(IntakeSubmitTestReviewMapper.class);
-        ZentaoClient zentaoClient = mock(ZentaoClient.class);
-        AgentJenkinsClient jenkinsClient = mock(AgentJenkinsClient.class);
+        IntakeZentaoReceiptService zentaoClient = mock(IntakeZentaoReceiptService.class);
+        IntakeTestDeploymentService jenkinsClient = mock(IntakeTestDeploymentService.class);
         IntakeService intakeService = mock(IntakeService.class);
         IntakeSubmitTestReviewService service = new IntakeSubmitTestReviewService(
                 intakeMapper,
@@ -508,7 +530,7 @@ class IntakeSddFlowTest {
         intake.setDevelopmentBranchName("feature/skip-flow");
         when(intakeMapper.findById(7L)).thenReturn(intake);
         when(reviewMapper.findByIntakeId(7L)).thenReturn(null);
-        when(zentaoClient.createTestTask(any(), any(), any(), any(), any()))
+        when(zentaoClient.createOrReuse(any(), any(), any(), any()))
                 .thenReturn(new ZentaoClient.ZentaoTestTask("88", "http://zentao/testtask-view-88.html"));
 
         IntakeSubmitTestConfirmRequest request = new IntakeSubmitTestConfirmRequest();
@@ -522,16 +544,70 @@ class IntakeSddFlowTest {
         verify(reviewMapper).insert(captor.capture());
         assertEquals("SKIPPED", captor.getValue().getReviewStatus());
         assertEquals("88", captor.getValue().getZentaoTestTaskNo());
-        verify(zentaoClient).createTestTask(any(), eq("tester"), any(), any(), any());
-        verify(jenkinsClient, never()).submit(any(), any());
+        verify(zentaoClient).createOrReuse(any(), eq("tester"), any(), any());
+        verify(jenkinsClient).submitForReview(7L, List.of(), "admin");
         verify(intakeService).advanceStage(eq(7L), any(), eq("admin"));
+    }
+
+    @Test
+    void multiReleaseRegistersBeforeZentaoAndOnlyAdvancesOnceWithTheEnteredEffort() {
+        var intakes = mock(IntakeMapper.class);
+        var reviews = mock(IntakeSubmitTestReviewMapper.class);
+        var receipts = mock(IntakeZentaoReceiptService.class);
+        var deployments = mock(IntakeTestDeploymentService.class);
+        var stages = mock(IntakeService.class);
+        var service = new IntakeSubmitTestReviewService(intakes,reviews,mock(BusinessLineMapper.class),
+                mock(DevelopmentAnalysisMapper.class),mock(AiGatewayClient.class),receipts,deployments,
+                mock(SysConfigService.class),new ObjectMapper(),Runnable::run,stages);
+        var intake = new IntakeRecordEntity();
+        intake.setId(8L);
+        intake.setRequirementType("研发需求");
+        intake.setDemandStatus("开发中");
+        intake.setActualEffort("6h");
+        when(intakes.findById(8L)).thenReturn(intake);
+        var review = new IntakeSubmitTestReviewEntity();
+        review.setReviewStatus("PASSED");
+        review.setIntakeId(8L);
+        when(reviews.findByIntakeId(8L)).thenReturn(review);
+        var selection = List.of(new IntakeTestDeployment.Request("app",List.of(),null),
+                new IntakeTestDeployment.Request("mid",List.of(),null));
+        var request = new IntakeSubmitTestConfirmRequest();
+        request.setEnvironmentCode("TEST");
+        request.setActualEffort(" 7h ");
+        request.setActualCompletedTime("2026-12-31");
+        request.setTestOwnerUserName("tester");
+        request.setTestDeployments(selection);
+        request.setTestDeployment(selection.getFirst());
+        assertThrows(IllegalArgumentException.class,() -> service.confirmAndSubmit(8L,request,"dev"));
+        request.setTestDeployment(null);
+        when(deployments.submitForReview(8L,selection,"dev")).thenThrow(new IllegalArgumentException("未通过预检"))
+                .thenReturn(List.of());
+        assertThrows(IllegalArgumentException.class,() -> service.confirmAndSubmit(8L,request,"dev"));
+        org.mockito.Mockito.verifyNoInteractions(receipts);
+        verify(stages,never()).advanceStage(any(),any(),any());
+        org.mockito.Mockito.doThrow(new IllegalArgumentException("非处理人")).doNothing()
+                .when(stages).validateTestingAction(any(),any(),any());
+        assertThrows(IllegalArgumentException.class, () -> service.confirmAndSubmit(8L,request,"dev"));
+        org.mockito.Mockito.verifyNoInteractions(receipts);
+        when(receipts.createOrReuse(eq(intake),eq("tester"),any(),eq("dev")))
+                .thenReturn(new ZentaoClient.ZentaoTestTask("88","https://zen.invalid/88"));
+        service.confirmAndSubmit(8L,request,"dev");
+        var action = ArgumentCaptor.forClass(cn.aslight.workhub.model.intake.IntakeStageActionRequest.class);
+        verify(stages).advanceStage(eq(8L),action.capture(),eq("dev"));
+        assertEquals("7h",action.getValue().getActualEffort());
+        assertEquals("2026-12-31",action.getValue().getActualCompletedTime());
+        assertEquals("MULTI",review.getJenkinsBuildStatus());
+        assertEquals("88",review.getZentaoTestTaskNo());
+        // 回退后再提，已有单号不再占用发送资格。
+        service.confirmAndSubmit(8L,request,"dev");
+        verify(receipts).createOrReuse(any(),any(),any(),any());
     }
 
     @Test
     void submitTestConfirm_shouldAllowSkippingZentaoTestTask() {
         IntakeMapper intakeMapper = mock(IntakeMapper.class);
         IntakeSubmitTestReviewMapper reviewMapper = mock(IntakeSubmitTestReviewMapper.class);
-        ZentaoClient zentaoClient = mock(ZentaoClient.class);
+        IntakeZentaoReceiptService zentaoClient = mock(IntakeZentaoReceiptService.class);
         IntakeService intakeService = mock(IntakeService.class);
         IntakeSubmitTestReviewService service = new IntakeSubmitTestReviewService(
                 intakeMapper,
@@ -540,7 +616,7 @@ class IntakeSddFlowTest {
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
                 zentaoClient,
-                mock(AgentJenkinsClient.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
@@ -552,7 +628,7 @@ class IntakeSddFlowTest {
         intake.setRequirementType("研发需求");
         intake.setDevelopmentBranchName("feature/skip-zentao");
         when(intakeMapper.findById(13L)).thenReturn(intake);
-        // 回滚后重提：已有审核记录残留上次禅道回执，不提单时应被清空
+        // 回滚后重提，即使关闭建单也要保留原禅道回执
         IntakeSubmitTestReviewEntity existing = new IntakeSubmitTestReviewEntity();
         existing.setIntakeId(13L);
         existing.setReviewStatus("PASSED");
@@ -568,11 +644,11 @@ class IntakeSddFlowTest {
         request.setTestOwnerUserName("tester");
         service.confirmAndSubmit(13L, request, "admin");
 
-        verify(zentaoClient, never()).createTestTask(any(), any(), any(), any(), any());
+        verify(zentaoClient, never()).createOrReuse(any(), any(), any(), any());
         ArgumentCaptor<IntakeSubmitTestReviewEntity> captor = ArgumentCaptor.forClass(IntakeSubmitTestReviewEntity.class);
         verify(reviewMapper).updateByIntakeId(captor.capture());
-        assertNull(captor.getValue().getZentaoTestTaskNo());
-        assertNull(captor.getValue().getZentaoTestTaskUrl());
+        assertEquals("88", captor.getValue().getZentaoTestTaskNo());
+        assertEquals(existing.getZentaoTestTaskUrl(), captor.getValue().getZentaoTestTaskUrl());
         verify(intakeService).advanceStage(eq(13L), any(), eq("admin"));
     }
 
@@ -580,7 +656,7 @@ class IntakeSddFlowTest {
     void submitTestConfirm_shouldStillRequireTestOwnerWhenSkippingZentaoTestTask() {
         IntakeMapper intakeMapper = mock(IntakeMapper.class);
         IntakeSubmitTestReviewMapper reviewMapper = mock(IntakeSubmitTestReviewMapper.class);
-        ZentaoClient zentaoClient = mock(ZentaoClient.class);
+        IntakeZentaoReceiptService zentaoClient = mock(IntakeZentaoReceiptService.class);
         IntakeSubmitTestReviewService service = new IntakeSubmitTestReviewService(
                 intakeMapper,
                 reviewMapper,
@@ -588,7 +664,7 @@ class IntakeSddFlowTest {
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
                 zentaoClient,
-                mock(AgentJenkinsClient.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
@@ -609,7 +685,7 @@ class IntakeSddFlowTest {
         IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
                 () -> service.confirmAndSubmit(14L, request, "admin"));
         assertTrue(missing.getMessage().contains("测试负责人"));
-        verify(zentaoClient, never()).createTestTask(any(), any(), any(), any(), any());
+        verify(zentaoClient, never()).createOrReuse(any(), any(), any(), any());
     }
 
     @ParameterizedTest
@@ -619,7 +695,7 @@ class IntakeSddFlowTest {
         var reviews = mock(IntakeSubmitTestReviewMapper.class);
         var executor = mock(org.springframework.core.task.TaskExecutor.class);
         var service = new IntakeSubmitTestReviewService(intakeMapper, reviews, mock(BusinessLineMapper.class), mock(DevelopmentAnalysisMapper.class),
-                mock(AiGatewayClient.class), mock(ZentaoClient.class), mock(AgentJenkinsClient.class),
+                mock(AiGatewayClient.class), mock(IntakeZentaoReceiptService.class), mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class), new ObjectMapper(), executor, mock(IntakeService.class));
         var intake = new IntakeRecordEntity();
         intake.setId(11L); intake.setRequirementType("研发需求"); intake.setDemandStatus(status);
@@ -640,8 +716,8 @@ class IntakeSddFlowTest {
         var intakeMapper = mock(IntakeMapper.class);
         var reviews = mock(IntakeSubmitTestReviewMapper.class);
         var executor = mock(org.springframework.core.task.TaskExecutor.class);
-        var zentao = mock(ZentaoClient.class);
-        var jenkins = mock(AgentJenkinsClient.class);
+        var zentao = mock(IntakeZentaoReceiptService.class);
+        var jenkins = mock(IntakeTestDeploymentService.class);
         var stages = mock(IntakeService.class);
         var service = new IntakeSubmitTestReviewService(intakeMapper, reviews, mock(BusinessLineMapper.class), mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class), zentao, jenkins, mock(SysConfigService.class), new ObjectMapper(), executor, stages);
@@ -660,7 +736,7 @@ class IntakeSddFlowTest {
     void submitTestConfirm_shouldAllowSkipWhileReviewRunning() {
         IntakeMapper intakeMapper = mock(IntakeMapper.class);
         IntakeSubmitTestReviewMapper reviewMapper = mock(IntakeSubmitTestReviewMapper.class);
-        ZentaoClient zentaoClient = mock(ZentaoClient.class);
+        IntakeZentaoReceiptService zentaoClient = mock(IntakeZentaoReceiptService.class);
         IntakeService intakeService = mock(IntakeService.class);
         IntakeSubmitTestReviewService service = new IntakeSubmitTestReviewService(
                 intakeMapper,
@@ -669,7 +745,7 @@ class IntakeSddFlowTest {
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
                 zentaoClient,
-                mock(AgentJenkinsClient.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
@@ -685,7 +761,7 @@ class IntakeSddFlowTest {
         running.setIntakeId(8L);
         running.setReviewStatus("RUNNING");
         when(reviewMapper.findByIntakeId(8L)).thenReturn(running);
-        when(zentaoClient.createTestTask(any(), any(), any(), any(), any()))
+        when(zentaoClient.createOrReuse(any(), any(), any(), any()))
                 .thenReturn(new ZentaoClient.ZentaoTestTask("89", "http://zentao/testtask-view-89.html"));
 
         IntakeSubmitTestConfirmRequest request = new IntakeSubmitTestConfirmRequest();
@@ -707,7 +783,7 @@ class IntakeSddFlowTest {
     void submitTestConfirm_shouldRequireTestOwner() {
         IntakeMapper intakeMapper = mock(IntakeMapper.class);
         IntakeSubmitTestReviewMapper reviewMapper = mock(IntakeSubmitTestReviewMapper.class);
-        ZentaoClient zentaoClient = mock(ZentaoClient.class);
+        IntakeZentaoReceiptService zentaoClient = mock(IntakeZentaoReceiptService.class);
         IntakeService intakeService = mock(IntakeService.class);
         IntakeSubmitTestReviewService service = new IntakeSubmitTestReviewService(
                 intakeMapper,
@@ -716,7 +792,7 @@ class IntakeSddFlowTest {
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
                 zentaoClient,
-                mock(AgentJenkinsClient.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
@@ -736,7 +812,7 @@ class IntakeSddFlowTest {
         IllegalArgumentException missingOwner = assertThrows(IllegalArgumentException.class,
                 () -> service.confirmAndSubmit(10L, request, "admin"));
         assertTrue(missingOwner.getMessage().contains("请选择测试负责人"));
-        verify(zentaoClient, never()).createTestTask(any(), any(), any(), any(), any());
+        verify(zentaoClient, never()).createOrReuse(any(), any(), any(), any());
         verify(intakeService, never()).advanceStage(any(), any(), any());
     }
 
@@ -749,8 +825,8 @@ class IntakeSddFlowTest {
                 mock(BusinessLineMapper.class),
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
-                mock(ZentaoClient.class),
-                mock(AgentJenkinsClient.class),
+                mock(IntakeZentaoReceiptService.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
@@ -781,8 +857,8 @@ class IntakeSddFlowTest {
                 businessLineMapper,
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
-                mock(ZentaoClient.class),
-                mock(AgentJenkinsClient.class),
+                mock(IntakeZentaoReceiptService.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
@@ -829,14 +905,13 @@ class IntakeSddFlowTest {
                 businessLineMapper,
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
-                mock(ZentaoClient.class),
-                mock(AgentJenkinsClient.class),
+                mock(IntakeZentaoReceiptService.class),
+                deployments,
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
                 mock(IntakeService.class)
         );
-        service.setTestDeployments(deployments);
         IntakeRecordEntity intake = new IntakeRecordEntity();
         intake.setId(16L);
         intake.setDemandStatus("开发中");
@@ -860,7 +935,7 @@ class IntakeSddFlowTest {
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
                 () -> service.confirmAndSubmit(16L, request, "admin"));
         assertTrue(error.getMessage().contains("测试环境与所选测试发布目标不符"));
-        verify(deployments, never()).submit(any(), any(), any());
+        verify(deployments, never()).submitForReview(any(), any(), any());
     }
 
     @Test
@@ -874,8 +949,8 @@ class IntakeSddFlowTest {
                 businessLineMapper,
                 mock(DevelopmentAnalysisMapper.class),
                 mock(AiGatewayClient.class),
-                mock(ZentaoClient.class),
-                mock(AgentJenkinsClient.class),
+                mock(IntakeZentaoReceiptService.class),
+                mock(IntakeTestDeploymentService.class),
                 mock(SysConfigService.class),
                 new ObjectMapper(),
                 Runnable::run,
