@@ -1669,6 +1669,13 @@ public class IntakeService {
         return record;
     }
 
+    /** 禅道建单不可随本地事务回退，发送前复用阶段处理人及工时、日期的正式校验。 */
+    void validateTestingAction(IntakeRecordEntity entity, IntakeStageActionRequest request, String actor) {
+        enforceStageHandler(entity, IntakeDemandStatusRules.ACTION_SUBMIT_TESTING, actor);
+        var structured = toStructuredData(entity, intakeStructuredFieldMapper.findByIntakeId(entity.getId()));
+        applyStageAction(structured, request, IntakeDemandStatusRules.ACTION_SUBMIT_TESTING);
+    }
+
     @Transactional
     public IntakeDetailResponse advanceStage(Long id,
                                              IntakeStageActionRequest request,

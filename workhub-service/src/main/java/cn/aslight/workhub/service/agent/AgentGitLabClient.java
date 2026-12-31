@@ -130,7 +130,25 @@ public class AgentGitLabClient {
     /** 只将研发分支合入既有测试分支；保留来源分支，冲突/不确定结果均停止。 */
     public void mergeIntoTestBranch(Target target, String source, String destination, String sourceSha) {
         requireTestBranch(destination);
+        mergeTestSource(target, source, destination, sourceSha);
+    }
+
+    /** 人工指定的目标必须已经存在，且不得占用任何一次自动合测或版本重试的分支。 */
+    public static void requireExistingTestName(String branch) {
+        AgentCodePolicy.branch(branch);
+        if (!branch.startsWith("test/") || branch.startsWith("test/workhub-"))
+            throw new IllegalArgumentException("请指定已有的 test/ 分支，不能使用 WorkHub 保留分支");
+    }
+
+    public void mergeIntoExistingTestBranch(Target target, String source, String destination, String sourceSha) {
+        requireExistingTestName(destination);
+        mergeTestSource(target, source, destination, sourceSha);
+    }
+
+    private void mergeTestSource(Target target, String source, String destination, String sourceSha) {
         AgentCodePolicy.branch(source);
+        AgentCodePolicy.sha(sourceSha);
+        if (source.equals(destination)) throw new IllegalArgumentException("测试合并的来源和目标不能相同");
         requireUnprotected(target, destination);
         var targetBranch = branch(target, destination);
         if (targetBranch == null || targetBranch.protectedBranch() || targetBranch.defaultBranch())
@@ -152,6 +170,9 @@ public class AgentGitLabClient {
                     "remove_source_branch", false, "squash", false)), false).value(), source, destination);
         } else mr = opened.getFirst();
         if (mr.draft()) throw new Conflict("测试合并请求仍为草稿，请人工核对");
+        // 查询或创建 MR 期间目标可能被切为默认分支、被保护或移动。
+        requireUnprotected(target, destination);
+        if (!targetBranch.equals(branch(target, destination))) throw new Conflict("测试合并目标已发生变化，未执行合并");
         var merged = request(target.apiUri("/merge_requests/" + mr.iid() + "/merge"), target.accessToken(),
                 json.writeValueAsString(Map.of("sha", sourceSha, "should_remove_source_branch", false,
                         "squash", false, "merge_when_pipeline_succeeds", false)), false, "PUT", 200).value();

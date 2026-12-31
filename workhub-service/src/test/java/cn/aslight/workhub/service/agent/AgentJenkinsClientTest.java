@@ -64,6 +64,24 @@ class AgentJenkinsClientTest {
         assertFalse(json.writeValueAsString(target).contains("dummy-token"));
     }
 
+    @Test void onlyOneSuccessfulConfiguredStageFromTheExactRunProvesHealth() {
+        var path = job + "124/wfapi/describe";
+        var passed = Map.of("name","健康核验","status","SUCCESS");
+        assertFalse(client.healthStageSucceeded(target, 124, "健康核验"));
+        reply(path, Map.of("id", "124", "status","SUCCESS", "stages",List.of(passed)));
+        assertTrue(client.healthStageSucceeded(target, 124, "健康核验"));
+        assertFalse(client.healthStageSucceeded(target, 124, "健康"));
+        for (Object run : List.of(
+                Map.of("id","123","status","SUCCESS","stages",List.of(passed)),
+                Map.of("id","124","status","FAILED","stages",List.of(passed)),
+                Map.of("id","124","status","SUCCESS","stages",List.of(passed,passed)),
+                Map.of("id","124","status","SUCCESS","stages",List.of(Map.of("name","健康核验","status","NOT_EXECUTED"))))) {
+            reply(path, run);
+            assertFalse(client.healthStageSucceeded(target, 124, "健康核验"));
+        }
+        assertTrue(requests.stream().allMatch(request -> "GET".equals(request.method())));
+    }
+
     @Test void parameterDefinitionsExposeTypeChoicesAndDefaultButNeverPasswordOrFileValues() {
         reply(job + "api/json", Map.of("buildable", true,
                 "property", List.of(Map.of("parameterDefinitions", List.of(

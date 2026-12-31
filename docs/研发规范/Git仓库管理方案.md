@@ -51,6 +51,58 @@
 3. 向绑定的同一已启用 Jenkins 实例只读查询任务。任务全名、最近构建号、完成状态和成功结果都要匹配。业务代码使用 `plan_json` 中的 `branch`，`publicBranch` 仅用于公共依赖。容器任务（绑定声明 `platform: "K8S"`）一个 Job 管多个命名空间，只看环境参数等于本目标命名空间的最近一次构建，别的命名空间的构建不改变结论；最近 100 次里没有本命名空间的构建时不认定证据。
 4. 指定需求时，发布证据仅用于补充版本对照。没有可核实的发布记录，仍可读取已确认的需求研发分支。平台外部署、手工替换文件等情形需要另查运行证据。
 
+### 多系统提测和版本复核
+
+一次确认可以登记多个系统。需求主环境用于初始化清单，各行按自己的绑定选择主机或命名空间。研发任务中的系统标签用于推荐目标。绑定未授权的系统不能通过手填 Job、路径或参数加入。合测只从同业务线、涉及该系统的其他需求读取研发分支，不为这些需求推进阶段。
+
+绑定沿用 `intake.testDeploy` 下的 `bindings`。以下为单条中台绑定的**虚构示例**，不随迁移写入。接入前逐项核实 GitLab 项目组、测试 Job、环境选项、public 实际仓库和健康阶段。连接与凭据继续使用系统集成。
+
+```json
+{
+  "id": "pay-sit",
+  "businessLineCode": "MID",
+  "systemName": "pay",
+  "projectPath": "payments/pay",
+  "instanceId": "ci-demo",
+  "baseUrl": "https://ci.example.invalid/",
+  "jobName": "test-pay",
+  "environmentCode": "SIT",
+  "deployTarget": "sit-pay",
+  "enabled": true,
+  "platform": "K8S",
+  "jobParameters": {
+    "branch": "BRANCH",
+    "environment": "NAMESPACE",
+    "publicBranches": { "PAY_PUBLIC": "master" }
+  },
+  "policy": {
+    "sharedWith": ["APP"],
+    "allowAdditional": false,
+    "publicRepositories": { "PAY_PUBLIC": "payments/pay-public" },
+    "publicGroup": "pay-shared",
+    "cooldownSeconds": 10,
+    "healthStage": "应用健康检查"
+  }
+}
+```
+
+| 字段 | 使用条件 |
+| --- | --- |
+| `sharedWith` | 仅列出允许借用此目标的来源业务线编码。示例允许 APP 的需求发布 MID 下的 pay，仓库仍按 MID 的项目组核对。 |
+| `allowAdditional` | 为 true 才允许本业务线在研发标签之外追加该系统。默认 false。 |
+| `jobParameters.publicBranches` | 以 Jenkins 参数名声明各自的默认分支。显式空对象表示无 public。未声明时沿用旧参数 `thctay_public_branch` 和 `publicBranch`。 |
+| `publicRepositories` | 参数名对应完整的 GitLab 项目路径。映射后核对分支和实际提交，需 Jenkins Git 插件提供相应仓库回执。未映射项只传分支名，无法锁定全部 public 时禁用原版重试。 |
+| `publicGroup`、`cooldownSeconds` | 使用相同依赖的所有绑定应配置同一组名，包括不同实例、不同参数名或不同主机。未声明组名时，有 public 的任务按 Jenkins 实例串行，没有 public 的任务独立推进。前序任务结束后等待配置秒数，默认 10 秒，按巡检周期取下一次执行机会。结果待核实会继续占用。 |
+| `healthStage` | 使用真正执行应用健康检查的阶段名。仅采信同一成功构建中唯一同名且成功的阶段。未配置、跳过或没有可用回执时，需有阶段操作权限的人员核实并填写依据。 |
+
+**发布和补发**
+
+1. 默认直接构建需求研发分支。显式合入时只允许已有的非保护、非默认 `test/` 分支。未指定合并目标且有合测需求时，从 `master` 创建专用 `test/workhub-*` 分支。保留各来源分支，禁止将保留分支作为手填目标。
+2. 工作台首次确认后，只有 TEST、SIT 的匹配构建可以自动通过单个无参数“是否发布？”节点。SQL、强制覆盖、有参数或身份不符的确认继续人工处理。平台外手动启动的任务不参与自动确认和资源排队。
+3. 在需求详情的“研发任务 → 测试发布”选择单个系统。原版重试从锁定的业务和已映射 public 提交创建快照，补发最新修复重新读取原来源并按原方式合并。先检查上次脚本和 SQL 执行结果，避免重复副作用。两种补发都不写提测工时、禅道单或其他系统版本。
+4. 需要重提时保留历史禅道单。建单结果不明时按禅道实际结果登记单号或确认未创建，填写核实依据。完整重提开启新轮次。“测试中”是需求阶段，当前轮次每个系统的最新记录均核实版本与健康状态后才标记“可测试”。
+5. 上线前先升级数据库、核实在途任务及绑定。旧调度器不识别共享组，升级和回退时不可让它接管待执行批次。历史任务不补开自动确认。回退保留新表及回执，外部已执行的合并、建单和发布需要单独核实。
+
 ## 4. 员工 MCP 调用示例
 
 以下 JSON 为 `tools/call` 的 `params`，业务线、项目、文件、时间和提交均为示例。工具发现和协议细节见 [MCP 能力总览](mcp-server.md#员工按远端分支读取代码)。

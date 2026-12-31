@@ -104,6 +104,7 @@ public class IntakeTestDeploymentMapperTest {
         try (var session = deploymentDatabase().openSession();
              var statement = session.getConnection().createStatement()) {
             statement.execute(deploymentMigration());
+            statement.execute(inputMigration());
             String name = IntakeTestDeploymentMapperTest.class.getName();
             statement.execute("CREATE ALIAS JSON_EXTRACT FOR '" + name + ".extract'");
             statement.execute("CREATE ALIAS JSON_UNQUOTE FOR '" + name + ".unquote'");

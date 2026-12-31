@@ -30,6 +30,7 @@ public final class DeploymentTestSchema {
     }
 
     public static String inputMigration() throws Exception {
-        return Files.readString(SCHEMA.resolve("V20261230_092100__intake_test_input_confirmation.sql"));
+        return Files.readString(SCHEMA.resolve("V20261230_092100__intake_test_input_confirmation.sql"))
+                + Files.readString(SCHEMA.resolve("V20261231_194000__intake_multi_release.sql"));
     }
 }

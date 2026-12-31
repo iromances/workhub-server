@@ -116,6 +116,22 @@ public class AgentJenkinsClient {
         return revisions.size() == 1 ? revisions.getFirst() : null;
     }
 
+    /** 只采信所选构建唯一同名阶段的成功回执，跳过、重名和构建号不符都留给人工核验。 */
+    public boolean healthStageSucceeded(Target target, long number, String stageName) {
+        positive(number);
+        if (stageName == null || stageName.isBlank()) return false;
+        var run = get(target, target.jobUri(number + "/wfapi/describe"), true);
+        if (run == null || !Long.toString(number).equals(run.path("id").asText())
+                || !"SUCCESS".equals(run.path("status").asText()) || !run.path("stages").isArray()) return false;
+        boolean found = false;
+        for (var stage : run.path("stages")) {
+            if (!stageName.equals(stage.path("name").asText())) continue;
+            if (found || !"SUCCESS".equals(stage.path("status").asText())) return false;
+            found = true;
+        }
+        return found;
+    }
+
     /** 只读检查实例连通性，返回 Jenkins 版本；不依赖任何具体 Job。 */
     public InstanceProbe probeInstance(Target target) {
         var value = get(target, target.instanceUri("api/json"), false);

@@ -7,7 +7,7 @@ import jakarta.validation.constraints.Size;
  *
  * <p>skipAiReview 为 true 时跳过 AI 审核前置校验（审核记录置 SKIPPED）；
  * createZentaoTestTask 为 false 时不创建禅道测试单，测试负责人仍必填；
- * environmentCode 始终必填（须为业务线支持的非生产环境，触发构建时还须与测试发布绑定环境一致）；
+ * environmentCode 指主环境（须为业务线支持的非生产环境），旧单目标与主环境保持一致，多系统各自选目标；
  * triggerJenkins 为 false 时不触发 Jenkins 构建，jenkinsJobName 被忽略；
  * 未跳过审核且审核不通过时须 forceConfirm 强制提测并记录确认人。
  */
@@ -41,10 +41,14 @@ public class IntakeSubmitTestConfirmRequest {
     /** 实际提测日期，随提测阶段动作写入。 */
     private String occurredAt;
 
-    /** 本次发布的 Jenkins Job 名（顶层）；未填时按环境前缀+首个任务系统拼接。 */
+    /** 兼容旧单目标请求，仅用于与已登记的 Job 名核对。 */
     private String jenkinsJobName;
 
     private IntakeTestDeployment.Request testDeployment;
+    private java.util.List<IntakeTestDeployment.Request> testDeployments;
+
+    public java.util.List<IntakeTestDeployment.Request> getTestDeployments() { return testDeployments; }
+    public void setTestDeployments(java.util.List<IntakeTestDeployment.Request> value) { testDeployments = value; }
 
     public IntakeTestDeployment.Request getTestDeployment() { return testDeployment; }
     public void setTestDeployment(IntakeTestDeployment.Request testDeployment) { this.testDeployment = testDeployment; }
