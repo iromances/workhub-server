@@ -2150,6 +2150,67 @@ class McpRuntimeServiceTest {
         assertTrue(!tools.toString().contains("get_jenkins_build_log"));
     }
 
+    @Test
+    void externalCaller_keepsJenkinsFullNameAsJobPathWhileOtherTextStaysMasked() throws Exception {
+        var jackson = new tools.jackson.databind.ObjectMapper();
+        var jenkinsPolicy = mock(cn.aslight.workhub.service.agent.AgentJenkinsPolicy.class);
+        when(jenkinsPolicy.current()).thenReturn(new cn.aslight.workhub.service.agent.AgentJenkinsPolicy.Policy(
+                List.of(new cn.aslight.workhub.service.agent.AgentJenkinsPolicy.Instance(
+                        "jenkins", "Jenkins", "http://jenkins.test", "admin", "agent.jenkins", "token", true)), List.of()));
+        var jenkinsClient = mock(cn.aslight.workhub.service.agent.AgentJenkinsClient.class);
+        when(jenkinsClient.listJobs(any(), any(), org.mockito.ArgumentMatchers.anyInt())).thenReturn(jackson.readTree("""
+                {"jobs":[{"_class":"WorkflowJob","fullName":"code-review-front-marketing","name":"code-review-front-marketing",
+                  "description":"联系 13800138000","lastBuild":{"number":3,"result":"SUCCESS"}}]}
+                """));
+        when(jenkinsClient.jobDetail(any())).thenReturn(jackson.readTree(
+                "{\"fullName\":\"folder/demo-job\",\"name\":\"demo-job\",\"description\":\"负责人 13800138000\"}"));
+        when(jenkinsClient.testJobDefinition(any())).thenReturn(jackson.readTree("{}"));
+        var auditLogger = new cn.aslight.workhub.mcp.audit.McpAuditLogger(new ObjectMapper(), auditDir.resolve("jenkins-audit.jsonl"));
+        var sysConfig = mock(cn.aslight.workhub.service.system.SysConfigService.class);
+        when(sysConfig.requireSecretValue("agent.jenkins", "token")).thenReturn("secret");
+        var queryService = new cn.aslight.workhub.service.system.IntegrationQueryService(
+                mock(cn.aslight.workhub.service.intake.ZentaoClient.class), jenkinsPolicy, jenkinsClient,
+                sysConfig, auditLogger);
+        McpRuntimeService runtime = new McpRuntimeService(emptyResourceService(), new FakeIntakeService(), new FakeGitlabRepositoryService());
+        runtime.setIntegrationQueryService(queryService);
+        var governance = mock(McpGovernanceConfigService.class);
+        var config = new McpGovernanceConfigEntity();
+        config.setExternalMcpEnabled(true);
+        when(governance.getEntity()).thenReturn(config);
+        var roles = mock(McpRolePolicyService.class);
+        when(roles.evaluateForUser(eq(7L), eq("reader"), any())).thenReturn(new McpRolePolicyService.EffectiveRoleGrant(
+                true, List.of(), List.of(), Set.of("list_jenkins_jobs", "get_jenkins_job"), false, Set.of(), false));
+        runtime.setMcpAuthorizationService(new McpAuthorizationService(governance, roles, new McpCapabilityCatalog()));
+        runtime.setMcpExternalOutputMasker(new McpExternalOutputMasker(governance));
+
+        // 内部调用不经过外部脱敏
+        JsonNode internal = resultOf(callTool(runtime, "list_jenkins_jobs", "{}"));
+        assertEquals("code-review-front-marketing", internal.at("/jobs/0/fullName").asText());
+        assertEquals("联系 13800138000", internal.at("/jobs/0/description").asText());
+
+        var previous = SecurityContextHolder.getContext();
+        try {
+            var auth = UsernamePasswordAuthenticationToken.authenticated("reader", null, List.of());
+            auth.setDetails(new McpCallerContext(McpCallerContext.CallerType.EXTERNAL_PAT, McpCallerContext.ClientTier.INTERNAL_CLIENT,
+                    7L, "reader", "reader", List.of(), List.of(), "client", "Client", null));
+            // 另起一个上下文，不改动先前的那个，finally 里整体换回去
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            SecurityContextHolder.getContext().setAuthentication(auth);
+
+            // 个人令牌（外部调用方）：fullName 是任务路径，不按人名掩成 c**，与同一对象里的 name 一致；其余文本照旧脱敏
+            JsonNode jobs = resultOf(callTool(runtime, "list_jenkins_jobs", "{}"));
+            assertEquals("code-review-front-marketing", jobs.at("/jobs/0/fullName").asText(), jobs.toString());
+            assertEquals("code-review-front-marketing", jobs.at("/jobs/0/name").asText());
+            assertTrue(!jobs.at("/jobs/0/description").asText().contains("13800138000"), jobs.toString());
+
+            JsonNode job = resultOf(callTool(runtime, "get_jenkins_job", "{\"jobPath\":\"folder/demo-job\"}"));
+            assertEquals("folder/demo-job", job.at("/job/fullName").asText(), job.toString());
+            assertTrue(!job.at("/job/description").asText().contains("13800138000"), job.toString());
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
     // ---------- REQ-44953d44：同一个端点服务两代 MCP 协议 ----------
 
     private static final String MODERN_META = "\"_meta\":{"
