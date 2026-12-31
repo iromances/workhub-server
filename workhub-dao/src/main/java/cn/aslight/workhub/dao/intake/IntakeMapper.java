@@ -145,8 +145,9 @@ public interface IntakeMapper {
                 <if test="query.proposerName != null">
                     AND LOCATE(CAST(#{query.proposerName} AS BINARY), CAST(proposer_name AS BINARY)) &gt; 0
                 </if>
+                <!-- 研发负责人筛选是下拉选账号，按账号精确匹配（REQ-ce377ad4）：子串匹配会把「liwei2」名下的需求算进「liwei」 -->
                 <if test="query.developmentOwnerUserName != null">
-                    AND LOCATE(CAST(#{query.developmentOwnerUserName} AS BINARY), CAST(development_owner_user_name AS BINARY)) &gt; 0
+                    AND CAST(development_owner_user_name AS BINARY) = CAST(#{query.developmentOwnerUserName} AS BINARY)
                 </if>
                 <if test="query.keyword != null">
                     AND (LOCATE(CAST(LOWER(#{query.keyword}) AS BINARY), CAST(LOWER(approval_code) AS BINARY)) &gt; 0
