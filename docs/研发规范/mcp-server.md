@@ -543,6 +543,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-3fc5ff68 · MCP一键接入增加ZCode](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode/proposal.md>)（「AI 插件与一键接入」页签的 ZCode 两步卡片；已合入 main，随后被 REQ-f9aea9cb 连同页签一起下线）
 - [REQ-f9aea9cb · MCP令牌与安装指令](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令/proposal.md>)（下线「AI 插件与一键接入」页签；页签改名「MCP 令牌」，创建后给出地址和「复制 MCP 安装指令」；只改前端和文档，已合入 main，2026-12-25 随发布上线）
 - [REQ-d3447596 · 个人配置页签与数字员工AI密钥](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-d3447596-5267-4ddf-8f95-54f5cc801dca-个人配置页签与数字员工AI密钥/proposal.md>)（不新增工具；个人访问令牌入口移到「我的」页面，新增权限 `system:personal-config:view`，迁移 `V20261226_100000`；平台数字员工对其他使用者只开放只读与查询类工具，`update_schedule` 限归属人与管理员；同一员工最多同时执行 5 个轮次；开发与本地验证完成，未合入 main、未发布，迁移未在真实 MySQL 上执行）
+- [REQ-ac608c0d · 日志采集数据源支持ELK与华为云LTS切换](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-ac608c0d-8bb0-4833-be7e-8cfa80c60081-日志采集数据源支持ELK与华为云LTS切换/proposal.md>)（不新增工具；系统预警采集与 `search_business_logs` 的日志来源按「关注业务线」范围可选 ELK 或华为云 LTS，响应带 `sourceType`，配置组 `lts.alert`，迁移 `V20261225_000500`；2027-01-01 合入 main、未发布，尚未与真实 LTS 联调）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

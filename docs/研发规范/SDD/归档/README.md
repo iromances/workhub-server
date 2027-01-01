@@ -34,3 +34,4 @@ WorkHub 自身已实施需求的方案副本。需求合入 `main` 时，从工�
 | xxljob任务级失败信号事件（REQ-c7c6b289） | [REQ-c7c6b289-d08c-41f4-8b6d-13b445c8c395-xxljob任务级失败信号事件](./REQ-c7c6b289-d08c-41f4-8b6d-13b445c8c395-xxljob任务级失败信号事件/) |
 | 信号事件生命周期与工单提交人指派（REQ-fb02c8d5） | [设计方案](./REQ-fb02c8d5-2b2b-49e4-be94-c9a4e6436984-信号事件生命周期与工单提交人指派/design.md) |
 | 需求清单筛选区改版与办公附件预览（REQ-ce377ad4） | [REQ-ce377ad4-1bf7-43bd-a031-d4a18ad7508a-需求清单筛选区改版与办公附件预览](./REQ-ce377ad4-1bf7-43bd-a031-d4a18ad7508a-需求清单筛选区改版与办公附件预览/) |
+| 日志采集数据源支持 ELK 与华为云 LTS 切换（REQ-ac608c0d） | [REQ-ac608c0d-8bb0-4833-be7e-8cfa80c60081-日志采集数据源支持ELK与华为云LTS切换](./REQ-ac608c0d-8bb0-4833-be7e-8cfa80c60081-日志采集数据源支持ELK与华为云LTS切换/) |
