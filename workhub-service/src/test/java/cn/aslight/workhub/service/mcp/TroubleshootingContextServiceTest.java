@@ -314,9 +314,13 @@ class TroubleshootingContextServiceTest {
         TroubleshootingContextService.LogScopes two = service(Duration.ofSeconds(20)).logScopes("BL1", "PROD");
 
         assertEquals(2, two.items().size());
-        assertEquals(new ArrayList<>(List.of("id", "watchMode", "indexPatterns", "services")), new ArrayList<>(two.items().getFirst().keySet()));
+        assertEquals(new ArrayList<>(List.of("id", "watchMode", "sourceType", "indexPatterns", "logStreams", "services")),
+                new ArrayList<>(two.items().getFirst().keySet()));
         assertEquals(1L, two.items().getFirst().get("id"));
         assertEquals("SELECTED", two.items().getFirst().get("watchMode"));
+        // 没传来源的范围就是 ELK（REQ-ac608c0d）。
+        assertEquals("ELK", two.items().getFirst().get("sourceType"));
+        assertEquals(List.of(), two.items().getFirst().get("logStreams"));
         assertEquals(List.of("scf-payment-*"), two.items().getFirst().get("indexPatterns"));
         assertEquals(List.of(Map.of("subsystemName", "支付", "serviceName", "scf-payment", "enabled", true),
                 Map.of("subsystemName", "支付", "serviceName", "scf-payment-out", "enabled", false)),

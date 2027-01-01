@@ -67,8 +67,8 @@ public class McpCapabilityCatalog {
         register(map, "list_server_directory", McpCapabilityGroup.SERVER_OPS_READ, "浏览服务器白名单目录", false, false, "MEDIUM");
         register(map, "read_server_file", McpCapabilityGroup.SERVER_OPS_READ, "读取服务器白名单文本文件", false, false, "MEDIUM");
 
-        // 业务日志 (ELK)
-        register(map, "search_business_logs", McpCapabilityGroup.BUSINESS_LOGS_READ, "实时检索业务 ELK 日志", false, false, "MEDIUM");
+        // 业务日志（ELK 或华为云 LTS，按范围的来源选择）
+        register(map, "search_business_logs", McpCapabilityGroup.BUSINESS_LOGS_READ, "实时检索业务日志（ELK 或华为云 LTS）", false, false, "MEDIUM");
 
         // 代码仓库只读
         register(map, "list_repository_files", McpCapabilityGroup.GIT_REPO_READ, "浏览代码仓库文件列表", false, false, "LOW");

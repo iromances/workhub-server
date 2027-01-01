@@ -7,9 +7,14 @@ import cn.aslight.workhub.model.ops.SystemAlertDeleteByEventRequest;
 import cn.aslight.workhub.model.ops.SystemAlertDeleteByMessageRequest;
 import cn.aslight.workhub.model.ops.SystemAlertEventBatchDeleteResponse;
 import cn.aslight.workhub.model.ops.SystemAlertEventResponse;
+import cn.aslight.workhub.common.exception.GlobalExceptionHandler;
+import cn.aslight.workhub.model.ops.SystemAlertScopeResponse;
+import cn.aslight.workhub.model.ops.SystemAlertScopeSaveRequest;
+import cn.aslight.workhub.model.ops.SystemAlertScopeStreamResponse;
 import cn.aslight.workhub.model.ops.SystemAlertSubsystemResponse;
-import cn.aslight.workhub.service.ops.SystemAlertService;
 import cn.aslight.workhub.service.ops.SystemAlertCleanupTaskService;
+import cn.aslight.workhub.service.ops.SystemAlertScopeService;
+import cn.aslight.workhub.service.ops.SystemAlertService;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.task.SyncTaskExecutor;
 import org.springframework.http.MediaType;
@@ -82,6 +87,55 @@ class SystemAlertControllerTest {
 
         org.junit.jupiter.api.Assertions.assertEquals(List.of(11L, 12L), service.deletedIds);
         org.junit.jupiter.api.Assertions.assertEquals("admin", service.operator);
+    }
+
+    /** REQ-ac608c0d：范围可以选日志来源，LTS 来源带日志流、可以不带索引模式；日志流 ID 不合法在进服务之前就拦下。 */
+    @Test
+    void scopes_shouldAcceptAnLtsSourceWithLogStreamsAndRejectMalformedStreamIds() throws Exception {
+        SystemAlertScopeService scopes = org.mockito.Mockito.mock(SystemAlertScopeService.class);
+        org.mockito.Mockito.when(scopes.create(org.mockito.ArgumentMatchers.any())).thenReturn(new SystemAlertScopeResponse(
+                1L, "BL000001", "PROD", "ALL", List.of(), List.of(), true, null, null, null, "LTS",
+                List.of(new SystemAlertScopeStreamResponse(1L, "group-1", "stream-a"),
+                        new SystemAlertScopeStreamResponse(2L, "group-1", "stream-b"))));
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new SystemAlertController(null, null, null, scopes))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+
+        mockMvc.perform(post("/api/ops/system-alerts/scopes")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"businessLineCode":"BL000001","environmentCode":"PROD","watchMode":"ALL","enabled":true,
+                                 "sourceType":"LTS","indexPatterns":[],
+                                 "logStreams":[{"logGroupId":"group-1","logStreamId":"stream-a"},{"logGroupId":"group-1","logStreamId":"stream-b"}]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceType").value("LTS"))
+                .andExpect(jsonPath("$.data.indexPatterns").isEmpty())
+                .andExpect(jsonPath("$.data.logStreams[1].logStreamId").value("stream-b"));
+
+        // 不传来源的旧请求照常可用，按 ELK 处理。
+        mockMvc.perform(post("/api/ops/system-alerts/scopes")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"businessLineCode\":\"BL000002\",\"environmentCode\":\"PROD\",\"watchMode\":\"ALL\",\"indexPatterns\":[\"amp-*\"]}"))
+                .andExpect(status().isOk());
+
+        // 日志流 ID 带了非法字符：入参校验在进服务之前就拦下。
+        mockMvc.perform(post("/api/ops/system-alerts/scopes")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"businessLineCode":"BL000001","environmentCode":"PROD","watchMode":"ALL","enabled":true,
+                                 "sourceType":"LTS","logStreams":[{"logGroupId":"group/1","logStreamId":"stream-a"}]}
+                                """))
+                .andExpect(status().isBadRequest());
+        // 不认识的来源值由服务层拒绝（SystemAlertScopeService），按参数错误返回 400。
+        org.mockito.Mockito.when(scopes.create(org.mockito.ArgumentMatchers.argThat(
+                        (SystemAlertScopeSaveRequest request) -> "KIBANA".equals(request.getSourceType()))))
+                .thenThrow(new IllegalArgumentException("不支持的日志来源：KIBANA"));
+        mockMvc.perform(post("/api/ops/system-alerts/scopes")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"businessLineCode\":\"BL000001\",\"environmentCode\":\"PROD\",\"watchMode\":\"ALL\",\"sourceType\":\"KIBANA\"}"))
+                .andExpect(status().isBadRequest());
+
+        org.mockito.Mockito.verify(scopes, org.mockito.Mockito.times(3)).create(org.mockito.ArgumentMatchers.any());
     }
 
     @Test

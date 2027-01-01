@@ -177,7 +177,7 @@ WorkHub 通过 `workhub-mcp-server` 模块向 AI 客户端提供受控的运维�
 | `read_workhub_document` | path | offset、maxBytes | 读取指定归档，自动校验和恢复缓存；返回 SHA-256，完整 UTF-8 文件返回文本，二进制和分片返回 Base64 |
 | `run_readonly_query` | targetKey、profileKey、sql | 无 | 守卫的只读 SQL，边界见下文 |
 | `describe_business_schema` | businessLine、environmentCode | targetKey、profileKey、schema、keyword、tables、offset、limit | 数据字典：表清单（库名、表名、类型、注释、估算行数、列数），传 tables 时返回这些表的列与已声明的外键；只执行服务端固定的元数据语句，不接受调用方 SQL，结果缓存 24 小时 |
-| `search_business_logs` | businessLine、environmentCode | serviceNames、levels、from、to、phrase、traceId、requestId、limit、view、errorType、sampleLimit | 按业务线和环境实时检索受控 ELK 日志，默认按时间倒序返回原始日志；`view=clustered` 返回总命中数、“服务加级别”的精确条数和按消息模板归并的类，条数口径见 `countKind`；`errorType`、`sampleLimit` 只在聚类视图下可用 |
+| `search_business_logs` | businessLine、environmentCode | serviceNames、levels、from、to、phrase、traceId、requestId、limit、view、errorType、sampleLimit | 按业务线和环境实时检索受控业务日志（日志来源为 ELK 或华为云 LTS，由该业务线环境的预警范围决定，响应里的 `sourceType` 标明是哪一种），默认按时间倒序返回原始日志；`view=clustered` 返回总命中数、“服务加级别”的精确条数和按消息模板归并的类，条数口径见 `countKind`；`errorType`、`sampleLimit` 只在聚类视图下可用 |
 | `get_service_status` | targetKey、profileKey、service | 无 | 服务白名单内服务的状态 |
 | `read_service_logs` | targetKey、profileKey | service、logPath、lines | 按服务名（服务白名单）或按路径（目录白名单）尾读日志 |
 | `search_service_logs` | targetKey、profileKey、logPath、keyword | maxMatches | 固定字符串检索，支持 ZIP 流式读取 |
@@ -229,7 +229,7 @@ REQ-a365eca5。三个入口都是为了减少往返：一次调用拿到原来�
 
 - `get_troubleshooting_context`：目录过滤、业务线匹配和共用信息与 `get_business_line_context` 走同一段代码，业务线范围和环境限制一致；环境须是调用方可见目录里已启用的环境；仓库段还要求环境在该业务线配置的支持范围里，否则报错并列出支持的环境。仓库段沿用仓库读取的判定：最多 8 个仓库同时解析，整体最多等待 20 秒，到上限时已完成的仓库照常返回，没完成的标 `TIMEOUT`；只查远端提交，不做本地快照。所有仓库因同一个原因没解析出分支时（测试环境不指定需求时常见），仓库段 `available=false`，`reason` 写这一次原因并注明涉及几个仓库，`items` 只列 `projectPath`；有仓库解析成功或原因不全相同时仍 `available=true`，失败逐个写在各项的 `error` 里。外部调用的结果仍经过外部脱敏，其中两类字段原样放行：各仓库的 `commitSha`、`deploymentSha`；访问地址里的登录凭据，且只在调用方同时获授对应工具时放行（业务线的看 `get_business_line_context`，需求段的看 `get_requirement_test_context`）。新工具不扩大登录凭据的可见范围。存在多个启用的日志范围或一个都没有时，`logScopeNote` 说明 `search_business_logs` 会拒绝查询。
 - `describe_business_schema`：目标只从调用方可见的目录里选，参数校验先于目标选择，服务里再核一遍目标属于所传的业务线与环境。数字员工访问 `DATABASE_VIEW` 时只返回批准的视图与列清单，不读取普通元数据缓存。其余目标使用只读 profile 和配置的 SSH 隧道。数字员工的普通字典单独缓存，清除表列注释。三条元数据语句的文本由服务端固定，条件按参数绑定，语句仍经过只读校验并沿用 profile 的查询超时。两层缓存在进程内、跨服务实例共享，24 小时过期，每层最多 20 项，缓存键带连接位置、账号及调用通道。不限定库名时跳过 `information_schema`、`mysql`、`performance_schema`、`sys`。表清单超过 5,000 张且没有关键词时报错；传了关键词时在库里过滤并按关键词单独缓存。响应按估算超过 200,000 字符时报错，不静默截断。MCP 审计记录目标、profile、状态和 `cached`，不记元数据内容。
-- `search_business_logs` 的 `view=clustered`：恒为两次请求（计数聚合、样本），不开 PIT，不产生查询回执。样本数不少于总命中数时 `countKind=EXACT`，各类条数是精确值；否则 `SAMPLE`，各类条数只是样本内的条数，`coverage` 给出样本覆盖比例；聚合被拒绝时没有总数，`note` 写明原因。调用方应核对响应里的 `view` 字段：回滚到没有这个功能的版本时，`view` 会被忽略并返回原始视图。
+- `search_business_logs` 的 `view=clustered`：恒为两次请求（计数聚合、样本），不开 PIT，不产生查询回执。样本数不少于总命中数时 `countKind=EXACT`，各类条数是精确值；否则 `SAMPLE`，各类条数只是样本内的条数，`coverage` 给出样本覆盖比例；聚合被拒绝时没有总数，`note` 写明原因。调用方应核对响应里的 `view` 字段：回滚到没有这个功能的版本时，`view` 会被忽略并返回原始视图。来源为华为云 LTS 的范围（REQ-ac608c0d）：一次请求只能查一个日志流、一个服务条件，请求按“日志流 × 服务 × 级别”拆开后合并，一次调用最多 200 个请求，超了报错并提示缩小范围；没有快照，按上一页最后一条的序列号往回翻页；全部服务模式或超过 64 格时不给精确总数，`countKind=SAMPLE`、`note` 说明原因；按 `traceId`、`requestId`、`errorType` 过滤需要 LTS 配置里有对应字段，没有就报错而不是忽略条件。
 
 ## 需求读取与企微审批回退
 
@@ -543,6 +543,7 @@ MCP 页面原“日志目录白名单”已改为“允许 AI 读取的白名单
 - [REQ-3fc5ff68 · MCP一键接入增加ZCode](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-3fc5ff68-efba-46ce-99a8-350daf657c17-MCP一键接入增加ZCode/proposal.md>)（「AI 插件与一键接入」页签的 ZCode 两步卡片；已合入 main，随后被 REQ-f9aea9cb 连同页签一起下线）
 - [REQ-f9aea9cb · MCP令牌与安装指令](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-f9aea9cb-898f-407f-8494-7433b09df47b-MCP令牌与安装指令/proposal.md>)（下线「AI 插件与一键接入」页签；页签改名「MCP 令牌」，创建后给出地址和「复制 MCP 安装指令」；只改前端和文档，已合入 main，2026-12-25 随发布上线）
 - [REQ-d3447596 · 个人配置页签与数字员工AI密钥](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-d3447596-5267-4ddf-8f95-54f5cc801dca-个人配置页签与数字员工AI密钥/proposal.md>)（不新增工具；个人访问令牌入口移到「我的」页面，新增权限 `system:personal-config:view`，迁移 `V20261226_100000`；平台数字员工对其他使用者只开放只读与查询类工具，`update_schedule` 限归属人与管理员；同一员工最多同时执行 5 个轮次；开发与本地验证完成，未合入 main、未发布，迁移未在真实 MySQL 上执行）
+- [REQ-ac608c0d · 日志采集数据源支持ELK与华为云LTS切换](<../../../workhub-cache/docs/BL000000-工作台/需求/REQ-ac608c0d-8bb0-4833-be7e-8cfa80c60081-日志采集数据源支持ELK与华为云LTS切换/proposal.md>)（不新增工具；系统预警采集与 `search_business_logs` 的日志来源按「关注业务线」范围可选 ELK 或华为云 LTS，响应带 `sourceType`，配置组 `lts.alert`，迁移 `V20261225_000500`；2027-01-01 合入 main、未发布，尚未与真实 LTS 联调）
 
 目录字段在 `get_knowledge_context` 的结果以及 `get_business_line_context` 的 `knowledge` 中提供。使用 `repositoriesRoot`、`standardsRoot`、`workhubDocsRoot`、`playbookRepositoryRoot`、`requirementMaterialsRoot` 定位实例目录，使用 `businessLineWikiRoot` 定位业务线。WorkHub 自身生成文档的正式来源为 `workhubDocumentSource=database`。路径查询不创建目录；文件读取仍受实例白名单控制。
 

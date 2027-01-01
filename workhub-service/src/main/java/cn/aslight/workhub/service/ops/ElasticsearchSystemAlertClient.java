@@ -3,6 +3,8 @@ package cn.aslight.workhub.service.ops;
 import cn.aslight.workhub.observability.ElkAlertProperties;
 import cn.aslight.workhub.model.ops.ElkSystemAlertLog;
 import cn.aslight.workhub.model.ops.BusinessLogQueryEvidence.Activity;
+import cn.aslight.workhub.model.ops.SystemAlertLogSourceType;
+import cn.aslight.workhub.model.ops.SystemAlertScopeEntity;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -63,6 +65,40 @@ public class ElasticsearchSystemAlertClient implements SystemAlertLogSource {
         this.configService = configService;
         this.objectMapper = objectMapper;
         this.fixedHttpClient = httpClient;
+    }
+
+    /** 类名与配置键沿用历史命名；自 REQ-ac608c0d 起它只负责 ELK 这一种来源，华为云 LTS 见 {@link LtsLogSourceClient}。 */
+    @Override
+    public String sourceType() { return SystemAlertLogSourceType.ELK.name(); }
+
+    /** 只取运行参数，不校验范围自己的索引模式：索引模式不合法由 {@link #readErrorPage} 报出，与原先一致。 */
+    @Override
+    public SystemAlertLogSource.Runtime runtime(SystemAlertScopeEntity scope) {
+        ElkAlertRuntimeConfig config = configService.current(null, scope == null ? null : scope.targetExpression());
+        return new SystemAlertLogSource.Runtime(config.enabled(), config.initialLookbackMinutes(),
+                config.requestTimeoutSeconds(), targetBinding(config));
+    }
+
+    /** ES 的续读位置：点时间快照的 ID 加 search_after 游标，包进对存储层不透明的游标里。 */
+    SystemAlertLogSource.Position esPosition(String pitId, String searchAfterJson, String targetHash) throws Exception {
+        ObjectNode cursor = objectMapper.createObjectNode();
+        cursor.put("pitId", pitId);
+        cursor.put("searchAfterJson", searchAfterJson);
+        return new SystemAlertLogSource.Position(objectMapper.writeValueAsString(cursor), targetHash);
+    }
+
+    private record Cursor(String pitId, JsonNode searchAfter) { }
+
+    private Cursor cursor(SystemAlertLogSource.Position position) {
+        try {
+            JsonNode node = objectMapper.readTree(position.cursorJson());
+            JsonNode after = node.get("searchAfterJson");
+            return new Cursor(text(node, "pitId"), after == null || after.isNull() ? null : objectMapper.readTree(after.asText()));
+        } catch (IllegalStateException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("ELK续读位置无法解析", ex);
+        }
     }
 
     @Override
@@ -129,12 +165,13 @@ public class ElasticsearchSystemAlertClient implements SystemAlertLogSource {
         final String targetHash = targetBinding(config);
         if (position != null && !targetHash.equals(position.targetHash())) throw new RestartRequired("ELK目标已变化，重新扫描原区间");
         var http = clientFor(config);
-        String pitId = position == null ? null : position.pitId();
+        Cursor cursor = position == null ? null : cursor(position);
+        String pitId = cursor == null ? null : cursor.pitId();
         boolean retain = false;
         Instant started = Instant.now();
         try {
             if (pitId == null) pitId = openPit(config, http);
-            JsonNode after = position == null ? null : objectMapper.readTree(position.searchAfterJson());
+            JsonNode after = cursor == null ? null : cursor.searchAfter();
             int size = Math.min(config.pageSize(), config.maxEventsPerRun());
             var page = searchLogsPage(config, http, pitId, services, environment, List.of(config.errorLevel()), from, to, null, null, null, size, after);
             pitId = page.pitId();
@@ -156,10 +193,10 @@ public class ElasticsearchSystemAlertClient implements SystemAlertLogSource {
                 } catch (InterruptedException ex) { throw ex; }
                 catch (Exception ex) { activityIssue="SERVICE_ACTIVITY_QUERY_FAILED"; }
             } else if (complete) activityIssue="SERVICE_ACTIVITY_LIMIT_EXCEEDED";
-            Position next = complete ? null : new Position(pitId,objectMapper.writeValueAsString(page.searchAfter()),targetHash);
+            Position next = complete ? null : esPosition(pitId,objectMapper.writeValueAsString(page.searchAfter()),targetHash);
             retain = !complete;
             return new ErrorPage(page.events(),next,complete,page.contentTruncated(),
-                    new QueryReceipt(targetHash,started,Instant.now(),sha256(pitId),activities,activityIssue));
+                    new LogQueryReceipt(targetHash,started,Instant.now(),sha256(pitId),activities,activityIssue));
         } catch (RequestFailure ex) {
             if (ex.status == 404 && position != null) throw new RestartRequired("ELK分页快照失效，重新扫描原区间");
             throw ex;
@@ -225,7 +262,7 @@ public class ElasticsearchSystemAlertClient implements SystemAlertLogSource {
                 pitId = activity.pitId();
                 activities = activity.activities();
             }
-            return new LogSearchResult(List.copyOf(events), truncated, new QueryReceipt(
+            return new LogSearchResult(List.copyOf(events), truncated, new LogQueryReceipt(
                     sha256(objectMapper.writeValueAsString(config)), startedAt, Instant.now(), sha256(pitId), activities));
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
@@ -876,12 +913,8 @@ public class ElasticsearchSystemAlertClient implements SystemAlertLogSource {
     private record SearchPage(String pitId, int hitCount, java.util.List<ElkSystemAlertLog> events,
                               JsonNode searchAfter, boolean contentTruncated) { }
     private record ActivityPage(String pitId, List<Activity> activities) { }
-    public record QueryReceipt(String targetBindingHash, Instant startedAt, Instant finishedAt, String snapshotHash, List<Activity> activities, String activityIssue) {
-        public QueryReceipt(String targetBindingHash,Instant startedAt,Instant finishedAt,String snapshotHash,List<Activity> activities) {
-            this(targetBindingHash,startedAt,finishedAt,snapshotHash,activities,null);
-        }
-    }
-    public record LogSearchResult(List<ElkSystemAlertLog> items, boolean truncated, QueryReceipt receipt) {
+    /** 回执类型是各来源共用的 {@link LogQueryReceipt}：REQ-ac608c0d 把它从本类的内部类提出来，JSON 形状没有变。 */
+    public record LogSearchResult(List<ElkSystemAlertLog> items, boolean truncated, LogQueryReceipt receipt) {
         public LogSearchResult(List<ElkSystemAlertLog> items, boolean truncated) { this(items, truncated, null); }
     }
 }

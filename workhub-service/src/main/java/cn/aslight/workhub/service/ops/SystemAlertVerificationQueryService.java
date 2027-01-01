@@ -19,7 +19,7 @@ public class SystemAlertVerificationQueryService {
     private final SystemAlertScopeMapper scopes;
     private final SystemAlertScopeIngestionMapper ingestion;
     private final SystemAlertCollectionMapper collections;
-    private final ElkAlertRuntimeConfigService configs;
+    private final LogSourceRouter logSources;
     private final ObjectMapper json;
     private final Clock clock;
     private final ZoneId zone;
@@ -27,14 +27,14 @@ public class SystemAlertVerificationQueryService {
     @Autowired
     public SystemAlertVerificationQueryService(SystemAlertService alerts,SystemAlertScopeMapper scopes,
             SystemAlertScopeIngestionMapper ingestion,SystemAlertCollectionMapper collections,
-            ElkAlertRuntimeConfigService configs,ObjectMapper json) {
-        this(alerts,scopes,ingestion,collections,configs,json,Clock.systemUTC(),ZoneId.systemDefault());
+            LogSourceRouter logSources,ObjectMapper json) {
+        this(alerts,scopes,ingestion,collections,logSources,json,Clock.systemUTC(),ZoneId.systemDefault());
     }
     SystemAlertVerificationQueryService(SystemAlertService alerts,SystemAlertScopeMapper scopes,
             SystemAlertScopeIngestionMapper ingestion,SystemAlertCollectionMapper collections,
-            ElkAlertRuntimeConfigService configs,ObjectMapper json,Clock clock,ZoneId zone) {
+            LogSourceRouter logSources,ObjectMapper json,Clock clock,ZoneId zone) {
         this.alerts=alerts;this.scopes=scopes;this.ingestion=ingestion;this.collections=collections;
-        this.configs=configs;this.json=json;this.clock=clock;this.zone=zone;
+        this.logSources=logSources;this.json=json;this.clock=clock;this.zone=zone;
     }
 
     @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ)
@@ -65,10 +65,11 @@ public class SystemAlertVerificationQueryService {
             else {
                 state.windowId=end.windowId();
                 try {
-                    var config=configs.current(null,scope.getIndexPatternExpression());
-                    if(!config.enabled()) state.problems.add("COLLECTOR_DISABLED");
-                    state.target=ElasticsearchSystemAlertClient.targetBinding(config);
-                    verify(state,end,definitionHash,expected,from,to,result,size);
+                    // 来源绑定与启用状态按范围自己的来源取（REQ-ac608c0d），不再固定用 ELK 配置。
+                    var runtime=logSources.source(scope).runtime(scope);
+                    if(!runtime.enabled()) state.problems.add("COLLECTOR_DISABLED");
+                    state.target=runtime.targetBindingHash();
+                    verify(state,end,definitionHash,expected,scope.getSourceType(),from,to,result,size);
                 } catch(InvalidReceipt ex) { state.problems.add(ex.getMessage()); }
                 catch(Exception ex) { state.problems.add("COLLECTION_RECEIPT_UNREADABLE"); }
             }
@@ -83,14 +84,14 @@ public class SystemAlertVerificationQueryService {
     }
 
     private void verify(Evidence state,SystemAlertCollectionMapper.Page end,String definitionHash,List<String> expected,
-            LocalDateTime from,LocalDateTime to,SystemAlertDashboardResponse dashboard,int size) {
+            String sourceType,LocalDateTime from,LocalDateTime to,SystemAlertDashboardResponse dashboard,int size) {
         require(end.pageNumber()>0 && end.pageNumber()<=MAX_PAGES && collections.receiptBytes(end.windowId())<=MAX_RECEIPT_BYTES,"COLLECTION_PROOF_LIMIT_EXCEEDED");
         var pages=collections.boundedPages(end.windowId(),MAX_PAGES+1);
         require(!pages.isEmpty() && pages.size()<=MAX_PAGES && pages.size()==end.pageNumber(),"COLLECTION_PAGE_CHAIN_INCOMPLETE");
         var expectedRows=verifyPages(state,end,definitionHash,expected,from,to,size,pages,false);
         var actual=new LinkedHashMap<Long,String>();
         for(var event:dashboard.events()) {
-            if(!"ELK".equals(event.sourceType()) || actual.put(event.id(),SystemAlertEventProof.hash(json,event))!=null)
+            if(sourceType==null || !sourceType.equals(event.sourceType()) || actual.put(event.id(),SystemAlertEventProof.hash(json,event))!=null)
                 state.problems.add("QUERY_CONTENT_NOT_IN_COLLECTION");
         }
         if(!expectedRows.equals(actual) || dashboard.totalCount()!=expectedRows.size()) state.problems.add("QUERY_CONTENT_DIFFERS_FROM_COLLECTION");
@@ -187,6 +188,7 @@ public class SystemAlertVerificationQueryService {
         var ids=List.of(scope.getId());scope.setServices(ingestion.findServices(ids));
         scope.setIndexPatterns(ingestion.findIndexPatterns(ids).stream().map(SystemAlertScopeIndexEntity::indexPattern).toList());
         scope.setIndexPatternExpression(String.join(",",scope.getIndexPatterns()));
+        scope.setLogStreams(ingestion.findStreams(ids));
         var rules=ingestion.findEnabledRules();
         if(!rules.isEmpty()) {
             var keywords=ingestion.findRuleKeywords(rules.stream().map(SystemAlertRuleEntity::getId).toList());

@@ -34,7 +34,7 @@ public class SystemAlertCollectionStore {
 
     @Transactional
     public Claim claim(SystemAlertScopeEntity scope,List<SystemAlertRuleEntity> rules,int lookbackMinutes,int timeoutSeconds) {
-        if (!Boolean.TRUE.equals(scope.getEnabled()) || scope.getIndexPatterns().isEmpty()) throw new IllegalArgumentException("预警范围未启用或没有索引");
+        if (!Boolean.TRUE.equals(scope.getEnabled()) || scope.getIndexPatterns().isEmpty() && scope.getLogStreams().isEmpty()) throw new IllegalArgumentException("预警范围未启用或没有读取目标");
         var services=selected(scope);
         if ("SELECTED".equals(scope.getWatchMode()) && services.isEmpty()) throw new IllegalArgumentException("指定子系统模式下没有启用的子系统");
         String definition=json.writeValueAsString(new Definition(scope,List.copyOf(rules))), hash=hash(definition);
@@ -96,9 +96,9 @@ public class SystemAlertCollectionStore {
                     var category=classified==SystemAlertRuleAction.SLOW_SQL?SystemAlertEventCategory.SLOW_SQL:SystemAlertEventCategory.SYSTEM_ERROR;
                     var configured=names.get(event.serviceName()); String name=configured==null?event.serviceName():configured.subsystemName();
                     int inserted;
-                    try { inserted=ingestionMapper.insertElkEvent(scope,name,event,LocalDateTime.ofInstant(event.occurredAt(),zoneId),category.name()); }
+                    try { inserted=ingestionMapper.insertLogEvent(scope,name,event,LocalDateTime.ofInstant(event.occurredAt(),zoneId),category.name(),scope.getSourceType()); }
                     catch (org.springframework.dao.DuplicateKeyException duplicate) { inserted=0; }
-                    stored=ingestionMapper.findStoredEvent(scope.getBusinessLineCode(),scope.getEnvironmentCode(),event.serviceName(),event.sourceEventId());
+                    stored=ingestionMapper.findStoredEvent(scope.getBusinessLineCode(),scope.getEnvironmentCode(),event.serviceName(),event.sourceEventId(),scope.getSourceType());
                     matched=SystemAlertEventProof.matches(stored,scope,event,category.name(),zoneId);
                     if (!matched) issues++;
                     // 只忽略已核实唯一键的重复，其他入库错误必须使整页回滚。
@@ -159,7 +159,16 @@ public class SystemAlertCollectionStore {
         return row!=null && row.version()==claim.state().version() && Objects.equals(row.ownerToken(),claim.state().ownerToken()) && row.ownerToken()!=null;
     }
     private void update(SystemAlertCollectionState value) { if(mapper.update(value)!=1) throw new IllegalStateException("采集进度已变化"); }
-    public SystemAlertLogSource.Position position(SystemAlertCollectionState row) { return row.positionJson()==null?null:json.readValue(row.positionJson(),SystemAlertLogSource.Position.class); }
+    /** REQ-ac608c0d：旧格式的续读位置（ES 的 PIT 与游标摊在外层）原样包进不透明游标，ES 客户端按原字段名解析；新格式直接读。 */
+    public SystemAlertLogSource.Position position(SystemAlertCollectionState row) {
+        if(row.positionJson()==null) return null;
+        var node=json.readTree(row.positionJson());
+        if(node.has("pitId")||node.has("searchAfterJson")) {
+            var hash=node.get("targetHash");
+            return new SystemAlertLogSource.Position(json.writeValueAsString(node),hash==null||hash.isNull()?null:hash.asText());
+        }
+        return json.readValue(row.positionJson(),SystemAlertLogSource.Position.class);
+    }
     public static List<String> selected(SystemAlertScopeEntity scope) {
         return "SELECTED".equals(scope.getWatchMode())?scope.getServices().stream().filter(item->Boolean.TRUE.equals(item.enabled())).map(SystemAlertScopeServiceEntity::serviceName).toList():List.of();
     }
@@ -169,7 +178,7 @@ public class SystemAlertCollectionStore {
     public record Claim(SystemAlertCollectionState state,Definition definition) { }
     public record EventReference(String sourceEventId,String serviceName,Instant occurredAt,String payloadHash,String action,
             Long storedId,LocalDateTime storedOccurredAt,String storedHash,boolean sourceMatchesStored,ElkSystemAlertLog ignoredEvent) { }
-    public record Receipt(Definition definition,ElasticsearchSystemAlertClient.QueryReceipt execution,List<EventReference> events,
+    public record Receipt(Definition definition,LogQueryReceipt execution,List<EventReference> events,
                           boolean complete,boolean contentTruncated,String previousPositionHash,String nextPositionHash,String recordTimeZone) { }
 
 

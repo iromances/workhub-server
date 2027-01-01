@@ -42,6 +42,9 @@ class SystemAlertCollectionStoreTest {
         jdbc.execute(Files.readString(schema.resolve("V20261104_155928__add_system_alert_collection_progress.sql")));
         jdbc.execute(Files.readString(schema.resolve("V20261112_140809__add_system_alert_collection_failure_escalation.sql")));
         jdbc.execute(Files.readString(schema.resolve("V20261211_001500__system_alert_collection_resume_point.sql")));
+        // REQ-ac608c0d：来源列与日志流表用真实迁移脚本建；信号来源表不在这份夹具里，跳过那条 UPDATE。
+        for(String statement:Files.readString(schema.resolve("V20261225_000500__system_alert_log_source.sql")).split(";"))
+            if(!statement.isBlank()&&!statement.contains("UPDATE ops_signal_source")) jdbc.execute(statement);
         var config=new Configuration();config.setMapUnderscoreToCamelCase(true);
         for(var type:List.of(SystemAlertCollectionMapper.class,SystemAlertScopeIngestionMapper.class,NotificationMapper.class))config.addMapper(type);
         var factory=new SqlSessionFactoryBean();factory.setDataSource(db);factory.setConfiguration(config);var sql=new SqlSessionTemplate(factory.getObject());
@@ -193,10 +196,49 @@ class SystemAlertCollectionStoreTest {
         store.commit(claim(),page(List.of(),true,false));
         assertEquals(0,mapper.find(1L).consecutiveFailures());assertNull(mapper.find(1L).lastFailureMessage());
     }
+    @Test void legacyElkPositionIsWrappedAsOpaqueCursorAndNewPositionRoundTrips() {
+        var first=claim();store.commit(first,page(List.of(),false,false));
+        var saved=store.position(mapper.find(1L));
+        assertTrue(saved.cursorJson().contains("private-pit"));assertEquals("a".repeat(64),saved.targetHash());
+        // 升级前落库的位置把 PIT 与游标摊在外层：原样包进游标，ES 客户端仍按原字段名解析。
+        jdbc.update("UPDATE ops_system_alert_collection_state SET position_json=?",
+                "{\"pitId\":\"legacy-pit\",\"searchAfterJson\":\"[1,2]\",\"targetHash\":\""+"c".repeat(64)+"\"}");
+        var legacy=store.position(mapper.find(1L));
+        assertEquals("{\"pitId\":\"legacy-pit\",\"searchAfterJson\":\"[1,2]\",\"targetHash\":\""+"c".repeat(64)+"\"}",legacy.cursorJson());
+        assertEquals("c".repeat(64),legacy.targetHash());
+        jdbc.update("UPDATE ops_system_alert_collection_state SET position_json=?",
+                "{\"cursorJson\":\"{\\\"version\\\":1}\",\"targetHash\":\""+"d".repeat(64)+"\"}");
+        var current=store.position(mapper.find(1L));
+        assertEquals("{\"version\":1}",current.cursorJson());assertEquals("d".repeat(64),current.targetHash());
+    }
+    @Test void eventsAreStoredAndMatchedWithTheScopeSourceType() {
+        scope.setSourceType("LTS");var event=event("one","a",clock.instant().minusSeconds(10));
+        store.commit(claim(),page(List.of(event),true,false));
+        assertEquals("LTS",jdbc.queryForObject("SELECT source_type FROM ops_system_alert_event",String.class));
+        // 同一条日志不会以另一个来源的身份被重复写入：唯一键不含来源，按 ELK 身份查不到这条 LTS 事件。
+        assertNull(ingestion.findStoredEvent("BL000012","TEST","a","one","ELK"));
+        assertNotNull(ingestion.findStoredEvent("BL000012","TEST","a","one","LTS"));
+        scope.setSourceType("ELK");store.commit(claim(),page(List.of(event),true,false));
+        assertEquals(1,count("ops_system_alert_event"));assertEquals(1,mapper.find(1L).issueCount());
+    }
+    @Test void switchingSourceTypeRestartsTheWindowBecauseDefinitionChanged() {
+        var first=claim();store.commit(first,page(List.of(),true,false));
+        scope.setSourceType("LTS");scope.setIndexPatterns(List.of());scope.setIndexPatternExpression(null);
+        scope.setLogStreams(List.of(new SystemAlertScopeStreamEntity(1L,1L,"group-1","stream-1",0)));
+        var switched=claim();
+        assertNotEquals(first.state().definitionHash(),switched.state().definitionHash());
+        assertEquals("LTS",switched.definition().scope().getSourceType());assertEquals("group-1/stream-1",switched.definition().scope().targetExpression());
+        // 只有日志流、没有索引模式的范围同样可以采集；两者都没有才拒绝。
+        scope.setLogStreams(List.of());assertThrows(IllegalArgumentException.class,()->claim());
+    }
     private SystemAlertCollectionStore.Claim claim() { return store.claim(scope,List.of(),5,30); }
     private SystemAlertLogSource.ErrorPage page(List<ElkSystemAlertLog> events,boolean complete,boolean truncated) {
-        var position=complete?null:new SystemAlertLogSource.Position("private-pit","[1,2]","a".repeat(64));
-        return new SystemAlertLogSource.ErrorPage(events,position,complete,truncated,new ElasticsearchSystemAlertClient.QueryReceipt("a".repeat(64),clock.instant(),clock.instant(),"b".repeat(64),List.of()));
+        return new SystemAlertLogSource.ErrorPage(events,position(complete),complete,truncated,
+                new LogQueryReceipt("a".repeat(64),clock.instant(),clock.instant(),"b".repeat(64),List.of()));
+    }
+    /** 与 ES 客户端落库的形状一致：位置记录里只有一段不透明游标和目标绑定摘要。 */
+    private SystemAlertLogSource.Position position(boolean complete) {
+        return complete?null:new SystemAlertLogSource.Position("{\"pitId\":\"private-pit\",\"searchAfterJson\":\"[1,2]\"}","a".repeat(64));
     }
     private ElkSystemAlertLog event(String id,String service,Instant at) {return new ElkSystemAlertLog(id,service,"ERROR","title","fixture",null,null,null,null,at);}
     private LocalDateTime now(){return LocalDateTime.ofInstant(clock.instant(),ZoneOffset.UTC);}

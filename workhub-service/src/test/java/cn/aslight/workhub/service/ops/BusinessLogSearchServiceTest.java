@@ -6,6 +6,7 @@ import cn.aslight.workhub.model.ops.BusinessLogSearchRequest;
 import cn.aslight.workhub.model.ops.ElkSystemAlertLog;
 import cn.aslight.workhub.model.ops.SystemAlertScopeResponse;
 import cn.aslight.workhub.model.ops.SystemAlertScopeServiceResponse;
+import cn.aslight.workhub.model.ops.SystemAlertScopeStreamResponse;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
@@ -78,7 +79,7 @@ class BusinessLogSearchServiceTest {
         IllegalArgumentException denied = assertThrows(IllegalArgumentException.class, () -> service.search(
                 new BusinessLogSearchRequest("BL000001", "prod", List.of("other-service"), List.of("INFO"),
                         "2026-08-22T23:50:00Z", "2026-08-23T00:00:00Z", null, null, null, 20)));
-        assertTrue(denied.getMessage().contains("不在业务线ELK关注范围"));
+        assertTrue(denied.getMessage().contains("不在业务线日志关注范围"));
 
         IllegalArgumentException tooLong = assertThrows(IllegalArgumentException.class, () -> service.search(
                 new BusinessLogSearchRequest("BL000001", "prod", List.of("scf-payment"), List.of("INFO"),
@@ -104,7 +105,7 @@ class BusinessLogSearchServiceTest {
     void shouldPreserveActualExecutionAndExposeContentTruncationWithoutSensitiveFilters() {
         var scopes=mock(SystemAlertScopeService.class); var client=mock(ElasticsearchSystemAlertClient.class);
         when(scopes.list("BL000001","PROD",true)).thenReturn(List.of(selectedScope()));
-        var receipt=new ElasticsearchSystemAlertClient.QueryReceipt("a".repeat(64),NOW,NOW,"b".repeat(64),List.of(
+        var receipt=new LogQueryReceipt("a".repeat(64),NOW,NOW,"b".repeat(64),List.of(
                 new cn.aslight.workhub.model.ops.BusinessLogQueryEvidence.Activity("scf-payment",3,NOW.minusSeconds(1),"c".repeat(64))));
         when(client.searchLogs(any(),any(),any(),any(),any(),any(),any(),any(),any(),any(Integer.class))).thenReturn(
                 new ElasticsearchSystemAlertClient.LogSearchResult(List.of(),false,receipt),
@@ -327,5 +328,85 @@ class BusinessLogSearchServiceTest {
                         new SystemAlertScopeServiceResponse(3L, "停用", "disabled", false)
                 ),
                 List.of("scf-payment-*", "scf-saps-*"), true, null, null, null);
+    }
+
+    // ---- REQ-ac608c0d 日志来源按范围选择 ----
+
+    /** 改成 LTS 来源的范围：索引模式还留着，读取目标是两条日志流。 */
+    private SystemAlertScopeResponse ltsScope() {
+        return new SystemAlertScopeResponse(
+                1L, "BL000001", "PROD", "SELECTED",
+                List.of(new SystemAlertScopeServiceResponse(1L, "支付", "scf-payment", true)),
+                List.of("scf-payment-*"), true, null, null, null, "LTS",
+                List.of(new SystemAlertScopeStreamResponse(1L, "group-1", "stream-a"),
+                        new SystemAlertScopeStreamResponse(2L, "group-1", "stream-b")));
+    }
+
+    private BusinessLogSearchService service(SystemAlertScopeService scopes, List<LogSearchPort> ports) {
+        return new BusinessLogSearchService(scopes, ports, Clock.fixed(NOW, ZoneOffset.UTC), new SensitiveDataMasker(),
+                mock(McpAuditLogger.class));
+    }
+
+    @Test
+    void ltsScopeIsSearchedThroughTheLtsPortByLogStreamsAndReportsItsSource() {
+        var scopes = mock(SystemAlertScopeService.class); var elkClient = mock(ElasticsearchSystemAlertClient.class);
+        when(scopes.list("BL000001", "PROD", true)).thenReturn(List.of(ltsScope()));
+        var lts = mock(LogSearchPort.class);
+        when(lts.sourceType()).thenReturn("LTS");
+        when(lts.searchLogs(any(), any(), any(), any(), any(), any(), any(), any(), any(), anyInt())).thenReturn(
+                new LogSearchPort.SearchResult(List.of(log("e1", "scf-payment", "ERROR", "余额不足", "t1", 10)), false,
+                        new LogQueryReceipt("a".repeat(64), NOW, NOW, "b".repeat(64), List.of())));
+
+        var response = service(scopes, List.of(new ElasticsearchLogSearchAdapter(elkClient), lts)).search(
+                new BusinessLogSearchRequest("BL000001", "prod", List.of("scf-payment"), List.of("ERROR"),
+                        "2026-08-22T23:50:00Z", "2026-08-23T00:00:00Z", null, null, null, 20));
+
+        assertEquals("LTS", response.sourceType()); assertEquals(1, response.count());
+        // indexPatterns 字段名没变，内容换成该范围的读取目标（日志组/日志流）。
+        assertEquals(List.of("group-1/stream-a", "group-1/stream-b"), response.indexPatterns());
+        assertEquals(List.of("group-1/stream-a", "group-1/stream-b"), response.executionEvidence().definition().indexPatterns());
+        verify(lts).searchLogs(eq("group-1/stream-a,group-1/stream-b"), eq(List.of("scf-payment")), eq("PROD"), eq(List.of("ERROR")),
+                eq(Instant.parse("2026-08-22T23:50:00Z")), eq(NOW), eq(null), eq(null), eq(null), eq(20));
+        verifyNoInteractions(elkClient);
+    }
+
+    @Test
+    void ltsScopeWithoutStreamsOrWithoutInstalledPortIsRejectedBeforeAnyQuery() {
+        var scopes = mock(SystemAlertScopeService.class); var elkClient = mock(ElasticsearchSystemAlertClient.class);
+        var noStreams = new SystemAlertScopeResponse(1L, "BL000001", "PROD", "SELECTED", List.of(),
+                List.of("scf-payment-*"), true, null, null, null, "LTS", List.of());
+        when(scopes.list("BL000001", "PROD", true)).thenReturn(List.of(noStreams));
+        var lts = mock(LogSearchPort.class);
+        var service = service(scopes, List.of(new ElasticsearchLogSearchAdapter(elkClient), lts));
+        var request = new BusinessLogSearchRequest("BL000001", "prod", null, List.of(), null, null, null, null, null, 20);
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.search(request)).getMessage().contains("没有配置日志流"));
+        // 范围是 LTS、实现却没装进来：明确报错，不回退到 ELK 去读别的库。
+        when(scopes.list("BL000001", "PROD", true)).thenReturn(List.of(ltsScope()));
+        var onlyElk = service(scopes, List.of(new ElasticsearchLogSearchAdapter(elkClient)));
+        assertTrue(assertThrows(IllegalStateException.class, () -> onlyElk.search(request)).getMessage().contains("日志来源未安装：LTS"));
+        verifyNoInteractions(elkClient, lts);
+    }
+
+    @Test
+    void clusteredViewUsesLtsCountsAndSamplesWhenTheScopeIsLts() {
+        var scopes = mock(SystemAlertScopeService.class);
+        when(scopes.list("BL000001", "PROD", true)).thenReturn(List.of(ltsScope()));
+        var lts = mock(LogSearchPort.class);
+        when(lts.sourceType()).thenReturn("LTS");
+        when(lts.countLogs(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(
+                new LogSearchPort.CountSummary(3, List.of(new LogSearchPort.ServiceLevelCount("scf-payment", "ERROR", 3)), false));
+        when(lts.fetchLogSamples(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), anyInt())).thenReturn(
+                new LogSearchPort.Samples(List.of(
+                        log("e1", "scf-payment", "ERROR", "订单 1 扣款失败", "t1", 10),
+                        log("e2", "scf-payment", "ERROR", "订单 2 扣款失败", "t2", 20),
+                        log("e3", "scf-payment", "ERROR", "余额不足", "t3", 30)), false));
+
+        var response = service(scopes, List.of(lts)).searchClustered(clustered(null));
+
+        assertEquals("EXACT", response.countKind()); assertEquals(3L, response.totalHits()); assertEquals(2, response.clusters().size());
+        assertEquals(1, response.byServiceLevel().size()); assertEquals(3L, response.byServiceLevel().getFirst().count());
+        verify(lts).fetchLogSamples(eq("group-1/stream-a,group-1/stream-b"), eq(List.of("scf-payment")), eq("PROD"),
+                eq(List.of("ERROR")), eq(CLUSTER_FROM), eq(NOW), eq(null), eq(null), eq(null), eq(null), eq(3));
     }
 }
