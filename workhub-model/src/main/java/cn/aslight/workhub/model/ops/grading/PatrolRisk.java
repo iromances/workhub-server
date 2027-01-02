@@ -11,7 +11,26 @@ public record PatrolRisk(
         String businessLineCode, String environmentCode, Nature nature, Impact actualImpact, Impact potentialImpact,
         Likelihood likelihood30d, Protection protection, Instant failureAt, Capacity capacity, Integer actionMinutes,
         Integer validationMinutes, Integer bufferMinutes, Instant validUntil, Instant firstImpactAt,
-        List<ForcedFact> forcedFacts, String imminentEvidenceKey, List<String> evidenceKeys, NormalObservation normal) {
+        List<ForcedFact> forcedFacts, String imminentEvidenceKey, List<String> evidenceKeys, NormalObservation normal,
+        Integer standardRevision, List<RuleEvidence> ruleEvidence) {
+
+    public PatrolRisk(String businessLineCode, String environmentCode, Nature nature, Impact actualImpact,
+                      Impact potentialImpact, Likelihood likelihood30d, Protection protection, Instant failureAt,
+                      Capacity capacity, Integer actionMinutes, Integer validationMinutes, Integer bufferMinutes,
+                      Instant validUntil, Instant firstImpactAt, List<ForcedFact> forcedFacts, String imminentEvidenceKey,
+                      List<String> evidenceKeys, NormalObservation normal) {
+        this(businessLineCode, environmentCode, nature, actualImpact, potentialImpact, likelihood30d, protection,
+                failureAt, capacity, actionMinutes, validationMinutes, bufferMinutes, validUntil, firstImpactAt,
+                forcedFacts, imminentEvidenceKey, evidenceKeys, normal, null, List.of());
+    }
+
+    /** 只接受条款引用和本项证据，不接收由客户端指定的判定级别。 */
+    public record RuleEvidence(String ruleId, String evidenceKey, String reason) {
+        public RuleEvidence {
+            require(ruleId != null && ruleId.matches("P[0-3]-(0[1-9]|[1-9][0-9])") && key(evidenceKey)
+                    && reason != null && !reason.isBlank() && reason.length() <= 500, "条款编号、证据或核实说明不合法");
+        }
+    }
 
     public enum Nature { FAULT, RISK, IMPROVEMENT }
     public enum Impact {
@@ -65,6 +84,13 @@ public record PatrolRisk(
         Set<String> keys = new HashSet<>(evidenceKeys);
         require(keys.size() <= 100 && keys.size() == evidenceKeys.size() && keys.stream().allMatch(PatrolRisk::key),
                 "证据键为空、重复或数量超限");
+        ruleEvidence = ruleEvidence == null ? List.of() : List.copyOf(ruleEvidence);
+        require(ruleEvidence.size() <= 20 && (ruleEvidence.isEmpty() ? standardRevision == null
+                : standardRevision != null && standardRevision > 0), "引用条款须同时提供标准版本和 1 至 20 个判定依据");
+        Set<String> rules = new HashSet<>();
+        for (RuleEvidence ref : ruleEvidence) {
+            require(rules.add(ref.ruleId()) && keys.contains(ref.evidenceKey()), "条款重复或未关联本项证据");
+        }
         Set<Fact> codes = new HashSet<>();
         for (ForcedFact fact : forcedFacts) {
             require(codes.add(fact.code()) && keys.contains(fact.evidenceKey()), "强制事实重复或缺少对应证据");
@@ -83,7 +109,7 @@ public record PatrolRisk(
         }
         if (normal != null) {
             require(nature == null && actualImpact == null && potentialImpact == null && forcedFacts.isEmpty()
-                    && !prediction && likelihood30d == null && !keys.isEmpty(), "正常观察与风险证据冲突或缺少证据");
+                    && ruleEvidence.isEmpty() && !prediction && likelihood30d == null && !keys.isEmpty(), "正常观察与风险证据冲突或缺少证据");
         }
     }
 

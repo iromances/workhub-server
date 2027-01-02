@@ -54,9 +54,11 @@ class NotifyPolicyControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"businessLineCode":"BL000012","environmentCode":"PROD","severity":"P0",
-                                 "channels":["INBOX","WECOM"],"respondMinutes":15,"resolveMinutes":120,"suppressHours":6}
+                                 "channels":["INBOX","WECOM"],"respondMinutes":15,"resolveMinutes":120,"suppressHours":6,
+                                 "overdueReminderMinutes":60}
                                 """))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.overdueReminderMinutes").value(60))
                 .andExpect(jsonPath("$.data.id").value(2));
         var created = ArgumentCaptor.forClass(NotifyPolicyRequest.class);
         verify(service).create(created.capture(), eq("admin"));
@@ -65,6 +67,7 @@ class NotifyPolicyControllerTest {
         assertEquals(15, created.getValue().respondMinutes());
         assertEquals(120, created.getValue().resolveMinutes());
         assertEquals(6, created.getValue().suppressHours());
+        assertEquals(60, created.getValue().overdueReminderMinutes());
 
         when(service.update(eq(1L), any(), eq("admin"))).thenReturn(response(1L, "P1"));
         mockMvc.perform(put("/api/ops/notify-policy/1")
@@ -85,6 +88,15 @@ class NotifyPolicyControllerTest {
     @Test
     void invalidSeverityChannelAndLimitsAreRejectedBeforeReachingTheService() throws Exception {
         for (String body : List.of(
+                """
+                        {"businessLineCode":"BL000012","severity":"P0","channels":["INBOX"],"overdueReminderMinutes":0}
+                        """,
+                """
+                        {"businessLineCode":"BL000012","severity":"P0","channels":["INBOX"],"overdueReminderMinutes":12.5}
+                        """,
+                """
+                        {"businessLineCode":"BL000012","severity":"P0","channels":["WECOM"],"overdueReminderMinutes":1441}
+                        """,
                 """
                         {"businessLineCode":"BL000012","environmentCode":"PROD","severity":"P4","channels":["INBOX"]}
                         """,
@@ -130,6 +142,6 @@ class NotifyPolicyControllerTest {
     private static NotifyPolicyResponse response(Long id, String severity) {
         var now = LocalDateTime.of(2026, 12, 19, 2, 0);
         return new NotifyPolicyResponse(id, "BL000012", "测试业务线", "PROD", severity, List.of("INBOX", "WECOM"),
-                30, 240, 12, "admin", now, now, null, null, null, 1L);
+                30, 240, 12, "admin", now, now, null, null, null, 1L, "P0".equals(severity) ? 60 : null);
     }
 }

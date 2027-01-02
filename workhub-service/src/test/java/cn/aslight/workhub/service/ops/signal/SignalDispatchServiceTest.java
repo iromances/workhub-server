@@ -345,19 +345,16 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void aBacklogOverTheThresholdIsReported() {
-        deliverToOncall();
+    void aBacklogOverTheThresholdIsRecordedSilently() {
         pendingIncidents(51);
 
         assertEquals(1, dispatch.dispatch().batches(), "凑满一批立即发出");
-        verify(notifications).createSystemNotification(eq("member-a"), anyString(), contains("巡检积压"), contains("51 个事件"),
-                eq(LINE), eq(ENV), startsWith("SIGNAL_BACKLOG:" + LINE + ":" + ENV + ":"));
+        assertSignalAudit("SIGNAL_BACKLOG_NOTIFY", null, 1, "51");
     }
 
     @Test
     void whenTheTurnCannotStartTheBatchFailsAndTheIncidentIsTriedAgainLater() {
         jdbc.update("UPDATE ops_patrol_signal_config SET direct_notify_enabled = 1 WHERE business_line_code = ? AND environment_code = ?", LINE, ENV);
-        deliverToOncall();
         List<SignalIncidentEntity> pending = pendingIncidents(2);
         clock.advance(61);
         when(conversations.startPatrolTurn(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any()))
@@ -376,8 +373,7 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
             assertEquals(nowUtc().plusMinutes(60), stored.getNextDispatchAt());
         }
         assertEquals(SignalSupport.BATCH_FAILED, taskMapper.findByBatchId(batch.getId()).getStatus());
-        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains("信号核实需要人工处理"),
-                contains("员工通道不可用"), eq(LINE), eq(ENV), eq("BATCH_FALLBACK:" + batch.getId()));
+        assertSignalAudit("SIGNAL_BATCH_FALLBACK", null, 1, "员工通道不可用");
     }
 
     @Test
@@ -461,10 +457,9 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void theTurnAndTheBacklogNoticeNameTheBusinessLineAsNameAndCode() {
+    void theTurnKeepsTheBusinessLineNameAndBacklogIsAudited() {
         dispatch.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
         String label = "测试业务线（" + LINE + "）";
-        deliverToOncall();
         pendingIncidents(51);
 
         assertEquals(1, dispatch.dispatch().batches(), "凑满一批立即发出");
@@ -472,8 +467,6 @@ class SignalDispatchServiceTest extends PatrolSignalTestBase {
         String[] turn = lastTurn();
         assertEquals("信号核实 " + label + " " + ENV + " #" + unfinishedBatch().getId(), turn[1]);
         assertTrue(turn[2].startsWith("【信号核实任务】业务线 " + label + "，环境 " + ENV + "，批次 #" + unfinishedBatch().getId()), turn[2]);
-        verify(notifications).createSystemNotification(eq("member-a"), anyString(), contains("巡检积压"),
-                contains("业务线 " + label + "在 " + ENV + " 有 51 个事件等待核实"), eq(LINE), eq(ENV),
-                startsWith("SIGNAL_BACKLOG:" + LINE + ":" + ENV + ":"));
+        assertSignalAudit("SIGNAL_BACKLOG_NOTIFY", null, 1, "51");
     }
 }

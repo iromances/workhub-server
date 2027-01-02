@@ -1,5 +1,8 @@
 package cn.aslight.workhub.service.ops;
 
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -24,8 +27,22 @@ public final class PatrolClosedLoopSchema {
     private PatrolClosedLoopSchema() {
     }
 
+    /** H2 缺少 JSON_MERGE_PATCH。该迁移只给原标准新增一项完整的 automatic 对象。 */
+    public static String mergeStandard(String before, String patch) {
+        var json = new ObjectMapper();
+        var content = (ObjectNode) json.readTree(before);
+        var addition = json.readTree(patch);
+        if (addition.size() != 1 || !addition.path("automatic").isObject() || content.hasNonNull("automatic")) {
+            throw new IllegalArgumentException("该适配仅用于首次追加自动判级条件");
+        }
+        content.set("automatic", addition.path("automatic"));
+        return json.writeValueAsString(content);
+    }
+
     public static void apply(Connection connection) throws Exception {
         try (Statement statement = connection.createStatement()) {
+            statement.execute("CREATE ALIAS IF NOT EXISTS JSON_MERGE_PATCH FOR \"" +
+                    PatrolClosedLoopSchema.class.getName() + ".mergeStandard\"");
             for (String text : ticketTableStatements()) statement.execute(text);
             for (String text : stage1Statements()) statement.execute(text);
             for (String text : migrationStatements("V20261223_020000__patrol_grading_baseline.sql")) {
@@ -38,6 +55,9 @@ public final class PatrolClosedLoopSchema {
             for (String text : migrationStatements("V20261223_040000__patrol_assessments.sql")) {
                 statement.execute(text.replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
                         .replace("UTC_TIMESTAMP()", "CURRENT_TIMESTAMP"));
+            }
+            for (String text : migrationStatements("V20270101_190000__patrol_p0_reminders.sql")) {
+                statement.execute(text);
             }
         }
     }

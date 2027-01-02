@@ -109,7 +109,7 @@ class PatrolQueryIntegrationTest extends PatrolWorkflowFixture {
         assertEquals(1, prod.unknownReceipts());
         assertEquals(2, prod.undelivered());
         assertEquals(15.0, prod.firstAlertSeconds());
-        assertEquals(2, page("primary", "UNDELIVERED", false).total());
+        assertEquals(1, page("primary", "UNDELIVERED", false).total(), "静默的 P3 不属于未送达");
         when(permissions.permissionCodes((long) "backup".hashCode())).thenReturn(List.of("ops:system-alert:view"));
         assertEquals(1, queries.metrics(LINE, null, "backup").size());
         assertTrue(queries.metrics(LINE, "PROD", "backup").isEmpty());

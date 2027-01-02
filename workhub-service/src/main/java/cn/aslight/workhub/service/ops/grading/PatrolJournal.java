@@ -5,7 +5,7 @@ import cn.aslight.workhub.dao.ops.grading.PatrolDeliveryMapper;
 import cn.aslight.workhub.model.ops.grading.PatrolAssessment;
 import cn.aslight.workhub.model.ops.grading.PatrolDelivery;
 import cn.aslight.workhub.model.ops.grading.PatrolEvent;
-import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
+import cn.aslight.workhub.service.ops.PatrolNotifications;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
@@ -15,10 +15,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.HexFormat;
-import java.util.LinkedHashSet;
-import java.util.List;
-
-import static cn.aslight.workhub.model.ops.grading.PatrolGrade.urgent;
+import java.util.Set;
 
 /** 在调用方的事务中提交处置、事件和投递意图。本类不访问任何外部渠道。 */
 @Service
@@ -26,14 +23,12 @@ public class PatrolJournal {
     private final PatrolAssessmentMapper store;
     private final PatrolDeliveryMapper deliveries;
     private final ObjectMapper json;
-    private final ClosedLoopSwitches switches;
     @org.springframework.beans.factory.annotation.Autowired
     private org.springframework.context.ApplicationEventPublisher publisher;
 
     public record Enqueued(long eventId) {}
 
-    public PatrolJournal(PatrolAssessmentMapper store, PatrolDeliveryMapper deliveries, ObjectMapper json, ClosedLoopSwitches switches) {
-        this.switches = switches;
+    public PatrolJournal(PatrolAssessmentMapper store, PatrolDeliveryMapper deliveries, ObjectMapper json) {
         this.store = store;
         this.deliveries = deliveries;
         this.json = json;
@@ -66,6 +61,8 @@ public class PatrolJournal {
 
     public void save(PatrolAssessment a, String previous, Entry entry, String notice) {
         long version = a.version++;
+        // 在同一个处置锁和版本中登记一次，多个目标或多实例不能各自生成提醒。
+        String kind = prepareNotice(a, notice, previous);
         PatrolDeadline.schedule(a, a.updatedAt);
         var state = snapshot(a);
         if (store.update(a, new PatrolAssessmentMapper.Times(a), state, version) != 1) {
@@ -73,64 +70,87 @@ public class PatrolJournal {
         }
         var now = utc(a.updatedAt);
         var event = new PatrolEvent(null, entry.key(), a.id, a.version, entry.action(), entry.actor(),
-                entry.requestId(), entry.hash(), limit(entry.reason(), 1000), PatrolGradingService.VERSION,
+                entry.requestId(), entry.hash(), limit(entry.reason(), 1000),
+                a.grade == null ? "UNASSESSED" : a.grade.ruleVersion(),
                 a.route == null ? "UNBOUND" : a.route.policyVersion(), entry.runId(), entry.findingKey(),
                 entry.incidentId(), a.ticketId, a.currentSeverity, a.handlingStatus.name(), previous, state, now);
         store.append(event);
-        // 连续恢复或随后结案不能取消已经生成、尚未送达的恢复通知。再次出现异常则作废旧恢复。
-        boolean recovery = "RECOVERY".equals(notice) || "RESTORE_SIGNAL".equals(entry.action());
-        if (!a.active() && !"POSTMORTEM_DUE".equals(notice) || "UPGRADE".equals(notice) || recovery) {
-            deliveries.cancelPending(a.id, now, recovery || a.handlingStatus == PatrolAssessment.Status.CLOSED);
-        } else if (a.resolvedAt == null && ("SIGNAL".equals(entry.action()) || "REPORT".equals(entry.action())
-                || "REOPEN".equals(entry.action()) || "RESTORE_ROUND".equals(entry.action()))) {
-            deliveries.cancelRecovery(a.id, now);
-        }
-        if (notice == null || !a.alertAllowed) return;
-        boolean restricted = a.restricted() && "SCOPE_REVIEW".equals(notice);
-        if (!restricted && (a.route == null || a.restricted())) return;
+        if (version > 0 && (kind != null || !eligible(a))) deliveries.cancelPending(a.id, now);
+        if (kind == null) return;
         var committed = store.event(entry.key());
+        if (a.route.channels().contains("INBOX")) {
+            for (String recipient : a.route.recipients()) intent(a, committed, "INBOX", recipient, kind);
+        }
+        if (a.route.channels().contains("WECOM")) intent(a, committed, "WECOM", "PATROL_ROBOT", kind);
         if (publisher != null) publisher.publishEvent(new Enqueued(committed.id()));
-        if (restricted) {
-            // 歧义项不经过任一业务线策略，不携带预警等级。发送前再次检查平台核对权限。
-            String owner = switches.platformOwner();
-            if (owner != null && !owner.isBlank()) {
-                deliveries.insert(new PatrolDelivery(null, committed.id(), a.id, "INBOX", owner, notice, null,
-                        "PENDING", 0, now, null, null, null, null, now, now));
-            }
-            return;
-        }
-        if ("POSTMORTEM_DUE".equals(notice)) {
-            if (!a.route.channels().contains("INBOX")) return;
-            if (a.owner != null) intent(a, committed, "INBOX", a.owner, notice);
-            else for (String target : a.route.recipients()) intent(a, committed, "INBOX", target, notice);
-            return;
-        }
-        if ("RECOVERY".equals(notice)) {
-            for (var recipient : deliveries.notified(a.id)) {
-                if (a.route.channels().contains(recipient.channel())) {
-                    // 待核实预警解除时 currentSeverity 可能为空，仍按原已送达的级别核对渠道。
-                    deliveries.insert(new PatrolDelivery(null, committed.id(), a.id, recipient.channel(), recipient.target(),
-                            notice, recipient.severity(), "PENDING", 0, now, null, null, null, null, now, now));
+    }
+
+    static boolean eligible(PatrolAssessment a) {
+        return a.active() && !a.restricted() && a.alertAllowed && a.resolvedAt == null
+                && a.handlingStatus != PatrolAssessment.Status.RECURRENCE
+                && a.handlingStatus != PatrolAssessment.Status.UNVERIFIED
+                && PatrolNotifications.confirmedP0(a.currentSeverity, a.verificationStatus);
+    }
+
+    static int interval(PatrolAssessment a) {
+        return a.route.overdueReminderMinutes() == null
+                ? PatrolNotifications.DEFAULT_MINUTES : a.route.overdueReminderMinutes();
+    }
+
+    private String prepareNotice(PatrolAssessment a, String notice, String previous) {
+        if (a.p0NoticeVersion == null) {
+            a.p0NoticeVersion = 0L;
+            if (previous != null && "P0".equals(a.currentSeverity)) {
+                var before = read(previous);
+                if ("P0".equals(before.currentSeverity) && before.resolvedAt == null && before.active()) {
+                    var sent = deliveries.previousP0(a.id);
+                    if (sent != null) {
+                        a.lastP0NoticeAt = sent.noticeAt().toInstant(ZoneOffset.UTC);
+                        a.p0NoticeVersion = sent.version();
+                    }
                 }
             }
-            return;
         }
-        var inbox = new LinkedHashSet<>(a.route.recipients());
-        if (List.of("REMINDER", "EXPIRED", "BACKUP").contains(notice)) inbox.addAll(a.route.backups());
-        if (a.owner != null && (urgent(a.priority()) || "REMINDER".equals(notice))) inbox.add(a.owner);
-        if (a.route.channels().contains("INBOX")) {
-            for (String recipient : inbox) intent(a, committed, "INBOX", recipient, notice);
+        if (!a.active() || a.resolvedAt != null || !"P0".equals(a.currentSeverity)) {
+            a.lastP0NoticeAt = null;
+            a.p0NoticeVersion = 0L;
+            return null;
         }
-        if (a.route.channels().contains("WECOM") && !"BACKUP".equals(notice)) {
-            intent(a, committed, "WECOM", "PATROL_ROBOT", notice);
+        if (!eligible(a) || a.route == null || notice == null
+                || !(a.route.channels().contains("WECOM")
+                || a.route.channels().contains("INBOX") && !a.route.recipients().isEmpty())) return null;
+        if (Set.of("ALERT", "UPGRADE").contains(notice)) {
+            if (a.lastP0NoticeAt != null) return null;
+        } else if ("REMINDER".equals(notice) && a.lastP0NoticeAt != null
+                && PatrolDeadline.overdueForNotice(a, a.updatedAt)) {
+            a.reminderAt = PatrolNotifications.nextReminder(a.lastP0NoticeAt, interval(a));
+            if (a.reminderAt.isAfter(a.updatedAt)) return null;
+            if (a.p0NoticeVersion > 0) {
+                if (deliveries.inFlight(a.id, a.p0NoticeVersion) > 0) {
+                    a.reminderAt = PatrolNotifications.nextReminder(a.updatedAt, interval(a));
+                    return null;
+                }
+                var sent = deliveries.lastSent(a.id, a.p0NoticeVersion);
+                if (sent != null && sent.isAfter(utc(a.lastP0NoticeAt))) {
+                    a.lastP0NoticeAt = sent.toInstant(ZoneOffset.UTC);
+                    a.reminderAt = PatrolNotifications.nextReminder(a.lastP0NoticeAt, interval(a));
+                    if (a.reminderAt.isAfter(a.updatedAt)) return null;
+                }
+            }
+        } else {
+            return null;
         }
+        a.p0NoticeVersion = a.version;
+        a.lastP0NoticeAt = a.updatedAt;
+        // 首报时已经逾期的目标先记账，再安排下一次提醒。
+        PatrolDeadline.recordOverdue(a, a.updatedAt);
+        a.reminderAt = PatrolNotifications.nextReminder(a.updatedAt, interval(a));
+        return notice;
     }
 
     private void intent(PatrolAssessment a, PatrolEvent event, String channel, String target, String kind) {
         var now = event.createdAt();
-        if (("ALERT".equals(kind) || "WARNING".equals(kind)) && a.priority() != null
-                && deliveries.recent(a.id, channel, target, a.priority(), now.minusHours(a.route.suppressHours())) > 0) return;
-        deliveries.insert(new PatrolDelivery(null, event.id(), a.id, channel, target, kind, a.priority(),
+        deliveries.insert(new PatrolDelivery(null, event.id(), a.id, channel, target, kind, a.currentSeverity,
                 "PENDING", 0, now, null, null, null, null, now, now));
     }
 

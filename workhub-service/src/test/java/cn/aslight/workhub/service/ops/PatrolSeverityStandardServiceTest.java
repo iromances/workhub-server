@@ -84,6 +84,39 @@ class PatrolSeverityStandardServiceTest extends PatrolClosedLoopTestBase {
     }
 
     @Test
+    void migrationAppendsToTheLatestCustomizedVersionAndKeepsOldClientsFromResettingIt() throws Exception {
+        var edited = save(edit(rules -> {
+            rules.set(5, new Rule("P0-06", "泄露核查", "授权范围", "保留备注", "演练数据", false));
+            rules.add(new Rule("P0-16", "定制条款", "核实具体影响", "", "", true));
+        }));
+        String snapshot = versions.latest().contentJson();
+        for (String sql : PatrolClosedLoopSchema.migrationStatements("V20270101_222500__patrol_severity_automatic.sql")) {
+            jdbc.execute(sql);
+        }
+        var active = service.current();
+        assertEquals(3, active.revision());
+        assertEquals(edited.content().levels().getFirst().rules(), active.content().levels().getFirst().rules());
+        assertEquals(snapshot, jdbc.queryForObject(
+                "SELECT content_json FROM ops_patrol_severity_standard WHERE revision=2", String.class));
+        assertTrue(active.content().automatic().computedOnly().contains("P0-06"));
+        assertFalse(json.readValue(service.guide(), PatrolSeverityStandard.class).content().automatic()
+                .computedOnly().contains("P0-06"));
+        assertEquals(active, save(active));
+        assertEquals(409, assertThrows(PatrolException.class, () -> save(edited)).status());
+        var oldShape = new Content("核实当批证据", active.content().riskGuidance(), active.content().levels());
+        var saved = save(new PatrolSeverityStandard(3, oldShape));
+        assertEquals(4, saved.revision());
+        assertEquals(active.content().automatic(), saved.content().automatic());
+        assertEquals(saved, service.current());
+        var levels = new ArrayList<>(saved.content().levels());
+        var first = levels.getFirst();
+        levels.set(0, new Level("P0", first.label(), first.summary(), "旧端试图改时间", first.likelihood(), first.rules()));
+        assertThrows(IllegalArgumentException.class,
+                () -> save(new PatrolSeverityStandard(4, new Content("原则", "风险", levels))));
+        assertEquals(saved, service.current());
+    }
+
+    @Test
     void inactiveCrossReferenceDoesNotRestoreTheRuleInTheGuide() {
         var request = edit(rules -> {
             var job = rules.get(3);

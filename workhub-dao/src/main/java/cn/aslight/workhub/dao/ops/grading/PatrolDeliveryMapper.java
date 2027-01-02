@@ -16,15 +16,6 @@ public interface PatrolDeliveryMapper {
             """)
     int insert(PatrolDelivery row);
 
-    @Insert("""
-            INSERT INTO ops_patrol_delivery(event_id, assessment_id, channel, target, kind, severity, status,
-                     next_attempt_at, created_at, updated_at)
-            VALUES (#{eventId}, #{assessmentId}, 'INBOX', #{target}, 'BACKUP', #{severity}, 'PENDING',
-                    #{createdAt}, #{createdAt}, #{createdAt})
-            ON DUPLICATE KEY UPDATE event_id = event_id
-            """)
-    int backup(PatrolDelivery row);
-
     @Select("SELECT id FROM ops_patrol_delivery WHERE event_id = #{eventId} AND status = 'PENDING' ORDER BY id")
     List<Long> forEvent(long eventId);
 
@@ -35,11 +26,16 @@ public interface PatrolDeliveryMapper {
             """)
     Long lockAssessment(long id);
 
+    /** 同一处置可恢复后再报。只让本轮首报以来、同一渠道同一目标的未决回执阻止重发。 */
     @Select("""
-            SELECT COUNT(*) FROM ops_patrol_delivery
-             WHERE assessment_id = #{assessmentId} AND channel = #{channel} AND target = #{target}
-               AND severity = #{severity} AND kind IN ('ALERT', 'WARNING', 'UPGRADE')
-               AND status IN ('SENDING', 'UNKNOWN') AND id != #{id}
+            SELECT COUNT(*) FROM ops_patrol_delivery d
+             WHERE d.assessment_id = #{assessmentId} AND d.channel = #{channel} AND d.target = #{target}
+               AND d.severity = #{severity} AND d.kind IN ('ALERT', 'UPGRADE', 'REMINDER')
+               AND d.status IN ('SENDING', 'UNKNOWN') AND d.event_id < #{eventId}
+               AND NOT EXISTS (SELECT 1 FROM ops_patrol_delivery p
+                                WHERE p.assessment_id = d.assessment_id AND p.severity = 'P0'
+                                  AND p.kind IN ('ALERT','UPGRADE')
+                                  AND p.event_id > d.event_id AND p.event_id < #{eventId})
             """)
     int unsettled(PatrolDelivery row);
 
@@ -49,26 +45,39 @@ public interface PatrolDeliveryMapper {
     @Select("SELECT * FROM ops_patrol_delivery WHERE assessment_id = #{id} ORDER BY id DESC LIMIT 100")
     List<PatrolDelivery> list(long id);
 
-    @Select("""
-            SELECT COUNT(*) FROM ops_patrol_delivery WHERE assessment_id = #{id} AND channel = #{channel}
-              AND target = #{target} AND severity = #{level} AND status = 'SENT'
-              AND kind IN ('ALERT','WARNING','UPGRADE') AND sent_at > #{since}
-              AND NOT EXISTS (SELECT 1 FROM ops_patrol_delivery r WHERE r.assessment_id = #{id}
-                   AND r.kind = 'RECOVERY' AND r.channel = #{channel} AND r.target = #{target}
-                   AND r.event_id > ops_patrol_delivery.event_id)
-            """)
-    int recent(@Param("id") long id, @Param("channel") String channel, @Param("target") String target,
-               @Param("level") String level, @Param("since") LocalDateTime since);
+    record PriorNotice(long version, LocalDateTime noticeAt) {}
 
-    record Recipient(String channel, String target, String severity) {}
+    /** 旧快照没有通知时钟，优先承接本轮最后一次有效投递。尚未送达过时，只接续一条首报。 */
     @Select("""
-            SELECT d.channel, d.target, d.severity FROM ops_patrol_delivery d
-             WHERE d.assessment_id = #{id} AND d.status = 'SENT' AND d.kind IN ('ALERT','WARNING','UPGRADE','BACKUP','REMINDER')
-               AND NOT EXISTS (SELECT 1 FROM ops_patrol_delivery r WHERE r.assessment_id = d.assessment_id
-                      AND r.channel = d.channel AND r.target = d.target AND r.event_id > d.event_id
-                      AND (r.kind = 'RECOVERY' OR (r.status = 'SENT' AND r.kind IN ('ALERT','WARNING','UPGRADE','BACKUP','REMINDER'))))
+            SELECT e.version, MAX(COALESCE(d.sent_at, d.created_at)) AS notice_at
+              FROM ops_patrol_delivery d JOIN ops_patrol_assessment_event e ON e.id = d.event_id
+             WHERE d.assessment_id = #{id} AND d.severity = 'P0' AND e.current_severity = 'P0'
+               AND ((d.kind IN ('ALERT','UPGRADE','REMINDER') AND d.status IN ('SENT','SENDING','UNKNOWN'))
+                 OR (d.kind IN ('ALERT','UPGRADE') AND d.status IN ('PENDING','RETRY')))
+               AND NOT EXISTS (SELECT 1 FROM ops_patrol_assessment_event r WHERE r.assessment_id = #{id}
+                              AND r.version > e.version AND (r.current_severity <> 'P0'
+                              OR r.action IN ('RESTORE_SIGNAL','RECHECK_RESOLVED','REOPEN','RESTORE_ROUND')))
+             GROUP BY e.version
+             ORDER BY MAX(CASE WHEN d.status IN ('SENT','SENDING','UNKNOWN') THEN 1 ELSE 0 END) DESC, e.version DESC
+             LIMIT 1
             """)
-    List<Recipient> notified(long id);
+    PriorNotice previousP0(long id);
+
+    /** 各渠道共用一次提醒。延迟投递时以本次最后一个实际送达为准。 */
+    @Select("""
+            SELECT MAX(d.sent_at) FROM ops_patrol_delivery d
+              JOIN ops_patrol_assessment_event e ON e.id = d.event_id
+             WHERE e.assessment_id = #{id} AND e.version = #{version} AND d.status = 'SENT'
+            """)
+    LocalDateTime lastSent(@Param("id") long id, @Param("version") long version);
+
+    @Select("""
+            SELECT COUNT(*) FROM ops_patrol_delivery d
+              JOIN ops_patrol_assessment_event e ON e.id = d.event_id
+             WHERE e.assessment_id = #{id} AND e.version = #{version}
+               AND d.status IN ('PENDING','RETRY','SENDING')
+            """)
+    int inFlight(@Param("id") long id, @Param("version") long version);
 
     @Select("""
             SELECT id FROM ops_patrol_delivery WHERE status IN ('PENDING','RETRY') AND next_attempt_at <= #{now}
@@ -109,13 +118,6 @@ public interface PatrolDeliveryMapper {
     @Update("""
             UPDATE ops_patrol_delivery SET status = 'CANCELLED', next_attempt_at = NULL, receipt = '已被后续决定代替',
                    updated_at = #{now} WHERE assessment_id = #{id} AND status IN ('PENDING','RETRY')
-                   AND (#{preserveRecovery} = FALSE OR kind != 'RECOVERY')
             """)
-    int cancelPending(@Param("id") long id, @Param("now") LocalDateTime now, @Param("preserveRecovery") boolean preserveRecovery);
-
-    @Update("""
-            UPDATE ops_patrol_delivery SET status = 'CANCELLED', next_attempt_at = NULL, receipt = '已再次发现异常',
-                   updated_at = #{now} WHERE assessment_id = #{id} AND kind = 'RECOVERY' AND status IN ('PENDING','RETRY')
-            """)
-    int cancelRecovery(@Param("id") long id, @Param("now") LocalDateTime now);
+    int cancelPending(@Param("id") long id, @Param("now") LocalDateTime now);
 }

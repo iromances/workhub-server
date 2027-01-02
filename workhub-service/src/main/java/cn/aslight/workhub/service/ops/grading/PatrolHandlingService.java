@@ -116,7 +116,7 @@ public class PatrolHandlingService {
                 default -> false;
             } && reason == null) throw new IllegalArgumentException("请填写操作理由");
             boolean create = command.action() == CONVERT || command.action() == FOLLOW_UP
-                    || command.action() == VERIFY && a.ticketAllowed
+                    || command.action() == VERIFY && a.ticketAllowed && a.grade != null && ranked(a.grade.currentSeverity())
                     && a.active() && ranked(a.currentSeverity) && !"P3".equals(a.currentSeverity);
             if (create && (!viewer.has("demand:ticket:operate") || !viewer.allowed(a.businessLineCode, a.environmentCode, false))) {
                 throw new AccessDeniedException("自动关联工单需要对应的工单操作权限");
@@ -145,7 +145,13 @@ public class PatrolHandlingService {
         switch (cmd.action()) {
             case VERIFY -> {
                 var input = proof.verify(a, cmd, viewer, now);
-                var grade = evaluation.grade(input, now);
+                var standard = evaluation.currentStandard();
+                // 手工补证可保留草稿重新核对，旧版条款不能写入本轮工单。
+                Integer revision = input.risk().standardRevision();
+                if (revision != null && revision != standard.revision()) {
+                    throw conflict("分级标准已更新至 " + standard.version() + "，请按当前版本重新核实条款");
+                }
+                var grade = evaluation.grade(input, now, standard);
                 if (a.ticketId == null && a.previousId == null && ranked(grade.currentSeverity())) projection.adopt(a);
                 return decisions.applyVerified(a, input, grade, now);
             }
@@ -298,7 +304,15 @@ public class PatrolHandlingService {
                 if (delivery == null || !a.id.equals(delivery.assessmentId())) throw PatrolException.missing();
                 if (!cmd.body().path("received").isBoolean()) throw new IllegalArgumentException("请核对真实收件回执");
                 boolean sent = cmd.body().path("received").asBoolean();
-                if (!sent && !a.active()) throw conflict("已结束的处置不重发历史通知");
+                if (!sent) {
+                    var event = store.eventById(delivery.eventId());
+                    if (!PatrolJournal.eligible(a) || !"P0".equals(delivery.severity())
+                            || !Set.of("ALERT", "UPGRADE", "REMINDER").contains(delivery.kind())
+                            || event == null || !java.util.Objects.equals(a.p0NoticeVersion, event.version())
+                            || "REMINDER".equals(delivery.kind()) && !PatrolDeadline.overdueForNotice(a, now)) {
+                        throw conflict("此消息已不符合当前巡检通知条件，不能重发");
+                    }
+                }
                 if (deliveries.confirm(delivery.id(), sent ? "SENT" : "PENDING", "由 " + actor + " 核对回执",
                         sent ? null : utc(now), sent ? utc(now) : null, utc(now)) != 1) throw conflict("回执已经处理");
             }

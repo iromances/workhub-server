@@ -5,6 +5,8 @@ import cn.aslight.workhub.model.ops.grading.PatrolGrade;
 import cn.aslight.workhub.model.ops.grading.PatrolRisk;
 import cn.aslight.workhub.model.ops.grading.PatrolRisk.*;
 import cn.aslight.workhub.service.intake.ChinaWorkdayCalendar;
+import cn.aslight.workhub.service.ops.PatrolClosedLoopTestBase;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -17,10 +19,14 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-class PatrolGradingServiceTest {
+class PatrolGradingServiceTest extends PatrolClosedLoopTestBase {
     private static final Instant NOW = Instant.parse("2026-12-22T01:00:00Z");
     private static final List<String> REFS = List.of("capacity01", "runbook02");
-    private final PatrolGradingService service = new PatrolGradingService();
+    private PatrolGradingService service;
+
+    @BeforeEach void install() throws Exception {
+        service = new PatrolGradingService(installStandards());
+    }
     private final PatrolClockService clocks = new PatrolClockService(new ChinaWorkdayCalendar());
 
     private PatrolGrade grade(PatrolRisk risk) {
@@ -71,8 +77,17 @@ class PatrolGradingServiceTest {
                 null, null, null, null, null, List.of(new ForcedFact(fact, REFS.getFirst())), null, REFS, null);
         assertNull(grade(risk).currentSeverity());
         var result = service.grade(new PatrolGradingService.Input(3, "P3", true, risk, REFS, Set.of(fact), null), NOW);
-        assertEquals(fact.ordinal() < 4 ? "P0" : "P1", result.currentSeverity());
-        assertEquals(fact.ordinal() < 4 ? "F01" : "F02", result.matchedRules().getFirst().rule());
+        String rule = switch (fact) {
+            case CORE_OUTAGE_NO_ALTERNATIVE -> "P0-02";
+            case REPEATED_DEBIT_ONGOING -> "P0-03";
+            case IRREVERSIBLE_DATA_LOSS -> "P0-05";
+            case LARGE_LEAK_ONGOING, SENSITIVE_LEAK -> "P0-06";
+            case FUND_LOSS -> "FORCED";
+            case ACCOUNTING_ERROR -> "P1-04";
+            case REDUNDANCY_LOST, RECOVERY_POINT_EXCEEDED -> "P1-07";
+        };
+        assertEquals(rule.startsWith("P0") ? "P0" : "P1", result.currentSeverity());
+        assertEquals(rule, result.matchedRules().getFirst().rule());
         assertEquals("P3", result.suggestedSeverity());
     }
 
@@ -131,7 +146,7 @@ class PatrolGradingServiceTest {
         assertNull(unverified.currentSeverity());
         assertEquals("P0", unverified.alertSeverity());
         var legacy = service.grade(new PatrolGradingService.Input(2, "P2", true, null, REFS, Set.of(), null), NOW);
-        assertEquals("P2", legacy.currentSeverity());
+        assertNull(legacy.currentSeverity());
         assertTrue(legacy.reason().contains("旧版"));
         assertNull(service.grade(new PatrolGradingService.Input(2, "UNASSESSED", true, null, REFS, Set.of(), null), NOW).currentSeverity());
         assertFalse(PatrolGrade.higher("UNASSESSED", "P3"));

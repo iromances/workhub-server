@@ -9,10 +9,12 @@ import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ai.TestPromptTemplates;
 import cn.aslight.workhub.service.ops.AccountingMonitorService;
 import cn.aslight.workhub.service.ops.AccountingRuleInitializer;
+import cn.aslight.workhub.service.ops.grading.PatrolGradingSettings;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
 import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Files;
@@ -54,6 +56,17 @@ class AgentWorkspaceServiceTest {
                 new AgentConfiguration("叉车运维员", "叉车业务线的运维数字员工，负责巡检并输出报告", 1L, "model",
                         List.of(new AgentScope("BL000012", "TEST")), null)),
                 true, "owner", 0, LocalDateTime.of(2026, 11, 28, 9, 0), LocalDateTime.of(2026, 11, 28, 9, 0));
+    }
+
+    @Test
+    void livePatrolReadsTheActiveStandardAndBindsEachClaimToItsOwnEvidence() {
+        assertFalse(service.renderAgentsMd(agent).contains("risk.ruleEvidence"));
+        var settings = new PatrolGradingSettings(PatrolGradingSettings.Mode.LIVE, "BL000012/TEST");
+        ReflectionTestUtils.setField(service, "grading", settings);
+        String text = service.renderAgentsMd(agent);
+        assertTrue(text.contains("read_workhub_guide") && text.contains("patrol/severity-standard"));
+        assertTrue(text.contains("risk.standardRevision") && text.contains("risk.ruleEvidence"));
+        assertTrue(text.contains("automatic.computedOnly") && text.contains("排除情形"));
     }
 
     @Test

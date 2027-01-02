@@ -16,11 +16,9 @@ import cn.aslight.workhub.dao.ops.signal.SignalIncidentMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalMergeRuleMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalRowMapper;
 import cn.aslight.workhub.dao.ops.signal.SignalSourceMapper;
-import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.dao.ticket.TicketRecheckMapper;
-import cn.aslight.workhub.integration.wecom.WecomRobotMessageSender;
 import cn.aslight.workhub.model.agent.AgentConversationEntity;
 import cn.aslight.workhub.model.agent.AgentDefinitionEntity;
 import cn.aslight.workhub.model.agent.AgentOrgRelationEntity;
@@ -35,17 +33,13 @@ import cn.aslight.workhub.service.agent.AgentConversationService;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
 import cn.aslight.workhub.service.agent.AgentOrgTasks;
 import cn.aslight.workhub.service.agent.AgentReportService;
-import cn.aslight.workhub.service.notification.NotificationService;
 import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
 import cn.aslight.workhub.service.ops.OncallRosterService;
-import cn.aslight.workhub.service.ops.PatrolAlertRouting;
 import cn.aslight.workhub.service.ops.PatrolClosedLoopSchema;
 import cn.aslight.workhub.service.ops.PatrolClosedLoopTestBase;
-import cn.aslight.workhub.service.ops.PatrolNoticeSender;
 import cn.aslight.workhub.service.ops.patrol.PatrolReconcileService;
 import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import cn.aslight.workhub.service.system.SystemAuditService;
-import cn.aslight.workhub.model.system.UserOptionResponse;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -111,9 +105,6 @@ public abstract class PatrolSignalTestBase {
     protected AgentConversationService conversations;
     protected AgentExecutionCoordinator coordinator;
     protected OncallRosterService roster;
-    protected UserMapper users;
-    protected NotificationService notifications;
-    protected WecomRobotMessageSender wecom;
     protected SystemAuditService audit;
     protected ObjectMapper json;
     protected SignalDefaults defaults;
@@ -217,9 +208,6 @@ public abstract class PatrolSignalTestBase {
         conversations = mock(AgentConversationService.class);
         coordinator = mock(AgentExecutionCoordinator.class);
         roster = mock(OncallRosterService.class);
-        users = mock(UserMapper.class);
-        notifications = mock(NotificationService.class);
-        wecom = mock(WecomRobotMessageSender.class);
         audit = mock(SystemAuditService.class);
         json = new ObjectMapper();
         stubAgentSide();
@@ -230,7 +218,7 @@ public abstract class PatrolSignalTestBase {
         configs = new SignalConfigService(configMapper, defaults, agentMapper, roster, audit, json);
         ingest = new SignalIngestService(rowMapper, transitionMapper, sources);
         monitorStatus = new MonitorStatusService(monitorMapper, transitionMapper);
-        routingAndNotifier();
+        notifier = new SignalNotifier(audit, json);
         lifecycle = new SignalLifecycleService(incidentMapper, ticketMapper, ticketLogMapper,
                 mock(cn.aslight.workhub.service.ops.grading.PatrolDecisionService.class), notifier);
         merge = new SignalMergeService(rowMapper, transitionMapper, dictionaryMapper, ruleMapper, incidentMapper, cursorMapper, ticketMapper,
@@ -264,16 +252,8 @@ public abstract class PatrolSignalTestBase {
                 new PatrolConfigOptions.BusinessLineOption(LINE, "测试线一", List.of("PROD", "TEST")),
                 new PatrolConfigOptions.BusinessLineOption(OTHER_LINE, "测试线二", List.of("PROD"))));
         when(roster.resolve(anyString(), anyString(), any())).thenReturn(List.of("oncall-a"));
-        when(users.findActiveUsers()).thenReturn(List.of());
-        when(users.findBusinessLineMembers(anyString())).thenReturn(List.of());
         when(conversations.startPatrolTurn(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any()))
                 .thenReturn(new AgentConversationService.SystemTurn("conv-1", "msg-1", run("run-1", "QUEUED")));
-    }
-
-    private void routingAndNotifier() {
-        PatrolAlertRouting routing = new PatrolAlertRouting(switches, mock(cn.aslight.workhub.service.ops.NotifyPolicyService.class), roster,
-                mock(cn.aslight.workhub.dao.ops.PatrolAlertStateMapper.class), new PatrolNoticeSender(notifications, wecom), users);
-        notifier = new SignalNotifier(routing, notifications, switches, audit, json);
     }
 
     @AfterEach
@@ -541,10 +521,11 @@ public abstract class PatrolSignalTestBase {
         return Files.readString(path).replace("\r\n", "\n");
     }
 
-    /** 让通报能到达人：oncall-a 是平台启用的值班用户（P0、P1 发给他），member-a 是业务线成员（P2 与退回时发给他）。 */
-    protected void deliverToOncall() {
-        when(users.findActiveUsers()).thenReturn(List.of(new UserOptionResponse("oncall-a", "值班甲", LINE)));
-        when(users.findBusinessLineMembers(anyString())).thenReturn(List.of(new UserOptionResponse("member-a", "成员甲", LINE)));
+    protected void assertSignalAudit(String action, String target, int times, String detail) {
+        org.mockito.Mockito.verify(audit, org.mockito.Mockito.times(times)).operation(eq("system"), anyString(), eq(action),
+                anyString(), target == null ? anyString() : eq(target), any(),
+                org.mockito.ArgumentMatchers.argThat((String payload) -> payload != null && payload.contains("\"sent\":false")
+                        && payload.contains(detail)), eq("SUCCESS"), any(), any());
     }
 
     /** 当前时刻（UTC），与信号表一致。 */

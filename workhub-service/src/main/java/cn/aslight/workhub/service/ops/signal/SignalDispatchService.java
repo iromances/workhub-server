@@ -16,7 +16,6 @@ import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.service.agent.AgentConversationService;
 import cn.aslight.workhub.service.agent.AgentExecutionCoordinator;
-import cn.aslight.workhub.service.ops.PatrolAlertRouting;
 import cn.aslight.workhub.service.ops.patrol.PatrolTaskService;
 import cn.aslight.workhub.service.project.BusinessLineNames;
 import org.slf4j.Logger;
@@ -30,7 +29,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -146,9 +144,9 @@ public class SignalDispatchService {
             SignalModels.SignalParams params = resolved.params();
             String line = resolved.businessLineCode();
             String environment = resolved.environmentCode();
-            // 等待派发的事件超过积压阈值：通报“巡检积压”
+            // 超过积压阈值时保留审计记录
             long waiting = incidents.countPending(line, environment);
-            if (waiting > params.backlogThreshold()) backlogNotice(line, environment, waiting, now);
+            if (waiting > params.backlogThreshold()) auditBacklog(line, environment, waiting);
             List<SignalIncidentEntity> ready = readyIncidents(entry.getValue(), now, params);
             if (ready.isEmpty()) continue;
             String agentId = resolveAgent(resolved, line, environment);
@@ -336,16 +334,12 @@ public class SignalDispatchService {
         int withdrawn = incidents.withdrawPending(line, environment, now);
         notifier.audit("SIGNAL_LINE_NOT_READY", "SIGNAL_CONFIG", line + ":" + environment,
                 Map.of("line", line, "environment", environment, "withdrawnIncidents", withdrawn,
-                        "reason", "没有可用的巡检员工：事件不派人，硬信号照常直通通报。请在信号配置里指定，或在组织关系里给该业务线配下属"));
+                        "reason", "没有可用的巡检员工，事件仅记录、暂不派发。请在信号配置里指定，或在组织关系里给该业务线配下属"));
     }
 
-    private void backlogNotice(String line, String environment, long waiting, LocalDateTime now) {
-        PatrolAlertRouting.Result result = notifier.notice("[巡检]巡检积压", "业务线 " + businessLineNames.label(line)
-                        + (environment == null || environment.isBlank() ? " " : "在 " + environment + " ") + "有 " + waiting
-                        + " 个事件等待核实，超过了积压阈值。请检查巡检员工是否可用，或临时调大每线会话位。", line, environment, "P2",
-                "SIGNAL_BACKLOG:" + line + ":" + environment + ":" + now.format(DateTimeFormatter.ofPattern("yyyyMMddHH")));
+    private void auditBacklog(String line, String environment, long waiting) {
         notifier.audit("SIGNAL_BACKLOG_NOTIFY", "SIGNAL_CONFIG", line + ":" + environment,
-                Map.of("waitingIncidents", waiting, "sent", result.sent(), "inboxRecipients", result.inboxRecipients()));
+                Map.of("waitingIncidents", waiting, "sent", false, "inboxRecipients", 0, "wecom", "SKIPPED"));
     }
 
     private LocalDateTime now() {

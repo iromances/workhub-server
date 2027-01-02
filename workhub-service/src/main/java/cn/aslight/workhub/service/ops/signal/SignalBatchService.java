@@ -18,8 +18,6 @@ import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import cn.aslight.workhub.service.agent.AgentReportService;
 import cn.aslight.workhub.service.agent.FindingDecision;
 import cn.aslight.workhub.service.ops.grading.PatrolReportDecisions;
-import cn.aslight.workhub.service.ops.PatrolAlertRouting;
-import cn.aslight.workhub.service.project.BusinessLineNames;
 import tools.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,7 +37,7 @@ import java.util.Objects;
 
 /**
  * 信号核实批次的收口（REQ-8537152e）：轮次结束后把报告里的结论写回事件，决定哪些事件隔重派间隔再入批；
- * 每轮扫描对未结束的批次对账，处理失败、取消与迟迟不开始的批次，并按直通开关做兜底通报。
+ * 每轮扫描对未结束的批次对账，处理失败、取消与迟迟不开始的批次，并按直通开关做兜底记录。
  *
  * <p>批次结束时的去向：
  * <ul>
@@ -80,14 +78,6 @@ public class SignalBatchService {
     private final TransactionTemplate tx;
     private final Clock clock;
 
-    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
-    private BusinessLineNames businessLineNames = BusinessLineNames.none();
-
-    @Autowired(required = false)
-    void setBusinessLineNames(BusinessLineNames businessLineNames) {
-        this.businessLineNames = businessLineNames;
-    }
-
     @Autowired
     public SignalBatchService(SignalBatchMapper batches, SignalIncidentMapper incidents, SignalFingerprintMapper dictionary,
                               PatrolTaskMapper tasks, AgentMapper agents, AgentReportMapper reports, AgentReportService reportService,
@@ -125,7 +115,7 @@ public class SignalBatchService {
         settle(batch.getId(), completed, run == null ? null : run.errorMessage());
     }
 
-    /** 每轮扫描对账：未结束批次的状态推进、失败收口、兜底通报。单个批次出错不影响其他批次。 */
+    /** 每轮扫描对账：未结束批次的状态推进、失败收口、兜底记录。单个批次出错不影响其他批次。 */
     public void reconcile() {
         LocalDateTime now = now();
         for (SignalBatchEntity batch : batches.listUnfinished()) {
@@ -174,7 +164,7 @@ public class SignalBatchService {
         }
     }
 
-    /** 排队中的批次：过了兜底时限仍未开始执行就通报这批事件的要点，批次本身继续等。 */
+    /** 排队中的批次：过了兜底时限仍未开始执行就记录这批事件，批次本身继续等。 */
     private void queued(SignalBatchEntity batch, LocalDateTime now) {
         if (!directNotifyEnabled(batch) || batch.getFallbackNotifiedAt() != null) return;
         if (batch.getCreatedAt().plusMinutes(fallbackMinutes(batch)).isAfter(now)) return;
@@ -182,7 +172,7 @@ public class SignalBatchService {
     }
 
     /**
-     * 批次收口：写回每个事件的核实结论，决定是否重派，批次落到终态；失败的批次把巡检任务一并落失败并按直通开关兜底通报，
+     * 批次收口：写回每个事件的核实结论，决定是否重派，批次落到终态；失败的批次把巡检任务一并落失败并按直通开关兜底记录，
      * 有报告的批次把任务留给紧随其后的任务收口（按报告算缺项）。
      *
      * @param completed 轮次是否正常完成
@@ -295,7 +285,7 @@ public class SignalBatchService {
         return node == null ? "" : node.path(field).asText("");
     }
 
-    /** 兜底通报：把这批事件的要点通报值班人。一个批次只兜底一次，直通开关关闭时不发。 */
+    /** 兜底记录：按原开关每批只登记一次，保留人工核实任务。 */
     private void fallback(SignalBatchEntity batch, LocalDateTime now, String reason) {
         if (!directNotifyEnabled(batch)) return;
         var members = incidents.listByBatch(batch.getId()).stream()
@@ -306,42 +296,18 @@ public class SignalBatchService {
             for (var member : members) decisions.requestVerification(member, batch.getId(), now.toInstant(ZoneOffset.UTC));
             return;
         }
-        StringBuilder content = new StringBuilder();
-        content.append("业务线 ").append(businessLineNames.label(batch.getBusinessLineCode()));
-        if (batch.getEnvironmentCode() != null && !batch.getEnvironmentCode().isBlank()) {
-            content.append("在 ").append(batch.getEnvironmentCode()).append(' ');
-        }
-        content.append("的信号核实批次 #").append(batch.getId()).append(" 需要人工处理：").append(reason).append('\n');
-        content.append("事件要点：\n");
-        int shown = 0;
-        for (SignalIncidentEntity incident : members) {
-            if (shown++ >= 8) {
-                content.append("…另有 ").append(members.size() - 8).append(" 个事件\n");
-                break;
-            }
-            content.append("- ").append(incident.getServiceName()).append("：").append(SignalSupport.abbreviate(firstLine(incident.getRepresentativeMessage()), 160));
-            if (incident.getMessageTemplate() != null) content.append("（").append(SignalSupport.abbreviate(incident.getMessageTemplate(), 120)).append("）");
-            content.append('\n');
-        }
-        PatrolAlertRouting.Result result = notifier.notice("[巡检]信号核实需要人工处理", SignalSupport.abbreviate(content.toString(), 1000),
-                batch.getBusinessLineCode(), batch.getEnvironmentCode(), "P1", "BATCH_FALLBACK:" + batch.getId());
-        notifier.audit("SIGNAL_BATCH_FALLBACK", "SIGNAL_BATCH", String.valueOf(batch.getId()), Map.of("reason", String.valueOf(reason),
-                "sent", result.sent(), "inboxRecipients", result.inboxRecipients(), "wecom", String.valueOf(result.wecom())));
+        notifier.audit("SIGNAL_BATCH_FALLBACK", "SIGNAL_BATCH", String.valueOf(batch.getId()),
+                Map.of("reason", String.valueOf(reason), "sent", false, "inboxRecipients", 0, "wecom", "SKIPPED"));
     }
 
-    /** 一个事件核实多次仍没有结论：不再自动派，发一次站内信请人看。 */
+    /** 一个事件核实多次仍没有结论时停止自动派发并留痕。 */
     private void giveUp(SignalBatchEntity batch, SignalIncidentEntity incident, LocalDateTime now) {
         if (managed(batch)) {
             decisions.requestVerification(incident, batch.getId(), now.toInstant(ZoneOffset.UTC));
             return;
         }
-        PatrolAlertRouting.Result result = notifier.notice("[巡检]事件核实多次仍无结论",
-                "业务线 " + businessLineNames.label(incident.getBusinessLineCode()) + " 的服务 " + incident.getServiceName() + " 有一个事件已派给巡检员工核实 "
-                        + incident.getDispatchCount() + " 次仍没有结论，平台不再自动派发，请人工看一下。\n指纹：" + incident.getFingerprint()
-                        + "\n" + SignalSupport.abbreviate(firstLine(incident.getRepresentativeMessage()), 300),
-                incident.getBusinessLineCode(), incident.getEnvironmentCode(), "P2", "SIGNAL_UNVERIFIED:" + incident.getId());
         notifier.audit("SIGNAL_INCIDENT_GIVE_UP", "SIGNAL_INCIDENT", String.valueOf(incident.getId()),
-                Map.of("dispatchCount", incident.getDispatchCount(), "sent", result.sent()));
+                Map.of("dispatchCount", incident.getDispatchCount(), "sent", false));
     }
 
     private boolean directNotifyEnabled(SignalBatchEntity batch) {
@@ -365,14 +331,6 @@ public class SignalBatchService {
         if (resolved != null) return resolved.params();
         SignalConfigService.Resolved any = configs.resolve(batch.getBusinessLineCode(), batch.getEnvironmentCode());
         return any == null ? defaults.params() : any.params();
-    }
-
-    private static String firstLine(String value) {
-        if (value == null) return "";
-        for (String line : value.split("\\R")) {
-            if (!line.isBlank()) return line.strip();
-        }
-        return "";
     }
 
     private LocalDateTime now() {

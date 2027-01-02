@@ -17,5 +17,6 @@ public record NotifyPolicyResponse(
         String createdBy,
         LocalDateTime createdAt,
         LocalDateTime updatedAt,
-        String targetType, Integer progressMinutes, String calendarVersion, Long policyVersion) {
+        String targetType, Integer progressMinutes, String calendarVersion, Long policyVersion,
+        Integer overdueReminderMinutes) {
 }

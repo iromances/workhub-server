@@ -67,6 +67,18 @@ class PatrolGradingMigrationTest {
         assertFalse(sql.getLast().contains("\\"), "避免 MySQL 字符串转义改变初始 JSON");
     }
 
+    @Test
+    void automaticRulesAppendOnlyOneVersionToTheLatestStandard() throws Exception {
+        var sql = statements("V20270101_222500__patrol_severity_automatic.sql");
+        assertEquals(1, sql.size());
+        String statement = sql.getFirst();
+        assertTrue(statement.contains("INSERT INTO ops_patrol_severity_standard"));
+        assertTrue(statement.contains("SELECT revision + 1, JSON_MERGE_PATCH(content_json,"));
+        assertTrue(statement.contains("ORDER BY revision DESC LIMIT 1"));
+        assertTrue(statement.contains("\"windowMinutes\":1440") && statement.contains("\"computedOnly\""));
+        assertFalse(statement.contains("\\"));
+    }
+
     private List<String> statements(String migration) throws Exception {
         String sql;
         try (var input = getClass().getResourceAsStream("/db/schema/mysql/" + migration)) {

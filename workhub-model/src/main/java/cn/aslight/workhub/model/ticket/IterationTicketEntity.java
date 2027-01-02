@@ -140,6 +140,11 @@ public class IterationTicketEntity {
     public void setFixSuggestion(String fixSuggestion) { this.fixSuggestion = fixSuggestion; }
     public int getOccurrenceCount() { return occurrenceCount; }
     public void setOccurrenceCount(int occurrenceCount) { this.occurrenceCount = occurrenceCount; }
+    /** 通知只认来源，历史巡检单即使缺签名或环境也不能按普通工单另行发信。 */
+    public boolean patrolOrigin() {
+        return assessmentId != null || "AGENT_PATROL".equals(sourceType);
+    }
+
     public boolean trackedPatrol() {
         return "AGENT_PATROL".equals(sourceType) && signature != null && !signature.isBlank()
                 && businessLineCode != null && !businessLineCode.isBlank()

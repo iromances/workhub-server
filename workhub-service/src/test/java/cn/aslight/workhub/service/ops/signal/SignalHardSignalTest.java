@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.ops.signal;
 
-import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.ops.signal.MonitorStatusTransitionEntity;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
@@ -8,25 +7,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.contains;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 
 /**
- * 硬信号直通与兜底（REQ-8537152e，T-08，AC-10）：xxljob 任务执行失败时在下一次归并扫描内通报值班人，
- * 恢复后通报一次；白名单外的翻转只生成事件；直通开关关闭时不发。
- * 该线已启用并打开直通开关，值班人 oncall-a 是平台启用的用户。
+ * 硬信号（REQ-8537152e）仍可优先派发给巡检员工。状态翻转、直接核实及恢复只保留事件和审计。
+ * 测试业务线默认启用硬信号处理。
  */
 class SignalHardSignalTest extends PatrolSignalTestBase {
 
@@ -34,7 +24,6 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
     void lineIsReady() {
         enableLine(LINE, ENV, "agent-1", true);
         wireTurnStarter();
-        deliverToOncall();
         merge.ingest(); // 第一次运行只建立水位
     }
 
@@ -66,21 +55,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void failedDeliveryCannotBeRecordedAsSentOrTriggerRecovery() {
-        org.mockito.Mockito.doThrow(new IllegalStateException("模拟投递失败")).when(notifications)
-                .createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
-        flip("ERROR", "失败");
-        merge.ingest();
-        assertNull(hardIncident().getDirectNotifiedAt());
-        flip("OK", "恢复");
-        flip("OK", "恢复复核");
-        merge.ingest();
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
-                anyString(), anyString(), anyString(), anyString());
-    }
-
-    @Test
-    void anXxlJobFailureIsNotifiedOnTheNextScanAndTheRecoveryOnce() {
+    void anXxlJobFailureAndItsRecoveryOnlyUpdateStatusAndAudit() {
         flip("ERROR", "执行失败：连接超时");
 
         SignalMergeService.Scan scan = merge.ingest();
@@ -90,31 +65,22 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         assertEquals(SignalSupport.STATE, incident.getSignalType());
         assertEquals("XXL_JOB", incident.getMonitorType());
         assertEquals("job-1", incident.getObjectKey());
-        assertNotNull(incident.getDirectNotifiedAt());
+        assertNull(incident.getDirectNotifiedAt());
         assertTrue(incident.getPendingDispatch(), "硬信号同时进入攒批，由巡检员工查根因");
-        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains("XXL_JOB 状态翻转为 ERROR"),
-                contains("监测对象：job-1"), eq(LINE), eq(ENV), eq("INCIDENT:" + incident.getId() + ":HARD"));
-        verify(audit).operation(eq("system"), anyString(), eq("SIGNAL_HARD_NOTIFY"), eq("SIGNAL_INCIDENT"),
-                eq(String.valueOf(incident.getId())), any(), any(), any(), any(), any());
-
         merge.ingest();
-        verify(notifications, times(1)).createSystemNotification(anyString(), anyString(), contains("状态翻转为 ERROR"),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_HARD_NOTIFY", String.valueOf(incident.getId()), 1, "job-1");
 
         flip("OK", "恢复");
         flip("OK", "恢复复核");
         assertEquals(1, merge.ingest().transitions());
 
         assertEquals(SignalSupport.STOPPED, incidentMapper.findById(incident.getId()).getStatus());
-        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains("状态恢复正常"),
-                contains("监测对象：job-1"), eq(LINE), eq(ENV), eq("INCIDENT:" + incident.getId() + ":RECOVERED"));
 
         // 状态没变：不写流水，也不再通报
         assertEquals(SignalIngestService.Outcome.DUPLICATE, ingest.recordTransition(
                 new SignalIngestService.TransitionInput("XXL_JOB", "XXL_JOB", 7L, "job-1", LINE, ENV, "OK", "再次检查正常", null)).outcome());
         merge.ingest();
-        verify(notifications, times(1)).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_RECOVER_NOTIFY", null, 0, "");
     }
 
     @Test
@@ -134,8 +100,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         flip("UNKNOWN", "暂时没有样本");
         merge.ingest();
         assertEquals(SignalSupport.ACTIVE, incidentMapper.findById(prod.getId()).getStatus());
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_RECOVER_NOTIFY", null, 0, "");
         flip("UP", "生产恢复");
         flip("UP", "生产恢复复核");
         merge.ingest();
@@ -149,7 +114,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void aHardSignalIsNotifiedWithoutWaitingForTheMergeWindowOfOtherIncidents() {
+    void aHardSignalIsDispatchedWithoutWaitingForTheMergeWindowOfOtherIncidents() {
         pendingIncidents(3); // 还在攒批窗口里
         flip("ERROR", "执行失败");
 
@@ -181,7 +146,7 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         assertEquals(SignalSupport.REASON_NEW, found.getFirst().getReason(), "不在白名单里：不是硬信号");
         assertNull(found.getFirst().getDirectNotifiedAt());
         assertTrue(found.getFirst().getPendingDispatch(), "仍然是需要核实的事件");
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_HARD_NOTIFY", null, 0, "");
     }
 
     @Test
@@ -192,16 +157,15 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         merge.ingest();
 
         SignalIncidentEntity incident = hardIncident();
-        assertTrue(incident.getPendingDispatch(), "直通只影响通报，不影响派人");
+        assertTrue(incident.getPendingDispatch(), "关闭直通仍可派发给巡检员工");
         assertNull(incident.getDirectNotifiedAt());
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_HARD_NOTIFY", null, 0, "");
 
         // 之后再打开开关：同一个活跃事件不补发
         jdbc.update("UPDATE ops_patrol_signal_config SET direct_notify_enabled = 1 WHERE business_line_code = ? AND environment_code = ?", LINE, ENV);
         ingest.recordTransition(new SignalIngestService.TransitionInput("XXL_JOB", "XXL_JOB", 8L, "job-2", LINE, ENV, "ERROR", "另一个任务失败", null));
         merge.ingest();
-        verify(notifications, times(1)).createSystemNotification(anyString(), anyString(), contains("状态翻转为 ERROR"),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_HARD_NOTIFY", null, 1, "job-2");
     }
 
     @Test
@@ -305,24 +269,19 @@ class SignalHardSignalTest extends PatrolSignalTestBase {
         assertEquals(SignalSupport.STOPPED, incidentMapper.findById(open.getPreviousIncidentId()).getStatus());
         assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM ops_monitor_status_transition WHERE incident_id IS NOT NULL", Integer.class),
                 "每一行流水都记下它落到的事件上");
-        verify(notifications, times(2)).createSystemNotification(anyString(), anyString(), contains("状态翻转为 ERROR"),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_HARD_NOTIFY", null, 2, "");
     }
 
     @Test
-    void theHardSignalNoticeAndItsRecoveryNameTheBusinessLineAsNameAndCode() {
-        merge.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
-        String label = "测试业务线（" + LINE + "）";
-
-        flip("ERROR", "执行失败：连接超时");
+    void aPreviouslyNotifiedLegacyIncidentRecoversWithoutSendingAgain() {
+        flip("ERROR", "执行失败");
         merge.ingest();
+        var incident = hardIncident();
+        jdbc.update("UPDATE ops_signal_incident SET direct_notified_at=CURRENT_TIMESTAMP WHERE id=?", incident.getId());
         flip("OK", "恢复");
         flip("OK", "恢复复核");
         merge.ingest();
-
-        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains("状态翻转为 ERROR"),
-                contains("业务线：" + label + "  环境：" + ENV), eq(LINE), eq(ENV), contains(":HARD"));
-        verify(notifications).createSystemNotification(anyString(), anyString(), contains("状态恢复正常"),
-                contains("业务线：" + label + "  环境：" + ENV), eq(LINE), eq(ENV), contains(":RECOVERED"));
+        assertEquals(SignalSupport.STOPPED, incidentMapper.findById(incident.getId()).getStatus());
+        assertSignalAudit("SIGNAL_RECOVER_NOTIFY", String.valueOf(incident.getId()), 1, "SKIPPED");
     }
 }

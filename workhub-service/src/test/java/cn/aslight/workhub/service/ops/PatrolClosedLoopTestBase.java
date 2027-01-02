@@ -3,8 +3,10 @@ package cn.aslight.workhub.service.ops;
 import cn.aslight.workhub.dao.ops.NotifyPolicyMapper;
 import cn.aslight.workhub.dao.ops.OncallRosterMapper;
 import cn.aslight.workhub.dao.ops.PatrolAlertStateMapper;
+import cn.aslight.workhub.dao.ops.PatrolSeverityStandardMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
+import cn.aslight.workhub.service.system.SystemAuditService;
 import org.apache.ibatis.session.Configuration;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -13,13 +15,17 @@ import org.mybatis.spring.SqlSessionFactoryBean;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Connection;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.UUID;
+
+import static org.mockito.Mockito.mock;
 
 /**
  * 巡检团队问题发现与通报闭环（REQ-8537152e）阶段 1 的测试基座：H2 上按真实迁移建表（工单表 + 阶段 1 迁移），
@@ -33,6 +39,7 @@ public abstract class PatrolClosedLoopTestBase {
     protected OncallRosterMapper rosterMapper;
     protected NotifyPolicyMapper policyMapper;
     protected PatrolAlertStateMapper stateMapper;
+    protected PatrolSeverityStandardMapper standardMapper;
     protected IterationTicketMapper ticketMapper;
     protected IterationTicketLogMapper ticketLogMapper;
 
@@ -49,6 +56,7 @@ public abstract class PatrolClosedLoopTestBase {
         configuration.addMapper(OncallRosterMapper.class);
         configuration.addMapper(NotifyPolicyMapper.class);
         configuration.addMapper(PatrolAlertStateMapper.class);
+        configuration.addMapper(PatrolSeverityStandardMapper.class);
         configuration.addMapper(IterationTicketMapper.class);
         configuration.addMapper(IterationTicketLogMapper.class);
         var factory = new SqlSessionFactoryBean();
@@ -58,9 +66,20 @@ public abstract class PatrolClosedLoopTestBase {
         rosterMapper = sessions.getMapper(OncallRosterMapper.class);
         policyMapper = sessions.getMapper(NotifyPolicyMapper.class);
         stateMapper = sessions.getMapper(PatrolAlertStateMapper.class);
+        standardMapper = sessions.getMapper(PatrolSeverityStandardMapper.class);
         ticketMapper = sessions.getMapper(IterationTicketMapper.class);
         ticketLogMapper = sessions.getMapper(IterationTicketLogMapper.class);
         manager = new DataSourceTransactionManager(dataSource);
+    }
+
+    protected PatrolSeverityStandardService installStandards() throws Exception {
+        for (String file : List.of("V20261228_070000__patrol_severity_standard.sql",
+                "V20270101_222500__patrol_severity_automatic.sql")) {
+            for (String sql : PatrolClosedLoopSchema.migrationStatements(file)) jdbc.execute(sql);
+        }
+        var json = new ObjectMapper();
+        var audit = new PatrolConfigAudit(mock(SystemAuditService.class), json);
+        return new PatrolSeverityStandardService(standardMapper, audit, json);
     }
 
     @AfterEach

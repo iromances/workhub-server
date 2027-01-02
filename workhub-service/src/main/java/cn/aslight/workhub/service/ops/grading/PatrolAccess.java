@@ -98,16 +98,6 @@ public class PatrolAccess {
         return new Viewer(name, codes, Map.copyOf(duties), List.copyOf(scopes), platform && manager);
     }
 
-    public boolean canReviewScope(String user) {
-        if (!Objects.equals(user, switches.platformOwner())) return false;
-        try {
-            var owner = permissions.requireActiveUser(user);
-            return permissions.permissionCodes(owner.getId()).contains("ops:system-alert:manage");
-        } catch (AccessDeniedException | IllegalArgumentException unavailable) {
-            return false;
-        }
-    }
-
     public boolean canReadReport(Viewer viewer, String runId) {
         if (runId == null) return false;
         try { requireReport(viewer, runId); return true; }

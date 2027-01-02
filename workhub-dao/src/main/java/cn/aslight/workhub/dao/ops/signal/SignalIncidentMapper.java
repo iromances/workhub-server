@@ -246,9 +246,6 @@ public interface SignalIncidentMapper {
     @Update("UPDATE ops_signal_incident SET related_ticket_id = #{ticketId}, updated_at = #{now} WHERE id = #{id} AND active_key = 0 AND status = 'ACTIVE'")
     int updateTicket(@Param("id") long id, @Param("ticketId") Long ticketId, @Param("now") LocalDateTime now);
 
-    @Update("UPDATE ops_signal_incident SET direct_notified_at = #{now}, updated_at = #{now} WHERE id = #{id}")
-    int markDirectNotified(@Param("id") long id, @Param("now") LocalDateTime now);
-
     /** 人工标为噪声：事件关闭，不再派。 */
     @Update("""
             UPDATE ops_signal_incident

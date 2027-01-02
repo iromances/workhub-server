@@ -486,9 +486,9 @@ public class IterationTicketService {
             // 只有关闭之后新观测到的同一问题才可开后继单。旧证据、缺少关闭时间的历史单不重建。
             if (closed && (latest.getClosedAt() == null || candidate.decision().lastObservation() == null
                     || !candidate.decision().lastObservation().isAfter(latest.getClosedAt()))) {
+                // 已关闭工单的旧证据保留受理记录，不再作为无关联工单的首报转发。
                 receipt(runId, candidate, "CLOSED", latest.getId());
                 skipped++;
-                if (alert) actions.add(candidate.action(null));
                 continue;
             }
             if (latest != null && latest.getLastSeenAt() != null && candidate.lastSeenAt().isBefore(latest.getLastSeenAt())) {
@@ -582,8 +582,6 @@ public class IterationTicketService {
         if (author != null && author.matchedUserName() != null) {
             recordLog(ticket.getId(), "ASSIGN", ticket.getStatus(), ticket.getStatus(), "system",
                     "巡检补充提交依据" + attributionNote(author), now);
-            afterCommit(() -> notifyAssignee(author.matchedUserName(), "system", ticket, "巡检工单已指派给你",
-                    "巡检核实了相关代码提交，请跟进。"));
         }
         if (upgraded) {
             if (baselineGuard != null) baselineGuard.invalidate(ticket);
@@ -648,10 +646,6 @@ public class IterationTicketService {
                 "数字员工「" + agentName + "」巡检报告自动建单" + (previous == null ? ""
                         : IterationTicketStateRules.CLOSED.equals(previous.getStatus()) ? "（关闭后复现，前序工单 #" + previous.getId() + "）" : "（上线后再次发现）")
                         + attributionNote(introducer), now);
-        if (introducer != null && introducer.matchedUserName() != null) {
-            afterCommit(() -> notifyAssignee(introducer.matchedUserName(), run.requestedBy(), entity, "巡检自动建单并指派给你",
-                    "数字员工「" + agentName + "」巡检发现的问题已自动建单，疑似由你提交的代码引入，请及时跟进。"));
-        }
         return entity;
     }
 
@@ -1253,6 +1247,7 @@ public class IterationTicketService {
     }
 
     private void notifyAssignee(String recipient, String operator, IterationTicketEntity ticket, String titleSuffix, String content) {
+        if (ticket.patrolOrigin()) return;
         if (notifications == null || recipient == null || recipient.isBlank() || recipient.equals(operator)) return;
         try {
             notifications.createSystemNotification(recipient, "ITERATION_TICKET",

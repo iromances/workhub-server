@@ -16,8 +16,6 @@ import cn.aslight.workhub.model.ops.signal.SignalMergeRuleEntity;
 import cn.aslight.workhub.model.ops.signal.SignalModels;
 import cn.aslight.workhub.model.ops.signal.SignalRowEntity;
 import cn.aslight.workhub.model.ticket.IterationTicketEntity;
-import cn.aslight.workhub.service.ops.PatrolAlertRouting;
-import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Input;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.MergeRule;
 import cn.aslight.workhub.service.ops.signal.SignalFingerprint.Parts;
@@ -35,7 +33,6 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -71,8 +68,6 @@ public class SignalMergeService {
     }
     private static final Logger log = LoggerFactory.getLogger(SignalMergeService.class);
     static final String STATE_ERROR = "ERROR";
-    static final String NOTICE_SEVERITY = "P1";
-    private static final DateTimeFormatter HOUR = DateTimeFormatter.ofPattern("yyyyMMddHH");
 
     private final SignalRowMapper rows;
     private final MonitorStatusTransitionMapper transitions;
@@ -90,14 +85,6 @@ public class SignalMergeService {
     private final SignalLifecycleService lifecycle;
     private final Clock clock;
     private final TransactionTemplate tx;
-
-    /** 业务线写给人看的文字（名称（编码））；单元测试里不接，不接时只写编码。 */
-    private BusinessLineNames businessLineNames = BusinessLineNames.none();
-
-    @Autowired(required = false)
-    void setBusinessLineNames(BusinessLineNames businessLineNames) {
-        this.businessLineNames = businessLineNames;
-    }
 
     @Autowired
     public SignalMergeService(SignalRowMapper rows, MonitorStatusTransitionMapper transitions, SignalFingerprintMapper dictionary,
@@ -174,7 +161,7 @@ public class SignalMergeService {
 
         /**
          * 事件要不要进入待派：业务线启用了，而且此刻有能接收批次的巡检员工。启用了但没有员工的业务线（比如全部业务线共用一份配置、
-         * 这条线还没有自己的巡检员工）与没启用一样只记事件、不派人，硬信号照常直通通报。
+         * 这条线还没有自己的巡检员工）与没启用一样只记事件、不派人，硬信号仅记录核实状态。
          */
         boolean dispatchable(String line, String environment) {
             String key = SignalConfigService.keyOf(line, environment);
@@ -619,22 +606,22 @@ public class SignalMergeService {
 
     private void confirmState(Context context, SignalIncidentEntity event, MonitorStatusTransitionEntity sample) {
         if (STATE_ERROR.equals(sample.getToStatus())) {
-            // 第二次仍异常，进入活跃，无须重复发送首次通报。
+            // 第二次仍异常，进入活跃。
             incidents.accumulate(event.getId(), 1, context.now, sample.getConfirmedAt(), event.getPeakPerMinute(),
                     event.getWindowCounts(), null, null, context.now);
         } else if (NORMAL_STATES.contains(sample.getToStatus())) {
-            normalSample(context, event, sample, sample.getConfirmedAt());
+            normalSample(context, event, sample.getConfirmedAt());
         }
     }
 
-    private void normalSample(Context context, SignalIncidentEntity event, MonitorStatusTransitionEntity sample, LocalDateTime at) {
+    private void normalSample(Context context, SignalIncidentEntity event, LocalDateTime at) {
         if (event.getLastObservedAt() != null && !at.isAfter(event.getLastObservedAt())) return;
         if (incidents.recordNormal(event.getId(), at) != 1) return;
         if (event.getNormalCount() == 0) {
             event.setNormalCount(1);
         } else if (lifecycle.recovered(event, "同一监测对象连续两次检查正常", context.now, at)) {
             event.setStatus(SignalSupport.STOPPED);
-            if (!managed(event) && event.getDirectNotifiedAt() != null) recover(context, event, sample);
+            if (!managed(event) && event.getDirectNotifiedAt() != null) auditSilent(context, event, "SIGNAL_RECOVER_NOTIFY");
         }
     }
 
@@ -649,7 +636,7 @@ public class SignalMergeService {
         if (!STATE_ERROR.equals(transition.getToStatus())) {
             if (open == null || !SignalSupport.ACTIVE.equals(open.getStatus())) return null;
             if (NORMAL_STATES.contains(transition.getToStatus())) {
-                normalSample(context, open, transition, transition.getOccurredAt());
+                normalSample(context, open, transition.getOccurredAt());
             } else {
                 incidents.normalCount(open.getId(), 0);
                 return null;
@@ -683,7 +670,7 @@ public class SignalMergeService {
             decisions.signal(incident, "transition:" + transition.getId(), hard && policy != null && policy.directNotifyEnabled(),
                     context.now.toInstant(java.time.ZoneOffset.UTC));
         } else if (hard && incident.getDirectNotifiedAt() == null && context.resolved(line, environment) != null) {
-            directNotify(context, incident, transition);
+            auditSilent(context, incident, "SIGNAL_HARD_NOTIFY");
         }
         return incident;
     }
@@ -729,33 +716,12 @@ public class SignalMergeService {
         return incident;
     }
 
-    /** 硬信号直通：立即通报值班人，同时进入攒批查根因。直通开关按业务线配置。 */
-    private void directNotify(Context context, SignalIncidentEntity incident, MonitorStatusTransitionEntity transition) {
-        if (!context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()).directNotifyEnabled()) return;
-        String title = "[巡检通报][待核实]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态翻转为 ERROR";
-        String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + businessLineNames.label(incident.getBusinessLineCode())
-                + "  环境：" + incident.getEnvironmentCode() + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）\n"
-                + "上一次状态：" + (transition.getFromStatus() == null ? "无" : transition.getFromStatus()) + "\n"
-                + "监测信息：" + Objects.requireNonNullElse(SignalSupport.blankToNull(transition.getMessage()), "无")
-                + "\n请核实影响范围及根因。";
-        PatrolAlertRouting.Result result = notifier.notice(title, content, incident.getBusinessLineCode(), incident.getEnvironmentCode(),
-                NOTICE_SEVERITY, "INCIDENT:" + incident.getId() + ":HARD");
-        if (result.sent()) incidents.markDirectNotified(incident.getId(), context.now);
-        notifier.audit("SIGNAL_HARD_NOTIFY", "SIGNAL_INCIDENT", String.valueOf(incident.getId()), Map.of("monitorType", incident.getMonitorType(),
-                "objectKey", incident.getObjectKey(), "sent", result.sent(), "inboxRecipients", result.inboxRecipients(), "wecom", result.wecom()));
-    }
-
-    private void recover(Context context, SignalIncidentEntity incident, MonitorStatusTransitionEntity transition) {
-        if (context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()) == null
-                || !context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode()).directNotifyEnabled()) return;
-        String title = "[监测状态]【" + NOTICE_SEVERITY + "】" + incident.getMonitorType() + " 状态恢复正常";
-        String content = "监测对象：" + incident.getObjectKey() + "\n业务线：" + businessLineNames.label(incident.getBusinessLineCode())
-                + "  环境：" + incident.getEnvironmentCode() + "\n当前状态：" + transition.getToStatus()
-                + "\n翻转时间：" + transition.getOccurredAt() + "（UTC）\n连续两次检查正常，事件已停止。";
-        PatrolAlertRouting.Result result = notifier.notice(title, content, incident.getBusinessLineCode(), incident.getEnvironmentCode(),
-                NOTICE_SEVERITY, "INCIDENT:" + incident.getId() + ":RECOVERED");
-        notifier.audit("SIGNAL_RECOVER_NOTIFY", "SIGNAL_INCIDENT", String.valueOf(incident.getId()), Map.of("monitorType", incident.getMonitorType(),
-                "objectKey", incident.getObjectKey(), "sent", result.sent(), "inboxRecipients", result.inboxRecipients(), "wecom", result.wecom()));
+    private void auditSilent(Context context, SignalIncidentEntity incident, String action) {
+        var policy = context.resolved(incident.getBusinessLineCode(), incident.getEnvironmentCode());
+        if (policy == null || !policy.directNotifyEnabled()) return;
+        notifier.audit(action, "SIGNAL_INCIDENT", String.valueOf(incident.getId()),
+                Map.of("monitorType", incident.getMonitorType(), "objectKey", incident.getObjectKey(),
+                        "sent", false, "inboxRecipients", 0, "wecom", "SKIPPED"));
     }
 
     // ---- 事件停止与基数监控 ----
@@ -783,19 +749,14 @@ public class SignalMergeService {
                 ? Math.max(stopMinutes, defaults.recurringStopMinutes()) : stopMinutes;
     }
 
-    /** 10 分钟内新出现的指纹数超过上限的服务；每个服务每小时只提示一次。 */
+    /** 10 分钟内新出现的指纹数超过上限的服务，仅记录降级事实。 */
     private Set<String> explodingServices(Context context) {
         if (context.explodingServices != null) return context.explodingServices;
         Set<String> exploding = dictionary.highCardinalityServices(context.now.minusMinutes(defaults.spikeWindowMinutes()), defaults.cardinalityLimit())
                 .stream().map(SignalFingerprintMapper.ServiceCardinality::serviceName).collect(Collectors.toSet());
         for (String service : exploding) {
-            if (notifier.platformOwner("[巡检]指纹基数超限：" + service,
-                    "服务 " + service + " 在最近 " + defaults.spikeWindowMinutes() + " 分钟内新出现了超过 " + defaults.cardinalityLimit()
-                            + " 个指纹，说明对它的日志格式替换不够。新指纹已降级为只按异常与应用帧归并，请在「归并特例」里为它追加替换规则。",
-                    "SIGNAL_CARDINALITY:" + service + ":" + context.now.format(HOUR))) {
-                notifier.audit("SIGNAL_DEGRADED", "SIGNAL_SERVICE", service,
-                        Map.of("limit", defaults.cardinalityLimit(), "windowMinutes", defaults.spikeWindowMinutes()));
-            }
+            notifier.audit("SIGNAL_DEGRADED", "SIGNAL_SERVICE", service,
+                    Map.of("limit", defaults.cardinalityLimit(), "windowMinutes", defaults.spikeWindowMinutes(), "sent", false));
         }
         context.explodingServices = exploding;
         return exploding;

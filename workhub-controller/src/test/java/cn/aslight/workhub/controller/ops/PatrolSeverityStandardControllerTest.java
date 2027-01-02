@@ -5,6 +5,7 @@ import cn.aslight.workhub.model.ops.PatrolSeverityStandard;
 import cn.aslight.workhub.service.ops.NotifyPolicyService;
 import cn.aslight.workhub.service.ops.PatrolSeverityStandardService;
 import cn.aslight.workhub.service.ops.grading.PatrolException;
+import cn.aslight.workhub.service.ops.grading.PatrolGradingSettings;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Bean;
@@ -32,13 +33,15 @@ class PatrolSeverityStandardControllerTest {
     void literalRouteIsDistinctFromPolicyIdAndConflictsReturn409() throws Exception {
         var service = mock(PatrolSeverityStandardService.class);
         var policies = mock(NotifyPolicyService.class);
-        var mvc = MockMvcBuilders.standaloneSetup(new PatrolSeverityStandardController(service),
+        var settings = new PatrolGradingSettings(PatrolGradingSettings.Mode.LIVE, "DEMO/PROD");
+        var mvc = MockMvcBuilders.standaloneSetup(new PatrolSeverityStandardController(service, settings),
                 new NotifyPolicyController(policies)).setControllerAdvice(new GlobalExceptionHandler()).build();
         when(service.current()).thenReturn(standard);
         when(service.save(standard, "operator")).thenReturn(new PatrolSeverityStandard(2, standard.content()))
                 .thenThrow(PatrolException.conflict("版本冲突"));
         mvc.perform(get(PATH)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.content.guidance").value("判定原则"));
+                .andExpect(jsonPath("$.data.content.guidance").value("判定原则"))
+                .andExpect(jsonPath("$.data.mode").value("LIVE"));
         var body = new tools.jackson.databind.ObjectMapper().writeValueAsString(standard);
         var auth = new TestingAuthenticationToken("operator", "");
         mvc.perform(put(PATH).principal(auth).contentType(MediaType.APPLICATION_JSON).content(body))
@@ -52,11 +55,14 @@ class PatrolSeverityStandardControllerTest {
     void onlyExistingPolicyEditorsCanPublish() {
         try (var context = new AnnotationConfigApplicationContext(SecurityConfig.class)) {
             var controller = context.getBean(PatrolSeverityStandardController.class);
+            var service = context.getBean(PatrolSeverityStandardService.class);
+            when(service.current()).thenReturn(standard);
+            when(service.save(standard, "operator")).thenReturn(standard);
             for (String code : List.of("agent:notify-policy:view", "agent:signal-incident:view", "demand:ticket:view",
                     "ops:system-alert:view", "ops:system-alert:update", "ops:system-alert:manage")) {
                 var auth = new TestingAuthenticationToken("operator", "", code);
                 SecurityContextHolder.getContext().setAuthentication(auth);
-                assertDoesNotThrow(() -> controller.current());
+                assertEquals("OFF", controller.current().data().mode());
                 if (code.endsWith(":view")) {
                     assertThrows(AccessDeniedException.class, () -> controller.update(standard, auth));
                 } else {
@@ -78,7 +84,8 @@ class PatrolSeverityStandardControllerTest {
     static class SecurityConfig {
         @Bean PatrolSeverityStandardService standards() { return mock(PatrolSeverityStandardService.class); }
         @Bean PatrolSeverityStandardController controller(PatrolSeverityStandardService standards) {
-            return new PatrolSeverityStandardController(standards);
+            return new PatrolSeverityStandardController(standards,
+                    new PatrolGradingSettings(PatrolGradingSettings.Mode.LIVE, ""));
         }
     }
 }

@@ -48,6 +48,11 @@ final class PatrolDeadline {
         return elapsed;
     }
 
+    /** 核实和复盘有各自的留痕，不能单独触发处置超时通知。 */
+    static boolean overdueForNotice(PatrolAssessment a, Instant now) {
+        return elapsed(a, now).stream().anyMatch(label -> !"核实".equals(label) && !"复盘".equals(label));
+    }
+
     static void recordOverdue(PatrolAssessment a, Instant now) {
         for (var target : targets(a)) {
             if (target.at() == null || target.at().isAfter(now)) continue;
@@ -61,7 +66,7 @@ final class PatrolDeadline {
 
     static void schedule(PatrolAssessment a, Instant now) {
         if (!a.active()) {
-            // 复盘独立于处置结案，保留复盘提醒，其他时限停止。
+            // 复盘独立于处置结案，保留到期记录，其他时限停止。
             a.nextDueAt = a.handlingStatus == CLOSED && a.postmortem == null ? a.reviewDueAt : null;
             if (a.nextDueAt != null && !a.nextDueAt.isAfter(now) && a.reminderAt != null && a.reminderAt.isAfter(now)) {
                 a.nextDueAt = a.reminderAt;

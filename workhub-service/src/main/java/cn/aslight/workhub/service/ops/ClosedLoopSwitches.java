@@ -5,7 +5,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * REQ-8537152e 巡检团队问题发现与通报闭环的业务开关，默认全部关闭，关闭时各链路行为与现状一致。
- * notifyRouting：巡检预警按通报策略与值班表路由、静默期内去重、恢复通知、工单通知补企微。
+ * notifyRouting：已确认的 P0 巡检首报与处置超时提醒按策略及值班表发送。
  * ticketSla：工单确认、响应与解决时限、超时升级看门狗。
  * signal、recheck：阶段 2 与阶段 4 使用，本期只定义开关。
  */

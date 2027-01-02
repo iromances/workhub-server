@@ -238,6 +238,21 @@ class TicketSlaServiceTest extends PatrolClosedLoopTestBase {
         assertEquals(1, ticketMapper.findById(second).getEscalationLevel());
     }
 
+    @Test
+    void patrolEscalatesBothStepsWithoutDispatchingIndependentMessages() {
+        for (String severity : List.of("P0", "P1", "P2")) {
+            long id = insert(LINE, severity, "PENDING_DEV", null, NOW.minusHours(2), NOW.minusHours(1), "dev", "op");
+            jdbc.update("UPDATE pm_iteration_ticket SET source_type = 'AGENT_PATROL' WHERE id = ?", id);
+            assertEquals(1, service.escalateOverdue());
+            assertEquals(1, service.escalateOverdue());
+            assertEquals(2, ticketMapper.findById(id).getEscalationLevel());
+            assertEquals(2, ticketLogMapper.listByTicketId(id).size());
+            service.sendTicketWecom(ticketMapper.findById(id), "已升级", "工单流转");
+        }
+        verifyNoNotice();
+        verify(sender, never()).sendWecom(any(), any(), any());
+    }
+
     private TicketSlaService newService(boolean enabled) {
         return new TicketSlaService(ticketMapper, ticketLogMapper, policies, roster, sender,
                 PatrolClosedLoopTestBase.switches(true, enabled), manager, clock);
@@ -256,7 +271,7 @@ class TicketSlaServiceTest extends PatrolClosedLoopTestBase {
         entity.setStatus(status);
         entity.setBusinessLineCode(line);
         entity.setEnvironmentCode(ENV);
-        entity.setSourceType("AGENT_PATROL");
+        entity.setSourceType("MANUAL");
         entity.setAcknowledgedAt(acknowledgedAt);
         entity.setRespondDueAt(respondDueAt);
         entity.setResolveDueAt(resolveDueAt);
