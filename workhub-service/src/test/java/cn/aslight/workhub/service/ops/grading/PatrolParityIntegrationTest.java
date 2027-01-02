@@ -61,7 +61,8 @@ class PatrolParityIntegrationTest extends PatrolWorkflowFixture {
                         .put("failureAt", clock.instant().plusSeconds(2400 + wait).toString());
                 var grade = compare("time-" + wait + "-" + impact, r, "P" + row.charAt(impact.ordinal()));
                 assertEquals(wait, grade.waitSeconds());
-                assertEquals("T01", grade.matchedRules().getFirst().rule());
+                assertEquals(List.of("P0-15", "P1-10", "P2-07", "T01").get(row.charAt(impact.ordinal()) - '0'),
+                        grade.matchedRules().getFirst().rule());
             }
         }
     }
@@ -73,7 +74,8 @@ class PatrolParityIntegrationTest extends PatrolWorkflowFixture {
                 var r = risk().put("potentialImpact", impact.name()).put("protection", "VERIFIED")
                         .put("likelihood30d", likelihood.name());
                 var grade = compare("matrix-" + impact + "-" + likelihood, r, "P" + row.charAt(likelihood.ordinal()));
-                assertEquals("M01", grade.matchedRules().getFirst().rule());
+                assertEquals(List.of("P1-10", "P2-07", "M01").get(row.charAt(likelihood.ordinal()) - '1'),
+                        grade.matchedRules().getFirst().rule());
             }
         }
         var imminent = risk().put("potentialImpact", "CATASTROPHIC").put("likelihood30d", "EXTREME")
@@ -110,7 +112,7 @@ class PatrolParityIntegrationTest extends PatrolWorkflowFixture {
         var both = durations().put("nature", "FAULT").put("actualImpact", "MINOR").put("potentialImpact", "CATASTROPHIC")
                 .put("failureAt", clock.instant().plusSeconds(60).toString());
         var grade = compare("both", both, "P0");
-        assertEquals(List.of("A01", "T01"), grade.matchedRules().stream().map(PatrolGrade.RuleHit::rule).toList());
+        assertEquals(List.of("A01", "P0-15"), grade.matchedRules().stream().map(PatrolGrade.RuleHit::rule).toList());
         compare("improvement", risk().put("nature", "IMPROVEMENT"), "P3");
     }
 }

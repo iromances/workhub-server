@@ -19,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 
@@ -523,7 +522,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void serviceWithManyNewFingerprintsDegradesAndNotifiesThePlatformOwner() {
+    void serviceWithManyNewFingerprintsDegradesAndRecordsTheLimit() {
         LocalDateTime now = LocalDateTime.of(2026, 12, 19, 2, 0);
         for (int index = 0; index < 201; index++) {
             jdbc.update("""
@@ -544,7 +543,7 @@ class SignalMergeServiceTest extends PatrolSignalTestBase {
         assertEquals(64, row.getFingerprint().length());
         assertEquals(1, count("ops_signal_incident"), "降级后两条不同的消息并成一个事件");
         assertEquals(2L, incidentMapper.findById(row.getIncidentId()).getSignalCount());
-        verify(notifications).createSystemNotification(eq("platform-owner"), anyString(), contains("指纹基数超限"), anyString(), any(), any(), contains("SIGNAL_CARDINALITY:" + SERVICE));
+        assertSignalAudit("SIGNAL_DEGRADED", SERVICE, 1, "windowMinutes");
     }
 
     @Test

@@ -1,5 +1,6 @@
 package cn.aslight.workhub.service.ticket;
 
+import cn.aslight.workhub.dao.ops.PatrolAlertStateMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketLogMapper;
 import cn.aslight.workhub.dao.ticket.IterationTicketMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
@@ -25,9 +26,11 @@ public class PatrolTicketProjection {
     private final IterationTicketLogMapper logs;
     private final TicketBaselineGuard guard;
     private final PatrolTicketAttribution attribution;
+    private final PatrolAlertStateMapper alerts;
 
     public PatrolTicketProjection(IterationTicketMapper tickets, IterationTicketLogMapper logs, TicketBaselineGuard guard,
-                                  PatrolTicketAttribution attribution) {
+                                  PatrolTicketAttribution attribution, PatrolAlertStateMapper alerts) {
+        this.alerts = alerts;
         this.attribution = attribution;
         this.tickets = tickets;
         this.logs = logs;
@@ -45,6 +48,13 @@ public class PatrolTicketProjection {
             return;
         }
         inherit(a, old);
+        if ("P0".equals(old.getSeverity())) {
+            var state = alerts.lock(a.businessLineCode, a.environmentCode, a.signature);
+            if (state != null && state.coversTicket(old.getId(), old.getCreatedAt())) {
+                a.lastP0NoticeAt = instant(state.lastNoticeAt());
+                a.p0NoticeVersion = 0L;
+            }
+        }
     }
 
     public void restoreHistorical(PatrolAssessment a) {

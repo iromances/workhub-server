@@ -1,6 +1,5 @@
 package cn.aslight.workhub.service.ops.signal;
 
-import cn.aslight.workhub.service.project.BusinessLineNames;
 import cn.aslight.workhub.model.ops.signal.PatrolCheckModels.MissingCheck;
 import cn.aslight.workhub.model.ops.signal.PatrolTaskEntity;
 import cn.aslight.workhub.service.ops.patrol.PatrolCheckJson;
@@ -15,7 +14,6 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -32,17 +30,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 批次收口（REQ-8537152e，T-07、T-08）：轮次结束后把报告结论写回事件、重派与转人工、失败批次的兜底通报、
- * 排队与运行中的批次不兜底。该线已启用并打开直通开关，值班人 oncall-a 是平台启用用户。
+ * 批次收口（REQ-8537152e，T-07、T-08）：轮次结束后把报告结论写回事件、重派与转人工、失败批次的兜底记录、
+ * 排队与运行中的批次不兜底。该线已启用并打开直通开关。
  */
 class SignalBatchServiceTest extends PatrolSignalTestBase {
-    private static final String FALLBACK_TITLE = "信号核实需要人工处理";
 
     @BeforeEach
     void lineIsReady() {
         enableLine(LINE, ENV, "agent-1", true);
         wireTurnStarter();
-        deliverToOncall();
         merge.ingest(); // 第一次运行只建立水位
     }
 
@@ -55,8 +51,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
     }
 
     private void verifyFallback(String content, long batchId, int times) {
-        verify(notifications, times(times)).createSystemNotification(eq("oncall-a"), anyString(), contains(FALLBACK_TITLE),
-                contains(content), eq(LINE), eq(ENV), eq("BATCH_FALLBACK:" + batchId));
+        assertSignalAudit("SIGNAL_BATCH_FALLBACK", String.valueOf(batchId), times, content);
     }
 
     @Test
@@ -136,8 +131,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         assertNull(task.getMissingJson(), "报告没有提应检清单，而这条线没有配应检项：没有缺项");
         verify(audit).operation(eq("system"), anyString(), eq("SIGNAL_BATCH_FINISH"), eq("SIGNAL_BATCH"),
                 eq(String.valueOf(batch.getId())), any(), any(), any(), any(), any());
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains(FALLBACK_TITLE),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_BATCH_FALLBACK", null, 0, "");
     }
 
     @Test
@@ -191,8 +185,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         assertTrue(incident.getPendingDispatch(), "仍未解决且没有工单：隔重派间隔再入批");
         assertEquals(nowUtc().plusMinutes(60), incident.getNextDispatchAt());
         assertEquals(SignalSupport.ACTIVE, incident.getStatus());
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains("核实多次仍无结论"),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_INCIDENT_GIVE_UP", null, 0, "");
     }
 
     @Test
@@ -304,9 +297,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         SignalIncidentEntity incident = incidentMapper.findById(incidentId);
         assertFalse(incident.getPendingDispatch(), "派满 3 次仍没有结论：不再自动派");
         assertNull(incident.getNextDispatchAt());
-        // P2 通报按策略发给业务线成员
-        verify(notifications, times(1)).createSystemNotification(eq("member-a"), anyString(), contains("核实多次仍无结论"),
-                contains("已派给巡检员工核实 3 次"), eq(LINE), eq(ENV), eq("SIGNAL_UNVERIFIED:" + incidentId));
+        assertSignalAudit("SIGNAL_INCIDENT_GIVE_UP", String.valueOf(incidentId), 1, "dispatchCount");
         clock.advance(24 * 3600);
         assertEquals(0, dispatch.dispatch().batches());
     }
@@ -332,8 +323,6 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         }
         assertEquals(SignalSupport.BATCH_FAILED, taskMapper.findByBatchId(batch.getId()).getStatus());
         verifyFallback("员工通道不可用", batch.getId(), 1);
-        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), anyString(), contains(SERVICE), eq(LINE), eq(ENV),
-                eq("BATCH_FALLBACK:" + batch.getId()));
 
         batchService.afterTurn("run-1");
         batchService.reconcile();
@@ -367,7 +356,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
 
         assertEquals(SignalSupport.BATCH_FAILED, batchMapper.findById(batch.getId()).getStatus());
         assertNull(batchMapper.findById(batch.getId()).getFallbackNotifiedAt());
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_BATCH_FALLBACK", null, 0, "");
     }
 
     @Test
@@ -384,8 +373,7 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
         clock.advance(3 * 3600);
         batchService.reconcile();
         assertEquals(SignalSupport.BATCH_RUNNING, batchMapper.findById(batch.getId()).getStatus(), "一批多个事件本来就可能要分析很久");
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains(FALLBACK_TITLE),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_BATCH_FALLBACK", null, 0, "");
     }
 
     @Test
@@ -395,16 +383,13 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
 
         clock.advance(9 * 60);
         batchService.reconcile();
-        verify(notifications, never()).createSystemNotification(anyString(), anyString(), contains(FALLBACK_TITLE),
-                anyString(), anyString(), anyString(), anyString());
+        assertSignalAudit("SIGNAL_BATCH_FALLBACK", null, 0, "");
 
         clock.advance(90);
         batchService.reconcile();
         verifyFallback("仍未开始执行", batch.getId(), 1);
-        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), anyString(), contains(SERVICE), eq(LINE), eq(ENV),
-                eq("BATCH_FALLBACK:" + batch.getId()));
         SignalBatchEntity stored = batchMapper.findById(batch.getId());
-        assertEquals(SignalSupport.BATCH_QUEUED, stored.getStatus(), "兜底只通报要点，批次本身继续等轮次");
+        assertEquals(SignalSupport.BATCH_QUEUED, stored.getStatus(), "兜底只记录要点，批次本身继续等轮次");
         assertNotNull(stored.getFallbackNotifiedAt());
 
         batchService.reconcile();
@@ -496,17 +481,4 @@ class SignalBatchServiceTest extends PatrolSignalTestBase {
                 any(), any(), any(), any(), any());
     }
 
-    @Test
-    void theFallbackNoticeNamesTheBusinessLineAsNameAndCode() {
-        batchService.setBusinessLineNames(BusinessLineNames.fixed(Map.of(LINE, "测试业务线")));
-        String label = "测试业务线（" + LINE + "）";
-        SignalBatchEntity batch = dispatchedBatch(2);
-        when(agentMapper.findRun("run-1")).thenReturn(failedRun("run-1", "员工通道不可用"));
-
-        batchService.afterTurn("run-1");
-
-        verify(notifications).createSystemNotification(eq("oncall-a"), anyString(), contains(FALLBACK_TITLE),
-                contains("业务线 " + label + "在 " + ENV + " 的信号核实批次 #" + batch.getId() + " 需要人工处理：员工通道不可用"), eq(LINE), eq(ENV),
-                eq("BATCH_FALLBACK:" + batch.getId()));
-    }
 }

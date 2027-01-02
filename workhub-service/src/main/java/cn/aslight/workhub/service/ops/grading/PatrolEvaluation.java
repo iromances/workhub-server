@@ -4,6 +4,7 @@ import cn.aslight.workhub.dao.system.UserMapper;
 import cn.aslight.workhub.integration.wecom.WecomRobotMessageSender;
 import cn.aslight.workhub.model.ops.NotifyPolicyEntity;
 import cn.aslight.workhub.model.ops.OncallRole;
+import cn.aslight.workhub.model.ops.PatrolSeverityStandard;
 import cn.aslight.workhub.model.ops.grading.PatrolAssessment;
 import cn.aslight.workhub.model.ops.grading.PatrolGrade;
 import cn.aslight.workhub.model.ops.grading.PatrolRisk;
@@ -11,6 +12,7 @@ import cn.aslight.workhub.model.ops.grading.PatrolTiming;
 import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
 import cn.aslight.workhub.service.ops.NotifyPolicyService;
 import cn.aslight.workhub.service.ops.OncallRosterService;
+import cn.aslight.workhub.service.ops.PatrolNotifications;
 import cn.aslight.workhub.service.system.SysConfigService;
 import org.springframework.stereotype.Service;
 
@@ -51,6 +53,14 @@ public class PatrolEvaluation {
         var policy = policies.resolve(line, env, priority);
         var timing = clocks.targets(priority, detected, grade.latestStartAt(), null, policy, null);
         return new Preview(grade, timing, route(line, env, priority, policy, timing, input.trustedFacts(), null));
+    }
+
+    public PatrolSeverityStandard currentStandard() {
+        return grading.current();
+    }
+
+    PatrolGrade grade(PatrolGradingService.Input input, Instant now, PatrolSeverityStandard standard) {
+        return grading.grade(input, now, standard);
     }
 
     public PatrolGrade grade(PatrolGradingService.Input input, Instant now) {
@@ -128,7 +138,7 @@ public class PatrolEvaluation {
                 policy == null || policy.getSuppressHours() == null ? switches.defaultSuppressHours() : policy.getSuppressHours(),
                 List.copyOf(gaps), timing.calendarVersion(), policy == null ? null : policy.getTargetType(),
                 policy == null ? null : policy.getRespondMinutes(), policy == null ? null : policy.getResolveMinutes(),
-                timing.progressMinutes());
+                timing.progressMinutes(), "P0".equals(level) ? PatrolNotifications.intervalMinutes(policy) : null);
     }
 
     private void addRole(Set<String> recipients, String line, String env, OncallRole role, Set<String> active, List<String> gaps) {

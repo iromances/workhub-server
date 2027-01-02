@@ -16,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** 供人工和 AI 复核的文本标准。与自动分级、时限计算和已保存的判级依据独立。 */
+/** 自动判级、人工复核及巡检员工每次读同一已提交的标准，历史判级依据保留原版本。 */
 @Service
 public class PatrolSeverityStandardService {
     public static final String GUIDE_PATH = "patrol/severity-standard";
@@ -35,7 +35,8 @@ public class PatrolSeverityStandardService {
     public PatrolSeverityStandard current() {
         var row = versions.latest();
         if (row == null) throw new IllegalStateException("分级标准尚未初始化");
-        return new PatrolSeverityStandard(row.revision(), json.readValue(row.contentJson(), Content.class));
+        var content = json.readValue(row.contentJson(), Content.class);
+        return new PatrolSeverityStandard(row.revision(), PatrolAutomaticRules.describe(content));
     }
 
     /** 不把停用的条款、审计人或历史版本传给巡检员工。只读工具每次调用都读取最新提交的版本。 */
@@ -51,7 +52,8 @@ public class PatrolSeverityStandardService {
         String guidance = hasInactive
                 ? "仅可命中各级 rules 列出的条款。文中引用的其他编号不生效。\n" + content.guidance()
                 : content.guidance();
-        var live = new Content(guidance, content.riskGuidance(), levels);
+        var live = new Content(guidance, content.riskGuidance(), levels,
+                PatrolAutomaticRules.active(content.automatic(), content.levels()));
         return json.writeValueAsString(new PatrolSeverityStandard(standard.revision(), live));
     }
 
@@ -62,7 +64,7 @@ public class PatrolSeverityStandardService {
         }
         var before = current();
         if (before.revision() != request.revision()) throw PatrolException.conflict(CONFLICT);
-        Content content = validate(request.content(), before.content());
+        Content content = PatrolAutomaticRules.describe(validate(request.content(), before.content()));
         if (content.equals(before.content())) return before;
         String encoded = json.writeValueAsString(content);
         // 修改前后快照保存在既有 TEXT 审计列中，按 UTF-8 字节限制，避免截断。
@@ -90,14 +92,20 @@ public class PatrolSeverityStandardService {
             if (level == null || !code.equals(level.code())) {
                 throw new IllegalArgumentException("级别编号必须依次为 P0、P1、P2、P3");
             }
-            var rules = validateRules(code, level.rules(), current.levels().get(i).rules().size());
+            var prior = current.levels().get(i);
+            if (current.automatic() != null && (!prior.time().equals(level.time()) || !prior.likelihood().equals(level.likelihood()))) {
+                throw new IllegalArgumentException("时间与概率说明已由自动判级条件生成，请在自动判级中编辑");
+            }
+            var rules = validateRules(code, level.rules(), prior.rules().size());
             levels.add(new Level(code, required(level.label(), code + " 名称", 16),
                     required(level.summary(), code + " 说明", 500),
                     required(level.time(), code + " 可预测失效时间规则", 800),
                     required(level.likelihood(), code + " 概率规则", 800), rules));
         }
+        // 兼容只编辑原有文字条款的客户端，缺省时保留本次读取到的条件。
+        var automatic = input.automatic() == null ? current.automatic() : input.automatic();
         return new Content(required(input.guidance(), "判定原则", 1000),
-                required(input.riskGuidance(), "非任务风险说明", 1000), levels);
+                required(input.riskGuidance(), "非任务风险说明", 1000), levels, PatrolAutomaticRules.validate(automatic, levels));
     }
 
     private List<Rule> validateRules(String code, List<Rule> input, int previousCount) {

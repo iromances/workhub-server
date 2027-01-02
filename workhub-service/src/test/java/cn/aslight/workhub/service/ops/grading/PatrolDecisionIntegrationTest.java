@@ -41,7 +41,7 @@ class PatrolDecisionIntegrationTest extends PatrolWorkflowFixture {
         var first = active();
         assertEquals("P2", first.currentSeverity);
         assertEquals(1L, first.version);
-        assertEquals(2, count("ops_patrol_delivery"));
+        assertEquals(0, count("ops_patrol_delivery"));
         clock.advance(1100);
         var report = graded("high", "P2", "CATASTROPHIC");
         var consume = prepareIntake(report, cn.aslight.workhub.model.agent.AgentConversationEntity.SCHEDULE, PROD);
@@ -133,13 +133,15 @@ class PatrolDecisionIntegrationTest extends PatrolWorkflowFixture {
         assertFalse(one.useV3(List.of()));
         assertFalse(one.useV3(List.of(PROD, TEST)));
         assertFalse(one.live(LINE, "PRODUCTION"));
-        assertFalse(new PatrolGradingSettings(PatrolGradingSettings.Mode.LIVE, "").useV3(List.of(PROD)));
+        var empty = new PatrolGradingSettings(PatrolGradingSettings.Mode.LIVE, "");
+        assertFalse(empty.useV3(List.of(PROD)));
+        assertEquals(PatrolGradingSettings.Mode.OFF, empty.effectiveMode());
         assertThrows(IllegalArgumentException.class, () -> new PatrolGradingSettings(PatrolGradingSettings.Mode.LIVE, LINE + "/*"));
         for (var status : List.of(PatrolGradingSettings.Mode.OFF, PatrolGradingSettings.Mode.SHADOW, PatrolGradingSettings.Mode.PAUSED)) {
             assertFalse(new PatrolGradingSettings(status, scopes).useV3(List.of(PROD)));
         }
         mode(PatrolGradingSettings.Mode.OFF);
-        assertFalse(accept(report("legacy", "P1"), PROD));
+        assertFalse(accept(legacyReport("legacy", "P1"), PROD));
         assertTrue(accept(graded("blocked", "P3", null), PROD));
         assertEquals(0, count("ops_patrol_assessment"));
         assertEquals(0, count("ops_patrol_delivery"));
@@ -148,20 +150,20 @@ class PatrolDecisionIntegrationTest extends PatrolWorkflowFixture {
 
     @Test void authorizationForTicketsAndAlertsIsIndependentAndShadowHasNoWrites() {
         mode(PatrolGradingSettings.Mode.SHADOW);
-        assertFalse(accept(report("shadow", "P1"), PROD));
+        assertFalse(accept(legacyReport("shadow", "P1"), PROD));
         assertEquals(0, count("ops_patrol_assessment"));
         assertEquals(0, count("ops_patrol_delivery"));
         assertEquals(0, count("pm_iteration_ticket"));
         mode(PatrolGradingSettings.Mode.LIVE);
         when(evidence.permits("denied", "f1", "TICKET")).thenReturn(false);
-        accept(report("denied", "P1"), PROD);
+        accept(report("denied", "P0"), PROD);
         assertEquals(0, count("pm_iteration_ticket"));
         assertFalse(active().ticketAllowed);
-        assertEquals(2, count("ops_patrol_delivery"));
+        assertEquals(3, count("ops_patrol_delivery"));
         when(evidence.permits("silent", "f1", "ALERT")).thenReturn(false);
         accept(report("silent", "P0"), TEST);
         assertEquals(1, count("pm_iteration_ticket"));
-        assertEquals(2, count("ops_patrol_delivery"));
+        assertEquals(3, count("ops_patrol_delivery"));
     }
 
     @Test void recoveryRequiresFreshMatchingEvidenceAndDoesNotCloseAnIncident() {

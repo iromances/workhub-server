@@ -680,9 +680,7 @@ class IterationTicketServiceTest {
         assertNull(t2.devOwner());
         assertNull(t2.introducer());
         assertEquals(1, t2.occurrenceCount());
-        verify(notifications, times(1)).createSystemNotification(any(), any(), any(), any(), any(), any(), any());
-        verify(notifications).createSystemNotification(eq("cairui"), eq("ITERATION_TICKET"), contains("巡检自动建单并指派给你"),
-                anyString(), eq("BL000001"), eq("PROD"), anyString());
+        verifyNoInteractions(notifications);
 
         // 同一轮次只摄取一次（事件键）
         var event = ArgumentCaptor.forClass(AgentEventEntity.class);
@@ -838,6 +836,8 @@ class IterationTicketServiceTest {
         // 另一张未完结工单照常累加
         assertEquals(new IterationTicketService.IngestResult(0, 1, 1, 0), service.ingestReport("run-3"));
         assertEquals(2, ticketBySignature("sig-repeat").getOccurrenceCount());
+        verify(agentMapper).insertEvent(argThat(event -> "run-3".equals(event.runId())
+                && !event.payloadJson().contains("sig-repeat") && event.payloadJson().contains("sig-again")));
 
         // 已上线的工单：问题再次出现时新建工单，轨迹注明「上线后再次发现」
         var released = ticketBySignature("sig-again");

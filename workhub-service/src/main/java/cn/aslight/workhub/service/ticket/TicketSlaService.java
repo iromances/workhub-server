@@ -25,9 +25,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 
 /**
- * REQ-8537152e 工单时限：按通报策略给工单写响应与解决到期时间；看门狗每分钟检查一次，
- * 响应超时（到期仍未确认）升级到备值班与业务负责人，解决超时升级到平台负责人。
- * 开关关闭或没有策略时不写到期时间、不升级，行为与现状一致。
+ * REQ-8537152e 按策略设置工单的响应与解决时限，看门狗每分钟检查一次。
+ * 普通工单响应超时通知备值班与业务负责人，解决超时通知平台负责人。
+ * 巡检工单保留升级记录，由巡检通知流程统一判断 P0 超时提醒。
  */
 @Service
 public class TicketSlaService {
@@ -101,7 +101,7 @@ public class TicketSlaService {
 
     /** 工单流转的站内信之外，通报策略含企微时把同一条提醒补发到企微机器人。 */
     public void sendTicketWecom(IterationTicketEntity ticket, String title, String content) {
-        if (!enabled()) return;
+        if (!enabled() || ticket.patrolOrigin()) return;
         NotifyPolicyEntity policy = policies.resolve(ticket.getBusinessLineCode(), ticket.getEnvironmentCode(), ticket.getSeverity());
         if (policy == null || !NotifyPolicyService.channels(policy).contains("WECOM")) return;
         sender.sendWecom(null, title, ticket.getTitle() + "：" + content);
@@ -141,7 +141,8 @@ public class TicketSlaService {
             } else {
                 return false;
             }
-            PatrolNoticeSender.Outcome outcome = notify(ticket, level, respond, now);
+            // 巡检的超时升级保留原记录。与等级无关的工单升级消息不能绕过 P0 提醒间隔。
+            PatrolNoticeSender.Outcome outcome = ticket.patrolOrigin() ? null : notify(ticket, level, respond, now);
             if (tickets.markEscalated(id, level, now) != 1) return false;
             logs.insert(new IterationTicketLogEntity(null, id, ACTION_ESCALATE, ticket.getStatus(), ticket.getStatus(),
                     SYSTEM_OPERATOR, escalationNote(ticket, respond, now, outcome), now));
@@ -183,6 +184,11 @@ public class TicketSlaService {
 
     private static String escalationNote(IterationTicketEntity ticket, boolean respond, LocalDateTime now,
                                          PatrolNoticeSender.Outcome outcome) {
+        if (ticket.patrolOrigin()) {
+            String cause = respond ? "响应超时：超过响应时限（" + ticket.getRespondDueAt() + " UTC）仍未确认"
+                    : "解决超时：超过解决时限（" + ticket.getResolveDueAt() + " UTC）仍未解决";
+            return cause + "，已记录升级，巡检工单不单独发送升级通知";
+        }
         String note = respond
                 ? "响应超时：超过响应时限（" + ticket.getRespondDueAt() + " UTC）仍未确认，已通知备值班与业务负责人"
                 : "解决超时：超过解决时限（" + ticket.getResolveDueAt() + " UTC）仍未解决，已通知平台负责人";

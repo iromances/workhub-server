@@ -58,6 +58,7 @@ public abstract class PatrolWorkflowFixture extends PatrolClosedLoopTestBase {
     protected PatrolAttemptMapper attempts;
     protected PatrolJournal journal;
     protected PatrolTicketProjection projection;
+    protected PatrolSeverityStandardService standards;
     protected PatrolEvaluation evaluation;
     protected PatrolDecisionService decisions;
     protected PatrolReportIntake intake;
@@ -132,12 +133,13 @@ public abstract class PatrolWorkflowFixture extends PatrolClosedLoopTestBase {
                     VALUES(?, '', ?, ?, 1, 'admin', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                     """, LINE, role.name(), user);
         }
-        evaluation = new PatrolEvaluation(new PatrolGradingService(), new PatrolClockService(new ChinaWorkdayCalendar()),
+        standards = installStandards();
+        evaluation = new PatrolEvaluation(new PatrolGradingService(standards), new PatrolClockService(new ChinaWorkdayCalendar()),
                 policies, roster, users, switches(true, true), configs);
-        journal = new PatrolJournal(store, deliveries, json, gates);
+        journal = new PatrolJournal(store, deliveries, json);
         projection = new PatrolTicketProjection(ticketMapper, ticketLogMapper, guard,
                 new cn.aslight.workhub.service.ticket.PatrolTicketAttribution(blame,
-                        new cn.aslight.workhub.service.system.DeveloperAccountMatcher(users), reportRows, json));
+                        new cn.aslight.workhub.service.system.DeveloperAccountMatcher(users), reportRows, json), stateMapper);
         when(agentAccess.allEnabledScopes()).thenReturn(List.of(PROD, TEST));
         when(permissions.requireActiveUser(anyString())).thenAnswer(call -> {
             var user = new SysUserEntity();
@@ -172,7 +174,7 @@ public abstract class PatrolWorkflowFixture extends PatrolClosedLoopTestBase {
         return service;
     }
 
-    protected ObjectNode report(String id, String severity) {
+    protected ObjectNode legacyReport(String id, String severity) {
         var r = json.createObjectNode().put("schemaVersion", 2).put("reportType", "INSPECTION").put("reportId", id);
         r.putArray("findings").addObject().put("key", "f1").put("domain", "SYSTEM_ALERT").put("signature", "disk")
                 .put("title", "演练磁盘").put("severity", severity).put("verificationStatus", "VERIFIED").put("disposition", "OPEN");
@@ -181,8 +183,17 @@ public abstract class PatrolWorkflowFixture extends PatrolClosedLoopTestBase {
         return r;
     }
 
+    protected ObjectNode report(String id, String severity) {
+        return graded(id, severity, switch (severity) {
+            case "P0" -> "CATASTROPHIC";
+            case "P1" -> "SEVERE";
+            case "P2" -> "MODERATE";
+            default -> null;
+        });
+    }
+
     protected ObjectNode graded(String id, String severity, String impact) {
-        var r = report(id, severity).put("schemaVersion", 3);
+        var r = legacyReport(id, severity).put("schemaVersion", 3);
         var risk = ((ObjectNode) r.at("/findings/0")).putObject("risk");
         risk.put("nature", impact == null ? "IMPROVEMENT" : "FAULT").putArray("evidenceKeys").add("e1");
         if (impact != null) risk.put("actualImpact", impact);

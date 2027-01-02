@@ -5,6 +5,7 @@ import cn.aslight.workhub.dao.ops.signal.SignalIncidentMapper;
 import cn.aslight.workhub.dao.project.BusinessLineMapper;
 import cn.aslight.workhub.model.agent.AgentRunEntity;
 import cn.aslight.workhub.model.agent.AgentScope;
+import cn.aslight.workhub.model.ops.PatrolSeverityStandard;
 import cn.aslight.workhub.model.ops.grading.*;
 import cn.aslight.workhub.model.ops.signal.SignalIncidentEntity;
 import cn.aslight.workhub.service.agent.FindingDecision;
@@ -50,7 +51,7 @@ public class PatrolDecisionService {
                           boolean ticket, boolean alert) {}
 
     @Transactional
-    public PatrolAssessment accept(Finding source, Instant now) {
+    public PatrolAssessment accept(Finding source, Instant now, PatrolSeverityStandard standard) {
         var known = store.event(source.key());
         if (known != null) return journal.read(known.stateJson());
         boolean restricted = source.scope() == null || source.signature() == null || source.signature().isBlank();
@@ -88,7 +89,10 @@ public class PatrolDecisionService {
         if (!newRound && a.ticketId != null && !source.ticket()) {
             return historyOnly(a, source, now, "来源无权改变当前整改，不覆盖已受理决定");
         }
-        if (!paused && !restore && source.input().verified() && source.ticket() && !restricted
+        var grade = restore ? null : evaluation.grade(source.input(), now, standard);
+        // 报告来源已核实不等于本次条款仍然有效。待核实项不能接管旧工单或恢复 P0 提醒。
+        boolean confirmed = grade != null && ranked(grade.currentSeverity());
+        if (!paused && confirmed && source.ticket() && !restricted
                 && a.ticketId == null && a.currentSeverity == null && a.handlingStatus != RECURRENCE) {
             a.ticketAllowed = true;
             projection.adopt(a);
@@ -131,7 +135,7 @@ public class PatrolDecisionService {
             if (a.currentSeverity == null) finish(a, OBSERVED, now);
             notice = source.alert() ? "RECOVERY" : null;
         } else {
-            if (source.outcome() == FindingDecision.Outcome.OPEN) {
+            if (confirmed && source.outcome() == FindingDecision.Outcome.OPEN) {
                 if (a.handlingStatus == AWAITING_CONFIRMATION || a.handlingStatus == RECHECKING) {
                     invalidateReview(a);
                     a.handlingStatus = PROCESSING;
@@ -140,7 +144,6 @@ public class PatrolDecisionService {
                 a.lastAnomalyAt = source.observedAt();
                 a.resolvedAt = null;
             }
-            var grade = evaluation.grade(source.input(), now);
             if (a.handlingStatus == RECURRENCE) {
                 a.grade = grade;
                 a.risk = source.input().risk();
@@ -163,8 +166,7 @@ public class PatrolDecisionService {
             a.alertAllowed = source.alert();
             a.ticketAllowed = source.ticket();
         }
-        boolean canProject = !paused && !restricted && source.ticket() && !restore && source.input().verified()
-                && a.grade != null && ranked(a.grade.currentSeverity()) && a.active();
+        boolean canProject = !paused && !restricted && source.ticket() && confirmed && a.active();
         if (canProject) {
             projection.write(a, "system", "REPORT", source.run(), !"P3".equals(a.currentSeverity),
                     source.incidentId() == null);
@@ -233,7 +235,8 @@ public class PatrolDecisionService {
         a.suggestedSeverity = grade.suggestedSeverity();
         a.grade = grade;
         a.evidenceRefs = grade.evidenceRefs();
-        a.verificationStatus = input.verified() ? "VERIFIED" : "UNVERIFIED";
+        a.verificationStatus = input.verified() && (ranked(grade.currentSeverity()) || grade.observation())
+                ? "VERIFIED" : "UNVERIFIED";
         if (grade.observation()) {
             if (prior == null) {
                 a.needsVerification = false;

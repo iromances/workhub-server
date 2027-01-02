@@ -8,6 +8,7 @@ import cn.aslight.workhub.model.ticket.IterationTicketEntity;
 import cn.aslight.workhub.model.ticket.TicketRecheckEntity;
 import cn.aslight.workhub.model.ticket.TicketRecheckModels.TriggerRequest;
 import cn.aslight.workhub.service.agent.AgentConversationService;
+import cn.aslight.workhub.service.notification.NotificationService;
 import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
 import cn.aslight.workhub.service.ops.patrol.PatrolCheckService;
 import cn.aslight.workhub.service.ops.signal.PatrolSignalTestBase;
@@ -36,6 +37,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -44,6 +46,7 @@ import static org.mockito.Mockito.when;
  * 巡检员工 agent-1（巡检员工甲）负责 BL000012，上级是 boss-1（巡检负责人）。当前时间 2026-12-19T02:00Z。
  */
 class TicketRecheckServiceTest extends PatrolSignalTestBase {
+    private final NotificationService notifications = org.mockito.Mockito.mock(NotificationService.class);
     private static final LocalDateTime T0 = LocalDateTime.of(2026, 12, 19, 2, 0);
     private static final String SIGNATURE = "3c1f" + "a".repeat(60);
     private static final String BOTH_ENVS = "[{\"businessLineCode\":\"" + LINE + "\",\"environmentCode\":\"" + ENV + "\"},"
@@ -391,7 +394,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void aResolvedVerifiedFindingPassesTheRecheckAndTellsTheCreator() {
+    void aResolvedVerifiedFindingPassesTheRecheckSilently() {
         TicketRecheckEntity recheck = startedRecheck(IterationTicketStateRules.PENDING_RELEASE);
         when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED", "TEST"));
         var report = findings(SIGNATURE, "RESOLVED", "VERIFIED");
@@ -404,12 +407,10 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         assertEquals(TicketRecheckService.RESOLVED, stored.getStatus(), "判为已解决：记录复查通过");
         assertEquals(T0, stored.getFinishedAt(), "通过时间就是这一轮的结束时间");
         assertEquals("原报错已清零：复查 24 小时日志，没有再出现", stored.getSummary());
-        assertEquals(T0, stored.getNotifiedAt());
+        assertNull(stored.getNotifiedAt());
         assertEquals(List.of("RECHECK:进入「待上线」，已起第 1 轮复查（巡检员工甲，TEST）", "RECHECK:第 1 轮复查（待上线）通过：原报错已清零"),
                 ticketLogs(recheck.getTicketId()));
-        verify(notifications).createSystemNotification(eq("creator"), eq("ITERATION_TICKET"), eq("[迭代工单] TK-11 复查通过（第 1 轮）"),
-                eq("支付网关回调超时：「待上线」的复查判定原问题已解决：原报错已清零。工单可以安排上线。"), eq(LINE), eq(ENV),
-                eq("TICKET_RECHECK:" + recheck.getId() + ":creator"));
+        verifyNoInteractions(notifications);
         var view = service.view(recheck.getTicketId());
         assertEquals(1, view.count());
         assertEquals(T0, view.passedAt());
@@ -418,7 +419,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         // 重复触发与对账并发都是幂等的
         service.afterTurn("run-1");
         service.reconcile();
-        verify(notifications, times(1)).createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+        verifyNoInteractions(notifications);
     }
 
     @Test
@@ -438,8 +439,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         assertEquals("巡检负责人", proposal.getProposedBy());
         assertEquals(List.of("RECHECK:进入「已上线」，已起第 1 轮复查（巡检员工甲，PROD）", "RECHECK:第 1 轮复查（已上线）通过：原报错已清零",
                 "RECHECK:结案后已起草应检项提议 " + expectedCode(SIGNATURE) + "（停用，人在应检清单里确认后才生效）"), ticketLogs(recheck.getTicketId()));
-        verify(notifications).createSystemNotification(eq("creator"), eq("ITERATION_TICKET"), eq("[迭代工单] TK-11 复查通过（第 1 轮）"),
-                eq("支付网关回调超时：「已上线」的复查判定原问题已解决：原报错已清零。已起草应检项提议，待确认。"), eq(LINE), eq(ENV), anyString());
+        verifyNoInteractions(notifications);
         assertTrue(service.view(recheck.getTicketId()).backflowProposed());
     }
 
@@ -474,7 +474,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
     }
 
     @Test
-    void anUnresolvedFindingIsRecordedAndTheResponsiblePeopleAreNotified() {
+    void anUnresolvedFindingIsRecordedWithoutSeparateNotifications() {
         TicketRecheckEntity recheck = startedRecheck(IterationTicketStateRules.RELEASED);
         when(agentMapper.findRun("run-1")).thenReturn(run("run-1", "COMPLETED"));
         ObjectNode report = findings(SIGNATURE, "OPEN", "VERIFIED");
@@ -486,14 +486,9 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         TicketRecheckEntity stored = recheckMapper.findById(recheck.getId());
         assertEquals(TicketRecheckService.UNRESOLVED, stored.getStatus(), "判为未解决：记录");
         assertEquals("线上仍有超时：上线后 10 分钟又出现 40 次", stored.getSummary());
-        assertEquals(T0, stored.getNotifiedAt());
-        assertTrue(ticketLogs(recheck.getTicketId()).getLast().contains("第 1 轮复查（已上线）未解决：线上仍有超时：上线后 10 分钟又出现 40 次，已通知责任人"));
-        // 责任人：研发负责人、上线负责人、建单人
-        for (String user : List.of("dev-1", "ops-1", "creator")) {
-            verify(notifications).createSystemNotification(eq(user), eq("ITERATION_TICKET"), eq("[迭代工单] TK-11 复查未解决（第 1 轮）"),
-                    contains("「已上线」的复查判定原问题仍未解决：线上仍有超时"), eq(LINE), eq(ENV), eq("TICKET_RECHECK:" + recheck.getId() + ":" + user));
-        }
-        verify(notifications, times(3)).createSystemNotification(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+        assertNull(stored.getNotifiedAt());
+        assertTrue(ticketLogs(recheck.getTicketId()).getLast().contains("第 1 轮复查（已上线）未解决：线上仍有超时：上线后 10 分钟又出现 40 次"));
+        verifyNoInteractions(notifications);
         var view = service.view(recheck.getTicketId());
         assertNull(view.passedAt(), "没有通过");
         assertNull(view.recoveredAt());
@@ -520,8 +515,7 @@ class TicketRecheckServiceTest extends PatrolSignalTestBase {
         TicketRecheckEntity stored = recheckMapper.findById(first.getId());
         assertEquals(TicketRecheckService.FAILED, stored.getStatus());
         assertEquals("复查报告没有覆盖工单的签名", stored.getFailureReason());
-        verify(notifications).createSystemNotification(eq("creator"), eq("ITERATION_TICKET"), eq("[迭代工单] TK-11 复查没有完成（第 1 轮）"),
-                contains("复查报告没有覆盖工单的签名"), eq(LINE), eq(ENV), anyString());
+        verifyNoInteractions(notifications);
 
         TicketRecheckEntity second = startedRecheck(IterationTicketStateRules.RELEASED);
         when(agentMapper.findRun("run-2")).thenReturn(run("run-2", "COMPLETED"));

@@ -16,7 +16,8 @@ import java.util.List;
 public interface NotifyPolicyMapper {
     String COLUMNS = """
             id, business_line_code, environment_code, severity, channels,
-            respond_minutes, resolve_minutes, suppress_hours, target_type, progress_minutes, calendar_version, policy_version, created_by, created_at, updated_at
+            respond_minutes, resolve_minutes, suppress_hours, target_type, progress_minutes, overdue_reminder_minutes,
+            calendar_version, policy_version, created_by, created_at, updated_at
             """;
 
     @Select("<script>SELECT " + COLUMNS + """
@@ -47,10 +48,12 @@ public interface NotifyPolicyMapper {
     @Insert("""
             INSERT INTO ops_patrol_notify_policy(
               business_line_code, environment_code, severity, channels,
-              respond_minutes, resolve_minutes, suppress_hours, target_type, progress_minutes, calendar_version, policy_version, created_by, created_at, updated_at
+              respond_minutes, resolve_minutes, suppress_hours, target_type, progress_minutes, overdue_reminder_minutes,
+              calendar_version, policy_version, created_by, created_at, updated_at
             ) VALUES (
               #{businessLineCode}, #{environmentCode}, #{severity}, #{channels},
-              #{respondMinutes}, #{resolveMinutes}, #{suppressHours}, #{targetType}, #{progressMinutes}, #{calendarVersion}, 1, #{createdBy}, #{createdAt}, #{updatedAt}
+              #{respondMinutes}, #{resolveMinutes}, #{suppressHours}, #{targetType}, #{progressMinutes}, #{overdueReminderMinutes},
+              #{calendarVersion}, 1, #{createdBy}, #{createdAt}, #{updatedAt}
             )
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
@@ -67,6 +70,7 @@ public interface NotifyPolicyMapper {
                    resolve_minutes = #{resolveMinutes},
                    suppress_hours = #{suppressHours},
                    target_type = #{targetType}, progress_minutes = #{progressMinutes},
+                   overdue_reminder_minutes = #{overdueReminderMinutes},
                    calendar_version = #{calendarVersion}, policy_version = COALESCE(policy_version, 0) + 1,
                    updated_at = #{updatedAt}
              WHERE id = #{id}

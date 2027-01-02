@@ -173,7 +173,8 @@ public class PatrolQueryService {
         var delivered = linked.isEmpty() ? Set.<Long>of() : Set.copyOf(store.delivered(linked));
         var bases = bySignal || q.ticketId() != null ? severityBases(assessments, viewer) : Map.<Long, SeverityBasis>of();
         var items = assessments.stream().map(a -> item(a, viewer, delivered.contains(a.id), bases.get(a.id))).toList();
-        return new Page(total, items, counts, at, PatrolClockService.ZONE.getId(), PatrolGradingService.VERSION, settings.mode().name());
+        return new Page(total, items, counts, at, PatrolClockService.ZONE.getId(),
+                evaluation.currentStandard().version(), settings.effectiveMode().name());
     }
 
     private Item item(PatrolAssessment a, PatrolAccess.Viewer viewer, boolean delivered, SeverityBasis basis) {

@@ -7,7 +7,7 @@ import cn.aslight.workhub.model.ops.grading.PatrolAssessment;
 import cn.aslight.workhub.model.ops.grading.PatrolDelivery;
 import cn.aslight.workhub.service.notification.NotificationService;
 import cn.aslight.workhub.service.ops.ClosedLoopSwitches;
-import cn.aslight.workhub.service.ops.NotifyPolicyService;
+import cn.aslight.workhub.service.ops.PatrolNotifications;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -19,11 +19,10 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
-import java.util.List;
+import java.time.ZoneOffset;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-
-import static cn.aslight.workhub.model.ops.grading.PatrolGrade.urgent;
 
 /** 先以独立短事务认领，外部调用不持锁。超时或发送后失联的租约一律进入待人工核对。 */
 @Service
@@ -32,28 +31,26 @@ public class PatrolDeliveryService {
     private static final int[] RETRY_MINUTES = {1, 5, 15};
     private final PatrolDeliveryMapper deliveries;
     private final PatrolAssessmentMapper store;
-    private final PatrolAccess access;
+    private final PatrolEvaluation evaluation;
     private final NotificationService notifications;
     private final WecomRobotMessageSender wecom;
     private final PatrolGradingSettings settings;
     private final ClosedLoopSwitches switches;
-    private final NotifyPolicyService policies;
     private final TransactionTemplate tx;
     private final ObjectMapper json;
     private Clock clock = Clock.systemUTC();
 
     public PatrolDeliveryService(PatrolDeliveryMapper deliveries, PatrolAssessmentMapper store, NotificationService notifications,
                                  WecomRobotMessageSender wecom, PatrolGradingSettings settings, ClosedLoopSwitches switches,
-                                 NotifyPolicyService policies, PatrolAccess access, PlatformTransactionManager manager,
+                                 PatrolEvaluation evaluation, PlatformTransactionManager manager,
                                  ObjectMapper json) {
-        this.access = access;
+        this.evaluation = evaluation;
         this.deliveries = deliveries;
         this.store = store;
         this.notifications = notifications;
         this.wecom = wecom;
         this.settings = settings;
         this.switches = switches;
-        this.policies = policies;
         this.tx = new TransactionTemplate(manager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.json = json;
@@ -103,11 +100,6 @@ public class PatrolDeliveryService {
             var result = send(work);
             var now = LocalDateTime.now(clock);
             tx.executeWithoutResult(status -> finish(work, result, now));
-            if (urgent(work.row.severity()) && work.row.attemptCount() == 1
-                    && (result == Result.UNKNOWN || result == Result.FAILED) && !"BACKUP".equals(work.row.kind())) {
-                var backups = tx.execute(status -> deliveries.forEvent(work.row.eventId()));
-                if (backups != null) backups.forEach(this::dispatch);
-            }
         } catch (RuntimeException ex) {
             log.warn("Patrol delivery interrupted. id={}, type={}", id, ex.getClass().getSimpleName());
         }
@@ -117,74 +109,74 @@ public class PatrolDeliveryService {
         if (deliveries.lockAssessment(id) == null) return null;
         var row = deliveries.lock(id);
         if (row == null || !Set.of("PENDING", "RETRY", "SENDING").contains(row.status())) return null;
-        var event = store.eventById(row.eventId());
-        var state = json.readValue(event.stateJson(), PatrolAssessment.class);
+        var current = json.readValue(store.find(row.assessmentId()).stateJson(), PatrolAssessment.class);
         if ("SENDING".equals(row.status())) {
-            if (!row.leaseUntil().isAfter(now)) finish(new Work(row, state), Result.UNKNOWN, now);
+            if (!row.leaseUntil().isAfter(now)) finish(new Work(row, current), Result.UNKNOWN, now);
             return null;
         }
-        boolean restricted = state.restricted() && "SCOPE_REVIEW".equals(row.kind()) && "INBOX".equals(row.channel());
-        if (row.nextAttemptAt().isAfter(now) || !restricted && !settings.live(state.businessLineCode, state.environmentCode)) return null;
-        if (List.of("ALERT", "WARNING").contains(row.kind()) && deliveries.unsettled(row) != 0) return null;
+        if (row.nextAttemptAt().isAfter(now)) return null;
+        if (!current.restricted() && !settings.live(current.businessLineCode, current.environmentCode)) return null;
+        boolean allowed = allowed(row, current, now);
+        // 某一渠道上笔回执不明时，只静默该目标，不能留一条永久待发阻塞其他渠道。
+        if (allowed && "REMINDER".equals(row.kind()) && deliveries.unsettled(row) != 0) allowed = false;
         String token = UUID.randomUUID().toString();
         if (deliveries.claim(id, now, token, now.plusMinutes(2)) != 1) return null;
-        var work = new Work(deliveries.lock(id), state);
-        if (restricted) {
-            var current = json.readValue(store.find(row.assessmentId()).stateJson(), PatrolAssessment.class);
-            if (current.active() && current.restricted() && current.alertAllowed && access.canReviewScope(row.target())) return work;
-            finish(work, Result.CANCELLED, now);
-            return null;
+        var work = new Work(deliveries.lock(id), current);
+        if (allowed) return work;
+        finish(work, Result.CANCELLED, now);
+        return null;
+    }
+
+    /** 首次消费、重试与人工重发都重新检查当前状态和当前渠道，只能缩小原事件的接收范围。 */
+    private boolean allowed(PatrolDelivery row, PatrolAssessment a, LocalDateTime now) {
+        if (!"P0".equals(row.severity()) || !Set.of("ALERT", "UPGRADE", "REMINDER").contains(row.kind())
+                || !PatrolJournal.eligible(a)) return false;
+        var event = store.eventById(row.eventId());
+        if (event == null) return false;
+        if (a.p0NoticeVersion == null) {
+            var prior = deliveries.previousP0(a.id);
+            if (prior == null || prior.version() != event.version() || "REMINDER".equals(row.kind())
+                    || !PatrolJournal.eligible(json.readValue(event.stateJson(), PatrolAssessment.class))) return false;
+        } else if (!Objects.equals(a.p0NoticeVersion, event.version())) return false;
+        evaluation.refresh(a);
+        if (!a.route.channels().contains(row.channel())) return false;
+        if ("INBOX".equals(row.channel()) && !a.route.recipients().contains(row.target())) return false;
+        if ("REMINDER".equals(row.kind())) {
+            var at = now.toInstant(ZoneOffset.UTC);
+            if (!switches.ticketSla() || event.beforeJson() == null || !PatrolDeadline.overdueForNotice(a, at)) return false;
+            var previous = json.readValue(event.beforeJson(), PatrolAssessment.class);
+            if (previous.lastP0NoticeAt != null && at.isBefore(
+                    PatrolNotifications.nextReminder(previous.lastP0NoticeAt, PatrolJournal.interval(a)))) return false;
         }
-        if (!state.alertAllowed || state.restricted() || state.route == null
-                || List.of("WARNING", "ALERT").contains(row.kind()) && row.severity() != null
-                && deliveries.recent(row.assessmentId(), row.channel(), row.target(), row.severity(),
-                        now.minusHours(state.route.suppressHours())) > 0) {
-            finish(work, Result.CANCELLED, now);
-            return null;
-        }
-        return work;
+        return true;
     }
 
     private Result send(Work work) {
         var row = work.row;
         var a = work.state;
         String kind = switch (row.kind()) {
-            case "WARNING" -> "待核实";
-            case "RECOVERY" -> "已核实恢复";
-            case "BACKUP" -> "紧急投递异常";
-            case "REMINDER" -> "处置提醒";
-            case "POSTMORTEM_DUE" -> "待补充复盘";
-            case "EXPIRED" -> "措施失效";
+            case "REMINDER" -> "处置超时";
             case "UPGRADE" -> "风险升级";
-            case "RETURN" -> "复查退回";
             default -> "巡检处置";
         };
-        String title = "[" + kind + "] " + (row.severity() == null ? "" : row.severity() + " ")
-                + a.businessLineCode + "/" + a.environmentCode + " #" + a.id;
-        String detail = "处置 " + a.id + "，" + PatrolJournal.limit(a.title, 160)
+        String title = "[" + kind + "] P0 " + a.businessLineCode + "/" + a.environmentCode + " #" + a.id;
+        String content = "处置 " + a.id + "，" + PatrolJournal.limit(a.title, 160)
                 + (a.grade != null && a.grade.immediate() && a.startedAt == null ? "。立即行动，最晚启动 " + a.grade.latestStartAt() : "")
                 + (a.owner == null ? "。待认领" : "。责任人 " + a.owner)
                 + (a.verifyDueAt == null ? "" : "。请于 " + a.verifyDueAt + " 前核实")
                 + (a.nextAction == null ? "" : "。下一步 " + PatrolJournal.limit(a.nextAction, 200));
-        String content = "POSTMORTEM_DUE".equals(row.kind())
-                ? "处置 #" + a.id + " 已结案，请补充复盘记录和防复发措施。" : detail;
         if ("INBOX".equals(row.channel())) {
-            boolean restricted = "SCOPE_REVIEW".equals(row.kind());
             try {
                 tx.executeWithoutResult(status -> notifications.createSystemNotification(row.target(), "PATROL_NOTICE",
-                        restricted ? "巡检归属待核对" : title,
-                        restricted ? "请在巡检中心核对处置 #" + a.id + " 的业务线、环境和签名。" : content,
-                        restricted ? null : a.businessLineCode, restricted ? null : a.environmentCode, "PATROL_DELIVERY:" + row.id()));
+                        title, content, a.businessLineCode, a.environmentCode, "PATROL_DELIVERY:" + row.id()));
                 return Result.SENT;
             } catch (RuntimeException failure) {
                 // 本地通知按 delivery ID 唯一，即使提交结果丢失，重试仍不会重复插入。
                 return Result.FAILED;
             }
         }
-        if (!"WECOM".equals(row.channel()) || row.severity() == null || "P3".equals(row.severity())) return Result.CANCELLED;
+        if (!"WECOM".equals(row.channel())) return Result.CANCELLED;
         try {
-            var policy = tx.execute(status -> policies.resolve(a.businessLineCode, a.environmentCode, row.severity()));
-            if (policy == null || !NotifyPolicyService.channels(policy).contains("WECOM")) return Result.CANCELLED;
             var sent = wecom.send("## " + title + "\n" + content);
             return sent.sent() ? Result.SENT : sent.errcode() == -1 ? Result.UNKNOWN : Result.FAILED;
         } catch (IllegalArgumentException missingConfig) {
@@ -204,13 +196,7 @@ public class PatrolDeliveryService {
             case UNKNOWN -> "发送结果未知，须人工核对";
             case CANCELLED -> "已静默或不再符合渠道授权";
         };
-        if (deliveries.complete(row.id(), row.leaseToken(), retry ? "RETRY" : result.name(), receipt,
-                next, result == Result.SENT ? now : null, now) != 1) return;
-        if (!urgent(row.severity()) || row.attemptCount() != 1 || Set.of("BACKUP", "RECOVERY", "POSTMORTEM_DUE").contains(row.kind())
-                || result != Result.UNKNOWN && result != Result.FAILED || !work.state.route.channels().contains("INBOX")) return;
-        for (String name : work.state.route.backups()) {
-            deliveries.backup(new PatrolDelivery(null, row.eventId(), row.assessmentId(), "INBOX", name, "BACKUP",
-                    row.severity(), "PENDING", 0, now, null, null, null, null, now, now));
-        }
+        deliveries.complete(row.id(), row.leaseToken(), retry ? "RETRY" : result.name(), receipt,
+                next, result == Result.SENT ? now : null, now);
     }
 }

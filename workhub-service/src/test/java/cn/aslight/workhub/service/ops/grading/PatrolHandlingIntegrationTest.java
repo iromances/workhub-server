@@ -79,8 +79,8 @@ class PatrolHandlingIntegrationTest extends PatrolWorkflowFixture {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
-            "REPEATED_DEBIT_ONGOING,P0,F01,fund", "ACCOUNTING_ERROR,P1,F02,fund",
-            "SENSITIVE_LEAK,P1,F02,data", "IRREVERSIBLE_DATA_LOSS,P0,F01,data"
+            "REPEATED_DEBIT_ONGOING,P0,P0-03,fund", "ACCOUNTING_ERROR,P1,P1-04,fund",
+            "SENSITIVE_LEAK,P0,P0-06,data", "IRREVERSIBLE_DATA_LOSS,P0,P0-05,data"
     })
     void forcedFactsRequireAuthorizedVerificationAndReachTheSpecialist(String fact, String level, String rule, String specialist) {
         var r = graded("forced", "P3", "MINOR");
@@ -107,7 +107,8 @@ class PatrolHandlingIntegrationTest extends PatrolWorkflowFixture {
         assertEquals(rule, approved.grade.matchedRules().getFirst().rule());
         assertTrue(approved.route.recipients().contains(specialist));
         assertEquals(level, ticketMapper.findById(approved.ticketId).getSeverity());
-        assertEquals(1, deliveries.list(approved.id).stream().filter(d -> specialist.equals(d.target())).count());
+        assertEquals("P0".equals(level) ? 1 : 0,
+                deliveries.list(approved.id).stream().filter(d -> specialist.equals(d.target())).count());
         var untrusted = command(approved, "VERIFY").put("reason", "撤销").put("observedAt", clock.instant().toString());
         untrusted.putArray("evidenceRefs").add("e1");
         untrusted.set("risk", graded("weaker", "P3", "MINOR").at("/findings/0/risk"));

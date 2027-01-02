@@ -14,6 +14,7 @@ public class NotifyPolicyEntity {
     private Integer suppressHours;
     private String targetType;
     private Integer progressMinutes;
+    private Integer overdueReminderMinutes;
     private String calendarVersion;
     private Long policyVersion;
     private String createdBy;
@@ -40,6 +41,8 @@ public class NotifyPolicyEntity {
     public void setTargetType(String targetType) { this.targetType = targetType; }
     public Integer getProgressMinutes() { return progressMinutes; }
     public void setProgressMinutes(Integer progressMinutes) { this.progressMinutes = progressMinutes; }
+    public Integer getOverdueReminderMinutes() { return overdueReminderMinutes; }
+    public void setOverdueReminderMinutes(Integer overdueReminderMinutes) { this.overdueReminderMinutes = overdueReminderMinutes; }
     public String getCalendarVersion() { return calendarVersion; }
     public void setCalendarVersion(String calendarVersion) { this.calendarVersion = calendarVersion; }
     public Long getPolicyVersion() { return policyVersion; }

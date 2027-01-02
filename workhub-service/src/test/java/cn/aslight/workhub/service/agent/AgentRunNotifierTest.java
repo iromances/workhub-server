@@ -39,19 +39,19 @@ class AgentRunNotifierTest {
     @Test
     void findingsCoveredByANotifyPolicyAreRoutedAndAudited() {
         var routing = routingEnabled();
-        when(routing.covers("BL000001", "PROD", "P1")).thenReturn(true);
-        when(routing.alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"), any()))
+        when(routing.covers("BL000001", "PROD", "P0")).thenReturn(true);
+        when(routing.alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"), any(), any()))
                 .thenReturn(new PatrolAlertRouting.Result(true, 2, "SENT",
                         "值班人不是平台启用的用户，已退回业务线成员：ghost"));
         stubRun("COMPLETED", List.of(scope));
         stubAgent();
-        stubReport(finding("P1", "VERIFIED", "OPEN"));
+        stubReport(finding("P0", "VERIFIED", "OPEN"));
 
         notifier.notifyCompletion("run-1");
 
         // 员工名取员工定义的名称；收件人与渠道由策略决定，不看员工配置
-        verify(routing).alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"),
-                argThat(node -> "f-P1-VERIFIED-OPEN".equals(node.path("key").asText())));
+        verify(routing).alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"), any(),
+                argThat(node -> "f-P0-VERIFIED-OPEN".equals(node.path("key").asText())));
         verify(mapper).insertAudit(anyString(), eq("RUN"), eq("run-1"), eq("NOTIFIED"), eq("agent-runtime"),
                 contains("\"routed\":true"), any());
         // 收件人没有按值班表解析：原因写进“已通知”审计
@@ -64,7 +64,7 @@ class AgentRunNotifierTest {
     void suppressedAlertsAreNotAuditedAsNotifiedButTheRunIsStillMarked() {
         var routing = routingEnabled();
         when(routing.covers(anyString(), anyString(), anyString())).thenReturn(true);
-        when(routing.alert(anyString(), anyString(), anyString(), anyString(), any()))
+        when(routing.alert(anyString(), anyString(), anyString(), anyString(), any(), any()))
                 .thenReturn(new PatrolAlertRouting.Result(false, 0, "SKIPPED", null));
         stubRun("COMPLETED", List.of(scope));
         stubAgent();
@@ -72,7 +72,7 @@ class AgentRunNotifierTest {
 
         notifier.notifyCompletion("run-1");
 
-        // 静默期内没发出去：不记“已通知”审计，但本轮仍打上已处理标记
+        // 同一轮重复报告保持静默：不记“已通知”审计，但本轮仍打上已处理标记
         verify(mapper, never()).insertAudit(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any());
         assertEquals("report:notified", capturedMarker().eventKey());
     }
@@ -88,8 +88,8 @@ class AgentRunNotifierTest {
 
         notifier.notifyCompletion("run-1");
 
-        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any());
-        verify(routing, never()).recover(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).recover(anyString(), anyString(), any(), any());
         verify(mapper, never()).insertAudit(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any());
         assertEquals("report:notified", capturedMarker().eventKey());
     }
@@ -98,8 +98,6 @@ class AgentRunNotifierTest {
     void unverifiedFindingsAreNotRoutedAndOnlyVerifiedResolvedOnesRecover() {
         var routing = routingEnabled();
         when(routing.covers(anyString(), anyString(), anyString())).thenReturn(true);
-        when(routing.recover(anyString(), anyString(), anyString(), anyString(), any(), any()))
-                .thenReturn(true);
         stubRun("COMPLETED", List.of(scope));
         stubAgent();
         stubReport(finding("P0", "UNVERIFIED", "OPEN"), finding("P0", "UNVERIFIED", "RESOLVED"),
@@ -107,10 +105,10 @@ class AgentRunNotifierTest {
 
         notifier.notifyCompletion("run-1");
 
-        // 只有“已核实且判定已解决”的发恢复通知；未核实的既不通报也不恢复
-        verify(routing, times(1)).recover(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"),
+        // 只有已核实的解决证据才会关闭通报状态
+        verify(routing, times(1)).recover(eq("BL000001"), eq("PROD"),
                 argThat(node -> "f-P1-VERIFIED-RESOLVED".equals(node.path("key").asText())), eq(AT));
-        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any());
+        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any(), any());
     }
 
     /** 没有明确业务线的轮次（范围为空）无从按策略路由：不碰路由器，只打标记。 */
@@ -125,8 +123,8 @@ class AgentRunNotifierTest {
 
         // 只问到开关是否打开；不判定策略、不通报、不恢复
         verify(routing, never()).covers(anyString(), anyString(), anyString());
-        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any());
-        verify(routing, never()).recover(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).recover(anyString(), anyString(), any(), any());
         verify(mapper, never()).insertAudit(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any());
         assertEquals("report:notified", capturedMarker().eventKey());
     }
@@ -142,8 +140,8 @@ class AgentRunNotifierTest {
         notifier.notifyCompletion("run-1");
 
         verify(routing, never()).covers(anyString(), anyString(), anyString());
-        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any());
-        verify(routing, never()).recover(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).recover(anyString(), anyString(), any(), any());
         verify(mapper, never()).insertAudit(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(), any());
         assertEquals("report:notified", capturedMarker().eventKey());
     }
@@ -180,15 +178,16 @@ class AgentRunNotifierTest {
     void routingFailureIsAuditedAndDoesNotBreakTheOtherFindings() {
         var routing = routingEnabled();
         when(routing.covers(anyString(), anyString(), anyString())).thenReturn(true);
-        when(routing.alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"),
-                argThat(node -> "f-P1-VERIFIED-OPEN".equals(node.path("key").asText()))))
+        when(routing.alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"), any(),
+                argThat(node -> "first-P0".equals(node.path("key").asText()))))
                 .thenThrow(new IllegalStateException("策略表不可用"));
-        when(routing.alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"),
+        when(routing.alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"), any(),
                 argThat(node -> "f-P0-VERIFIED-OPEN".equals(node.path("key").asText()))))
                 .thenReturn(new PatrolAlertRouting.Result(true, 1, "SKIPPED", null));
         stubRun("COMPLETED", List.of(scope));
         stubAgent();
-        stubReport(finding("P1", "VERIFIED", "OPEN"), finding("P0", "VERIFIED", "OPEN"));
+        stubReport(finding("P0", "VERIFIED", "OPEN").put("key", "first-P0").put("signature", "sig-first"),
+                finding("P0", "VERIFIED", "OPEN"));
 
         assertDoesNotThrow(() -> notifier.notifyCompletion("run-1"));
 
@@ -204,7 +203,7 @@ class AgentRunNotifierTest {
     void findingsDeniedByTheCollaborationEffectGateAreNotRouted() {
         var routing = routingEnabled();
         when(routing.covers(anyString(), anyString(), anyString())).thenReturn(true);
-        when(routing.alert(anyString(), anyString(), anyString(), anyString(), any()))
+        when(routing.alert(anyString(), anyString(), anyString(), anyString(), any(), any()))
                 .thenReturn(new PatrolAlertRouting.Result(true, 1, "SENT", null));
         var evidence = mock(PatrolEvidence.class);
         when(evidence.permits("run-1", "f-P0-VERIFIED-OPEN", "ALERT")).thenReturn(true);
@@ -216,9 +215,9 @@ class AgentRunNotifierTest {
 
         notifier.notifyCompletion("run-1");
 
-        verify(routing, times(1)).alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"),
+        verify(routing, times(1)).alert(eq("run-1"), eq("巡检助手"), eq("BL000001"), eq("PROD"), any(),
                 argThat(node -> "f-P0-VERIFIED-OPEN".equals(node.path("key").asText())));
-        verify(routing, never()).recover(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).recover(anyString(), anyString(), any(), any());
         verify(evidence, never()).receipt(eq("run-1"), eq("f-P1-VERIFIED-OPEN"), anyString(), anyString(), any());
         verify(evidence).receipt(eq("run-1"), eq("f-P0-VERIFIED-OPEN"), eq("INBOX"), eq("SENT"), any());
         verify(evidence).receipt(eq("run-1"), eq("f-P0-VERIFIED-OPEN"), eq("WECOM"), eq("SENT"), any());
@@ -238,7 +237,7 @@ class AgentRunNotifierTest {
                 "report:notified", 2, "REPORT_NOTIFIED", "{}", "agent-runtime", AT));
         notifier.notifyCompletion("run-1");
 
-        verify(routing, times(1)).alert(anyString(), anyString(), anyString(), anyString(), any());
+        verify(routing, times(1)).alert(anyString(), anyString(), anyString(), anyString(), any(), any());
     }
 
     @Test
@@ -261,7 +260,7 @@ class AgentRunNotifierTest {
         ticket.setSeverity("P0");
         when(tickets.findActivePatrol("BL000001", "PROD", signature)).thenReturn(ticket);
         notifier.notifyCompletion("run-1");
-        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any());
+        verify(routing, never()).alert(anyString(), anyString(), anyString(), anyString(), any(), any());
         assertEquals("report:notified", capturedMarker().eventKey());
     }
 
@@ -279,7 +278,7 @@ class AgentRunNotifierTest {
         when(mapper.findEventByKey("run-1", "report:notification-claimed")).thenReturn(new AgentEventEntity("claim",
                 "run-1", "report:notification-claimed", 2, "REPORT_NOTIFICATION_CLAIMED", "{}", "agent-runtime", AT));
         notifier.notifyCompletion("run-1");
-        verify(routing, never()).recover(anyString(), anyString(), anyString(), anyString(), any(), any());
+        verify(routing, never()).recover(anyString(), anyString(), any(), any());
     }
 
     private PatrolAlertRouting routingEnabled() {

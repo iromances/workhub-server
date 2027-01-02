@@ -1,5 +1,6 @@
 package cn.aslight.workhub.model.ops;
 
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -20,7 +21,17 @@ public record NotifyPolicyRequest(
         @Min(value = 1, message = "静默小时数必须在 1 到 2160 之间") @Max(value = 2160, message = "静默小时数必须在 1 到 2160 之间") Integer suppressHours,
         @Pattern(regexp = "CONTROL|FIX|SUBMIT|PLAN") String targetType,
         @Min(1) @Max(1440) Integer progressMinutes,
-        @Pattern(regexp = "CN-2026") String calendarVersion) {
+        @Pattern(regexp = "CN-2026") String calendarVersion,
+        @Min(value = 1, message = "超时提醒间隔应为 1 至 1440 分钟")
+        @Max(value = 1440, message = "超时提醒间隔应为 1 至 1440 分钟")
+        @Digits(integer = 4, fraction = 0, message = "超时提醒间隔必须是整数分钟") Number overdueReminderMinutes) {
+    public NotifyPolicyRequest(String businessLineCode, String environmentCode, String severity, List<String> channels,
+                               Integer respondMinutes, Integer resolveMinutes, Integer suppressHours,
+                               String targetType, Integer progressMinutes, String calendarVersion) {
+        this(businessLineCode, environmentCode, severity, channels, respondMinutes, resolveMinutes, suppressHours,
+                targetType, progressMinutes, calendarVersion, null);
+    }
+
     public NotifyPolicyRequest(String businessLineCode, String environmentCode, String severity, List<String> channels,
                                Integer respondMinutes, Integer resolveMinutes, Integer suppressHours) {
         this(businessLineCode, environmentCode, severity, channels, respondMinutes, resolveMinutes, suppressHours,

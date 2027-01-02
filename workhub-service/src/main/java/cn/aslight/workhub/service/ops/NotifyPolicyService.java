@@ -23,8 +23,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * REQ-8537152e 通报策略：按业务线（或「全部业务线」）、环境（或「全部环境」）、级别配置渠道、响应与解决时限、静默小时数。
- * 查找时沿四档范围从具体到宽泛回退，见 {@link PatrolScopes}；都没有时由调用方沿用员工现有的预警配置。
+ * REQ-8537152e 通报策略：按业务线（或「全部业务线」）、环境（或「全部环境」）、级别配置渠道、处置时限与 P0 超时提醒间隔。
+ * 查找时沿四档范围从具体到宽泛回退，见 {@link PatrolScopes}。处置目标与 P0 提醒间隔独立。
  */
 @Service
 public class NotifyPolicyService {
@@ -171,7 +171,8 @@ public class NotifyPolicyService {
                 entity.getEnvironmentCode(), entity.getSeverity(), channels(entity),
                 entity.getRespondMinutes(), entity.getResolveMinutes(), entity.getSuppressHours(),
                 entity.getCreatedBy(), entity.getCreatedAt(), entity.getUpdatedAt(),
-                entity.getTargetType(), entity.getProgressMinutes(), entity.getCalendarVersion(), entity.getPolicyVersion());
+                entity.getTargetType(), entity.getProgressMinutes(), entity.getCalendarVersion(), entity.getPolicyVersion(),
+                entity.getOverdueReminderMinutes());
     }
 
     /** 配置可以用的业务线编码：「全部业务线」，或一条存在且启用的业务线。 */
@@ -231,6 +232,13 @@ public class NotifyPolicyService {
             throw new IllegalArgumentException("工作日历未确认");
         }
         entity.setTargetType(request.targetType());
+        // 保留 JSON 原始数值到校验完成，避免小数反序列化为 Integer 时直接截断。
+        Number reminder = request.overdueReminderMinutes();
+        if (reminder != null && (reminder.doubleValue() != reminder.intValue()
+                || reminder.intValue() < 1 || reminder.intValue() > 1440)) {
+            throw new IllegalArgumentException("超时提醒间隔应为 1 至 1440 分钟");
+        }
+        entity.setOverdueReminderMinutes("P0".equals(entity.getSeverity()) && reminder != null ? reminder.intValue() : null);
         entity.setProgressMinutes(request.progressMinutes());
         entity.setCalendarVersion(request.calendarVersion());
     }

@@ -135,6 +135,8 @@ class SignalTurnPromptTest extends PatrolSignalTestBase {
             assertTrue(prompt.contains("只能命中各级 rules 中列出的条款"));
             assertFalse(prompt.contains("P0-04") || prompt.contains("docs/"), "当前条款来自标准服务，不能在提示词里写死");
             assertTrue(prompt.contains(graded ? "report-v3.schema.json" : "report-schema.json"));
+            assertEquals(graded, prompt.contains("risk.ruleEvidence"));
+            assertEquals(graded, prompt.contains("automatic.computedOnly"));
             assertTrue(prompt.contains("verificationStatus=UNVERIFIED"));
         }
         batch.setEnvironmentCode("TEST");

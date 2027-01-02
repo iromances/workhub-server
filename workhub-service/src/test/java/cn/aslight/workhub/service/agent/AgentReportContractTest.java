@@ -44,6 +44,25 @@ class AgentReportContractTest {
         return result;
     }
 
+    @Test void clauseEvidenceMustHaveACurrentFormatVersionAndBelongToTheFinding() throws Exception {
+        var report = v3();
+        var risk = (ObjectNode) report.at("/report/findings/0/risk");
+        risk.put("standardRevision", 12);
+        var claim = risk.putArray("ruleEvidence").addObject().put("ruleId", "P0-04")
+                .put("evidenceKey", "evidence-1").put("reason", "计划内出账任务未执行，已回查业务数据");
+        AgentReportContract.validate(report);
+        assertEquals("P0-04", AgentReportContract.risk(risk).ruleEvidence().getFirst().ruleId());
+        claim.put("evidenceKey", "other");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(report));
+        claim.put("evidenceKey", "evidence-1").put("ruleId", "P0");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(report));
+        claim.put("ruleId", "P0-04");
+        risk.put("standardRevision", 12.5);
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(report));
+        risk.remove("standardRevision");
+        assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(report));
+    }
+
     @Test void v3RequiresExplicitVersionAndOwnedRiskFacts() throws Exception {
         AgentReportContract.validate(v3());
         assertThrows(IllegalArgumentException.class, () -> AgentReportContract.validate(v3().put("schemaVersion", 2)));

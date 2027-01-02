@@ -1443,7 +1443,7 @@ public class McpRuntimeService {
         McpToolRegistry registry = McpToolRegistry.firstVersion(catalog, objectMapper);
         // 缓存工具注册表，不缓存可在线更新的生产分级标准。其他路径仍走原只读白名单。
         if (severityStandards != null) {
-            registry.register("read_workhub_guide", "读取 AGENTS.md、研发规范，或传 patrol/severity-standard 读取通报策略中当前启用的生产复核标准。",
+            registry.register("read_workhub_guide", "读取 AGENTS.md、研发规范，或传 patrol/severity-standard 读取通报策略中供巡检和自动判级共用的当前启用标准。",
                     objectSchema(List.of("path")), ToolAnnotations.readOnly(false), args -> {
                         String path = requireText(args, "path");
                         return PatrolSeverityStandardService.GUIDE_PATH.equals(path)

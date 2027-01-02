@@ -107,7 +107,7 @@ public class PatrolWatchdog {
                 a.updatedAt = now;
                 a.reminderAt = now.plusSeconds(86400);
                 journal.save(a, row.stateJson(), PatrolJournal.Entry.system("watch:" + id + ":" + a.version,
-                        "POSTMORTEM_DUE", "处置已结案，请补充复盘记录"), "POSTMORTEM_DUE");
+                        "POSTMORTEM_DUE", "处置已结案，请补充复盘记录"), null);
             }
             return;
         }
@@ -125,11 +125,9 @@ public class PatrolWatchdog {
             a.nextAction = "措施到期，重新核实保护及剩余风险";
             a.needsVerification = true;
             a.verifyDueAt = now;
-            notice = "EXPIRED";
         } else if (a.control != null && !a.controlWarned && !a.control.until().minusSeconds(900).isAfter(now)) {
             a.controlWarned = true;
             reason = "临时措施将在 15 分钟内失效。";
-            notice = "REMINDER";
         }
         if (expired || a.nextEvaluateAt != null && !a.nextEvaluateAt.isAfter(now)) {
             var risk = a.scheduledRisk == null ? a.risk : a.scheduledRisk;
@@ -141,7 +139,7 @@ public class PatrolWatchdog {
                 var grade = evaluation.grade(input, now);
                 String outcome = decisions.apply(a, input, grade, now);
                 reason += grade.reason();
-                if ("UPGRADE".equals(outcome)) notice = "UPGRADE";
+                if ("UPGRADE".equals(outcome) || "ALERT".equals(outcome) && prior == null) notice = outcome;
                 if (pending || expired || risk.validUntil() != null && !risk.validUntil().isAfter(now)) {
                     a.needsVerification = true;
                     a.verifyDueAt = now;
@@ -151,7 +149,6 @@ public class PatrolWatchdog {
                 a.verifyDueAt = now;
                 reason += "原证据不足，请重新采样";
             }
-            if (notice == null) notice = "REMINDER";
         }
         evaluation.refresh(a);
         PatrolDeadline.recordOverdue(a, now);
@@ -160,8 +157,8 @@ public class PatrolWatchdog {
             if (notice == null) notice = "REMINDER";
             reason += "到期目标 " + String.join("、", elapsed)
                     + (a.timing.calendarMissing() ? "。工作日历未确定，响应仅提醒" : "");
-            long interval = urgent(a.priority()) ? "P0".equals(a.priority()) ? 900 : 3600 : 86400;
-            a.reminderAt = now.plusSeconds(interval);
+            // 已到期目标不在每轮扫描里重复记账。新的业务时限仍独立唤醒。
+            a.reminderAt = now.plusSeconds(urgent(a.priority()) ? 3600 : 86400);
         }
         if (higher(a.currentSeverity, prior)) projection.write(a, "system", "REASSESS", null, true, false);
         journal.save(a, row.stateJson(), PatrolJournal.Entry.system("watch:" + id + ":" + a.version,

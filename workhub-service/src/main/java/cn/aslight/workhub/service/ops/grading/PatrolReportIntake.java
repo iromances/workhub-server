@@ -72,6 +72,8 @@ public class PatrolReportIntake {
         var scopes = authorized.stream().distinct().toList();
         boolean selected = scopes.stream().anyMatch(s -> settings.mode(s.businessLineCode(), s.environmentCode()) != Mode.OFF);
         if (!selected) return schema == 3;
+        // 同一批发现按同一版核对。下一批重新读库，不复用前一批的版本。
+        var standard = evaluation.currentStandard();
         boolean shadow = settings.mode() == Mode.SHADOW;
         boolean paused = settings.mode() == Mode.PAUSED;
         boolean signal = AgentConversationEntity.SIGNAL.equals(conversation.source());
@@ -105,7 +107,7 @@ public class PatrolReportIntake {
             var input = checked.input();
             if (shadow) {
                 // 影子判级不写受理、工单或投递表。v2 的业务处理继续走唯一的旧链路。
-                var result = evaluation.grade(input, at);
+                var result = evaluation.grade(input, at, standard);
                 org.slf4j.LoggerFactory.getLogger(PatrolReportIntake.class).info(
                         "Patrol shadow. run={}, key={}, proposed={}, computed={}, rule={}",
                         run.id(), PatrolJournal.digest(key), input.suggestedSeverity(), result.currentSeverity(), result.ruleVersion());
@@ -123,7 +125,7 @@ public class PatrolReportIntake {
                     run, reportId, key, finding.path("title").asText("待核实巡检发现"), domain, scope, signature,
                     target == null ? null : target.incidentId(), detected.toInstant(ZoneOffset.UTC), latest.toInstant(ZoneOffset.UTC),
                     decision.outcome(), finding.path("verificationStatus").asText("UNVERIFIED"), input, ticket, alert);
-            var result = decisions.accept(source, at);
+            var result = decisions.accept(source, at, standard);
             if (result == null) {
                 deny(run, key, now, "STALE_INCIDENT");
                 continue;

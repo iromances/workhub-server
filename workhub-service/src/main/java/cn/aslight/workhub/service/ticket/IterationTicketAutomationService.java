@@ -341,6 +341,7 @@ public class IterationTicketAutomationService {
                     fromStatus, ticket.getStatus(), "agent-runtime",
                     "数字员工已完成开发并通过交付核验（" + declarations.size() + " 个仓库，分支 " + firstNonBlank(branch, "-") + "）",
                     now));
+            if (ticket.patrolOrigin()) return;
             notifyUserQuietly(firstNonBlank(ticket.getDevOwner(), ticket.getCreatedBy()),
                     "[迭代工单开发完成] " + ticket.getTicketNo() + " " + abbreviate(ticket.getTitle(), 40),
                     "数字员工已完成该工单的分支开发并通过核验，请及时评审并提测。",

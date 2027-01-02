@@ -67,7 +67,7 @@ class PatrolWatchdogTest extends PatrolWorkflowFixture {
         assertEquals(PatrolAssessment.Status.PROCESSING, expired.handlingStatus);
         assertEquals("P1", expired.currentSeverity);
         assertTrue(expired.needsVerification);
-        assertTrue(deliveries.list(expired.id).stream().anyMatch(d -> "EXPIRED".equals(d.kind())));
+        assertTrue(deliveries.list(expired.id).stream().noneMatch(d -> "EXPIRED".equals(d.kind())));
     }
 
     @Test void missingPrimaryAndRepeatedClockDoNotMarkDeliveryAsAck() {
@@ -88,7 +88,7 @@ class PatrolWatchdogTest extends PatrolWorkflowFixture {
         assertEquals(3, active().version);
     }
 
-    @Test void closedHighPriorityIncidentRetainsOnlyItsInboxPostmortemDeadline() {
+    @Test void closedHighPriorityIncidentKeepsPostmortemDeadlineWithoutNotification() {
         accept(report("incident", "P1"), PROD);
         var a = acknowledge(active(), "primary");
         var before = journal.snapshot(a);
@@ -98,15 +98,13 @@ class PatrolWatchdogTest extends PatrolWorkflowFixture {
         clock.advance(121);
         watchdog.clocks();
         watchdog.clocks();
-        var reminders = deliveries.list(a.id).stream().filter(r -> "POSTMORTEM_DUE".equals(r.kind())).toList();
-        assertEquals(1, reminders.size());
-        assertEquals("INBOX", reminders.getFirst().channel());
-        assertEquals("primary", reminders.getFirst().target());
+        assertTrue(deliveries.list(a.id).isEmpty());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM ops_patrol_assessment_event WHERE action='POSTMORTEM_DUE'", Integer.class));
         var closed = journal.read(store.find(a.id));
         var written = act(closed, "primary", command(closed, "POSTMORTEM").put("evidence", "复盘编号-1"));
         assertFalse(written.active());
         assertNull(written.nextDueAt);
-        assertEquals("CANCELLED", deliveries.lock(reminders.getFirst().id()).status());
+        assertTrue(deliveries.list(a.id).isEmpty());
     }
 
     @Test void compensationSkipsOldUnregisteredReportsAndContinuesAfterOneFailure() {

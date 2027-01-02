@@ -503,6 +503,28 @@
                     "description": "有时区的 ISO 8601 时间",
                     "format": "date-time"
                   },
+                  "standardRevision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2147483647,
+                    "description": "引用具体条款时填写本批 read_workhub_guide 返回的 revision。"
+                  },
+                  "ruleEvidence": {
+                    "type": "array",
+                    "description": "按生产分级标准核实的具体条款。每个编号只填一次，须说明事实和排除情形，引用本项证据。非任务风险提供原始测量值供服务端计算。",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "ruleId": { "type": "string", "pattern": "^P[0-3]-(0[1-9]|[1-9][0-9])$" },
+                        "evidenceKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "reason": { "type": "string", "minLength": 1, "maxLength": 500 }
+                      },
+                      "required": ["ruleId", "evidenceKey", "reason"]
+                    }
+                  },
                   "forcedFacts": {
                     "type": "array",
                     "items": {

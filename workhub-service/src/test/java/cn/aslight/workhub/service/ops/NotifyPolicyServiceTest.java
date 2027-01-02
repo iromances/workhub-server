@@ -35,6 +35,32 @@ class NotifyPolicyServiceTest extends PatrolClosedLoopTestBase {
     }
 
     @Test
+    void p0ReminderHasItsOwnLimitsAndFallbackIndependentOfProgress() {
+        var created = service.create(new NotifyPolicyRequest("BL000012", "PROD", "P0",
+                List.of("INBOX"), 5, 60, 12, "FIX", 15, null, 90), "admin");
+        assertEquals(90, created.overdueReminderMinutes());
+        assertEquals(90, PatrolNotifications.intervalMinutes(service.resolve("BL000012", "PROD", "P0")));
+        assertEquals(15, service.list("BL000012").getFirst().progressMinutes());
+        assertEquals(90, service.list("BL000012").getFirst().overdueReminderMinutes());
+        for (int value : List.of(0, 1441)) {
+            assertThrows(IllegalArgumentException.class, () -> service.update(created.id(),
+                    new NotifyPolicyRequest("BL000012", "PROD", "P0", List.of("INBOX"), null, null, null,
+                            null, null, null, value), "admin"));
+        }
+        for (int value : List.of(1, 1440)) {
+            var edited = service.update(created.id(), new NotifyPolicyRequest("BL000012", "PROD", "P0",
+                    List.of("INBOX"), null, null, null, null, null, null, value), "admin");
+            assertEquals(value, edited.overdueReminderMinutes());
+        }
+        service.update(created.id(), new NotifyPolicyRequest("BL000012", "PROD", "P0",
+                List.of("INBOX"), 5, null, null), "admin");
+        assertEquals(60, PatrolNotifications.intervalMinutes(service.resolve("BL000012", "PROD", "P0")));
+        assertEquals(60, PatrolNotifications.intervalMinutes(null));
+        assertNull(service.update(created.id(), new NotifyPolicyRequest("BL000012", "PROD", "P1",
+                List.of("INBOX"), 30, null, null, null, 5, null, 30), "admin").overdueReminderMinutes());
+    }
+
+    @Test
     void createNormalizesInputAndResolvesWithEnvironmentFallback() {
         var created = service.create(new NotifyPolicyRequest("BL000012", "prod", "p1", List.of("wecom", "inbox"), 30, 240, 12), "admin");
 

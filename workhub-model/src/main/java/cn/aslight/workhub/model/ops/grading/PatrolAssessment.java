@@ -15,7 +15,8 @@ public final class PatrolAssessment {
     }
     public record Route(String policyVersion, String matchedScope, List<String> channels, List<String> recipients,
                         List<String> backups, int suppressHours, List<String> gaps, String calendarVersion,
-                        String targetType, Integer respondMinutes, Integer resolveMinutes, Integer progressMinutes) {}
+                        String targetType, Integer respondMinutes, Integer resolveMinutes, Integer progressMinutes,
+                        Integer overdueReminderMinutes) {}
     public record Change(String type, String requester, String reason, String severity, Instant targetDate,
                          List<String> evidenceRefs, String businessApprover, String systemApprover) {}
     public record Control(String evidence, String remainingRisk, Instant until, String expiryAlert,
@@ -109,6 +110,10 @@ public final class PatrolAssessment {
     public String confirmer;
     public String lastProgress;
     public Instant reminderAt;
+    /** 本轮首次确认或上次超时提醒的登记时刻。投递延迟时按实际送达时间顺延。 */
+    public Instant lastP0NoticeAt;
+    /** 同一时刻只有一个可投递的事件版本。旧快照缺省为 null，尚未登记或继承普通巡检时为 0。 */
+    public Long p0NoticeVersion;
     public Instant createdAt;
     public Instant updatedAt;
     public long version;

@@ -59,7 +59,7 @@ import java.util.Set;
  *
  * <p><b>复查。</b>巡检自动建的工单进入待上线、已上线时各自动起一轮复查：来源 TICKET_RECHECK，由这条业务线的巡检员工执行，
  * 待上线在测试环境复核修复，已上线在工单所在环境确认线上已消除。报告里签名等于工单签名的发现判为已解决（已核实）记复查通过；
- * 未解决通知责任人并记录；轮次失败或报告没有覆盖签名的按失败记录。同一工单在同一触发点只起一次复查。关闭工单仍由人操作。
+ * 未解决时记录复查结果，轮次失败或报告没有覆盖签名的按失败记录。同一工单在同一触发点只起一次复查。关闭工单仍由人操作。
  *
  * <p><b>回流。</b>工单结案后，平台把它的签名起草成一条应检项的提议，记在这条业务线的巡检负责人名下（没有负责人时记平台）：
  * 人关闭的工单在关闭时起草；已上线的工单是终态、不能再关闭，等上线后的复查判定通过再起草（复查没通过的不沉淀）。
@@ -466,7 +466,8 @@ public class TicketRecheckService {
                                         : "。工单可以安排上线。"),
                         creators(ticket));
             } else if (UNRESOLVED.equals(outcome)) {
-                record(ticket.getId(), "第 " + ordinal + " 轮复查（" + trigger + "）未解决：" + abbreviate(summary, 300) + "，已通知责任人");
+                record(ticket.getId(), "第 " + ordinal + " 轮复查（" + trigger + "）未解决：" + abbreviate(summary, 300)
+                        + (ticket.patrolOrigin() ? "" : "，已通知责任人"));
                 notify(ticket, recheck, "复查未解决（第 " + ordinal + " 轮）",
                         "「" + trigger + "」的复查判定原问题仍未解决：" + abbreviate(summary, 300) + "。请处理。", responsible(ticket));
             } else {
@@ -503,6 +504,7 @@ public class TicketRecheckService {
 
     /** 站内信发给每个人；通报策略含企微时同一条补发到企微机器人。发不发得出去都记下通知时间。 */
     private void notify(IterationTicketEntity ticket, TicketRecheckEntity recheck, String titleSuffix, String content, Set<String> users) {
+        if (ticket.patrolOrigin()) return;
         String title = "[迭代工单] " + ticket.getTicketNo() + " " + titleSuffix;
         for (String user : users) {
             try {

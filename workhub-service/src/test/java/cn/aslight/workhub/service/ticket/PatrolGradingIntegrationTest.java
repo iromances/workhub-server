@@ -112,7 +112,9 @@ class PatrolGradingIntegrationTest extends PatrolClosedLoopTestBase {
         ReflectionTestUtils.setField(tickets, "slaService", sla);
         notifier = new AgentRunNotifier(agents, reports, json, ticketMapper, null);
         ReflectionTestUtils.setField(notifier, "patrolRouting",
-                new PatrolAlertRouting(switches(true, true), policies, roster, stateMapper, sender, users));
+                new PatrolAlertRouting(switches(true, true), policies, roster, stateMapper, sender, users,
+                        ticketMapper, new cn.aslight.workhub.service.ops.grading.PatrolGradingSettings(
+                                cn.aslight.workhub.service.ops.grading.PatrolGradingSettings.Mode.OFF, ""), manager));
         tx = new TransactionTemplate(manager);
     }
 
@@ -153,7 +155,7 @@ class PatrolGradingIntegrationTest extends PatrolClosedLoopTestBase {
         assertEquals("P0", current.getPeakSeverity());
         assertEquals(3, current.getOccurrenceCount());
         assertEquals(first.plusMinutes(10), current.getRespondDueAt());
-        verify(sender, times(2)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
+        verify(sender, times(1)).send(anyString(), anyString(), anyList(), anyList(), anyString(), anyString(), anyString());
         var scope = new IterationTicketFilter("BL000012", "PROD", null, "P0", "AGENT_PATROL", null, null, null, false, true, false);
         assertEquals(ticket.getId(), tickets.list(null, scope, null, 1, 10).items().getFirst().id());
         assertEquals(1, new TicketDashboardService(ticketMapper, clock, ZoneOffset.UTC)
@@ -197,7 +199,7 @@ class PatrolGradingIntegrationTest extends PatrolClosedLoopTestBase {
 
     @Test
     void rolledBackIngestCannotAuthorizeAnAlert() {
-        prepareReport("retry", "P1", LocalDateTime.now(clock), PROD);
+        prepareReport("retry", "P0", LocalDateTime.now(clock), PROD);
         tx.executeWithoutResult(status -> {
             assertEquals(1, tickets.ingestReport("retry").created());
             status.setRollbackOnly();

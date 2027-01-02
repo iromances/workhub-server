@@ -33,6 +33,9 @@ public final class PatrolGradingSettings {
 
     public Mode mode() { return mode; }
 
+    /** 全局提示只报告是否存在启用范围，不向无关业务线暴露配置列表。 */
+    public Mode effectiveMode() { return scopes.isEmpty() ? Mode.OFF : mode; }
+
     public Mode mode(String line, String env) {
         return line != null && env != null && scopes.contains((line + "/" + env).toUpperCase(Locale.ROOT)) ? mode : Mode.OFF;
     }

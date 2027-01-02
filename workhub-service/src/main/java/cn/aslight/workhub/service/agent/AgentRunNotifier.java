@@ -22,8 +22,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * REQ-8537152e 巡检通报路由：轮次完成且提交过正式报告时，把发现交给巡检的通报策略——发现所在业务线与环境配了该级别的策略，
- * 就按策略发给值班人，静默期内不重复通报，判定已解决的发一次恢复通知。
+ * REQ-8537152e 普通巡检正式报告只授权核实后的 P0 首报。恢复只关闭本轮状态，不另外通知。
  * REQ-33693caf：数字员工没有预警级别、预警方式与预警机器人，通报只由巡检的通报策略决定；没有策略覆盖的发现、
  * 轮次没有明确业务线（范围为空）、路由开关关闭时都不通报。通报失败只记日志与审计，不影响轮次结果。
  */
@@ -149,10 +148,10 @@ public class AgentRunNotifier {
         String environment = action.scope().environmentCode();
         try {
             if (action.outcome() == FindingDecision.Outcome.RESOLVED) {
-                patrolRouting.recover(runId, agentName, line, environment, finding, action.observedAt());
+                patrolRouting.recover(line, environment, finding, action.observedAt());
                 return;
             }
-            var result = patrolRouting.alert(runId, agentName, line, environment, finding);
+            var result = patrolRouting.alert(runId, agentName, line, environment, action.ticketId(), finding);
             if (!result.sent()) return;
             Map<String, Object> audit = new java.util.LinkedHashMap<>();
             audit.put("routed", true);
